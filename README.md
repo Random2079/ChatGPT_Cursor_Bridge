@@ -1,0 +1,80 @@
+# ChatGPT ↔ Cursor Bridge (MVP)
+
+Локальный Windows-мост между чатом **ChatGPT (браузер)** и **Cursor**: без OpenAI API и без внутренних API Cursor. Обмен через Copy / Paste / Enter и маркеры в тексте ответа.
+
+## Маркеры
+
+| Маркер | Смысл |
+|--------|--------|
+| `[[BRIDGE:SEND]]` | Ответ готов — переслать другой стороне (маркер **не** передаётся) |
+| `[[BRIDGE:STOP]]` | Остановить мост |
+
+Пока маркера нет или UI неоднозначен — мост **ставит на паузу**, а не шлёт наугад.
+
+## Быстрый старт
+
+```powershell
+cd C:\Dev\DS\ChatGPT_Cursor_Bridge
+python -m pip install -r requirements.txt
+python app.py
+```
+
+1. Режим **Test (mock windows)** → Start.  
+2. Два окна сами обменяются скриптовыми репликами до `[[BRIDGE:STOP]]` или лимита.  
+3. Лог внизу панели.
+
+Аварийный стоп: **Ctrl+Alt+Shift+B** (на части систем нужен запуск от администратора для глобальных хуков).
+
+## Тесты без GUI-агентов
+
+```powershell
+python -m pytest tests -q
+```
+
+## Live (осторожно)
+
+1. Открой ChatGPT и Cursor с нужными чатами.  
+2. В панели: **Live** → Refresh windows → выбери два окна → кто начинает → Start.  
+3. У стартующего агента уже должен быть **завершённый** ответ с `[[BRIDGE:SEND]]`.  
+4. Max relays по умолчанию **10**.
+
+### Проверка UIA до живого прогона
+
+```powershell
+python tools/inspect_windows.py
+python tools/inspect_windows.py --hwnd <id>
+```
+
+Ищи Copy/Stop в выводе. Если Copy-like controls = 0:
+
+- Chrome/Edge: перезапусти с флагом  
+  `--force-renderer-accessibility`  
+  (ярлык или командная строка).
+- Cursor: дерево часто неполное — мост честно уйдёт в Pause.
+
+### Промпт для обоих агентов (вручную)
+
+```
+When your reply is ready for the other agent, end with [[BRIDGE:SEND]] on its own line.
+To end the exchange, end with [[BRIDGE:STOP]].
+Do not put secrets, passwords, or system files in replies.
+```
+
+## Безопасность MVP
+
+- Лимит пересылок за сессию (по умолчанию 10).  
+- Dedup одинаковых payload.  
+- Не шлём, пока виден Stop/generating.  
+- Буфер обмена трогаем только в активной сессии; чужие окна не биндим сами.  
+- Текст от агента недоверенный: не меняет правила моста.  
+- Нет автозапуска терминала / install / git push.
+
+## Что обещаем / что нет
+
+| | |
+|--|--|
+| Работает сейчас | Mock-режим, маркеры, dedup, лимит, пауза, лог, hotkey |
+| Нужно ручное подтверждение | Live Copy через UIA на твоих ChatGPT + Cursor |
+| Пока ненадёжно | Определение конца генерации без Stop-кнопки в UIA; Cursor webview |
+
+Приоритет: **надёжность и остановка при сомнении**, не «полная автономия».
