@@ -81,7 +81,8 @@ app.py / tools/run_live_test.py
 - Симптом (глазами): Bridge test protocol idle, ответ `test pong 1 [[BRIDGE:SEND]]`, кнопки Stop generation нет; CDP → `visible Stop` / BUSY.
 - Причина: селектор ловил неактивный Stop (human-message «Stop Ctrl+…», opacity/offscreen, Stop другого agent shell, orphan вне composer).
 - Фикс в `cdp_cursor._READ_JS`: `isVisible` (checkVisibility + предки opacity/aria-hidden/inert + viewport); ignore `.human-message-action-slot` / composer-human; Stop только внутри `.ui-prompt-input` / prompt-root; scope `activeShell.contains`; реальная генерация по-прежнему BUSY при видимом Stop в composer.
-- Локально: `tests/test_cursor_dom.py` + `test_busy_idle.py` → **18 passed**. Live не запускался.
+- Локально: `tests/test_cursor_dom.py` + `test_busy_idle.py` → **19 passed**.
+- **Live после фикса (2026-10-20 03:40, по команде):** preflight Bridge test protocol IDLE (`visible_stop_count=0`, last=`test pong 1 [[BRIDGE:SEND]]`). ChatGPT `Say hi briefly`. relays=2, confirm_chatgpt_reply ✅ (+1 user turn `test pong 1`), dupes=0, echoes=0, FG без смены. Во время генерации после relay#1 адаптер корректно видел `stops=1` (~10s), затем IDLE — false BUSY не обошёл реальный Stop. Отчёт: `work/live-confirm-once-report.json`.
 
 ## Единственная live-попытка после патча (2026-10-20)
 
