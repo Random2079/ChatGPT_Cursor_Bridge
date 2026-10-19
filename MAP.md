@@ -52,8 +52,9 @@ app.py / tools/run_live_test.py
 1. ~~CDP probe~~
 2. ~~CDP adapters + engine echo/dedup~~
 3. Последний старый live: relay=0, немедленная pause на BUSY. Скрытый Stop / выбор старого marker block — риски кода, не доказанная причина по старому логу.
-4. **🟡 BUSY/IDLE patch (2026-10-20):** visible Stop only, последний assistant block, `idle_evidence` + engine diagnostics; live runner seed-first, max_relays=2, fail-fast, pause=abort. **Headless pytest 19/19, mock 3/3 ✅**; общий pytest: 17 passed / 2 failed (старые Tk GUI: thread/mainloop и Tcl). Live: один контролируемый прогон координатора, результат ниже.
+4. ~~BUSY/IDLE visible Stop + diagnostics~~ (см. ниже; false-BUSY ужесточён 2026-10-20)
 5. Harden selectors / chat binding UX
+6. **После подтверждения IDLE глазами** — один контролируемый live (только по команде)
 
 ## Live 2026-10-20 ~01:25
 
@@ -74,6 +75,13 @@ app.py / tools/run_live_test.py
 - Диагностика отличает недавнее изменение ответа, отсутствие наблюдаемого прогресса и стабильный ответ с признаком завершения при BUSY. Это признаки, не доказательство зависания/завершения; видимый Stop не обходится.
 - Исправлены пропуск быстрого seed, диагностика после роста текста и критерий успеха (строго две пересылки).
 - Изменения архитектуры Tk-мока от Cursor отменены как выходящие за узкую задачу.
+
+## False BUSY: скрытый/чужой Stop — 2026-10-20
+
+- Симптом (глазами): Bridge test protocol idle, ответ `test pong 1 [[BRIDGE:SEND]]`, кнопки Stop generation нет; CDP → `visible Stop` / BUSY.
+- Причина: селектор ловил неактивный Stop (human-message «Stop Ctrl+…», opacity/offscreen, Stop другого agent shell, orphan вне composer).
+- Фикс в `cdp_cursor._READ_JS`: `isVisible` (checkVisibility + предки opacity/aria-hidden/inert + viewport); ignore `.human-message-action-slot` / composer-human; Stop только внутри `.ui-prompt-input` / prompt-root; scope `activeShell.contains`; реальная генерация по-прежнему BUSY при видимом Stop в composer.
+- Локально: `tests/test_cursor_dom.py` + `test_busy_idle.py` → **18 passed**. Live не запускался.
 
 ## Единственная live-попытка после патча (2026-10-20)
 

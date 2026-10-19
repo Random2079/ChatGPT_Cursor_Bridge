@@ -14,24 +14,63 @@ from bridge.cdp.discover import ChatTarget
 
 _READ_JS = r"""
 (() => {
+  // Truly on-screen and painted — walk ancestors (stale/hidden Stop often has a box but parent is hidden).
   const isVisible = (el) => {
     if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 && r.height < 1) return false;
-    const st = getComputedStyle(el);
-    if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
+    if (typeof el.checkVisibility === 'function') {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      } catch (e) { /* fall through */ }
+    }
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      if (cur.getAttribute('aria-hidden') === 'true' || cur.hasAttribute('inert')) return false;
+      if (cur === el) {
+        const r = cur.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) return false;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
+      }
+      cur = cur.parentElement;
+    }
     return true;
   };
-  const isStopBtn = (b) => {
+
+  // Real generation stop only: must live in the composer submit area of the active shell.
+  // Ignore human-message "Stop Ctrl+…" action slots (linger after reply → false BUSY).
+  const inComposerSubmit = (b) =>
+    !!b.closest('.ui-prompt-input, .agent-prompt-input-root, .ui-prompt-input-submit-button');
+  const isActiveGenerationStop = (b) => {
+    if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
     const a = (b.getAttribute('aria-label') || '').trim();
-    return /^stop/i.test(a) && /generat|ctrl/i.test(a);
+    if (!a) return false;
+    if (b.closest('.human-message-action-slot, .composer-human-message, .human-message-with-todos-wrapper')) {
+      return false;
+    }
+    if (!inComposerSubmit(b)) return false;
+    if (/^stop generation$/i.test(a) || /^stop streaming$/i.test(a)) return true;
+    // e.g. "Stop Ctrl+Shift+⌫" on the submit control while generating
+    if (/^stop\b/i.test(a) && /ctrl|generat|stream/i.test(a)) return true;
+    return false;
   };
-  const visibleStops = [...document.querySelectorAll('button')].filter(b => isStopBtn(b) && isVisible(b));
-  const streaming = visibleStops.length > 0;
-  const busyReason = streaming ? 'visible_stop' : '';
 
   const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
-    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
+    .find(el => !(el.className || '').includes('readonly') && isVisible(el));
+  // Scope Stop to the active conversation shell that owns the visible Prompt (not other agent tabs).
+  const activeShell = prompt
+    ? (prompt.closest('.agent-panel-conversation-shell')
+      || prompt.closest('.agent-panel')
+      || prompt.closest('[class*="agent-panel"]')
+      || document.body)
+    : document.body;
+
+  const stopCandidates = [...document.querySelectorAll('button')].filter(isActiveGenerationStop);
+  const visibleStops = stopCandidates.filter(b => isVisible(b) && activeShell.contains(b));
+  const streaming = visibleStops.length > 0;
+  const busyReason = streaming ? 'visible_stop' : '';
   const promptText = prompt ? (prompt.innerText || prompt.value || '').trim() : '';
 
   const inPrompt = (el) => {
