@@ -6,36 +6,27 @@ import json
 import time
 
 from bridge.adapters.base import AdapterAmbiguity, AgentAdapter, AgentRole
-from bridge.adapters.chatgpt_turns import USER_TURNS_JS
+from bridge.adapters.chatgpt_guard import (
+    correlate_assistant_to_outbound,
+    drafts_conflict,
+    extract_conversation_id,
+    pin_mismatch_message,
+)
+from bridge.adapters.chatgpt_turns import (
+    USER_TURNS_JS,
+    parse_chatgpt_assistant_turns,
+    parse_chatgpt_user_turns,
+)
 from bridge.cdp.client import SyncCdp
 from bridge.cdp.discover import ChatTarget
+from bridge.markers import SEND_MARKER
 
 
-_READ_JS = r"""
+_PAGE_STATE_JS = r"""
 (() => {
-  const body = (document.body && document.body.innerText) || '';
-  const parts = body.split(/\n(?=Вы сказали:|You said:|ChatGPT сказал:|ChatGPT said:)/);
-  const assistants = [];
-  for (const p of parts) {
-    if (/^(ChatGPT сказал:|ChatGPT said:)/.test(p.trim())) {
-      let t = p.replace(/^(ChatGPT сказал:|ChatGPT said:)\s*/i, '').trim();
-      // drop trailing UI chrome if glued
-      t = t.split(/\nПерейти к контенту/)[0]
-           .split(/\nНравится стиль/)[0]
-           .split(/\nChatGPT может допускать/)[0]
-           .split(/\nВаш ответ готов/)[0]
-           .trim();
-      if (t) assistants.push(t);
-    }
-  }
-  const nodes = [...document.querySelectorAll(
-    '[data-message-author-role="assistant"], [data-turn="assistant"]'
-  )];
-  for (const el of nodes) {
-    const t = (el.innerText || '').trim();
-    if (t && !assistants.includes(t)) assistants.push(t);
-  }
-  const last = assistants.length ? assistants[assistants.length - 1] : '';
+  const href = location.href || '';
+  const m = href.match(/\/c\/([a-zA-Z0-9_-]+)/i);
+  const conversationId = m ? m[1] : null;
   const streaming = !!(
     document.querySelector('.result-streaming')
     || document.querySelector('button[data-testid="stop-button"]')
@@ -47,15 +38,18 @@ _READ_JS = r"""
   const composers = [...document.querySelectorAll(
     '#prompt-textarea, [data-testid="prompt-textarea"], #mobile-composer-prompt, [contenteditable="true"][role="textbox"], textarea'
   )].filter(el => el.offsetWidth || el.offsetHeight);
+  const draft = composers.length
+    ? ((composers[0].innerText || composers[0].value || '') + '').trim()
+    : '';
   return {
-    href: location.href,
+    href,
+    conversationId,
     title: document.title,
-    count: assistants.length,
-    last,
-    lastLen: last.length,
     streaming,
+    draft,
     hasComposer: composers.length > 0,
-    isConversation: /\/c\//.test(location.href)
+    isConversation: !!conversationId,
+    body: (document.body && document.body.innerText) || ''
   };
 })()
 """
@@ -63,10 +57,18 @@ _READ_JS = r"""
 _SEND_JS_TMPL = """
 (async () => {{
   const text = {text};
+  const pinned = {pinned};
+  const convId = () => {{
+    const m = (location.href || '').match(/\\/c\\/([a-zA-Z0-9_-]+)/i);
+    return m ? m[1] : '';
+  }};
+  const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ');
+  if (pinned && convId() !== pinned) {{
+    return {{ ok: false, reason: 'conversation_mismatch', href: location.href, id: convId(), pinned }};
+  }}
   const candidates = [...document.querySelectorAll(
     '#prompt-textarea, [data-testid="prompt-textarea"], #mobile-composer-prompt, [contenteditable="true"][role="textbox"], textarea'
   )].filter(el => el.offsetWidth || el.offsetHeight);
-  // Prefer aria containing ChatGPT / Спросить
   candidates.sort((a, b) => {{
     const score = (el) => {{
       const a = (el.getAttribute('aria-label') || '').toLowerCase();
@@ -76,7 +78,13 @@ _SEND_JS_TMPL = """
   }});
   const el = candidates[0];
   if (!el) return {{ ok: false, reason: 'no composer' }};
-  // Prefer not to focus if already editable; focus may activate Chrome window on Windows.
+  const draft = ((el.innerText || el.value || '') + '').trim();
+  if (draft && norm(draft) !== norm(text)) {{
+    return {{ ok: false, reason: 'composer_draft', draft: draft.slice(0, 120) }};
+  }}
+  if (pinned && convId() !== pinned) {{
+    return {{ ok: false, reason: 'conversation_mismatch_before_mutate', href: location.href, id: convId(), pinned }};
+  }}
   try {{ el.focus({{ preventScroll: true }}); }} catch (e) {{ try {{ el.focus(); }} catch (e2) {{}} }}
   if (el.tagName === 'TEXTAREA') {{
     const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
@@ -94,11 +102,14 @@ _SEND_JS_TMPL = """
   const filled = (el.innerText || el.value || '').trim();
   if (filled.length < 2) return {{ ok: false, reason: 'insert failed', left: filled }};
 
+  if (pinned && convId() !== pinned) {{
+    return {{ ok: false, reason: 'conversation_mismatch_before_click', href: location.href, id: convId(), pinned }};
+  }}
+
   const isSend = (b) => {{
     const a = (b.getAttribute('aria-label') || '').trim();
     return a === 'Отправить' || a === 'Send' || a === 'Send message';
   }};
-  // Prefer send button near the composer
   let root = el.parentElement;
   let btn = null;
   for (let i = 0; i < 8 && root && !btn; i++) {{
@@ -110,6 +121,9 @@ _SEND_JS_TMPL = """
   if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {{
     return {{ ok: false, reason: 'send disabled' }};
   }}
+  if (pinned && convId() !== pinned) {{
+    return {{ ok: false, reason: 'conversation_mismatch_before_click', href: location.href, id: convId(), pinned }};
+  }}
   const fire = (type) => btn.dispatchEvent(new MouseEvent(type, {{ bubbles: true, cancelable: true, view: window, buttons: 1 }}));
   fire('pointerdown'); fire('mousedown'); fire('pointerup'); fire('mouseup'); fire('click');
   btn.click();
@@ -119,7 +133,7 @@ _SEND_JS_TMPL = """
   const streaming = !!document.querySelector('.result-streaming, button[data-testid="stop-button"]')
     || [...document.querySelectorAll('button')].some(bb => /stop|останов/i.test(bb.getAttribute('aria-label') || ''));
   if ((href.indexOf('/c/') >= 0) || streaming || left.length < Math.max(2, filled.length / 2)) {{
-    return {{ ok: true, method: 'Отправить', href, left: left.slice(0, 40) }};
+    return {{ ok: true, method: 'Отправить', href, left: left.slice(0, 40), id: convId() }};
   }}
   return {{ ok: false, reason: 'clicked send but no navigation/stream', href, left: left.slice(0, 80) }};
 }})()
@@ -136,44 +150,75 @@ class ChatGPTCdpAdapter(AgentAdapter):
     ) -> None:
         if require_conversation and "/c/" not in (target.url or ""):
             raise AdapterAmbiguity(f"ChatGPT target is not a /c/ conversation: {target.url}")
+        pinned = extract_conversation_id(target.url or "")
+        if require_conversation and not pinned:
+            raise AdapterAmbiguity(f"ChatGPT target missing conversation id: {target.url}")
         self.target = target
         self.role = AgentRole.CHATGPT
         self.name = f"ChatGPT:{target.title[:40]}"
         self.settle_seconds = settle_seconds
         self.require_conversation = require_conversation
+        self.pinned_conversation_id: str | None = pinned
+        self.pinned_target_id: str = target.target_id
+        self._pending_outbound: str | None = None
+        self._bootstrap_seed_allowed = True
         self._cdp = SyncCdp(target.ws_url)
         self._last_raw = ""
 
     def rebind(self, target: ChatTarget) -> None:
+        pinned = extract_conversation_id(target.url or "")
+        if not pinned:
+            raise AdapterAmbiguity(f"rebind requires /c/ conversation id: {target.url}")
         self._cdp.close()
         self.target = target
         self.name = f"ChatGPT:{target.title[:40]}"
         self.require_conversation = True
+        self.pinned_conversation_id = pinned
+        self.pinned_target_id = target.target_id
+        self._pending_outbound = None
+        self._bootstrap_seed_allowed = True
         self._cdp = SyncCdp(target.ws_url)
 
     def focus(self) -> None:
-        # Background bridge: never activate the browser window.
         return
 
     def describe(self) -> str:
-        return f"cdp-chatgpt {self.target.url}"
+        return (
+            f"cdp-chatgpt pin={self.pinned_conversation_id} "
+            f"target={self.pinned_target_id} {self.target.url}"
+        )
 
     def close(self) -> None:
         self._cdp.close()
 
-    def _snap(self) -> dict:
-        data = self._cdp.evaluate(_READ_JS)
+    def _assert_pin(self, href: str, current_id: str | None = None) -> None:
+        if not self.require_conversation or not self.pinned_conversation_id:
+            return
+        cur = current_id if current_id is not None else extract_conversation_id(href or "")
+        if cur != self.pinned_conversation_id:
+            raise AdapterAmbiguity(
+                pin_mismatch_message(
+                    pinned=self.pinned_conversation_id,
+                    current=cur,
+                    href=href or "",
+                )
+            )
+
+    def _page_state(self) -> dict:
+        data = self._cdp.evaluate(_PAGE_STATE_JS)
         if not isinstance(data, dict):
-            raise AdapterAmbiguity("ChatGPT read returned non-object")
+            raise AdapterAmbiguity("ChatGPT page state returned non-object")
+        href = str(data.get("href") or "")
+        self._assert_pin(href, data.get("conversationId"))
         if self.require_conversation and not data.get("isConversation"):
-            raise AdapterAmbiguity(f"Not on /c/ conversation: {data.get('href')}")
+            raise AdapterAmbiguity(f"Not on /c/ conversation: {href}")
         return data
 
     def is_generating(self) -> bool:
-        return bool(self._snap().get("streaming"))
+        return bool(self._page_state().get("streaming"))
 
     def list_user_turns(self) -> list[str]:
-        """User messages via body labels (attrs often empty on current ChatGPT)."""
+        self._page_state()
         data = self._cdp.evaluate(USER_TURNS_JS)
         if data is None:
             return []
@@ -182,47 +227,103 @@ class ChatGPTCdpAdapter(AgentAdapter):
         return [str(x).strip() for x in data if str(x).strip()]
 
     def copy_last_response(self) -> str:
-        if self.is_generating():
+        state = self._page_state()
+        if state.get("streaming"):
             raise AdapterAmbiguity("ChatGPT still generating")
         time.sleep(self.settle_seconds * 0.4)
-        a = self._snap()
-        time.sleep(0.6)
-        b = self._snap()
-        if a.get("streaming") or b.get("streaming"):
+        state = self._page_state()
+        if state.get("streaming"):
             raise AdapterAmbiguity("ChatGPT streaming during read")
-        last_a = (a.get("last") or "").strip()
-        last_b = (b.get("last") or "").strip()
-        if not last_b:
-            raise AdapterAmbiguity("ChatGPT: no assistant reply readable")
-        if last_a != last_b:
-            raise AdapterAmbiguity("ChatGPT: reply text unstable")
-        self._last_raw = last_b
-        return last_b
+        body = str(state.get("body") or "")
+        users = parse_chatgpt_user_turns(body)
+        assistants = parse_chatgpt_assistant_turns(body)
+
+        if self._pending_outbound is not None:
+            reply = correlate_assistant_to_outbound(users, assistants, self._pending_outbound)
+            if not reply:
+                raise AdapterAmbiguity(
+                    "ChatGPT: refuse uncorrelated assistant turn — "
+                    f"no reply paired to outbound {self._pending_outbound[:80]!r} "
+                    f"(users={len(users)} assistants={len(assistants)})"
+                )
+            # stabilize
+            time.sleep(0.4)
+            state2 = self._page_state()
+            if state2.get("streaming"):
+                raise AdapterAmbiguity("ChatGPT streaming during correlated read")
+            body2 = str(state2.get("body") or "")
+            reply2 = correlate_assistant_to_outbound(
+                parse_chatgpt_user_turns(body2),
+                parse_chatgpt_assistant_turns(body2),
+                self._pending_outbound,
+            )
+            if not reply2 or reply2 != reply:
+                raise AdapterAmbiguity("ChatGPT: correlated reply unstable")
+            self._last_raw = reply2
+            return reply2
+
+        if self._bootstrap_seed_allowed:
+            last = (assistants[-1] if assistants else "").strip()
+            if not last:
+                raise AdapterAmbiguity("ChatGPT: no assistant reply readable for bootstrap seed")
+            if SEND_MARKER not in last:
+                raise AdapterAmbiguity(
+                    "ChatGPT: bootstrap seed refused — last assistant has no [[BRIDGE:SEND]] "
+                    "(uncorrelated personal reply?)"
+                )
+            time.sleep(0.4)
+            state2 = self._page_state()
+            assists2 = parse_chatgpt_assistant_turns(str(state2.get("body") or ""))
+            last2 = (assists2[-1] if assists2 else "").strip()
+            if last2 != last:
+                raise AdapterAmbiguity("ChatGPT: seed reply unstable")
+            self._bootstrap_seed_allowed = False
+            self._last_raw = last2
+            return last2
+
+        raise AdapterAmbiguity(
+            "ChatGPT: refuse uncorrelated last assistant — no pending outbound "
+            "(bootstrap seed already consumed; send first or rebind)"
+        )
 
     def paste_and_send(self, text: str) -> None:
-        try:
-            busy = self.is_generating()
-        except AdapterAmbiguity:
-            busy = False
-        if busy:
+        state = self._page_state()
+        if state.get("streaming"):
             raise AdapterAmbiguity("ChatGPT busy — refuse send")
-        js = _SEND_JS_TMPL.format(text=json.dumps(text))
+        draft = str(state.get("draft") or "")
+        if drafts_conflict(draft, text):
+            raise AdapterAmbiguity(
+                "ChatGPT composer has user draft — refuse overwrite "
+                f"(draft={draft[:80]!r})"
+            )
+        pinned = self.pinned_conversation_id or ""
+        js = _SEND_JS_TMPL.format(text=json.dumps(text), pinned=json.dumps(pinned))
         try:
             result = self._cdp.evaluate(js, timeout=60.0)
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "reason": f"evaluate error: {exc!r}"}
-        if isinstance(result, dict) and result.get("ok"):
+        if not isinstance(result, dict):
+            raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")
+        reason = str(result.get("reason") or "")
+        if reason.startswith("conversation_mismatch"):
+            raise AdapterAmbiguity(
+                pin_mismatch_message(
+                    pinned=pinned,
+                    current=result.get("id"),
+                    href=str(result.get("href") or ""),
+                )
+            )
+        if reason == "composer_draft":
+            raise AdapterAmbiguity(
+                "ChatGPT composer has user draft — refuse overwrite "
+                f"(draft={str(result.get('draft') or '')[:80]!r})"
+            )
+        if result.get("ok"):
+            # final pin check from send result
+            self._assert_pin(str(result.get("href") or ""), result.get("id"))
+            self._pending_outbound = text
+            self._bootstrap_seed_allowed = False
             time.sleep(0.4)
             return
-        # Fallback: CDP mouse click on Отправить / Send (still no OS cursor)
-        for label in ("Отправить", "Send", "Send message"):
-            try:
-                if self._cdp.click_aria_label(label):
-                    time.sleep(2.0)
-                    snap = self._snap()
-                    href = (snap.get("href") if isinstance(snap, dict) else "") or ""
-                    if "/c/" in href or snap.get("streaming"):
-                        return
-            except Exception:
-                continue
+        # No blind CDP click fallback — that could hit the wrong chat/composer.
         raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")

@@ -15,6 +15,7 @@ _SPLIT = re.compile(
     re.IGNORECASE,
 )
 _USER_HEAD = re.compile(r"^(Вы сказали:|You said:)\s*", re.IGNORECASE)
+_ASSIST_HEAD = re.compile(r"^(ChatGPT сказал:|ChatGPT said:)\s*", re.IGNORECASE)
 
 
 def _strip_chrome(text: str) -> str:
@@ -27,6 +28,19 @@ def _strip_chrome(text: str) -> str:
     ):
         out = out.split(cut)[0]
     out = re.split(r"\n(?=ChatGPT сказал:|ChatGPT said:)", out, maxsplit=1)[0]
+    return out.strip()
+
+
+def _strip_assist_chrome(text: str) -> str:
+    out = text.strip()
+    for cut in (
+        "\nПерейти к контенту",
+        "\nНравится стиль",
+        "\nChatGPT может допускать",
+        "\nВаш ответ готов",
+    ):
+        out = out.split(cut)[0]
+    out = re.split(r"\n(?=Вы сказали:|You said:)", out, maxsplit=1)[0]
     return out.strip()
 
 
@@ -44,6 +58,22 @@ def parse_chatgpt_user_turns(body: str) -> list[str]:
         if text:
             users.append(text)
     return users
+
+
+def parse_chatgpt_assistant_turns(body: str) -> list[str]:
+    """Return assistant-turn payloads in order (labels stripped)."""
+    if not (body or "").strip():
+        return []
+    parts = _SPLIT.split(body)
+    assistants: list[str] = []
+    for p in parts:
+        chunk = p.strip()
+        if not chunk or not _ASSIST_HEAD.match(chunk):
+            continue
+        text = _strip_assist_chrome(_ASSIST_HEAD.sub("", chunk, count=1))
+        if text:
+            assistants.append(text)
+    return assistants
 
 
 def count_chatgpt_user_turns(body: str) -> int:

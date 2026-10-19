@@ -79,14 +79,23 @@ class BridgeApp:
 
         live = ttk.LabelFrame(self.root, text="CDP binding (Chrome 9222 / Cursor 9226)")
         live.pack(fill="x", **pad)
-        ttk.Button(live, text="Refresh chats", command=self._refresh_targets).pack(
-            side="left", padx=6, pady=6
+        row1 = ttk.Frame(live)
+        row1.pack(fill="x", padx=6, pady=4)
+        ttk.Button(row1, text="Refresh chats", command=self._refresh_targets).pack(
+            side="left", padx=4
         )
-        ttk.Label(live, text="ChatGPT /c/").pack(side="left")
-        self.win_a = ttk.Combobox(live, width=40, state="readonly")
+        ttk.Button(row1, text="Connect CDP", command=self._connect_cdp).pack(
+            side="left", padx=4
+        )
+        self.cdp_status = tk.StringVar(value="CDP: not probed")
+        ttk.Label(row1, textvariable=self.cdp_status).pack(side="left", padx=8)
+        row2 = ttk.Frame(live)
+        row2.pack(fill="x", padx=6, pady=4)
+        ttk.Label(row2, text="Bridge-only ChatGPT /c/").pack(side="left")
+        self.win_a = ttk.Combobox(row2, width=36, state="readonly")
         self.win_a.pack(side="left", padx=4)
-        ttk.Label(live, text="Cursor").pack(side="left")
-        self.win_b = ttk.Combobox(live, width=28, state="readonly")
+        ttk.Label(row2, text="Cursor").pack(side="left")
+        self.win_b = ttk.Combobox(row2, width=28, state="readonly")
         self.win_b.pack(side="left", padx=4)
 
         btns = ttk.Frame(self.root)
@@ -106,7 +115,8 @@ class BridgeApp:
             self.root,
             text=(
                 f"Background CDP only. Markers {SEND_MARKER} / {STOP_MARKER}. "
-                "Guest /uc/ tabs ignored. On doubt — pause."
+                "Pick an exclusive Bridge-only /c/ chat (no auto-select). "
+                "Guest /uc/ ignored. Conversation pin + draft guard. On doubt — pause."
             ),
             wraplength=740,
         ).pack(fill="x", **pad)
@@ -152,14 +162,26 @@ class BridgeApp:
             self._cursor_targets = []
             self._append_log(f"SYS | CDP | Cursor list failed: {exc}")
 
-        self.win_a["values"] = [t.label() for t in self._chatgpt_targets]
-        self.win_b["values"] = [t.label() for t in self._cursor_targets]
-        if self._chatgpt_targets:
-            self.win_a.current(0)
-        if self._cursor_targets:
+        # Never auto-select ChatGPT — Bridge-only chat must be chosen explicitly.
+        prev_a = self.win_a.get()
+        prev_b = self.win_b.get()
+        labels_a = [t.label() for t in self._chatgpt_targets]
+        labels_b = [t.label() for t in self._cursor_targets]
+        self.win_a["values"] = labels_a
+        self.win_b["values"] = labels_b
+        if prev_a in labels_a:
+            self.win_a.set(prev_a)
+        else:
+            self.win_a.set("")
+        if prev_b in labels_b:
+            self.win_b.set(prev_b)
+        elif labels_b:
             self.win_b.current(0)
+        else:
+            self.win_b.set("")
         self._append_log(
-            f"SYS | CDP | chatgpt=/c/×{len(self._chatgpt_targets)} cursor×{len(self._cursor_targets)}"
+            f"SYS | CDP | chatgpt=/c/×{len(self._chatgpt_targets)} cursor×{len(self._cursor_targets)} "
+            "(select Bridge-only ChatGPT explicitly)"
         )
 
     def _cleanup_mocks(self) -> None:
@@ -241,15 +263,60 @@ class BridgeApp:
     def _build_live_pair(self):
         if not self._chatgpt_targets or not self._cursor_targets:
             self._refresh_targets()
-        ia, ib = self.win_a.current(), self.win_b.current()
+        label_a = (self.win_a.get() or "").strip()
+        label_b = (self.win_b.get() or "").strip()
+        if not label_a:
+            raise ValueError(
+                "Select an exclusive Bridge-only ChatGPT /c/ chat "
+                "(no automatic first-chat binding)"
+            )
+        if not label_b:
+            raise ValueError("Select Cursor workbench")
+        ia = next(
+            (i for i, t in enumerate(self._chatgpt_targets) if t.label() == label_a),
+            -1,
+        )
+        ib = next(
+            (i for i, t in enumerate(self._cursor_targets) if t.label() == label_b),
+            -1,
+        )
         if ia < 0 or ib < 0:
-            raise ValueError("Select ChatGPT /c/ chat and Cursor workbench")
+            raise ValueError("Selected CDP target no longer available — Refresh chats")
         cg = ChatGPTCdpAdapter(self._chatgpt_targets[ia])
         cu = CursorCdpAdapter(self._cursor_targets[ib])
         self._live_adapters = [cg, cu]
+        self._append_log(
+            f"SYS | PIN | chatgpt={cg.pinned_conversation_id} target={cg.pinned_target_id}"
+        )
         if self.who_starts.get() == "a":
             return cg, cu
         return cu, cg
+
+    def _connect_cdp(self) -> None:
+        """Probe :9222/:9226; optionally start Bridge Chrome profile. Never kill user apps."""
+        try:
+            from bridge.cdp.launch import ensure_cdp_ready
+
+            report = ensure_cdp_ready(log=self._append_log)
+            chrome_ok = report.get("chrome_ok")
+            cursor_ok = report.get("cursor_ok")
+            self.cdp_status.set(
+                f"CDP: Chrome {'OK' if chrome_ok else '—'} :9222 | "
+                f"Cursor {'OK' if cursor_ok else '—'} :9226"
+            )
+            for line in report.get("notes") or []:
+                self._append_log(f"SYS | CDP_LAUNCH | {line}")
+            if chrome_ok or cursor_ok:
+                self._refresh_targets()
+            if not chrome_ok or not cursor_ok:
+                messagebox.showwarning(
+                    "CDP",
+                    "\n".join(report.get("notes") or ["CDP incomplete"])[:800],
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.cdp_status.set(f"CDP: error — {exc}")
+            self._append_log(f"SYS | CDP_LAUNCH | ERROR {exc}")
+            messagebox.showerror("CDP", str(exc))
 
     def _pause(self) -> None:
         if self.engine:

@@ -39,7 +39,8 @@ app.py / tools/run_live_test.py
 | `bridge/engine.py` | relays, dedup, echo skip, pause on doubt |
 | `bridge/adapters/cdp_*.py` | live CDP |
 | `bridge/adapters/simple_mock.py` | headless mock |
-| `bridge/cdp/` | client + discover (`/c/` only, ignore `/uc/`) |
+| `bridge/cdp/` | client + discover (`/c/` only) + `launch.py` (probe/start Bridge Chrome) |
+| `bridge/adapters/chatgpt_guard.py` | pin id, draft conflict, reply correlation |
 | `bridge/fg_guard.py` | GetForegroundWindow checks |
 | `tools/run_mock_bridge.py` | mock прогон |
 | `tools/run_live_test.py` | live тест 1 round-trip, max_relays=2 |
@@ -53,8 +54,9 @@ app.py / tools/run_live_test.py
 2. ~~CDP adapters + engine echo/dedup~~
 3. Последний старый live: relay=0, немедленная pause на BUSY. Скрытый Stop / выбор старого marker block — риски кода, не доказанная причина по старому логу.
 4. ~~BUSY/IDLE visible Stop + diagnostics~~ (см. ниже; false-BUSY ужесточён 2026-10-20)
-5. Harden selectors / chat binding UX
-6. **После подтверждения IDLE глазами** — один контролируемый live (только по команде)
+5. ~~ChatGPT conversation pin + draft/turn guard + GUI Connect CDP~~ (2026-10-20)
+6. Один безопасный live pin-тест (только по команде): Bridge-only `/c/` + личный чат в другой вкладке
+7. Harden Cursor agent-tab binding UX
 
 ## Live 2026-10-20 ~01:25
 
@@ -75,6 +77,12 @@ app.py / tools/run_live_test.py
 - Диагностика отличает недавнее изменение ответа, отсутствие наблюдаемого прогресса и стабильный ответ с признаком завершения при BUSY. Это признаки, не доказательство зависания/завершения; видимый Stop не обходится.
 - Исправлены пропуск быстрого seed, диагностика после роста текста и критерий успеха (строго две пересылки).
 - Изменения архитектуры Tk-мока от Cursor отменены как выходящие за узкую задачу.
+
+## ChatGPT pin / личный чат — 2026-10-20
+
+- Проблема: Bridge держал CDP-вкладку без pin `/c/{id}`; send мог затирать composer и уходить в чат после SPA-навигации; last assistant принимался без привязки к outbound.
+- Фикс: `pinned_conversation_id` + `pinned_target_id`; assert перед read/busy/send; send JS re-check до mutate/click; foreign draft → Ambiguity/PAUSE; correlated reply к pending outbound; bootstrap seed один раз только с `[[BRIDGE:SEND]]`. GUI: без auto-select первого `/c/`; кнопка **Connect CDP** (`bridge/cdp/launch.py`) — probe :9222/:9226, при необходимости старт `.chrome-bridge` Chrome; Cursor не убиваем/не рестартим.
+- Offline: `test_chatgpt_pin` + `test_cdp_launch` (+ regress) ✅. Live pin-тест не запускался.
 
 ## False BUSY: скрытый/чужой Stop — 2026-10-20
 
