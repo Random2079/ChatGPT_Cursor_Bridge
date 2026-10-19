@@ -11,6 +11,17 @@
 
 Пока маркера нет или UI неоднозначен — мост **ставит на паузу**, а не шлёт наугад.
 
+## Песочница (worktree)
+
+Автономные правки — только в Git worktree, см. [SANDBOX.md](SANDBOX.md):
+
+```powershell
+.\tools\sandbox_status.ps1
+.\tools\sandbox_new.ps1 -TaskId 001 -Title "short-slug"
+```
+
+Без auto merge/push/reset. Секреты и `main` не трогать.
+
 ## Быстрый старт
 
 ```powershell

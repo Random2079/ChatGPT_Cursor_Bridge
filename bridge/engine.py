@@ -1,4 +1,4 @@
-"""Bridge relay engine — direction, markers, dedup, max relays, pause-on-doubt."""
+"""Bridge relay engine — markers, dedup, echo skip, max relays, pause-on-doubt."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from enum import Enum, auto
 from typing import Callable
 
 from bridge.adapters.base import AdapterAmbiguity, AgentAdapter
+from bridge.idle_diag import IdleWaitDiag, adapter_idle_evidence
 from bridge.logging_util import BridgeLogger
 from bridge.markers import parse_response
 from bridge.safety import DedupStore, SafetyConfig
@@ -20,9 +21,6 @@ class BridgeState(Enum):
     STOPPED = auto()
 
 
-Direction = str  # "chatgpt_to_cursor" | "cursor_to_chatgpt" | "a_to_b" | "b_to_a"
-
-
 class BridgeEngine:
     def __init__(
         self,
@@ -32,19 +30,27 @@ class BridgeEngine:
         safety: SafetyConfig | None = None,
         logger: BridgeLogger | None = None,
         on_state: Callable[[BridgeState], None] | None = None,
+        on_fg_check: Callable[[str], None] | None = None,
     ) -> None:
         self.source = source
         self.target = target
         self.safety = safety or SafetyConfig()
         self.logger = logger or BridgeLogger()
         self.on_state = on_state
+        self.on_fg_check = on_fg_check
         self.dedup = DedupStore()
         self.state = BridgeState.IDLE
         self.relays = 0
+        self.dupes_blocked = 0
+        self.echoes_skipped = 0
         self._thread: threading.Thread | None = None
         self._pause = threading.Event()
         self._stop = threading.Event()
-        self._pause.set()  # not paused
+        self._pause.set()
+        # last outbound payload fingerprint per agent name (echo filter)
+        self._last_sent_to: dict[str, str] = {}
+        # last accepted reply fingerprint per agent
+        self._last_seen: dict[str, str] = {}
 
     def _set_state(self, state: BridgeState) -> None:
         self.state = state
@@ -56,6 +62,10 @@ class BridgeEngine:
             return
         self.dedup.clear()
         self.relays = 0
+        self.dupes_blocked = 0
+        self.echoes_skipped = 0
+        self._last_sent_to.clear()
+        self._last_seen.clear()
         self._stop.clear()
         self._pause.set()
         self._set_state(BridgeState.RUNNING)
@@ -87,13 +97,23 @@ class BridgeEngine:
     def emergency_stop(self) -> None:
         self.stop(reason="emergency hotkey")
 
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread:
+            self._thread.join(timeout=timeout)
+
     def _wait_if_paused(self) -> bool:
-        """Return False if stop requested while waiting."""
         while not self._pause.is_set():
             if self._stop.is_set():
                 return False
             time.sleep(0.1)
         return not self._stop.is_set()
+
+    def _fg(self, step: str) -> None:
+        if self.on_fg_check:
+            try:
+                self.on_fg_check(step)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.log("SYS", "FG_ERR", str(exc))
 
     def _run(self, *, bootstrap_from_source: bool) -> None:
         current = self.source
@@ -111,28 +131,38 @@ class BridgeEngine:
 
                 try:
                     if first and not bootstrap_from_source:
-                        # Target starts: wait for its reply first by swapping roles
                         current, other = other, current
+                    waiting_for_new = not first
                     first = False
 
-                    self._wait_generation(current)
+                    self._fg(f"before_wait:{current.name}")
+                    raw = self._read_completed(
+                        current,
+                        require_new=waiting_for_new,
+                    )
                     if self._stop.is_set():
                         break
 
-                    raw = current.copy_last_response()
                     parsed = parse_response(raw)
+                    fp_payload = DedupStore.fingerprint(parsed.payload)
+                    fp_raw = DedupStore.fingerprint(raw)
+
+                    # Echo: assistant text is what we just sent to this agent
+                    sent_fp = self._last_sent_to.get(current.name, "")
+                    if sent_fp and (fp_raw == sent_fp or fp_payload == sent_fp):
+                        self.echoes_skipped += 1
+                        self.logger.log(current.name, "ECHO", "skip own outbound — wait")
+                        time.sleep(self.safety.poll_interval_seconds)
+                        continue
 
                     if parsed.stop:
                         self.logger.log(current.name, "STOP_MARKER", _preview(parsed.payload))
+                        self._last_seen[current.name] = fp_raw
                         self.stop(reason="[[BRIDGE:STOP]]")
                         break
 
                     if not parsed.send:
-                        self.logger.log(
-                            current.name,
-                            "NO_MARKER",
-                            "missing [[BRIDGE:SEND]] — pause",
-                        )
+                        self.logger.log(current.name, "NO_MARKER", "missing [[BRIDGE:SEND]] — pause")
                         self.pause()
                         continue
 
@@ -142,31 +172,35 @@ class BridgeEngine:
                         continue
 
                     if self.dedup.already_sent(parsed.payload):
+                        self.dupes_blocked += 1
                         self.logger.log(current.name, "DEDUP", "same payload — pause")
                         self.pause()
                         continue
 
+                    if other.is_generating():
+                        self.logger.log(other.name, "BUSY", "wait target idle")
+                        self._wait_idle(other)
+                        if self._stop.is_set():
+                            break
+
                     direction = f"{current.name}→{other.name}"
                     self.logger.log(direction, "RELAY", _preview(parsed.payload))
-
-                    if other.is_generating():
-                        self.logger.log(other.name, "BUSY", "target still generating")
-                        self.pause()
-                        continue
-
+                    self._fg(f"before_send:{other.name}")
                     other.paste_and_send(parsed.payload)
+                    self._last_sent_to[other.name] = DedupStore.fingerprint(parsed.payload)
+                    self._last_seen[current.name] = fp_raw
                     self.dedup.remember(parsed.payload)
                     self.relays += 1
                     self.logger.log(direction, "OK", f"relay #{self.relays}")
+                    self._fg(f"after_send:{other.name}")
 
-                    # Next: wait for other to finish, then swap
                     current, other = other, current
 
                 except AdapterAmbiguity as exc:
                     self.logger.log("SYS", "AMBIGUITY", str(exc))
                     self.pause()
                     continue
-                except Exception as exc:  # noqa: BLE001 — UI path; always pause
+                except Exception as exc:  # noqa: BLE001
                     self.logger.log("SYS", "ERROR", str(exc))
                     self.pause()
                     continue
@@ -175,30 +209,77 @@ class BridgeEngine:
             if self.state != BridgeState.STOPPED:
                 self._set_state(BridgeState.STOPPED)
 
-    def _wait_generation(self, agent: AgentAdapter) -> None:
-        """Wait until not generating, with settle. Ambiguity → pause via raise."""
+    def _wait_idle(self, agent: AgentAdapter) -> None:
         deadline = time.monotonic() + self.safety.generate_timeout_seconds
-        saw_busy = False
+        diag = IdleWaitDiag(agent.name, self.logger, phase="wait_target")
         while time.monotonic() < deadline:
             if self._stop.is_set():
                 return
             if not self._wait_if_paused():
                 return
-            try:
-                busy = agent.is_generating()
-            except AdapterAmbiguity:
-                raise
+            busy = agent.is_generating()
+            diag.tick(busy, adapter_idle_evidence(agent))
+            if not busy:
+                time.sleep(self.safety.settle_seconds)
+                if not agent.is_generating():
+                    return
+            time.sleep(self.safety.poll_interval_seconds)
+        still_busy = agent.is_generating()
+        raise AdapterAmbiguity(diag.timeout_message(still_busy))
+
+    def _read_completed(self, agent: AgentAdapter, *, require_new: bool) -> str:
+        """Wait until idle + stable reply; optionally different from last seen / echo."""
+        deadline = time.monotonic() + self.safety.generate_timeout_seconds
+        saw_busy = False
+        baseline = self._last_seen.get(agent.name, "")
+        echo_fp = self._last_sent_to.get(agent.name, "")
+        diag = IdleWaitDiag(agent.name, self.logger, phase="read_reply")
+
+        while time.monotonic() < deadline:
+            if self._stop.is_set():
+                raise AdapterAmbiguity("stopped")
+            if not self._wait_if_paused():
+                raise AdapterAmbiguity("stopped while paused")
+
+            busy = agent.is_generating()
             if busy:
                 saw_busy = True
+                diag.tick(True, adapter_idle_evidence(agent))
                 time.sleep(self.safety.poll_interval_seconds)
                 continue
-            # idle
+
+            # After send we expect generation; if never busy, still settle then read
+            if require_new and not saw_busy:
+                # allow a short grace for streaming flag to appear
+                time.sleep(self.safety.poll_interval_seconds)
+                if agent.is_generating():
+                    continue
+                # may already be done very fast — fall through to read
+
             time.sleep(self.safety.settle_seconds)
-            if not agent.is_generating():
-                return
-        raise AdapterAmbiguity(
-            f"{agent.name}: timeout waiting for generation to finish"
-        )
+            if agent.is_generating():
+                continue
+
+            raw = agent.copy_last_response()
+            fp = DedupStore.fingerprint(raw)
+            if require_new and baseline and fp == baseline:
+                time.sleep(self.safety.poll_interval_seconds)
+                continue
+            if echo_fp and fp == echo_fp:
+                self.echoes_skipped += 1
+                time.sleep(self.safety.poll_interval_seconds)
+                continue
+            # also skip if raw is only the outbound payload (+ optional whitespace)
+            if echo_fp and DedupStore.fingerprint(parse_response(raw).payload) == echo_fp:
+                self.echoes_skipped += 1
+                time.sleep(self.safety.poll_interval_seconds)
+                continue
+            return raw
+
+        still_busy = agent.is_generating()
+        if still_busy:
+            raise AdapterAmbiguity(diag.timeout_message(still_busy))
+        raise AdapterAmbiguity(f"{agent.name}: timeout waiting for completed reply")
 
 
 def _preview(text: str, n: int = 80) -> str:

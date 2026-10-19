@@ -2,67 +2,94 @@
 
 ## Статус
 
-**CDP-probe (2026-10-20): foreground OK.** Bannerlord оставался foreground при open/read/send.
+**Live CDP-мост собран (минимальный).** Фоновый путь: Chrome `:9222` + Cursor `:9226`.
 
-| | Read | Send (DOM) | FG не сменился |
-|--|------|------------|----------------|
-| ChatGPT CDP | частично (нужен логин для нормального чата) | да (`#mobile-composer-prompt` + button) | да |
-| Cursor CDP | да | да (`[aria-label=Prompt]` + `Send Now`) | да |
+| | Read | Send | FG |
+|--|------|------|----|
+| ChatGPT `/c/` | turn-labels `ChatGPT сказал:` | composer + send button | probe OK |
+| Cursor Agents | markdown / marker blocks | `Prompt` + `Send Now` | probe OK |
 
-Блокер моста снят по критерию «не мешать игре». Остаются продуктовые: логин ChatGPT в debug-Chrome, стабильные селекторы, не слать в чужой/текущий агент-чат по ошибке.
-
-`LiveHotkeyAdapter` по-прежнему **запрещён** для live.
+`LiveHotkeyAdapter` / pyautogui — **не использовать**.
 
 ## Цель
 
-Локальный мост ChatGPT ↔ Cursor **без** переключения окон, мыши и глобальных клавиш, пока пользователь в игре.
+Локальный мост без переключения окон, мыши и глобальных клавиш (кроме аварийного hotkey).
 
-## Вердикт реализуемости (фон)
+## Песочница (автономные правки)
 
-| Сторона | Фон без фокуса? | Как | Условие |
-|---------|-----------------|-----|---------|
-| **ChatGPT (Chrome)** | **Да, реалистично** | CDP / Playwright `connectOverCDP` → DOM: читать ответ, жать Copy или `innerText`, писать в `#prompt-textarea`, клик Send через JS | Chrome с `--remote-debugging-port=…` (отдельный профиль желателен). Без CDP — **нет**. |
-| **Cursor** | **Условно да, не доказано на этой машине** | Тот же CDP на Electron: `--remote-debugging-port=…`, `Runtime.evaluate` / DOM poll чата | Cursor **должен быть перезапущен** с флагом. Селекторы чата **не API**, ломаются между версиями. |
-| **UIA / pyautogui** | **Нет** | Focus, клики, Ctrl+V | Отклонено для live. |
+См. `SANDBOX.md`. Worktree: ветка `ai/task-XXX` → `C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\…`.  
+Скрипты: `tools/sandbox_status.ps1`, `tools/sandbox_new.ps1`.  
+Запрещено автоматически: merge / push / reset / delete branch; секреты и `.env` не трогать.  
+Роли: GPT-6 координатор, Cursor Auto исполнитель, Astra только по запросу.
 
-Сейчас на машине порты `9222/9226/…` **закрыты** — ни Chrome, ни Cursor не в debug-режиме. Живой probe фона без рестарта Cursor здесь не сделать.
-
-## Критерий готовности (обязательный)
-
-Пользователь играет → мост **не** забирает foreground, **не** двигает мышь, **не** шлёт OS-hotkeys в систему.
-
-Доказательство: оба направления read+send через CDP/DOM, без `set_focus` / `pyautogui` / `keyboard.send`.
-
-## Цепочка (целевая, ещё не реализована)
+## Цепочка
 
 ```
-app.py
+app.py / tools/run_live_test.py
   └─ BridgeEngine
-        ├─ ChatGPTCdpAdapter  (CDP page chatgpt.com)
-        └─ CursorCdpAdapter   (CDP Electron workbench)
+        ├─ ChatGPTCdpAdapter  (bridge/adapters/cdp_chatgpt.py)
+        └─ CursorCdpAdapter   (bridge/adapters/cdp_cursor.py)
+              └─ SyncCdp (bridge/cdp/client.py) — Runtime.evaluate only
 ```
 
-Старая цепочка live HWND+hotkey — deprecated для production path.
-
-## Файлы сейчас
+## Файлы
 
 | Путь | Роль |
 |------|------|
-| `app.py` / `bridge/engine.py` / markers / safety / mock | Лаборатория |
-| `bridge/adapters/uia_live.py` | **Не использовать для игры** |
-| `tools/inspect_windows.py` | UIA probe (фон не подтверждает) |
+| `bridge/engine.py` | relays, dedup, echo skip, pause on doubt |
+| `bridge/adapters/cdp_*.py` | live CDP |
+| `bridge/adapters/simple_mock.py` | headless mock |
+| `bridge/cdp/` | client + discover (`/c/` only, ignore `/uc/`) |
+| `bridge/fg_guard.py` | GetForegroundWindow checks |
+| `tools/run_mock_bridge.py` | mock прогон |
+| `tools/run_live_test.py` | live тест 1 round-trip, max_relays=2 |
+| `bridge/idle_diag.py` | IDLE_WAIT / timeout diagnostics |
+| `bridge/adapters/cursor_snap.py` | visible Stop + busy timeout labels |
+| `app.py` | UI Start/Pause/Stop |
 
 ## Очередь
 
-1. ~~Репозиторий + mock~~
-2. **Стоп реализации live**, пока не будет CDP-probe обоих сторон
-3. Пользователь: отдельный Chrome с debug-port + (отдельный) Cursor с debug-port
-4. Короткий probe-скрипт: read/send без focus-steal → лог «game focus retained»
-5. Только после зелёного probe — писать CDP-адаптеры
+1. ~~CDP probe~~
+2. ~~CDP adapters + engine echo/dedup~~
+3. Последний старый live: relay=0, немедленная pause на BUSY. Скрытый Stop / выбор старого marker block — риски кода, не доказанная причина по старому логу.
+4. **🟡 BUSY/IDLE patch (2026-10-20):** visible Stop only, последний assistant block, `idle_evidence` + engine diagnostics; live runner seed-first, max_relays=2, fail-fast, pause=abort. **Headless pytest 19/19, mock 3/3 ✅**; общий pytest: 17 passed / 2 failed (старые Tk GUI: thread/mainloop и Tcl). Live: один контролируемый прогон координатора, результат ниже.
+5. Harden selectors / chat binding UX
 
-## Риски Cursor (почему «условно»)
+## Live 2026-10-20 ~01:25
 
-- Нужен полный quit/relaunch с `--remote-debugging-port`.
-- Много webview/targets — надо найти именно Agent/Chat panel.
-- Composer/Chat DOM нестабилен; send через JS click обычно **не** крадёт OS-focus, но это надо **измерить** на Windows (GetForegroundWindow до/после).
-- Если send потребует `Input.dispatchMouseEvent` с активацией окна — **fail**, не маскировать Alt+Tab.
+- relays=0, dupes=0, FG без смены на этапе bridge loop
+- 3× «test ping 1» в ChatGPT — **отдельные bootstrap/smoke прогоны**, не дубли моста
+
+## Безопасность
+
+- max relays (live тест: 2)
+- dedup + echo filter
+- pause on ambiguity / missing marker / FG change
+- no git push / deletes from bridge
+
+## Проверка BUSY/IDLE 2026-10-20
+
+- Cursor CLI: один запуск Composer 2.5, тайм-аут 600s, итогового отчёта нет; частичные правки проверены и скорректированы координатором.
+- Seed: 90s до READY + idle, иначе отчёт и abort до ChatGPT bootstrap. Engine: 180s на ожидание; лимит live 2 пересылки.
+- Диагностика отличает недавнее изменение ответа, отсутствие наблюдаемого прогресса и стабильный ответ с признаком завершения при BUSY. Это признаки, не доказательство зависания/завершения; видимый Stop не обходится.
+- Исправлены пропуск быстрого seed, диагностика после роста текста и критерий успеха (строго две пересылки).
+- Изменения архитектуры Tk-мока от Cursor отменены как выходящие за узкую задачу.
+
+## Единственная live-попытка после патча (2026-10-20)
+
+- Первый запуск sandbox заблокировал локальный сокет до любых сообщений; после разрешения выполнена одна фактическая попытка.
+- Seed отправлен один раз в новый Cursor Agent. Через ~93s безопасный abort: relays=0, ChatGPT bootstrap НЕ отправлен.
+- В конце ожидания UI был IDLE, но reader возвращал `Grok 4.7 High` вместо `BRIDGE_READY`.
+- Один последующий read-only DOM-срез подтвердил: `BRIDGE_READY` присутствует в `.agent-transcript-row-markdown`, Stop отсутствует, подпись model picker тоже имеет класс markdown. Общий markdown-селектор ошибочно выбирал подпись модели.
+- После попытки selector сужен до transcript/assistant roots; глобальный markdown fallback убран. Проверено offline исполнением snapshot JS с ответом, model picker и visible/hidden Stop.
+- Повторного live/bootstrap НЕ было. Полный обмен 2/2 остаётся НЕ подтверждён; новый live только по отдельной команде пользователя.
+- Отчёт попытки: `tools/live_test_report.json`; старый отчёт и read-only DOM: `work/` (runtime, не коммитить).
+
+## Контролируемый live после selector fix — 2026-10-20 02:34
+
+- По отдельной команде пользователя выполнен один цикл без новых seed/bootstrap. Перед отправками оба чата дважды IDLE; ChatGPT `Test ping 1` (target 774C3268C8A28EF2275C380C48676FE1), Cursor Agents (target D51BB95CC795AF97CF6A5E8E9403988F) с BRIDGE_READY.
+- Отправлено: test ping 1 → Cursor; test pong 1 → ChatGPT. Прочитано: Cursor `test pong 1 [[BRIDGE:SEND]]`, новый ответ ChatGPT `test pong 1`.
+- relays=2, dupes_blocked=0, echoes_skipped=0; остановка max_relays=2. Foreground не менялся, baseline `Помощь с фильтром GitHub - Google Chrome`.
+- Финальная доп. проверка user-turn сначала падала: `[data-message-author-role="user"]` → []. **Исправлено:** label-парсер `Вы сказали:` / `You said:` (`bridge/adapters/chatgpt_turns.py` + `list_user_turns`), harness `work/live_selector_cycle.py` обновлён. Live confirm не перезапускался.
+- Одноразовый harness использовал single-click ChatGPT send без fallback retries. Это проверка engine/selector cycle, не полного штатного bootstrap runner.
+- Отчёт: work/live-selector-cycle-report.json. Live BUSY/selector blocker пройден; отдельная проблема проверочного DOM-счётчика осталась.

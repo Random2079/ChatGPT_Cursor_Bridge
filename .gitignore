@@ -16,3 +16,6 @@ build/
 sessions/
 .chrome-bridge/
 tools/*_result.json
+tools/live_test_report.json
+work/
+!.gitkeep

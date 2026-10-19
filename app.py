@@ -1,11 +1,7 @@
 """
-ChatGPT ↔ Cursor Bridge — control panel.
+ChatGPT ↔ Cursor Bridge — control panel (mock + CDP live).
 
-Modes:
-  - Test (mock): two local chat windows with scripted replies
-  - Live: bind two existing OS windows (ChatGPT browser + Cursor)
-
-Do not promise fully autonomous live relays until both UIs are verified.
+Live path is CDP-only: no Alt+Tab, no OS keys, no mouse.
 """
 
 from __future__ import annotations
@@ -13,27 +9,34 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
-from bridge.adapters.base import AgentRole, WindowRef
-from bridge.adapters.mock import MockAgentAdapter, MockChatWindow, default_demo_scripts
-from bridge.adapters.uia_live import LiveHotkeyAdapter, list_top_windows
+from bridge.adapters.base import AgentRole
+from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+from bridge.adapters.cdp_cursor import CursorCdpAdapter
+from bridge.adapters.mock import MockAgentAdapter, MockChatWindow
+from bridge.adapters.simple_mock import demo_pair_limit3
+from bridge.cdp.discover import list_chatgpt_chats, list_cursor_workbenches
 from bridge.engine import BridgeEngine, BridgeState
+from bridge.fg_guard import FgGuard
 from bridge.hotkeys import EmergencyHotkey
 from bridge.logging_util import BridgeLogger
 from bridge.markers import SEND_MARKER, STOP_MARKER
-from bridge.safety import DEFAULT_MAX_RELAYS, SafetyConfig
+from bridge.safety import SafetyConfig
 
 
 class BridgeApp:
     def __init__(self) -> None:
         self.root = tk.Tk()
-        self.root.title("ChatGPT ↔ Cursor Bridge (MVP)")
-        self.root.geometry("720x560")
-        self.root.minsize(640, 480)
+        self.root.title("ChatGPT ↔ Cursor Bridge (CDP)")
+        self.root.geometry("780x600")
+        self.root.minsize(700, 520)
 
         self.engine: BridgeEngine | None = None
-        self.mock_a: MockChatWindow | None = None
-        self.mock_b: MockChatWindow | None = None
-        self._windows: list = []
+        self.mock_a = None
+        self.mock_b = None
+        self._chatgpt_targets: list = []
+        self._cursor_targets: list = []
+        self._live_adapters: list = []
+        self._fg: FgGuard | None = None
         self.hotkey = EmergencyHotkey(self._emergency)
 
         self._build()
@@ -47,42 +50,43 @@ class BridgeApp:
 
     def _build(self) -> None:
         pad = {"padx": 8, "pady": 4}
-
         top = ttk.Frame(self.root)
         top.pack(fill="x", **pad)
 
         ttk.Label(top, text="Mode").grid(row=0, column=0, sticky="w")
         self.mode = tk.StringVar(value="test")
-        ttk.Radiobutton(top, text="Test (mock windows)", variable=self.mode, value="test").grid(
+        ttk.Radiobutton(top, text="Test mock", variable=self.mode, value="test").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Radiobutton(top, text="Live (real windows)", variable=self.mode, value="live").grid(
+        ttk.Radiobutton(top, text="Live CDP", variable=self.mode, value="live").grid(
             row=0, column=2, sticky="w"
         )
 
         ttk.Label(top, text="Who starts").grid(row=1, column=0, sticky="w")
         self.who_starts = tk.StringVar(value="a")
-        self.who_a = ttk.Radiobutton(top, text="A / ChatGPT", variable=self.who_starts, value="a")
-        self.who_a.grid(row=1, column=1, sticky="w")
-        self.who_b = ttk.Radiobutton(top, text="B / Cursor", variable=self.who_starts, value="b")
-        self.who_b.grid(row=1, column=2, sticky="w")
+        ttk.Radiobutton(top, text="ChatGPT", variable=self.who_starts, value="a").grid(
+            row=1, column=1, sticky="w"
+        )
+        ttk.Radiobutton(top, text="Cursor", variable=self.who_starts, value="b").grid(
+            row=1, column=2, sticky="w"
+        )
 
         ttk.Label(top, text="Max relays").grid(row=2, column=0, sticky="w")
-        self.max_relays = tk.IntVar(value=DEFAULT_MAX_RELAYS)
+        self.max_relays = tk.IntVar(value=3)
         ttk.Spinbox(top, from_=1, to=50, textvariable=self.max_relays, width=6).grid(
             row=2, column=1, sticky="w"
         )
 
-        live = ttk.LabelFrame(self.root, text="Live window binding")
+        live = ttk.LabelFrame(self.root, text="CDP binding (Chrome 9222 / Cursor 9226)")
         live.pack(fill="x", **pad)
-        ttk.Button(live, text="Refresh windows", command=self._refresh_windows).pack(
+        ttk.Button(live, text="Refresh chats", command=self._refresh_targets).pack(
             side="left", padx=6, pady=6
         )
-        ttk.Label(live, text="ChatGPT / A").pack(side="left")
-        self.win_a = ttk.Combobox(live, width=36, state="readonly")
+        ttk.Label(live, text="ChatGPT /c/").pack(side="left")
+        self.win_a = ttk.Combobox(live, width=40, state="readonly")
         self.win_a.pack(side="left", padx=4)
-        ttk.Label(live, text="Cursor / B").pack(side="left")
-        self.win_b = ttk.Combobox(live, width=36, state="readonly")
+        ttk.Label(live, text="Cursor").pack(side="left")
+        self.win_b = ttk.Combobox(live, width=28, state="readonly")
         self.win_b.pack(side="left", padx=4)
 
         btns = ttk.Frame(self.root)
@@ -95,27 +99,24 @@ class BridgeApp:
         self.btn_resume.pack(side="left", padx=4)
         self.btn_stop = ttk.Button(btns, text="Stop", command=self._stop, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
-
         self.status = tk.StringVar(value="IDLE")
         ttk.Label(btns, textvariable=self.status).pack(side="right", padx=8)
 
-        hint = ttk.Label(
+        ttk.Label(
             self.root,
             text=(
-                f"Agents must end replies with {SEND_MARKER} or {STOP_MARKER}. "
-                "Markers are stripped and never forwarded. "
-                "On doubt the bridge pauses."
+                f"Background CDP only. Markers {SEND_MARKER} / {STOP_MARKER}. "
+                "Guest /uc/ tabs ignored. On doubt — pause."
             ),
-            wraplength=680,
-        )
-        hint.pack(fill="x", **pad)
+            wraplength=740,
+        ).pack(fill="x", **pad)
 
         log_frame = ttk.LabelFrame(self.root, text="Exchange log")
         log_frame.pack(fill="both", expand=True, **pad)
-        self.log = scrolledtext.ScrolledText(log_frame, height=18, state="disabled")
+        self.log = scrolledtext.ScrolledText(log_frame, height=20, state="disabled")
         self.log.pack(fill="both", expand=True, padx=6, pady=6)
 
-        self._refresh_windows()
+        self._refresh_targets()
 
     def _append_log(self, line: str) -> None:
         def ui() -> None:
@@ -139,51 +140,64 @@ class BridgeApp:
 
         self.root.after(0, ui)
 
-    def _refresh_windows(self) -> None:
-        self._windows = list_top_windows()
-        labels = [f"{w.title}  [{w.handle}]" for w in self._windows]
-        self.win_a["values"] = labels
-        self.win_b["values"] = labels
-        if labels:
-            if not self.win_a.get():
-                # Prefer browser-ish / Cursor titles when present
-                self.win_a.current(0)
-            if not self.win_b.get() and len(labels) > 1:
-                self.win_b.current(min(1, len(labels) - 1))
-            for i, w in enumerate(self._windows):
-                t = w.title.casefold()
-                if "chatgpt" in t or "openai" in t:
-                    self.win_a.current(i)
-                if t.startswith("cursor") or "cursor" in t:
-                    self.win_b.current(i)
+    def _refresh_targets(self) -> None:
+        try:
+            self._chatgpt_targets = list_chatgpt_chats(9222)
+        except Exception as exc:  # noqa: BLE001
+            self._chatgpt_targets = []
+            self._append_log(f"SYS | CDP | ChatGPT list failed: {exc}")
+        try:
+            self._cursor_targets = list_cursor_workbenches(9226)
+        except Exception as exc:  # noqa: BLE001
+            self._cursor_targets = []
+            self._append_log(f"SYS | CDP | Cursor list failed: {exc}")
 
-    def _selected_ref(self, combo: ttk.Combobox, role: AgentRole) -> WindowRef:
-        idx = combo.current()
-        if idx < 0 or idx >= len(self._windows):
-            raise ValueError("Select both windows")
-        w = self._windows[idx]
-        return WindowRef(title=w.title, handle=w.handle, role=role)
+        self.win_a["values"] = [t.label() for t in self._chatgpt_targets]
+        self.win_b["values"] = [t.label() for t in self._cursor_targets]
+        if self._chatgpt_targets:
+            self.win_a.current(0)
+        if self._cursor_targets:
+            self.win_b.current(0)
+        self._append_log(
+            f"SYS | CDP | chatgpt=/c/×{len(self._chatgpt_targets)} cursor×{len(self._cursor_targets)}"
+        )
 
     def _cleanup_mocks(self) -> None:
-        if self.mock_a:
-            self.mock_a.destroy()
-            self.mock_a = None
-        if self.mock_b:
-            self.mock_b.destroy()
-            self.mock_b = None
+        for m in (self.mock_a, self.mock_b):
+            if m is not None:
+                try:
+                    m.destroy()
+                except Exception:
+                    pass
+        self.mock_a = self.mock_b = None
+
+    def _close_live(self) -> None:
+        for ad in self._live_adapters:
+            try:
+                ad.close()
+            except Exception:
+                pass
+        self._live_adapters = []
 
     def _start(self) -> None:
         if self.engine and self.engine.state == BridgeState.RUNNING:
             return
-
         try:
-            max_r = int(self.max_relays.get())
+            max_r = max(1, min(50, int(self.max_relays.get())))
         except (TypeError, ValueError):
-            max_r = DEFAULT_MAX_RELAYS
-        max_r = max(1, min(50, max_r))
+            max_r = 3
 
+        self._close_live()
         safety = SafetyConfig(max_relays=max_r)
+        self._fg = FgGuard()
         logger = BridgeLogger(on_line=self._append_log)
+
+        def on_fg(step: str) -> None:
+            assert self._fg is not None
+            if not self._fg.check(step):
+                logger.log("SYS", "FG_CHANGE", self._fg.events[-1])
+                if self.engine:
+                    self.engine.pause()
 
         try:
             if self.mode.get() == "test":
@@ -200,46 +214,42 @@ class BridgeApp:
             safety=safety,
             logger=logger,
             on_state=self._on_state,
+            on_fg_check=on_fg,
         )
-        # Source already has the first assistant message (seeded or user-prepared)
         self.engine.start(bootstrap_from_source=True)
 
     def _build_mock_pair(self):
         self._cleanup_mocks()
-        script_a, script_b = default_demo_scripts()
-        # Who starts already has an initial completed reply with SEND
-        if self.who_starts.get() == "a":
-            seed = f"MockA seed — kickoff {SEND_MARKER}"
-            # After seed is consumed, continue with scripts on receive
-            self.mock_a = MockChatWindow(self.root, "Mock ChatGPT (A)", script=script_a[1:])
-            self.mock_b = MockChatWindow(self.root, "Mock Cursor (B)", script=script_b)
-            self.mock_a.seed_assistant(seed)
-            # First scripted A reply after receiving B is turn2…; also queue remaining
-            # Re-seed script properly: A starts with seed (already sent-ready);
-            # when A receives later, use remaining scripts starting at index 0 of leftover.
+        # Prefer headless pair if tk mock windows unavailable
+        try:
+            from bridge.markers import SEND_MARKER as SM
+
+            self.mock_a = MockChatWindow(
+                self.root, "Mock ChatGPT", script=[f"A2 {SM}"], generate_delay=0.3
+            )
+            self.mock_b = MockChatWindow(
+                self.root, "Mock Cursor", script=[f"B1 {SM}", f"B2 {SM}"], generate_delay=0.3
+            )
+            self.mock_a.seed_assistant(f"A seed {SM}")
             a = MockAgentAdapter(self.mock_a, AgentRole.MOCK_A)
             b = MockAgentAdapter(self.mock_b, AgentRole.MOCK_B)
-            return a, b
-
-        seed = f"MockB seed — kickoff {SEND_MARKER}"
-        self.mock_a = MockChatWindow(self.root, "Mock ChatGPT (A)", script=script_a)
-        self.mock_b = MockChatWindow(self.root, "Mock Cursor (B)", script=script_b[1:])
-        self.mock_b.seed_assistant(seed)
-        b = MockAgentAdapter(self.mock_b, AgentRole.MOCK_B)
-        a = MockAgentAdapter(self.mock_a, AgentRole.MOCK_A)
-        return b, a
+            return (a, b) if self.who_starts.get() == "a" else (b, a)
+        except Exception:
+            a, b = demo_pair_limit3()
+            return (a, b) if self.who_starts.get() == "a" else (b, a)
 
     def _build_live_pair(self):
-        self._cleanup_mocks()
-        ref_a = self._selected_ref(self.win_a, AgentRole.CHATGPT)
-        ref_b = self._selected_ref(self.win_b, AgentRole.CURSOR)
-        if ref_a.handle == ref_b.handle:
-            raise ValueError("Pick two different windows")
-        a = LiveHotkeyAdapter(ref_a, AgentRole.CHATGPT)
-        b = LiveHotkeyAdapter(ref_b, AgentRole.CURSOR)
+        if not self._chatgpt_targets or not self._cursor_targets:
+            self._refresh_targets()
+        ia, ib = self.win_a.current(), self.win_b.current()
+        if ia < 0 or ib < 0:
+            raise ValueError("Select ChatGPT /c/ chat and Cursor workbench")
+        cg = ChatGPTCdpAdapter(self._chatgpt_targets[ia])
+        cu = CursorCdpAdapter(self._cursor_targets[ib])
+        self._live_adapters = [cg, cu]
         if self.who_starts.get() == "a":
-            return a, b
-        return b, a
+            return cg, cu
+        return cu, cg
 
     def _pause(self) -> None:
         if self.engine:
@@ -263,6 +273,7 @@ class BridgeApp:
             self.engine.stop(reason="app close")
         self.hotkey.stop()
         self._cleanup_mocks()
+        self._close_live()
         self.root.destroy()
 
     def run(self) -> None:
