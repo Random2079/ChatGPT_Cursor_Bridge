@@ -91,3 +91,28 @@ class SessionStore:
         if len(msgs) > 200:
             bucket["messages"] = msgs[-200:]
         self.save()
+
+    def get_relay_sessions(self) -> dict[str, str | None]:
+        """Codex/Cursor session ids for Relay test history (separate from Single)."""
+        p = self._data["providers"].get("Relay") or {}
+        nested = p.get("sessions") or {}
+        return {
+            "Codex": (str(nested["Codex"]) if nested.get("Codex") else None),
+            "Cursor": (str(nested["Cursor"]) if nested.get("Cursor") else None),
+        }
+
+    def set_relay_sessions(self, sessions: dict[str, str | None]) -> None:
+        bucket = self._data["providers"].setdefault("Relay", {})
+        bucket["sessions"] = {
+            "Codex": sessions.get("Codex"),
+            "Cursor": sessions.get("Cursor"),
+        }
+        self.save()
+
+    def clear_relay(self) -> None:
+        self._data["providers"]["Relay"] = {
+            "session_id": None,
+            "sessions": {"Codex": None, "Cursor": None},
+            "messages": [],
+        }
+        self.save()

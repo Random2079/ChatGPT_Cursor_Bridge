@@ -10,6 +10,11 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
+from cli_dispatcher.relay import (
+    MAX_RELAYS,
+    RELAY_HISTORY_KEY,
+    run_relay,
+)
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 
 
@@ -32,6 +37,7 @@ class CliChatApp:
             "Codex": CodexCliProvider(self.workspace),
             "Cursor": CursorCliProvider(self.workspace),
         }
+        self.mode_var = tk.StringVar(value="Single")
         self.provider_name = tk.StringVar(value="Codex")
         self.session_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
@@ -39,6 +45,8 @@ class CliChatApp:
         self._stop_flag = threading.Event()
         self._ui_q: queue.Queue[tuple] = queue.Queue()
         self._stream_mark: str | None = None
+        self._active_provider: list[str] = []
+        self._relay_running = False
 
         self._build()
         self._load_history()
@@ -49,16 +57,28 @@ class CliChatApp:
         top = ttk.Frame(self.root, padding=8)
         top.pack(fill=tk.X)
 
-        ttk.Label(top, text="Provider:").pack(side=tk.LEFT)
-        box = ttk.Combobox(
+        ttk.Label(top, text="Mode:").pack(side=tk.LEFT)
+        mode_box = ttk.Combobox(
+            top,
+            textvariable=self.mode_var,
+            values=("Single", "Relay test"),
+            state="readonly",
+            width=12,
+        )
+        mode_box.pack(side=tk.LEFT, padx=(4, 12))
+        mode_box.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_change())
+
+        self.provider_label = ttk.Label(top, text="Provider:")
+        self.provider_label.pack(side=tk.LEFT)
+        self.provider_box = ttk.Combobox(
             top,
             textvariable=self.provider_name,
             values=list(self.providers.keys()),
             state="readonly",
             width=12,
         )
-        box.pack(side=tk.LEFT, padx=(4, 12))
-        box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
+        self.provider_box.pack(side=tk.LEFT, padx=(4, 12))
+        self.provider_box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
 
         ttk.Label(top, text="Session:").pack(side=tk.LEFT)
         ttk.Entry(top, textvariable=self.session_var, width=36).pack(side=tk.LEFT, padx=4)
@@ -77,6 +97,7 @@ class CliChatApp:
         self.chat.tag_configure("assistant", foreground="#1a1a1a")
         self.chat.tag_configure("system", foreground="#666666", font=("Segoe UI", 9, "italic"))
         self.chat.tag_configure("error", foreground="#b00020")
+        self.chat.tag_configure("relay", foreground="#5b21b6")
 
         bottom = ttk.Frame(self.root, padding=8)
         bottom.pack(fill=tk.X)
@@ -93,48 +114,100 @@ class CliChatApp:
         self.stop_btn.pack(side=tk.LEFT, padx=6)
         ttk.Label(btns, textvariable=self.status_var).pack(side=tk.LEFT, padx=12)
 
-        hint = ttk.Label(
+        self.hint = ttk.Label(
             bottom,
-            text="Ctrl+Enter to send · uses local Codex / Cursor CLI (subscription) · no Chrome",
+            text="Ctrl+Enter · Single: one provider · Relay: Codex↔Cursor, max 2 forwards · Stop anytime",
             foreground="#666",
         )
-        hint.pack(anchor=tk.W, pady=(6, 0))
+        self.hint.pack(anchor=tk.W, pady=(6, 0))
+
+    def _is_relay_mode(self) -> bool:
+        return self.mode_var.get() == "Relay test"
+
+    def _history_key(self) -> str:
+        return RELAY_HISTORY_KEY if self._is_relay_mode() else self.provider_name.get()
 
     def _provider(self):
         return self.providers[self.provider_name.get()]
 
+    def _on_mode_change(self) -> None:
+        if self._is_relay_mode():
+            self.provider_label.configure(text="Start with:")
+            self.hint.configure(
+                text=f"Relay test: starter answers, then up to {MAX_RELAYS} forwards to the other · Stop aborts"
+            )
+            self._refresh_relay_session_label()
+        else:
+            self.provider_label.configure(text="Provider:")
+            self.hint.configure(
+                text="Ctrl+Enter to send · uses local Codex / Cursor CLI (subscription) · no Chrome"
+            )
+            self._on_provider_change()
+            return
+        self._reload_chat_view()
+
+    def _refresh_relay_session_label(self) -> None:
+        s = self.store.get_relay_sessions()
+        c = (s.get("Codex") or "—")[:13]
+        u = (s.get("Cursor") or "—")[:13]
+        self.session_var.set(f"Codex={c} · Cursor={u}")
+
     def _on_provider_change(self) -> None:
+        if self._is_relay_mode():
+            self._refresh_relay_session_label()
+            self._reload_chat_view()
+            return
         name = self.provider_name.get()
         sid = self.store.get_session_id(name)
         self.session_var.set(sid or "")
         self._reload_chat_view()
 
     def _load_history(self) -> None:
-        self._on_provider_change()
+        self._on_mode_change()
 
     def _reload_chat_view(self) -> None:
-        name = self.provider_name.get()
+        key = self._history_key()
         self.chat.configure(state=tk.NORMAL)
         self.chat.delete("1.0", tk.END)
-        for m in self.store.get_messages(name):
-            tag = m.role if m.role in ("user", "assistant", "system") else "assistant"
-            prefix = {"user": "You", "assistant": name, "system": "sys"}.get(m.role, m.role)
+        for m in self.store.get_messages(key):
+            if m.role == "user":
+                tag, prefix = "user", "You"
+            elif m.role == "system":
+                tag, prefix = "system", "sys"
+            elif m.role == "error":
+                tag, prefix = "error", "!"
+            else:
+                tag = "relay" if key == RELAY_HISTORY_KEY else "assistant"
+                prefix = m.provider or "assistant"
             self.chat.insert(tk.END, f"{prefix}: {m.text}\n\n", tag)
         self.chat.configure(state=tk.DISABLED)
         self.chat.see(tk.END)
 
-    def _append_view(self, role: str, text: str, *, tag: str | None = None) -> None:
-        name = self.provider_name.get()
-        prefix = {"user": "You", "assistant": name, "system": "sys", "error": "!"}.get(role, role)
-        use_tag = tag or (role if role in ("user", "assistant", "system", "error") else "assistant")
+    def _append_view(self, role: str, text: str, *, tag: str | None = None, prefix: str | None = None) -> None:
+        name = self.provider_name.get() if not self._is_relay_mode() else (prefix or role)
+        use_prefix = prefix or {
+            "user": "You",
+            "assistant": name,
+            "system": "sys",
+            "error": "!",
+        }.get(role, role)
+        use_tag = tag or (role if role in ("user", "assistant", "system", "error", "relay") else "assistant")
         self.chat.configure(state=tk.NORMAL)
-        self.chat.insert(tk.END, f"{prefix}: {text}\n\n", use_tag)
+        self.chat.insert(tk.END, f"{use_prefix}: {text}\n\n", use_tag)
         self.chat.configure(state=tk.DISABLED)
         self.chat.see(tk.END)
 
     def _new_chat(self) -> None:
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        if self._is_relay_mode():
+            if not messagebox.askyesno("New chat", "Clear Relay test history and both session IDs?"):
+                return
+            self.store.clear_relay()
+            self._refresh_relay_session_label()
+            self._reload_chat_view()
+            self.status_var.set("Relay: new chat")
             return
         name = self.provider_name.get()
         if not messagebox.askyesno("New chat", f"Clear {name} session and history?"):
@@ -148,6 +221,8 @@ class CliChatApp:
         self._busy = busy
         self.send_btn.configure(state=tk.DISABLED if busy else tk.NORMAL)
         self.stop_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        state = tk.DISABLED if busy else "readonly"
+        self.provider_box.configure(state=state)
 
     def _send(self) -> None:
         if self._busy:
@@ -155,6 +230,12 @@ class CliChatApp:
         prompt = self.input.get("1.0", tk.END).strip()
         if not prompt:
             return
+        if self._is_relay_mode():
+            self._send_relay(prompt)
+        else:
+            self._send_single(prompt)
+
+    def _send_single(self, prompt: str) -> None:
         name = self.provider_name.get()
         sid = self.session_var.get().strip() or None
 
@@ -162,10 +243,10 @@ class CliChatApp:
         self.store.append_message(name, ChatMessage(role="user", text=prompt, provider=name))
         self._append_view("user", prompt)
         self._stop_flag.clear()
+        self._relay_running = False
         self._set_busy(True)
         self.status_var.set(f"{name}: sending…")
 
-        # prepare assistant streaming slot
         self.chat.configure(state=tk.NORMAL)
         self.chat.insert(tk.END, f"{name}: ", "assistant")
         self._stream_mark = self.chat.index(tk.INSERT)
@@ -187,16 +268,76 @@ class CliChatApp:
                 on_status=on_status,
                 should_stop=self._stop_flag.is_set,
             )
-            self._ui_q.put(("done", result))
+            self._ui_q.put(("done_single", result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _send_relay(self, prompt: str) -> None:
+        starter = self.provider_name.get()
+        self.input.delete("1.0", tk.END)
+        self.store.append_message(
+            RELAY_HISTORY_KEY,
+            ChatMessage(role="user", text=prompt, provider=starter),
+        )
+        self._append_view("user", prompt)
+        self._append_view(
+            "system",
+            f"Relay start={starter}, max forwards={MAX_RELAYS}",
+            tag="system",
+            prefix="sys",
+        )
+        self.store.append_message(
+            RELAY_HISTORY_KEY,
+            ChatMessage(
+                role="system",
+                text=f"Relay start={starter}, max forwards={MAX_RELAYS}",
+                provider="",
+            ),
+        )
+
+        self._stop_flag.clear()
+        self._relay_running = True
+        self._active_provider.clear()
+        self._set_busy(True)
+        self.status_var.set(f"Relay: {starter}…")
+        sessions = self.store.get_relay_sessions()
+
+        def worker() -> None:
+            def on_turn_start(index: int, provider: str, _prompt: str, is_relay: bool) -> None:
+                self._ui_q.put(("relay_turn_start", (index, provider, is_relay)))
+
+            def on_delta(chunk: str) -> None:
+                self._ui_q.put(("delta", chunk))
+
+            def on_status(msg: str) -> None:
+                self._ui_q.put(("status", msg))
+
+            result = run_relay(
+                self.providers,
+                starter=starter,
+                user_prompt=prompt,
+                sessions=sessions,
+                max_relays=MAX_RELAYS,
+                on_turn_start=on_turn_start,
+                on_delta=on_delta,
+                on_status=on_status,
+                should_stop=self._stop_flag.is_set,
+                active_provider_out=self._active_provider,
+            )
+            self._ui_q.put(("done_relay", result))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _stop(self) -> None:
         self._stop_flag.set()
-        try:
-            self._provider().stop()
-        except Exception:  # noqa: BLE001
-            pass
+        names = list(self._active_provider) if self._relay_running else [self.provider_name.get()]
+        if self._relay_running and not names:
+            names = list(self.providers.keys())
+        for name in names:
+            try:
+                self.providers[name].stop()
+            except Exception:  # noqa: BLE001
+                pass
         self.status_var.set("Stopping…")
 
     def _drain_ui(self) -> None:
@@ -210,20 +351,35 @@ class CliChatApp:
                     self.chat.see(tk.END)
                 elif kind == "status":
                     self.status_var.set(str(payload))
-                    if str(payload).startswith("session="):
+                    if not self._is_relay_mode() and str(payload).startswith("session="):
                         sid = str(payload).split("=", 1)[1].strip()
                         if sid:
                             self.session_var.set(sid)
-                elif kind == "done":
-                    self._finish_turn(payload)
+                elif kind == "relay_turn_start":
+                    index, provider, is_relay = payload
+                    # close previous stream line
+                    if self._stream_mark is not None:
+                        self.chat.configure(state=tk.NORMAL)
+                        self.chat.insert(tk.END, "\n\n", "assistant")
+                        self.chat.configure(state=tk.DISABLED)
+                    label = f"{'Relay' if is_relay else 'Start'} #{index} · {provider}"
+                    self._append_view("system", label, tag="system", prefix="sys")
+                    self.chat.configure(state=tk.NORMAL)
+                    self.chat.insert(tk.END, f"{provider}: ", "relay")
+                    self._stream_mark = self.chat.index(tk.INSERT)
+                    self.chat.configure(state=tk.DISABLED)
+                    self.status_var.set(label)
+                elif kind == "done_single":
+                    self._finish_single(payload)
+                elif kind == "done_relay":
+                    self._finish_relay(payload)
         except queue.Empty:
             pass
         self.root.after(80, self._drain_ui)
 
-    def _finish_turn(self, result) -> None:
+    def _finish_single(self, result) -> None:
         name = self.provider_name.get()
         self.chat.configure(state=tk.NORMAL)
-        # ensure trailing newlines after stream
         self.chat.insert(tk.END, "\n\n", "assistant")
         self.chat.configure(state=tk.DISABLED)
 
@@ -236,7 +392,6 @@ class CliChatApp:
             self.store.append_message(
                 name, ChatMessage(role="assistant", text=text, provider=name)
             )
-            # if stream missed (batch only), fill from result
             if self._stream_mark:
                 current = self.chat.get(self._stream_mark, "end-2c").strip()
                 if not current and text:
@@ -259,6 +414,63 @@ class CliChatApp:
             self.status_var.set("Ready")
 
         self._stream_mark = None
+        self._set_busy(False)
+
+    def _finish_relay(self, result) -> None:
+        if self._stream_mark is not None:
+            self.chat.configure(state=tk.NORMAL)
+            self.chat.insert(tk.END, "\n\n", "assistant")
+            self.chat.configure(state=tk.DISABLED)
+            self._stream_mark = None
+
+        self.store.set_relay_sessions(result.sessions)
+        self._refresh_relay_session_label()
+
+        for turn in result.turns:
+            text = (turn.result.text or "").strip()
+            if text:
+                # Avoid double-append if we already streamed; still persist once.
+                self.store.append_message(
+                    RELAY_HISTORY_KEY,
+                    ChatMessage(role="assistant", text=text, provider=turn.provider),
+                )
+
+        if result.stopped:
+            msg = result.error or "Stopped by user"
+            self.status_var.set(msg)
+            self._append_view("system", msg, tag="system", prefix="sys")
+            self.store.append_message(
+                RELAY_HISTORY_KEY,
+                ChatMessage(role="system", text=msg, provider=""),
+            )
+        elif result.error:
+            self.status_var.set(f"Error: {result.error}")
+            self._append_view("error", result.error, tag="error", prefix="!")
+            self.store.append_message(
+                RELAY_HISTORY_KEY,
+                ChatMessage(role="system", text=f"error: {result.error}", provider=""),
+            )
+        else:
+            self.status_var.set(
+                f"Relay done · turns={len(result.turns)} · forwards={result.relays_done}/{MAX_RELAYS}"
+            )
+            self._append_view(
+                "system",
+                f"Done. Forwards used: {result.relays_done}/{MAX_RELAYS}",
+                tag="system",
+                prefix="sys",
+            )
+            self.store.append_message(
+                RELAY_HISTORY_KEY,
+                ChatMessage(
+                    role="system",
+                    text=f"Done. Forwards used: {result.relays_done}/{MAX_RELAYS}",
+                    provider="",
+                ),
+            )
+
+        self._relay_running = False
+        self._active_provider.clear()
         self._set_busy(False)
 
     def _on_close(self) -> None:
