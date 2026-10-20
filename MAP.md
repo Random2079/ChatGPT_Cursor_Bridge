@@ -47,7 +47,8 @@ app.py / tools/run_live_test.py
 | `bridge/idle_diag.py` | IDLE_WAIT / timeout diagnostics |
 | `bridge/adapters/cursor_snap.py` | visible Stop + busy timeout labels |
 | `app.py` | UI Start/Pause/Stop |
-| `launch.vbs` / `launch_gui.py` | Desktop ярлык без консоли (как YT/HH) |
+| `launch/BridgeLauncher.exe` | C# stub + AUMID → pin на панель задач; стартует `pythonw launch_gui.py` |
+| `launch.vbs` / `launch_gui.py` | fallback без dotnet / обёртка GUI |
 
 ## Очередь
 
@@ -59,8 +60,9 @@ app.py / tools/run_live_test.py
 6. ~~GUI Cursor CDP: offer start / confirm restart (no auto-kill)~~ (2026-10-20)
 7. ~~Prep pin-test / preset (safe CDP prep, no auto-Start; refuse switch while busy)~~ (2026-10-20)
    - 2026-10-20: ChatGPT `/c/6ad72e80…` title `Bridge test` (page `E31BF9B6…`) проходит `/bridge test/i` и Refresh. Ложный «not selected»: sidebar `aria-current="page"`, не `aria-selected`. Prep учитывает `aria-current`.
-8. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
-9. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
+8. ~~C# BridgeLauncher + Desktop `.lnk` (taskbar pin; Python правки без пересборки)~~ (2026-10-20)
+9. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
+10. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
 
 ## Live 2026-10-20 ~01:25
 

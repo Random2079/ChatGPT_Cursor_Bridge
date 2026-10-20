@@ -15,6 +15,17 @@ build/
 *.clipboard.bak
 sessions/
 .chrome-bridge/
+launch/BridgeLauncher/bin/
+launch/BridgeLauncher/obj/
+launch/*.pdb
+launch/*.dll
+launch/*.json
+# Thin published stub for taskbar pin (negations must follow ignores):
+!launch/README.md
+!launch/BridgeLauncher.exe
+!launch/BridgeLauncher.dll
+!launch/BridgeLauncher.deps.json
+!launch/BridgeLauncher.runtimeconfig.json
 tools/*_result.json
 tools/live_test_report.json
 work/

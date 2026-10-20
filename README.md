@@ -24,7 +24,9 @@
 
 ## Быстрый старт
 
-**Ярлык:** Desktop → `ChatGPT Cursor Bridge.lnk` → `wscript launch.vbs` → `pythonw launch_gui.py` (как YouTube_Translator / HH). Пересоздать: `.\tools\install_desktop_shortcut.ps1`
+**Ярлык / панель задач:**  
+`.\tools\build_launcher.ps1` → `.\tools\install_desktop_shortcut.ps1` → закрепи `ChatGPT Cursor Bridge` на taskbar.  
+Stub: `launch\BridgeLauncher.exe` (C#) → `pythonw launch_gui.py` (код всегда актуальный, без пересборки stub). См. `launch/README.md`.
 
 Или из консоли:
 

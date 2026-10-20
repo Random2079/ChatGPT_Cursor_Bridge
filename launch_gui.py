@@ -8,6 +8,18 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent
 _LOG = _ROOT / "_launch_error.log"
+# Must match launch/BridgeLauncher (taskbar pin / jump list)
+_AUMID = "Yan.DS.ChatGPTCursorBridge"
+
+
+def _set_aumid() -> None:
+    """Same AppUserModelID as BridgeLauncher.exe so taskbar pin reopens this app."""
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_AUMID)
+    except Exception:
+        pass
 
 
 class _Tee:
@@ -44,6 +56,7 @@ def _install_stdio() -> None:
 
 
 def main() -> int:
+    _set_aumid()
     _install_stdio()
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
