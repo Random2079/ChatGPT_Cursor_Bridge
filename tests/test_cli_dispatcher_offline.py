@@ -112,6 +112,11 @@ def test_codex_resume_uses_session(tmp_path: Path) -> None:
     cmd = popen.call_args[0][0]
     assert "resume" in cmd
     assert "thr-9" in cmd
+    # exec-level flags must come before the resume subcommand
+    assert cmd.index("--color") < cmd.index("resume")
+    assert cmd.index("-C") < cmd.index("resume")
+    assert cmd.index("--sandbox") < cmd.index("resume")
+    assert cmd.index("--json") < cmd.index("resume")
 
 
 def test_codex_missing_exe(tmp_path: Path) -> None:

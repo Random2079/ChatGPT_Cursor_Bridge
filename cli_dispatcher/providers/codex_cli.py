@@ -67,36 +67,24 @@ class CodexCliProvider:
             return TurnResult(text="", error="codex.exe not found (OpenAI Codex CLI)")
 
         self.workspace.mkdir(parents=True, exist_ok=True)
+        # Flags like --color / -C / --sandbox belong to `codex exec`, not to
+        # the `resume` subcommand — put them before `resume` or CLI rejects them.
+        exec_opts = [
+            str(exe),
+            "exec",
+            "--json",
+            "--color",
+            "never",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "-C",
+            str(self.workspace),
+        ]
         if session_id:
-            cmd = [
-                str(exe),
-                "exec",
-                "resume",
-                session_id,
-                "--json",
-                "--color",
-                "never",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "-C",
-                str(self.workspace),
-                prompt,
-            ]
+            cmd = [*exec_opts, "resume", session_id, prompt]
         else:
-            cmd = [
-                str(exe),
-                "exec",
-                "--json",
-                "--color",
-                "never",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "-C",
-                str(self.workspace),
-                prompt,
-            ]
+            cmd = [*exec_opts, prompt]
 
         if on_status:
             on_status(f"Codex CLI → {'resume ' + session_id if session_id else 'new thread'}")
