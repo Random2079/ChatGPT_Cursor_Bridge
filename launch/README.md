@@ -1,33 +1,31 @@
 # Launch
 
-## Рекомендуется (панель задач) — без драки с Defender
-
-Defender Exploit Guard (ASR `01443614-…`) **блокирует** свежий локальный
-`BridgeLauncher.exe` → «Access denied». У YT/HH ярлык поэтому на **wscript**, не на свой C#.
-
-1. `.\tools\install_desktop_shortcut.ps1`
-2. Desktop → `ChatGPT Cursor Bridge.lnk` (иконка `launch\app.ico`)
-3. ПКМ по **ярлыку** → **Закрепить на панели задач**  
-   (не по живому python в панели — иначе общий pin на pythonw)
-
-Цепочка: `wscript` → `launch.vbs` → `pythonw launch_gui.py`.  
-Правки кода Bridge — без пересборки чего-либо; pin остаётся.
-
-## Опционально: C# stub (если очень нужен .exe)
+## Desktop + панель задач (синхрон)
 
 ```text
-.\tools\build_launcher.ps1
-.\tools\allow_bridge_launcher.ps1   # от админа — ASR exclusion
-.\tools\install_desktop_shortcut.ps1 -UseExe
+.\tools\install_desktop_shortcut.ps1 -PinTaskbar
 ```
 
-`BridgeLauncher.exe` — тонкий WinExe + AUMID `Yan.DS.ChatGPTCursorBridge`.  
-Без exclusion ASR его снова прибьёт.
+Что получается:
+
+- Desktop `ChatGPT Cursor Bridge.lnk`
+- Taskbar pin с тем же target/args/icon
+- Target: `pythonw.exe` + `launch_gui.py` (как рабочий pin у **Cursor TTS**)
+- Иконка: `launch\bridge_taskbar.ico` (копия `app.ico`, отдельное имя — сброс кэша Windows)
+
+**Почему раньше pin «не запускал»:** на панели часто оказывался голый `Python.lnk` → `pythonw` **без** аргументов. С Desktop ярлык с `launch.vbs`/`pythonw`+script работал. Скрипт пишет нормальный pin и удаляет пустой `Python.lnk`, если он без args.
+
+**Почему иконка «не менялась»:** файл `app.ico` уже был новый, Explorer держал старый кэш по старому пути. Теперь путь `bridge_taskbar.ico`.
+
+ПКМ по Desktop-ярлыку → Закрепить — тоже ок, если pin ещё не ставили через `-PinTaskbar`.
+
+## ASR / C# stub
+
+`BridgeLauncher.exe` режет Defender ASR. Только с `.\tools\allow_bridge_launcher.ps1` (админ) + `-UseExe`.
 
 ## Fallback
 
 ```text
 wscript.exe //nologo launch.vbs
+.\tools\install_desktop_shortcut.ps1 -UseWscript
 ```
-
-или `python app.py`.

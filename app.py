@@ -30,12 +30,15 @@ class BridgeApp:
         self.root.title("ChatGPT ↔ Cursor Bridge (CDP)")
         self.root.geometry("780x600")
         self.root.minsize(700, 520)
-        ico = Path(__file__).resolve().parent / "launch" / "app.ico"
-        if ico.is_file():
-            try:
-                self.root.iconbitmap(default=str(ico))
-            except tk.TclError:
-                pass
+        launch_dir = Path(__file__).resolve().parent / "launch"
+        for name in ("bridge_taskbar.ico", "app.ico"):
+            ico = launch_dir / name
+            if ico.is_file():
+                try:
+                    self.root.iconbitmap(default=str(ico))
+                    break
+                except tk.TclError:
+                    pass
 
         self.engine: BridgeEngine | None = None
         self.mock_a = None

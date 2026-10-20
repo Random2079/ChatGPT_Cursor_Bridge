@@ -24,6 +24,8 @@ launch/_icon_*.png
 # Published stub + icon (negations after ignores):
 !launch/README.md
 !launch/app.ico
+!launch/app_icon_source.png
+!launch/bridge_taskbar.ico
 !launch/BridgeLauncher.exe
 !launch/BridgeLauncher.dll
 !launch/BridgeLauncher.deps.json
