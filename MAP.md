@@ -56,8 +56,9 @@ app.py / tools/run_live_test.py
 3. Последний старый live: relay=0, немедленная pause на BUSY. Скрытый Stop / выбор старого marker block — риски кода, не доказанная причина по старому логу.
 4. ~~BUSY/IDLE visible Stop + diagnostics~~ (см. ниже; false-BUSY ужесточён 2026-10-20)
 5. ~~ChatGPT conversation pin + draft/turn guard + GUI Connect CDP~~ (2026-10-20)
-6. Один безопасный live pin-тест (только по команде): Bridge-only `/c/` + личный чат в другой вкладке
-7. Harden Cursor agent-tab binding UX
+6. ~~GUI Cursor CDP: offer start / confirm restart (no auto-kill)~~ (2026-10-20)
+7. Один безопасный live pin-тест (только по команде): Bridge-only `/c/` + личный чат в другой вкладке
+8. Harden Cursor agent-tab binding UX
 
 ## Live 2026-10-20 ~01:25
 

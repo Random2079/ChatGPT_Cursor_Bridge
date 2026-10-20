@@ -87,8 +87,10 @@ class BridgeApp:
         ttk.Button(row1, text="Connect CDP", command=self._connect_cdp).pack(
             side="left", padx=4
         )
-        self.cdp_status = tk.StringVar(value="CDP: not probed")
-        ttk.Label(row1, textvariable=self.cdp_status).pack(side="left", padx=8)
+        self.chrome_cdp_status = tk.StringVar(value="Chrome: ?")
+        self.cursor_cdp_status = tk.StringVar(value="Cursor: ?")
+        ttk.Label(row1, textvariable=self.chrome_cdp_status).pack(side="left", padx=6)
+        ttk.Label(row1, textvariable=self.cursor_cdp_status).pack(side="left", padx=6)
         row2 = ttk.Frame(live)
         row2.pack(fill="x", padx=6, pady=4)
         ttk.Label(row2, text="Bridge-only ChatGPT /c/").pack(side="left")
@@ -292,29 +294,90 @@ class BridgeApp:
             return cg, cu
         return cu, cg
 
+    def _set_cdp_badges(self, report: dict) -> None:
+        chrome_ok = bool(report.get("chrome_ok"))
+        cursor_ok = bool(report.get("cursor_ok"))
+        self.chrome_cdp_status.set(
+            f"Chrome: {report.get('chrome_status') or ('OK' if chrome_ok else '—')}"
+        )
+        self.cursor_cdp_status.set(
+            f"Cursor: {report.get('cursor_status') or ('OK' if cursor_ok else '—')}"
+        )
+
     def _connect_cdp(self) -> None:
-        """Probe :9222/:9226; optionally start Bridge Chrome profile. Never kill user apps."""
+        """Probe :9222/:9226; start Bridge Chrome if needed; Cursor only after confirm."""
         try:
-            from bridge.cdp.launch import ensure_cdp_ready
+            from bridge.cdp.launch import (
+                diagnose_cursor,
+                ensure_cdp_ready,
+                start_cursor_with_cdp,
+            )
 
             report = ensure_cdp_ready(log=self._append_log)
-            chrome_ok = report.get("chrome_ok")
-            cursor_ok = report.get("cursor_ok")
-            self.cdp_status.set(
-                f"CDP: Chrome {'OK' if chrome_ok else '—'} :9222 | "
-                f"Cursor {'OK' if cursor_ok else '—'} :9226"
-            )
             for line in report.get("notes") or []:
                 self._append_log(f"SYS | CDP_LAUNCH | {line}")
-            if chrome_ok or cursor_ok:
+            self._set_cdp_badges(report)
+
+            diag = report.get("cursor_diag") or diagnose_cursor()
+            action = diag.get("action")
+
+            if action == "offer_start":
+                if messagebox.askyesno(
+                    "Cursor CDP",
+                    (diag.get("message") or "")
+                    + "\n\nЗапустить Cursor с --remote-debugging-port=9226?\n"
+                    "(Bridge не трогает уже открытые процессы.)",
+                ):
+                    launched = start_cursor_with_cdp(log=self._append_log)
+                    if launched.get("error"):
+                        self._append_log(f"SYS | CDP_LAUNCH | {launched['error']}")
+                        messagebox.showwarning("Cursor CDP", launched["error"][:800])
+                    else:
+                        self._append_log(
+                            "SYS | CDP_LAUNCH | Cursor start requested; probing…"
+                        )
+                    report = ensure_cdp_ready(
+                        start_chrome_if_needed=False, log=self._append_log
+                    )
+                    self._set_cdp_badges(report)
+                    for line in report.get("notes") or []:
+                        self._append_log(f"SYS | CDP_LAUNCH | {line}")
+
+            elif action == "offer_restart":
+                # Never kill. User must close Cursor manually, then we may start CDP build.
+                if messagebox.askyesno(
+                    "Cursor CDP — нужен перезапуск",
+                    (diag.get("message") or "")
+                    + "\n\nШаги:\n"
+                    "1) Сохрани работу в Cursor\n"
+                    "2) Закрой Cursor сам (File → Exit / крестик)\n"
+                    "3) Нажми Yes — Bridge проверит, что процесса нет, "
+                    "и запустит Cursor С CDP\n\n"
+                    "No — только оставить подсказку. Bridge НИЧЕГО не убивает.",
+                ):
+                    launched = start_cursor_with_cdp(log=self._append_log)
+                    if launched.get("error"):
+                        self._append_log(f"SYS | CDP_LAUNCH | {launched['error']}")
+                        messagebox.showwarning("Cursor CDP", launched["error"][:800])
+                    report = ensure_cdp_ready(
+                        start_chrome_if_needed=False, log=self._append_log
+                    )
+                    self._set_cdp_badges(report)
+                    for line in report.get("notes") or []:
+                        self._append_log(f"SYS | CDP_LAUNCH | {line}")
+
+            if report.get("chrome_ok") or report.get("cursor_ok"):
                 self._refresh_targets()
-            if not chrome_ok or not cursor_ok:
-                messagebox.showwarning(
-                    "CDP",
-                    "\n".join(report.get("notes") or ["CDP incomplete"])[:800],
-                )
+            if not report.get("chrome_ok") or not report.get("cursor_ok"):
+                # Soft notice only if still incomplete after dialogs
+                if action is None:
+                    messagebox.showwarning(
+                        "CDP",
+                        "\n".join(report.get("notes") or ["CDP incomplete"])[:800],
+                    )
         except Exception as exc:  # noqa: BLE001
-            self.cdp_status.set(f"CDP: error — {exc}")
+            self.chrome_cdp_status.set("Chrome: error")
+            self.cursor_cdp_status.set("Cursor: error")
             self._append_log(f"SYS | CDP_LAUNCH | ERROR {exc}")
             messagebox.showerror("CDP", str(exc))
 

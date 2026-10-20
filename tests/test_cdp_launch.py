@@ -1,6 +1,8 @@
-"""Offline tests for CDP launch/probe helpers (no real Chrome start)."""
+"""Offline tests for CDP launch/probe helpers (no real Chrome/Cursor start)."""
 
 from __future__ import annotations
+
+import pytest
 
 from bridge.cdp import launch
 
@@ -13,9 +15,88 @@ def test_probe_reports_closed_port(monkeypatch):
     assert p["cdp_ok"] is False
 
 
-def test_ensure_does_not_kill_and_documents_cursor(monkeypatch):
-    notes_log: list[str] = []
+def test_diagnose_not_running_offers_start(monkeypatch):
+    monkeypatch.setattr(launch, "probe_cdp", lambda _p: {"cdp_ok": False, "listening": False})
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
+    d = launch.diagnose_cursor()
+    assert d["state"] == "not_running"
+    assert d["action"] == "offer_start"
 
+
+def test_diagnose_running_without_cdp_offers_restart(monkeypatch):
+    monkeypatch.setattr(launch, "probe_cdp", lambda _p: {"cdp_ok": False, "listening": False})
+    monkeypatch.setattr(
+        launch,
+        "list_cursor_processes",
+        lambda: [{"pid": 42, "name": "Cursor.exe", "commandline": "Cursor.exe", "has_cdp_flag": False}],
+    )
+    d = launch.diagnose_cursor()
+    assert d["state"] == "running_without_cdp"
+    assert d["action"] == "offer_restart"
+    assert "НИЧЕГО не убивает" in d["message"] or "не убивает" in d["message"].lower()
+
+
+def test_diagnose_ready(monkeypatch):
+    monkeypatch.setattr(
+        launch,
+        "probe_cdp",
+        lambda _p: {"cdp_ok": True, "listening": True, "browser": "Cursor/1"},
+    )
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
+    d = launch.diagnose_cursor()
+    assert d["state"] == "ready"
+    assert d["action"] is None
+
+
+def test_start_cursor_refuses_if_still_running(monkeypatch):
+    monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        launch,
+        "list_cursor_processes",
+        lambda: [{"pid": 7, "name": "Cursor.exe", "commandline": "x", "has_cdp_flag": False}],
+    )
+
+    def boom(*_a, **_k):
+        raise AssertionError("must not Popen while Cursor running")
+
+    monkeypatch.setattr(launch.subprocess, "Popen", boom)
+    r = launch.start_cursor_with_cdp()
+    assert r["started"] is False
+    assert "will not kill" in r["error"].lower() or "Close it yourself" in r["error"]
+
+
+def test_start_cursor_launches_when_idle(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
+    monkeypatch.setattr(launch, "find_cursor_exe", lambda: launch.Path(r"C:\fake\Cursor.exe"))
+
+    def fake_popen(args, **_kw):
+        calls.append(list(args))
+
+        class _P:
+            pass
+
+        return _P()
+
+    # First check: not up; after Popen: up
+    states = {"n": 0}
+
+    def version_seq(*_a, **_k):
+        states["n"] += 1
+        if states["n"] == 1:
+            return None
+        return {"webSocketDebuggerUrl": "ws://x"}
+
+    monkeypatch.setattr(launch, "cdp_json_version", version_seq)
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    r = launch.start_cursor_with_cdp(wait_s=2)
+    assert r["cdp_ok"] is True
+    assert r["started"] is True
+    assert calls and "--remote-debugging-port=9226" in calls[0][1]
+
+
+def test_ensure_does_not_auto_start_cursor(monkeypatch):
     monkeypatch.setattr(
         launch,
         "probe_cdp",
@@ -27,16 +108,16 @@ def test_ensure_does_not_kill_and_documents_cursor(monkeypatch):
             "ws": None,
         },
     )
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
+    monkeypatch.setattr(launch, "start_bridge_chrome", lambda **_k: {"started": False, "error": "skip"})
 
-    def no_start(**_kw):
-        raise AssertionError("must not start chrome in this test")
+    def boom(**_k):
+        raise AssertionError("must not auto-start Cursor")
 
-    monkeypatch.setattr(launch, "start_bridge_chrome", no_start)
-    report = launch.ensure_cdp_ready(start_chrome_if_needed=False, log=notes_log.append)
-    assert report["chrome_ok"] is False
+    monkeypatch.setattr(launch, "start_cursor_with_cdp", boom)
+    report = launch.ensure_cdp_ready(start_chrome_if_needed=False)
     assert report["cursor_ok"] is False
-    joined = " ".join(report["notes"])
-    assert "will not auto-restart Cursor" in joined or "Cursor CDP missing" in joined
+    assert report["cursor_diag"]["action"] == "offer_start"
 
 
 def test_ensure_uses_existing_chrome_cdp(monkeypatch):
@@ -58,6 +139,7 @@ def test_ensure_uses_existing_chrome_cdp(monkeypatch):
         }
 
     monkeypatch.setattr(launch, "probe_cdp", probe)
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
 
     def boom(**_k):
         raise AssertionError("should not start chrome when CDP already OK")
@@ -65,3 +147,10 @@ def test_ensure_uses_existing_chrome_cdp(monkeypatch):
     monkeypatch.setattr(launch, "start_bridge_chrome", boom)
     report = launch.ensure_cdp_ready()
     assert report["chrome_ok"] and report["cursor_ok"]
+    assert "OK" in report["chrome_status"]
+    assert "OK" in report["cursor_status"]
+
+
+def test_status_label():
+    assert launch.status_label(True, port=9222) == "OK :9222"
+    assert "not_running" in launch.status_label(False, port=9226, detail="not_running")

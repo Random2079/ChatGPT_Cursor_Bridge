@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 import time
@@ -16,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_CHROME_PROFILE = ROOT / ".chrome-bridge"
 CHROME_PORT = 9222
 CURSOR_PORT = 9226
+
+# Cursor may still raise its own window on first start; we avoid OS focus APIs.
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+)
 
 
 def port_open(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -53,6 +60,12 @@ def probe_cdp(port: int) -> dict[str, Any]:
     }
 
 
+def status_label(ok: bool, *, port: int, detail: str = "") -> str:
+    """Short GUI badge text."""
+    base = f"{'OK' if ok else '—'} :{port}"
+    return f"{base} {detail}".strip() if detail else base
+
+
 def find_chrome_exe() -> Path | None:
     env = os.environ.get("CHROME_PATH") or os.environ.get("BRIDGE_CHROME_PATH")
     if env and Path(env).is_file():
@@ -69,6 +82,208 @@ def find_chrome_exe() -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def find_cursor_exe() -> Path | None:
+    env = os.environ.get("CURSOR_PATH") or os.environ.get("BRIDGE_CURSOR_PATH")
+    if env and Path(env).is_file():
+        return Path(env)
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    candidates = [
+        local / "Programs" / "cursor" / "Cursor.exe",
+        local / "Programs" / "Cursor" / "Cursor.exe",
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Cursor" / "Cursor.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def list_cursor_processes() -> list[dict[str, Any]]:
+    """
+    Best-effort list of running Cursor.exe processes (Windows).
+    Never kills. Returns [{pid, name, commandline, has_cdp_flag}].
+    """
+    if os.name != "nt":
+        return []
+    try:
+        # PowerShell: avoid focus; CREATE_NO_WINDOW hides console flash.
+        ps = (
+            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Name -match '^Cursor(\\.exe)?$' } | "
+            "Select-Object ProcessId, Name, CommandLine | "
+            "ConvertTo-Json -Compress"
+        )
+        creation = _CREATE_NO_WINDOW
+        proc = subprocess.run(  # noqa: S603
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                ps,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=creation,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        import json
+
+        data = json.loads(raw)
+        rows = data if isinstance(data, list) else [data]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cmd = str(row.get("CommandLine") or "")
+            pid = row.get("ProcessId")
+            try:
+                pid_i = int(pid)
+            except (TypeError, ValueError):
+                continue
+            out.append(
+                {
+                    "pid": pid_i,
+                    "name": str(row.get("Name") or "Cursor.exe"),
+                    "commandline": cmd,
+                    "has_cdp_flag": bool(
+                        re.search(r"--remote-debugging-port\s*=?\s*9226", cmd, re.I)
+                    ),
+                }
+            )
+        return out
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def diagnose_cursor(port: int = CURSOR_PORT) -> dict[str, Any]:
+    """
+    Classify Cursor CDP situation. Never starts/kills processes.
+
+    action:
+      None — ready
+      offer_start — Cursor not running; GUI may offer launch with CDP flag
+      offer_restart — running without usable CDP; GUI may offer guided restart
+                    (user closes Cursor manually; we never kill)
+    """
+    probe = probe_cdp(port)
+    procs = list_cursor_processes()
+    running = len(procs) > 0
+    with_flag = [p for p in procs if p.get("has_cdp_flag")]
+
+    if probe.get("cdp_ok"):
+        return {
+            "probe": probe,
+            "processes": procs,
+            "running": running,
+            "state": "ready",
+            "action": None,
+            "message": f"Cursor CDP OK :{port}",
+        }
+
+    if not running:
+        return {
+            "probe": probe,
+            "processes": procs,
+            "running": False,
+            "state": "not_running",
+            "action": "offer_start",
+            "message": (
+                f"Cursor не запущен. Можно стартовать с --remote-debugging-port={port} "
+                "(откроется окно Cursor)."
+            ),
+        }
+
+    # Running but CDP not usable
+    if with_flag:
+        msg = (
+            f"Cursor запущен с флагом CDP, но :{port} не отвечает. "
+            "Сохрани работу, закрой Cursor вручную, затем Connect CDP снова."
+        )
+    else:
+        msg = (
+            f"Cursor уже запущен БЕЗ CDP (:{port} недоступен). "
+            "Уже открытый процесс обычно не принимает новый --remote-debugging-port. "
+            "Сохрани несохранённое, закрой Cursor сам — Bridge НИЧЕГО не убивает. "
+            "После закрытия можно запустить Cursor с CDP из GUI."
+        )
+    return {
+        "probe": probe,
+        "processes": procs,
+        "running": True,
+        "state": "running_without_cdp",
+        "action": "offer_restart",
+        "message": msg,
+    }
+
+
+def start_cursor_with_cdp(
+    *,
+    port: int = CURSOR_PORT,
+    wait_s: float = 25.0,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Start Cursor.exe with --remote-debugging-port only if no Cursor process is running.
+    Never kills existing processes. Returns error if still running.
+    """
+    _log = log or (lambda _m: None)
+    if cdp_json_version(port):
+        _log(f"Cursor CDP already up on :{port}")
+        return {"started": False, "already": True, "port": port, "cdp_ok": True}
+
+    still = list_cursor_processes()
+    if still:
+        pids = ", ".join(str(p["pid"]) for p in still[:8])
+        return {
+            "started": False,
+            "already": False,
+            "port": port,
+            "cdp_ok": False,
+            "error": (
+                f"Cursor still running (pid {pids}). "
+                "Close it yourself (save work), then retry — Bridge will not kill it."
+            ),
+            "processes": still,
+        }
+
+    exe = find_cursor_exe()
+    if not exe:
+        return {
+            "started": False,
+            "already": False,
+            "port": port,
+            "cdp_ok": False,
+            "error": "Cursor.exe not found (set CURSOR_PATH)",
+        }
+
+    args = [str(exe), f"--remote-debugging-port={port}"]
+    _log(f"Starting Cursor with CDP :{port} ({exe})")
+    subprocess.Popen(  # noqa: S603
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        creationflags=_DETACHED,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if cdp_json_version(port):
+            return {"started": True, "already": False, "port": port, "cdp_ok": True}
+        time.sleep(0.5)
+    return {
+        "started": True,
+        "already": False,
+        "port": port,
+        "cdp_ok": False,
+        "error": f"Cursor started but CDP :{port} not ready in {wait_s:.0f}s",
+    }
 
 
 def start_bridge_chrome(
@@ -107,16 +322,12 @@ def start_bridge_chrome(
         url,
     ]
     _log(f"Starting Bridge Chrome profile={profile} port={port}")
-    # DETACHED — do not steal focus intentionally; Chrome may still open a window.
-    creation = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-    )
     subprocess.Popen(  # noqa: S603
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
-        creationflags=creation,
+        creationflags=_DETACHED,
         close_fds=True,
     )
     deadline = time.monotonic() + 20.0
@@ -137,16 +348,18 @@ def ensure_cdp_ready(
     chrome_port: int = CHROME_PORT,
     cursor_port: int = CURSOR_PORT,
     start_chrome_if_needed: bool = True,
+    start_cursor_if_needed: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """
     Probe Chrome :9222 and Cursor :9226.
     May start Bridge Chrome profile if :9222 CDP is down.
-    Never kills/restarts user Chrome or Cursor. Cursor is probe-only.
+    Cursor: by default diagnose only (GUI asks before start).
+    Set start_cursor_if_needed=True only after user confirmed and Cursor is not running.
+    Never kills/restarts user Chrome or Cursor.
     """
     notes: list[str] = []
     chrome = probe_cdp(chrome_port)
-    cursor = probe_cdp(cursor_port)
 
     if chrome["cdp_ok"]:
         notes.append(f"Chrome CDP OK :{chrome_port} ({chrome.get('browser') or 'unknown'})")
@@ -170,23 +383,30 @@ def ensure_cdp_ready(
             f"Chrome CDP missing on :{chrome_port} — start Bridge profile or enable debugging"
         )
 
-    if cursor["cdp_ok"]:
-        notes.append(f"Cursor CDP OK :{cursor_port} ({cursor.get('browser') or 'unknown'})")
-    elif cursor["listening"] and not cursor["cdp_ok"]:
-        notes.append(
-            f"Port :{cursor_port} listening but not CDP — already-running Cursor often "
-            "cannot take a new --remote-debugging-port; restart Cursor with the flag manually"
-        )
-    else:
-        notes.append(
-            f"Cursor CDP missing on :{cursor_port} — will not auto-restart Cursor. "
-            "Launch Cursor with --remote-debugging-port=9226 yourself, then Connect CDP again."
-        )
+    cursor_diag = diagnose_cursor(cursor_port)
+    cursor = cursor_diag["probe"]
+    notes.append(cursor_diag["message"])
+
+    if start_cursor_if_needed and cursor_diag.get("action") == "offer_start":
+        launched = start_cursor_with_cdp(port=cursor_port, log=log)
+        if launched.get("error"):
+            notes.append(f"Cursor launch: {launched['error']}")
+        elif launched.get("cdp_ok"):
+            notes.append(f"Cursor CDP OK :{cursor_port} after launch")
+        cursor_diag = diagnose_cursor(cursor_port)
+        cursor = cursor_diag["probe"]
 
     return {
         "chrome": chrome,
         "cursor": cursor,
         "chrome_ok": bool(chrome.get("cdp_ok")),
         "cursor_ok": bool(cursor.get("cdp_ok")),
+        "cursor_diag": cursor_diag,
         "notes": notes,
+        "chrome_status": status_label(bool(chrome.get("cdp_ok")), port=chrome_port),
+        "cursor_status": status_label(
+            bool(cursor.get("cdp_ok")),
+            port=cursor_port,
+            detail=(cursor_diag.get("state") or "") if not cursor.get("cdp_ok") else "",
+        ),
     }
