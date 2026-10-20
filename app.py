@@ -57,6 +57,17 @@ class BridgeApp:
             self._append_log(f"HOTKEY | OK | emergency = {self.hotkey.combo}")
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        # After HWND exists: tell taskbar our .ico (else pythonw icon wins on pin).
+        self.root.after(50, self._apply_taskbar_identity)
+
+    def _apply_taskbar_identity(self) -> None:
+        from bridge.win_taskbar import apply_to_tk_root
+
+        err = apply_to_tk_root(self.root, repo_root=Path(__file__).resolve().parent)
+        if err:
+            self._append_log(f"SYS | TASKBAR | WARN | {err}")
+        else:
+            self._append_log("SYS | TASKBAR | OK | custom icon + relaunch for pin")
 
     def _build(self) -> None:
         pad = {"padx": 8, "pady": 4}

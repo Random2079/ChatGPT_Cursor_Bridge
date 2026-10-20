@@ -17,6 +17,10 @@
 
 **Почему иконка «не менялась»:** файл `app.ico` уже был новый, Explorer держал старый кэш по старому пути. Теперь путь `bridge_taskbar.ico`.
 
+**Почему после закрепа снова Python:** живое окно — процесс `pythonw.exe`, Windows по умолчанию рисует его иконку. При старте GUI выставляются
+`AppUserModel.RelaunchIconResource` / `RelaunchCommand` (`bridge/win_taskbar.py`).  
+Нужно: снять старый pin Python → запустить Bridge с Desktop → ПКМ по **кнопке Bridge на панели** → Закрепить (или `-PinTaskbar`).
+
 ПКМ по Desktop-ярлыку → Закрепить — тоже ок, если pin ещё не ставили через `-PinTaskbar`.
 
 ## ASR / C# stub
