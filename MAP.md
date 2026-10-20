@@ -76,6 +76,7 @@ app.py / tools/run_live_test.py
 - dedup + echo filter
 - pause on ambiguity / missing marker
 - **FG:** добровольный Alt-Tab OK. Steal = hwnd изменился *за время* paste/send (`begin_action`→`end_action`) → `FG_STEAL`+pause. Wait vs baseline → `FG_WARN`. Pause до paste → `SKIP_SEND` (без OK).
+- **FG diag 2026-10-20 17:00:** live 2/2, затем `FG_STEAL` `Cursor Agents` → `Bridge test - Google Chrome` на `after_send` в ChatGPT и PAUSE. Guard не выключен. На границе send пишется `FG_DIAG` (hwnd, pid, title, time). Python send не зовёт SetForegroundWindow; in-page `focus`/`click`/`execCommand` могут поднять окно Chrome/Cursor. Живой повтор после diag не делался.
 - no git push / deletes from bridge
 
 ## Проверка BUSY/IDLE 2026-10-20

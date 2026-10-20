@@ -303,22 +303,13 @@ class BridgeApp:
 
         def on_fg(step: str) -> None:
             # Steal = FG hwnd changed across paste/send (pre→post), not "user left Bridge GUI".
-            from bridge.fg_guard import is_send_begin_step, is_send_end_step
+            from bridge.fg_guard import fg_step_logs
 
             assert self._fg is not None
-            if is_send_begin_step(step):
-                self._fg.begin_action(step)
-                return
-            if is_send_end_step(step):
-                if not self._fg.end_action(step):
-                    detail = self._fg.events[-1]
-                    logger.log("SYS", "FG_STEAL", detail)
-                    if self.engine:
-                        self.engine.pause()
-                return
-            # Wait/poll: voluntary Alt-Tab is OK — warn only vs session baseline.
-            if not self._fg.check(step):
-                logger.log("SYS", "FG_WARN", self._fg.events[-1])
+            for status, detail, pause in fg_step_logs(self._fg, step):
+                logger.log("SYS", status, detail)
+                if pause and self.engine:
+                    self.engine.pause()
 
         try:
             if self.mode.get() == "test":
