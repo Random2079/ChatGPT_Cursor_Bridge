@@ -87,6 +87,12 @@ class BridgeApp:
         ttk.Button(row1, text="Connect CDP", command=self._connect_cdp).pack(
             side="left", padx=4
         )
+        ttk.Button(row1, text="Pin-test preset", command=self._apply_pin_preset).pack(
+            side="left", padx=4
+        )
+        ttk.Button(row1, text="Prep pin-test", command=self._prep_pin_test).pack(
+            side="left", padx=4
+        )
         self.chrome_cdp_status = tk.StringVar(value="Chrome: ?")
         self.cursor_cdp_status = tk.StringVar(value="Cursor: ?")
         ttk.Label(row1, textvariable=self.chrome_cdp_status).pack(side="left", padx=6)
@@ -99,6 +105,10 @@ class BridgeApp:
         ttk.Label(row2, text="Cursor").pack(side="left")
         self.win_b = ttk.Combobox(row2, width=28, state="readonly")
         self.win_b.pack(side="left", padx=4)
+        self.prep_status = tk.StringVar(value="Prep: not run")
+        ttk.Label(live, textvariable=self.prep_status, wraplength=720).pack(
+            fill="x", padx=8, pady=2
+        )
 
         btns = ttk.Frame(self.root)
         btns.pack(fill="x", **pad)
@@ -119,6 +129,14 @@ class BridgeApp:
                 f"Background CDP only. Markers {SEND_MARKER} / {STOP_MARKER}. "
                 "Pick an exclusive Bridge-only /c/ chat (no auto-select). "
                 "Guest /uc/ ignored. Conversation pin + draft guard. On doubt — pause."
+            ),
+            wraplength=740,
+        ).pack(fill="x", **pad)
+        ttk.Label(
+            self.root,
+            text=(
+                "Pin-test: Preset (Live+relays=2+targets) → Prep (safe CDP prep, "
+                "no auto-Start; refuses Cursor switch while another agent generates) → Start."
             ),
             wraplength=740,
         ).pack(fill="x", **pad)
@@ -303,6 +321,100 @@ class BridgeApp:
         self.cursor_cdp_status.set(
             f"Cursor: {report.get('cursor_status') or ('OK' if cursor_ok else '—')}"
         )
+
+    def _apply_pin_preset(self) -> None:
+        """GUI-only: Live CDP, max_relays=2, select Bridge test + Cursor Agents. No Start."""
+        self.mode.set("live")
+        self.max_relays.set(2)
+        self.who_starts.set("a")
+        self._refresh_targets()
+        import re
+
+        # Prefer Bridge test ChatGPT
+        for i, t in enumerate(self._chatgpt_targets):
+            if re.search(r"bridge\s*test", t.title or "", re.I):
+                self.win_a.current(i)
+                break
+        else:
+            self.win_a.set("")
+            self._append_log("SYS | PRESET | Bridge test ChatGPT not in list — Connect/Refresh")
+        for i, t in enumerate(self._cursor_targets):
+            if "agent" in t.title.lower():
+                self.win_b.current(i)
+                break
+        self.prep_status.set("Preset: Live CDP · max_relays=2 · targets selected if found")
+        self._append_log("SYS | PRESET | Live CDP max_relays=2 (Start not pressed)")
+
+    def _prep_pin_test(self) -> None:
+        """Safe CDP prep: diagnose, optional agent switch/seed. Never starts bridge."""
+        try:
+            from bridge.prep_pin_live import diagnose_pin_prep, run_prep
+
+            self._apply_pin_preset()
+            # If another agent is busy, only diagnose — do not switch/seed cursor
+            diag = diagnose_pin_prep()
+            for b in diag.blockers:
+                self._append_log(f"SYS | PREP_BLOCK | {b}")
+            for n in diag.notes:
+                self._append_log(f"SYS | PREP | {n}")
+
+            interrupt = any("refusing auto-switch" in b for b in diag.blockers)
+            if interrupt:
+                self.prep_status.set(
+                    "BLOCKED: Cursor busy on another agent — wait IDLE, then Prep again"
+                )
+                messagebox.showwarning(
+                    "Prep pin-test",
+                    "Cannot auto-switch to Bridge test protocol while another agent "
+                    "is generating (Stop visible).\n\n"
+                    "Wait until that agent is IDLE, then click Prep pin-test again.\n"
+                    "Bridge will not interrupt it.",
+                )
+                return
+
+            if not messagebox.askyesno(
+                "Prep pin-test",
+                "Run safe prep?\n"
+                "• Select Cursor «Bridge test protocol» if IDLE\n"
+                "• Seed ChatGPT «Bridge test» with [[BRIDGE:SEND]] if missing\n"
+                "• Does NOT Start the bridge\n"
+                "• Does NOT touch personal ChatGPT chats",
+            ):
+                self.prep_status.set("Prep: cancelled")
+                return
+
+            report = run_prep(
+                switch_cursor_agent=True,
+                send_chatgpt_seed=True,
+                send_cursor_seed=False,
+            )
+            for line in report.notes:
+                self._append_log(f"SYS | PREP | {line}")
+            for b in report.blockers:
+                self._append_log(f"SYS | PREP_BLOCK | {b}")
+            for a in report.actions_done:
+                self._append_log(f"SYS | PREP_ACTION | {a}")
+            self._refresh_targets()
+            self._apply_pin_preset()
+            if report.ok:
+                self.prep_status.set("Prep OK — press Start when ready (max_relays=2)")
+                messagebox.showinfo(
+                    "Prep pin-test",
+                    "Prep looks ready.\nPress Start for one live run (max 2 relays).\n"
+                    "Keep personal ChatGPT in another tab.",
+                )
+            else:
+                self.prep_status.set(
+                    "Prep incomplete: " + ("; ".join(report.blockers[:2]) or "see log")
+                )
+                messagebox.showwarning(
+                    "Prep pin-test",
+                    "Prep unfinished:\n" + "\n".join(report.blockers[:6] or report.notes[:4]),
+                )
+        except Exception as exc:  # noqa: BLE001
+            self.prep_status.set(f"Prep error: {exc}")
+            self._append_log(f"SYS | PREP | ERROR {exc}")
+            messagebox.showerror("Prep pin-test", str(exc))
 
     def _connect_cdp(self) -> None:
         """Probe :9222/:9226; start Bridge Chrome if needed; Cursor only after confirm."""

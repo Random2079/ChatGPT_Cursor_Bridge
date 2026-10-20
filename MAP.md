@@ -57,8 +57,9 @@ app.py / tools/run_live_test.py
 4. ~~BUSY/IDLE visible Stop + diagnostics~~ (см. ниже; false-BUSY ужесточён 2026-10-20)
 5. ~~ChatGPT conversation pin + draft/turn guard + GUI Connect CDP~~ (2026-10-20)
 6. ~~GUI Cursor CDP: offer start / confirm restart (no auto-kill)~~ (2026-10-20)
-7. Один безопасный live pin-тест (только по команде): Bridge-only `/c/` + личный чат в другой вкладке
-8. Harden Cursor agent-tab binding UX
+7. ~~Prep pin-test / preset (safe CDP prep, no auto-Start; refuse switch while busy)~~ (2026-10-20)
+8. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
+9. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
 
 ## Live 2026-10-20 ~01:25
 
