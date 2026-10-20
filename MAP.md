@@ -47,6 +47,7 @@ app.py / tools/run_live_test.py
 | `bridge/idle_diag.py` | IDLE_WAIT / timeout diagnostics |
 | `bridge/adapters/cursor_snap.py` | visible Stop + busy timeout labels |
 | `app.py` | UI Start/Pause/Stop |
+| `launch.vbs` / `launch_gui.py` | Desktop ярлык без консоли (как YT/HH) |
 
 ## Очередь
 

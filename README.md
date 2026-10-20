@@ -24,6 +24,10 @@
 
 ## Быстрый старт
 
+**Ярлык:** Desktop → `ChatGPT Cursor Bridge.lnk` → `wscript launch.vbs` → `pythonw launch_gui.py` (как YouTube_Translator / HH). Пересоздать: `.\tools\install_desktop_shortcut.ps1`
+
+Или из консоли:
+
 ```powershell
 cd C:\Dev\DS\ChatGPT_Cursor_Bridge
 python -m pip install -r requirements.txt
