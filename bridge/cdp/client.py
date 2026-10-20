@@ -8,6 +8,8 @@ import threading
 import urllib.request
 from typing import Any
 
+from bridge.cdp.errors import CdpProtocolError
+
 
 def list_targets(port: int) -> list[dict]:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5) as r:
@@ -51,7 +53,14 @@ class _AsyncCdp:
         if self.ws:
             await self.ws.close()
 
-    async def call(self, method: str, params: dict | None = None, timeout: float = 20.0) -> dict:
+    async def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout: float = 20.0,
+        *,
+        await_promise: bool | None = None,
+    ) -> dict:
         assert self.ws is not None
         self._id += 1
         msg_id = self._id
@@ -64,7 +73,11 @@ class _AsyncCdp:
         finally:
             self._pending.pop(msg_id, None)
         if "error" in resp:
-            raise RuntimeError(f"{method}: {resp['error']}")
+            raise CdpProtocolError(
+                method,
+                resp["error"] if isinstance(resp["error"], dict) else {"message": str(resp["error"])},
+                await_promise=await_promise,
+            )
         return resp.get("result") or {}
 
     async def evaluate(self, expression: str, await_promise: bool = True) -> Any:
@@ -75,6 +88,7 @@ class _AsyncCdp:
                 "returnByValue": True,
                 "awaitPromise": await_promise,
             },
+            await_promise=await_promise,
         )
         if result.get("exceptionDetails"):
             raise RuntimeError(str(result["exceptionDetails"]))

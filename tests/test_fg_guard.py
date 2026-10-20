@@ -6,7 +6,11 @@ import inspect
 
 from bridge.adapters.cdp_chatgpt import _PAGE_STATE_JS, _SEND_JS_TMPL as CG_SEND
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
-from bridge.adapters.cdp_cursor import _READ_JS, _SEND_JS_TMPL as CU_SEND
+from bridge.adapters.cdp_cursor import (
+    _CLICK_SEND_JS,
+    _INSERT_JS_TMPL,
+    _READ_JS,
+)
 from bridge.adapters.cdp_cursor import CursorCdpAdapter
 from bridge.fg_guard import (
     OS_FOREGROUND_APIS,
@@ -155,9 +159,11 @@ def test_wait_mismatch_warns_without_pause(monkeypatch):
 def test_send_js_can_activate_host_python_does_not_call_os_focus():
     """Inventory only. Does not prove the 17:00 steal, and does not disable the guard."""
     cg_hits = js_activation_calls(CG_SEND)
-    cu_hits = js_activation_calls(CU_SEND)
+    cu_insert = js_activation_calls(_INSERT_JS_TMPL)
+    cu_click = js_activation_calls(_CLICK_SEND_JS)
     assert ".focus(" in cg_hits and ".click(" in cg_hits
-    assert ".focus(" in cu_hits and ".click(" in cu_hits
+    assert ".focus(" in cu_insert
+    assert ".click(" in cu_click
     assert js_activation_calls(_PAGE_STATE_JS) == []
     assert js_activation_calls(_READ_JS) == []
 

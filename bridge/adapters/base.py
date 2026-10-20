@@ -55,3 +55,10 @@ class AgentAdapter(ABC):
 
 class AdapterAmbiguity(RuntimeError):
     """UI state unclear — bridge must stop, not guess."""
+
+
+class AdapterSendUncertain(AdapterAmbiguity):
+    """
+    Paste/send may have already fired in the page, but CDP did not confirm.
+    Must pause — never auto-retry (duplicate risk).
+    """

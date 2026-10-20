@@ -7,7 +7,7 @@ import time
 from enum import Enum, auto
 from typing import Callable
 
-from bridge.adapters.base import AdapterAmbiguity, AgentAdapter
+from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain, AgentAdapter
 from bridge.idle_diag import IdleWaitDiag, adapter_idle_evidence
 from bridge.logging_util import BridgeLogger
 from bridge.markers import parse_response
@@ -202,11 +202,18 @@ class BridgeEngine:
                     if self._stop.is_set() or not self._pause.is_set():
                         continue
 
+                except AdapterSendUncertain as exc:
+                    # May already have clicked Send — never auto-retry this payload.
+                    self.logger.log("SYS", "SEND_UNCERTAIN", str(exc))
+                    self.pause()
+                    continue
                 except AdapterAmbiguity as exc:
                     self.logger.log("SYS", "AMBIGUITY", str(exc))
                     self.pause()
                     continue
                 except Exception as exc:  # noqa: BLE001
+                    # Untyped CDP/runtime errors around send are also non-retryable here:
+                    # paste_and_send may have side-effected before raising.
                     self.logger.log("SYS", "ERROR", str(exc))
                     self.pause()
                     continue

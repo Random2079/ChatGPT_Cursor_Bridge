@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 import time
 
-from bridge.adapters.base import AdapterAmbiguity, AgentAdapter, AgentRole
+from bridge.adapters.base import (
+    AdapterAmbiguity,
+    AdapterSendUncertain,
+    AgentAdapter,
+    AgentRole,
+)
 from bridge.adapters.chatgpt_guard import (
     correlate_assistant_to_outbound,
     drafts_conflict,
@@ -20,6 +25,7 @@ from bridge.adapters.chatgpt_turns import (
 )
 from bridge.cdp.client import SyncCdp
 from bridge.cdp.discover import ChatTarget
+from bridge.cdp.errors import is_promise_collected_error
 from bridge.markers import SEND_MARKER
 
 
@@ -55,8 +61,10 @@ _PAGE_STATE_JS = r"""
 })()
 """
 
+# Sync IIFE — no page Promise/await (CDP awaitPromise → -32000 Promise was collected
+# often AFTER click already ran). Post-click settle is Python time.sleep.
 _SEND_JS_TMPL = """
-(async () => {{
+(() => {{
   const text = {text};
   const pinned = {pinned};
   const convId = () => {{
@@ -99,7 +107,6 @@ _SEND_JS_TMPL = """
       el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: text, inputType: 'insertText' }}));
     }}
   }}
-  await new Promise(r => setTimeout(r, 500));
   const filled = (el.innerText || el.value || '').trim();
   if (filled.length < 2) return {{ ok: false, reason: 'insert failed', left: filled }};
 
@@ -128,15 +135,16 @@ _SEND_JS_TMPL = """
   const fire = (type) => btn.dispatchEvent(new MouseEvent(type, {{ bubbles: true, cancelable: true, view: window, buttons: 1 }}));
   fire('pointerdown'); fire('mousedown'); fire('pointerup'); fire('mouseup'); fire('click');
   btn.click();
-  await new Promise(r => setTimeout(r, 2500));
   const href = location.href;
   const left = (el.innerText || el.value || '').trim();
-  const streaming = !!document.querySelector('.result-streaming, button[data-testid="stop-button"]')
-    || [...document.querySelectorAll('button')].some(bb => /stop|останов/i.test(bb.getAttribute('aria-label') || ''));
-  if ((href.indexOf('/c/') >= 0) || streaming || left.length < Math.max(2, filled.length / 2)) {{
-    return {{ ok: true, method: 'Отправить', href, left: left.slice(0, 40), id: convId() }};
-  }}
-  return {{ ok: false, reason: 'clicked send but no navigation/stream', href, left: left.slice(0, 80) }};
+  return {{
+    ok: true,
+    method: 'Отправить',
+    href,
+    left: left.slice(0, 40),
+    id: convId(),
+    clicked: true
+  }};
 }})()
 """
 
@@ -299,9 +307,17 @@ class ChatGPTCdpAdapter(AgentAdapter):
         pinned = self.pinned_conversation_id or ""
         js = _SEND_JS_TMPL.format(text=json.dumps(text), pinned=json.dumps(pinned))
         try:
-            result = self._cdp.evaluate(js, timeout=60.0)
+            result = self._cdp.evaluate(js, await_promise=False, timeout=60.0)
         except Exception as exc:  # noqa: BLE001
-            result = {"ok": False, "reason": f"evaluate error: {exc!r}"}
+            if is_promise_collected_error(exc):
+                raise AdapterSendUncertain(
+                    "ChatGPT CDP Promise was collected during send — "
+                    "click may have already fired; refuse retry "
+                    f"({exc})"
+                ) from exc
+            raise AdapterSendUncertain(
+                f"ChatGPT CDP send evaluate failed — may have fired; refuse retry ({exc})"
+            ) from exc
         if not isinstance(result, dict):
             raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")
         reason = str(result.get("reason") or "")
@@ -323,7 +339,8 @@ class ChatGPTCdpAdapter(AgentAdapter):
             self._assert_pin(str(result.get("href") or ""), result.get("id"))
             self._pending_outbound = text
             self._bootstrap_seed_allowed = False
-            time.sleep(0.4)
+            # Settle in Python (was page await 2.5s — source of Promise was collected).
+            time.sleep(0.8)
             return
         # No blind CDP click fallback — that could hit the wrong chat/composer.
         raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")

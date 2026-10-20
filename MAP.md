@@ -63,8 +63,9 @@ app.py / tools/run_live_test.py
    - 2026-10-20: ChatGPT `/c/6ad72e80…` title `Bridge test` (page `E31BF9B6…`) проходит `/bridge test/i` и Refresh. Ложный «not selected»: sidebar `aria-current="page"`, не `aria-selected`. Prep учитывает `aria-current`.
    - 2026-10-20: Prep `already` смотрел `[[BRIDGE:SEND]]` во всём body, Start — только последний ход `ChatGPT сказал:`. Старый маркер больше не считается готовым; сомнение → без seed и Start делает PAUSE. Живой повтор не делался.
 8. ~~Desktop `.lnk` + `app.ico` (wscript; C# stub опционально — ASR блокирует)~~ (2026-10-20)
-9. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
-10. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
+9. ~~CDP `Promise was collected` на Cursor send~~ (2026-10-20): async IIFE + `awaitPromise` → `-32000` часто *после* `click`; sync insert/click + `SEND_UNCERTAIN` без auto-retry. **Offline tests only — live pin-тест не гонялся.**
+10. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
+11. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
 
 ## Live 2026-10-20 ~01:25
 
@@ -76,6 +77,7 @@ app.py / tools/run_live_test.py
 - max relays (live тест: 2)
 - dedup + echo filter
 - pause on ambiguity / missing marker
+- **Send CDP:** sync `Runtime.evaluate` (`awaitPromise=false`). `Promise was collected` / post-insert CDP fail → `SEND_UNCERTAIN` + pause, **без** auto-retry (клик мог уже уйти).
 - **FG:** добровольный Alt-Tab OK. Steal = hwnd изменился *за время* paste/send (`begin_action`→`end_action`) → `FG_STEAL`+pause. Wait vs baseline → `FG_WARN`. Pause до paste → `SKIP_SEND` (без OK).
 - **FG diag 2026-10-20 17:00:** live 2/2, затем `FG_STEAL` `Cursor Agents` → `Bridge test - Google Chrome` на `after_send` в ChatGPT и PAUSE. Guard не выключен. На границе send пишется `FG_DIAG` (hwnd, pid, title, time). Python send не зовёт SetForegroundWindow; in-page `focus`/`click`/`execCommand` могут поднять окно Chrome/Cursor. Живой повтор после diag не делался.
 - no git push / deletes from bridge

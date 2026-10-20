@@ -6,10 +6,16 @@ import json
 import hashlib
 import time
 
-from bridge.adapters.base import AdapterAmbiguity, AgentAdapter, AgentRole
+from bridge.adapters.base import (
+    AdapterAmbiguity,
+    AdapterSendUncertain,
+    AgentAdapter,
+    AgentRole,
+)
 from bridge.adapters.cursor_snap import snap_busy_from_visible_stops
 from bridge.cdp.client import SyncCdp
 from bridge.cdp.discover import ChatTarget
+from bridge.cdp.errors import CdpProtocolError, is_promise_collected_error
 
 
 _READ_JS = r"""
@@ -116,12 +122,15 @@ _READ_JS = r"""
 })()
 """
 
-_SEND_JS_TMPL = """
-(async () => {{
+# Sync IIFEs only — no async/await/Promise.
+# CDP awaitPromise + page Promise → Chrome -32000 "Promise was collected"
+# (often AFTER send.click already ran). Python sleeps between insert and click.
+
+_INSERT_JS_TMPL = """
+(() => {{
   const text = {text};
-  // Dismiss light onboarding if present
   const skip = document.querySelector('button[aria-label*="Skip"]');
-  if (skip) {{ skip.click(); await new Promise(r => setTimeout(r, 400)); }}
+  if (skip) skip.click();
 
   const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
     .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
@@ -141,33 +150,45 @@ _SEND_JS_TMPL = """
       inserted = true;
     }}
   }}
-  await new Promise(r => setTimeout(r, 500));
-  let send = document.querySelector('button[aria-label="Send Now"]')
-    || [...document.querySelectorAll('button')].find(b => {{
+  const promptText = ((prompt.innerText || prompt.value || '') + '').slice(0, 120);
+  const sendNow = !!document.querySelector('button[aria-label="Send Now"]');
+  return {{ ok: true, phase: 'insert', inserted, promptText, sendNow }};
+}})()
+"""
+
+_CLICK_SEND_JS = r"""
+(() => {
+  const findSend = () => document.querySelector('button[aria-label="Send Now"]')
+    || [...document.querySelectorAll('button')].find(b => {
       const a = (b.getAttribute('aria-label') || '').toLowerCase();
       return a === 'send' || a.startsWith('send ') || a.includes('send now');
-    }});
-  if (send && !send.disabled) {{
+    });
+  let send = findSend();
+  if (send && !send.disabled) {
     send.click();
-    return {{ ok: true, method: 'send-button', aria: send.getAttribute('aria-label'), inserted }};
-  }}
+    return { ok: true, method: 'send-button', aria: send.getAttribute('aria-label'), clicked: true };
+  }
+  const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
+    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
+  if (!prompt) {
+    return { ok: false, reason: 'no Send Now and no Prompt', clicked: false };
+  }
   // DOM Enter (not OS) as fallback for Agents composer
-  prompt.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }}));
-  prompt.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }}));
-  await new Promise(r => setTimeout(r, 400));
-  send = document.querySelector('button[aria-label="Send Now"]');
-  if (send && !send.disabled) {{
+  prompt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
+  prompt.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
+  send = findSend();
+  if (send && !send.disabled) {
     send.click();
-    return {{ ok: true, method: 'send-after-enter', inserted }};
-  }}
-  return {{
+    return { ok: true, method: 'send-after-enter', clicked: true };
+  }
+  return {
     ok: false,
     reason: 'no Send Now after insert',
-    inserted,
+    clicked: false,
     promptText: (prompt.innerText || '').slice(0, 80),
     sampleArias: [...document.querySelectorAll('button')].map(b => b.getAttribute('aria-label')).filter(Boolean).slice(0, 25)
-  }};
-}})()
+  };
+})()
 """
 
 _NEW_AGENT_JS = r"""
@@ -251,12 +272,66 @@ class CursorCdpAdapter(AgentAdapter):
         self._last_raw = last_b
         return last_b
 
+    def _send_diag_after_uncertain(self, phase: str, exc: BaseException) -> dict:
+        """Best-effort DOM snap for logs only — never used to auto-retry or mark OK."""
+        diag: dict = {"phase": phase, "error": str(exc)}
+        try:
+            snap = self._snap()
+            diag.update(
+                {
+                    "streaming": bool(snap.get("streaming")),
+                    "busyReason": snap.get("busyReason") or "",
+                    "sendNow": bool(snap.get("sendNow")),
+                    "hasPrompt": bool(snap.get("hasPrompt")),
+                    "promptPreview": str(snap.get("last") or "")[:40],
+                }
+            )
+        except Exception as snap_exc:  # noqa: BLE001
+            diag["snap_error"] = str(snap_exc)
+        return diag
+
     def paste_and_send(self, text: str) -> None:
         if self.is_generating():
             raise AdapterAmbiguity("Cursor busy — refuse send")
-        # Prefix so agent knows this is bridge test traffic, not a work task
-        js = _SEND_JS_TMPL.format(text=json.dumps(text))
-        result = self._cdp.evaluate(js)
+        # Sync evaluate only (awaitPromise=false): avoids CDP -32000 Promise was collected
+        # after click already fired. Delays are in Python, not page Promises.
+        insert_js = _INSERT_JS_TMPL.format(text=json.dumps(text))
+        try:
+            inserted = self._cdp.evaluate(insert_js, await_promise=False)
+        except Exception as exc:  # noqa: BLE001
+            if is_promise_collected_error(exc):
+                diag = self._send_diag_after_uncertain("insert", exc)
+                raise AdapterSendUncertain(
+                    "Cursor CDP Promise was collected during insert — "
+                    "outcome uncertain, refuse retry "
+                    f"(diag={diag})"
+                ) from exc
+            raise
+        if not isinstance(inserted, dict) or not inserted.get("ok"):
+            raise AdapterAmbiguity(f"Cursor insert failed: {inserted}")
+
+        time.sleep(0.55)
+
+        try:
+            result = self._cdp.evaluate(_CLICK_SEND_JS, await_promise=False)
+        except Exception as exc:  # noqa: BLE001
+            # Click may already have run before CDP lost the result — never auto-retry.
+            diag = self._send_diag_after_uncertain("click", exc)
+            if is_promise_collected_error(exc) or isinstance(exc, CdpProtocolError):
+                raise AdapterSendUncertain(
+                    "Cursor CDP error after insert — send may have already fired; "
+                    f"refuse retry (diag={diag})"
+                ) from exc
+            raise AdapterSendUncertain(
+                f"Cursor CDP click evaluate failed — send may have fired; "
+                f"refuse retry (diag={diag})"
+            ) from exc
+
         if not isinstance(result, dict) or not result.get("ok"):
+            # Explicit failed click (no button) — safe as ambiguity, not uncertain-success.
+            if isinstance(result, dict) and result.get("clicked"):
+                raise AdapterSendUncertain(
+                    f"Cursor send reported click without ok — refuse retry: {result}"
+                )
             raise AdapterAmbiguity(f"Cursor send failed: {result}")
         time.sleep(0.4)
