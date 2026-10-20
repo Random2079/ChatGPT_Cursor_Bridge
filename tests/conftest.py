@@ -1,0 +1,17 @@
+"""Keep every offline test journal separate from the installation journal."""
+from __future__ import annotations
+
+import pytest
+
+from bridge.send_journal import set_journal_path
+
+
+@pytest.fixture(autouse=True)
+def isolated_send_journal(tmp_path, monkeypatch):
+    path = tmp_path / "send_journal.sqlite3"
+    monkeypatch.delenv("BRIDGE_SEND_JOURNAL_PATH", raising=False)
+    set_journal_path(path)
+    try:
+        yield path
+    finally:
+        set_journal_path(None)

@@ -12,6 +12,13 @@ from bridge.idle_diag import IdleWaitDiag, adapter_idle_evidence
 from bridge.logging_util import BridgeLogger
 from bridge.markers import parse_response
 from bridge.safety import DedupStore, SafetyConfig
+from bridge.send_journal import (
+    JournalError,
+    SendJournal,
+    SendJournalBlocked,
+    SendResult,
+    block_message,
+)
 
 
 class BridgeState(Enum):
@@ -31,6 +38,7 @@ class BridgeEngine:
         logger: BridgeLogger | None = None,
         on_state: Callable[[BridgeState], None] | None = None,
         on_fg_check: Callable[[str], None] | None = None,
+        send_journal: SendJournal | None = None,
     ) -> None:
         self.source = source
         self.target = target
@@ -38,6 +46,7 @@ class BridgeEngine:
         self.logger = logger or BridgeLogger()
         self.on_state = on_state
         self.on_fg_check = on_fg_check
+        self._journal = send_journal if send_journal is not None else SendJournal()
         self.dedup = DedupStore()
         self.state = BridgeState.IDLE
         self.relays = 0
@@ -84,6 +93,8 @@ class BridgeEngine:
 
     def resume(self) -> None:
         if self.state == BridgeState.PAUSED:
+            if not self._journal_allows_progress():
+                return
             self._pause.set()
             self._set_state(BridgeState.RUNNING)
             self.logger.log("SYS", "RESUME", "")
@@ -115,6 +126,19 @@ class BridgeEngine:
             except Exception as exc:  # noqa: BLE001
                 self.logger.log("SYS", "FG_ERR", str(exc))
 
+    def _journal_allows_progress(self) -> bool:
+        try:
+            blocker = self._journal.find_blocking_operation()
+        except JournalError as exc:
+            self.logger.log("SYS", "SEND_BLOCKED", str(exc))
+            self.pause()
+            return False
+        if blocker is not None:
+            self.logger.log("SYS", "SEND_BLOCKED", block_message(blocker))
+            self.pause()
+            return False
+        return True
+
     def _run(self, *, bootstrap_from_source: bool) -> None:
         current = self.source
         other = self.target
@@ -123,6 +147,8 @@ class BridgeEngine:
             while not self._stop.is_set():
                 if not self._wait_if_paused():
                     break
+                if not self._journal_allows_progress():
+                    continue
 
                 if self.relays >= self.safety.max_relays:
                     self.logger.log("SYS", "LIMIT", f"max_relays={self.safety.max_relays}")
@@ -190,7 +216,65 @@ class BridgeEngine:
                     if self._stop.is_set() or not self._pause.is_set():
                         self.logger.log("SYS", "SKIP_SEND", "paused/stopped before paste")
                         continue
-                    other.paste_and_send(parsed.payload)
+
+                    send_op_id: str | None = None
+                    try:
+                        send_op_id = self._journal.begin_send(
+                            source=current,
+                            recipient=other,
+                            raw_source_response=raw,
+                            send_payload=parsed.payload,
+                        )
+                    except SendJournalBlocked as exc:
+                        self.logger.log("SYS", "SEND_BLOCKED", str(exc))
+                        self.pause()
+                        continue
+                    except JournalError as exc:
+                        self.logger.log("SYS", "SEND_BLOCKED", str(exc))
+                        self.pause()
+                        continue
+
+                    if self._stop.is_set() or not self._pause.is_set():
+                        try:
+                            self._journal.release_not_attempted(
+                                send_op_id,
+                                "paused/stopped after journal reserve, before adapter",
+                            )
+                        except JournalError as exc:
+                            self.logger.log("SYS", "SEND_BLOCKED", str(exc))
+                        self.logger.log("SYS", "SKIP_SEND", "paused/stopped before paste")
+                        continue
+
+                    try:
+                        self._journal.mark_adapter_started(send_op_id)
+                        if self._stop.is_set() or not self._pause.is_set():
+                            self._journal.release_not_attempted(send_op_id, "cancelled before adapter entry")
+                            self.logger.log("SYS", "SKIP_SEND", "paused/stopped before paste")
+                            continue
+                        other.paste_and_send(parsed.payload)
+                        self._journal.complete_success(send_op_id)
+                    except AdapterSendUncertain as exc:
+                        self._journal_mark_send_unknown(send_op_id, SendResult.UNCERTAIN, exc)
+                        self.logger.log("SYS", "SEND_UNCERTAIN", str(exc))
+                        self.pause()
+                        continue
+                    except AdapterAmbiguity as exc:
+                        # Enter path may have side-effected (e.g. Cursor Enter) — treat as unknown.
+                        self._journal_mark_send_unknown(send_op_id, SendResult.UNCERTAIN, exc)
+                        self.logger.log("SYS", "SEND_UNCERTAIN", f"ambiguity after send entered: {exc}")
+                        self.pause()
+                        continue
+                    except JournalError as exc:
+                        self.logger.log("SYS", "SEND_BLOCKED", str(exc))
+                        self.pause()
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        self._journal_mark_send_unknown(send_op_id, SendResult.UNCERTAIN, exc)
+                        self.logger.log("SYS", "SEND_UNCERTAIN", str(exc))
+                        self.pause()
+                        continue
+
+                    send_op_id = None
                     self._last_sent_to[other.name] = DedupStore.fingerprint(parsed.payload)
                     self._last_seen[current.name] = fp_raw
                     self.dedup.remember(parsed.payload)
@@ -203,7 +287,6 @@ class BridgeEngine:
                         continue
 
                 except AdapterSendUncertain as exc:
-                    # May already have clicked Send — never auto-retry this payload.
                     self.logger.log("SYS", "SEND_UNCERTAIN", str(exc))
                     self.pause()
                     continue
@@ -212,13 +295,12 @@ class BridgeEngine:
                     self.pause()
                     continue
                 except Exception as exc:  # noqa: BLE001
-                    # Untyped CDP/runtime errors around send are also non-retryable here:
-                    # paste_and_send may have side-effected before raising.
                     self.logger.log("SYS", "ERROR", str(exc))
                     self.pause()
                     continue
 
         finally:
+            self._journal.close()
             if self.state != BridgeState.STOPPED:
                 self._set_state(BridgeState.STOPPED)
 
@@ -293,6 +375,25 @@ class BridgeEngine:
         if still_busy:
             raise AdapterAmbiguity(diag.timeout_message(still_busy))
         raise AdapterAmbiguity(f"{agent.name}: timeout waiting for completed reply")
+
+    def _journal_mark_send_unknown(
+        self,
+        operation_id: str,
+        result: SendResult,
+        exc: BaseException,
+    ) -> None:
+        try:
+            self._journal.mark_unresolved(
+                operation_id,
+                result=result,
+                exception_text=str(exc),
+            )
+        except JournalError as journal_exc:
+            self.logger.log(
+                "SYS",
+                "SEND_BLOCKED",
+                f"journal could not record uncertain send: {journal_exc}",
+            )
 
 
 def _preview(text: str, n: int = 80) -> str:

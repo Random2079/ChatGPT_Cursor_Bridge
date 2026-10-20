@@ -36,7 +36,8 @@ app.py / tools/run_live_test.py
 
 | Путь | Роль |
 |------|------|
-| `bridge/engine.py` | relays, dedup, echo skip, pause on doubt |
+| `bridge/engine.py` | relays, dedup, echo skip, pause on doubt, send journal gate |
+| `bridge/send_journal/` | durable SQLite send ops + CLI inspect/resolve |
 | `bridge/adapters/cdp_*.py` | live CDP |
 | `bridge/adapters/simple_mock.py` | headless mock |
 | `bridge/cdp/` | client + discover (`/c/` only) + `launch.py` (probe/start Bridge Chrome) |
@@ -64,6 +65,7 @@ app.py / tools/run_live_test.py
    - 2026-10-20: Prep `already` смотрел `[[BRIDGE:SEND]]` во всём body, Start — только последний ход `ChatGPT сказал:`. Старый маркер больше не считается готовым; сомнение → без seed и Start делает PAUSE. Живой повтор не делался.
 8. ~~Desktop `.lnk` + `app.ico` (wscript; C# stub опционально — ASR блокирует)~~ (2026-10-20)
 9. ~~CDP `Promise was collected` на Cursor send~~ (2026-10-20): async IIFE + `awaitPromise` → `-32000` часто *после* `click`; sync insert/click + `SEND_UNCERTAIN` без auto-retry. **Offline tests only — live pin-тест не гонялся.**
+9b. ~~Durable send journal после `SEND_UNCERTAIN`~~ (2026-10-20, sandbox `task-uncertain-send`): SQLite `work/send_journal.sqlite3`, persist до `paste_and_send`, `SEND_BLOCKED` до `python -m bridge.send_journal resolve …`. Offline **117 passed** (88 прежних + 29 новых, headless без `test_engine_mock`); live не гонялся. Resume/Start/process restart не снимают блокировку; ручное разрешение не повторяет исходное сообщение.
 10. ~~Mock Tk `main thread is not in main loop`~~ (2026-10-20): worker→Tk только в `MockChatWindow` (Test mock / offline); Live CDP не трогает Tk. UI через queue+`after` на Tk-потоке.
 11. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
 12. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
@@ -79,6 +81,7 @@ app.py / tools/run_live_test.py
 - dedup + echo filter
 - pause on ambiguity / missing marker
 - **Send CDP:** sync `Runtime.evaluate` (`awaitPromise=false`). `Promise was collected` / post-insert CDP fail → `SEND_UNCERTAIN` + pause, **без** auto-retry (клик мог уже уйти).
+- **Send journal:** SQLite `work/send_journal.sqlite3` — запись до send, неразрешённая операция блокирует сессию; `resolve` после ручной проверки освобождает сессию, но исходное сообщение остаётся запрещено к повтору (см. `tasks/task-uncertain-send/REPORT.md`).
 - **FG:** добровольный Alt-Tab OK. Steal = hwnd изменился *за время* paste/send (`begin_action`→`end_action`) → `FG_STEAL`+pause. Wait vs baseline → `FG_WARN`. Pause до paste → `SKIP_SEND` (без OK).
 - **FG diag 2026-10-20 17:00:** live 2/2, затем `FG_STEAL` `Cursor Agents` → `Bridge test - Google Chrome` на `after_send` в ChatGPT и PAUSE. Guard не выключен. На границе send пишется `FG_DIAG` (hwnd, pid, title, time). Python send не зовёт SetForegroundWindow; in-page `focus`/`click`/`execCommand` могут поднять окно Chrome/Cursor. Живой повтор после diag не делался.
 - no git push / deletes from bridge
