@@ -6,6 +6,7 @@ Live path is CDP-only: no Alt+Tab, no OS keys, no mouse.
 
 from __future__ import annotations
 
+from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
@@ -29,6 +30,12 @@ class BridgeApp:
         self.root.title("ChatGPT ↔ Cursor Bridge (CDP)")
         self.root.geometry("780x600")
         self.root.minsize(700, 520)
+        ico = Path(__file__).resolve().parent / "launch" / "app.ico"
+        if ico.is_file():
+            try:
+                self.root.iconbitmap(default=str(ico))
+            except tk.TclError:
+                pass
 
         self.engine: BridgeEngine | None = None
         self.mock_a = None

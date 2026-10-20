@@ -1,24 +1,30 @@
 # Launch
 
-## Рекомендуется (панель задач)
+## Рекомендуется (панель задач) — без драки с Defender
 
-1. Собрать stub: `.\tools\build_launcher.ps1` → `launch\BridgeLauncher.exe`
-2. Ярлык: `.\tools\install_desktop_shortcut.ps1` → Desktop `ChatGPT Cursor Bridge.lnk`
-3. Запусти раз → на панели задач ПКМ по иконке → **Закрепить на панели задач**
+Defender Exploit Guard (ASR `01443614-…`) **блокирует** свежий локальный
+`BridgeLauncher.exe` → «Access denied». У YT/HH ярлык поэтому на **wscript**, не на свой C#.
 
-`BridgeLauncher.exe` — тонкий C# WinExe (`net8.0-windows`, framework-dependent) с
-`AppUserModelID=Yan.DS.ChatGPTCursorBridge`. Только стартует `pythonw launch_gui.py`.
-**Правки Python / bridge не требуют пересборки launcher** — pin на панели задач остаётся.
+1. `.\tools\install_desktop_shortcut.ps1`
+2. Desktop → `ChatGPT Cursor Bridge.lnk` (иконка `launch\app.ico`)
+3. ПКМ по **ярлыку** → **Закрепить на панели задач**  
+   (не по живому python в панели — иначе общий pin на pythonw)
 
-Нужен установленный **.NET 8 runtime** (SDK тоже ок). После смены stub:
-`.\tools\build_launcher.ps1` → `.\tools\install_desktop_shortcut.ps1`.
+Цепочка: `wscript` → `launch.vbs` → `pythonw launch_gui.py`.  
+Правки кода Bridge — без пересборки чего-либо; pin остаётся.
 
-## Как у YouTube / HH
+## Опционально: C# stub (если очень нужен .exe)
 
-У YT/HH Desktop `.lnk` часто смотрят на `wscript` + `launch.vbs`. Отдельный C# launcher
-(SubtitleLauncher и т.п.) — для стабильного pin. Здесь сразу stub `.exe`, не `wscript`.
+```text
+.\tools\build_launcher.ps1
+.\tools\allow_bridge_launcher.ps1   # от админа — ASR exclusion
+.\tools\install_desktop_shortcut.ps1 -UseExe
+```
 
-## Fallback без dotnet
+`BridgeLauncher.exe` — тонкий WinExe + AUMID `Yan.DS.ChatGPTCursorBridge`.  
+Без exclusion ASR его снова прибьёт.
+
+## Fallback
 
 ```text
 wscript.exe //nologo launch.vbs

@@ -25,8 +25,8 @@
 ## Быстрый старт
 
 **Ярлык / панель задач:**  
-`.\tools\build_launcher.ps1` → `.\tools\install_desktop_shortcut.ps1` → закрепи `ChatGPT Cursor Bridge` на taskbar.  
-Stub: `launch\BridgeLauncher.exe` (C#) → `pythonw launch_gui.py` (код всегда актуальный, без пересборки stub). См. `launch/README.md`.
+`.\tools\install_desktop_shortcut.ps1` → Desktop `ChatGPT Cursor Bridge.lnk` (иконка `launch\app.ico`) → ПКМ по ярлыку → закрепить на панели.  
+По умолчанию `wscript`→`launch.vbs`→`pythonw` (ASR Defender режет свежий `BridgeLauncher.exe`). См. `launch/README.md`.
 
 Или из консоли:
 

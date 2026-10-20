@@ -20,8 +20,10 @@ launch/BridgeLauncher/obj/
 launch/*.pdb
 launch/*.dll
 launch/*.json
-# Thin published stub for taskbar pin (negations must follow ignores):
+launch/_icon_*.png
+# Published stub + icon (negations after ignores):
 !launch/README.md
+!launch/app.ico
 !launch/BridgeLauncher.exe
 !launch/BridgeLauncher.dll
 !launch/BridgeLauncher.deps.json
