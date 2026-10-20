@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -16,6 +18,7 @@ from cli_dispatcher.relay import (
     run_relay,
 )
 from cli_dispatcher.session_store import ChatMessage, SessionStore
+from cli_dispatcher.transcript_log import logs_dir, write_snapshot
 
 
 def _default_workspace() -> Path:
@@ -83,6 +86,8 @@ class CliChatApp:
         ttk.Label(top, text="Session:").pack(side=tk.LEFT)
         ttk.Entry(top, textvariable=self.session_var, width=36).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="New chat", command=self._new_chat).pack(side=tk.LEFT, padx=4)
+        ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
+        ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
 
         self.chat = scrolledtext.ScrolledText(
             self.root,
@@ -98,6 +103,7 @@ class CliChatApp:
         self.chat.tag_configure("system", foreground="#666666", font=("Segoe UI", 9, "italic"))
         self.chat.tag_configure("error", foreground="#b00020")
         self.chat.tag_configure("relay", foreground="#5b21b6")
+        self._bind_chat_clipboard(self.chat)
 
         bottom = ttk.Frame(self.root, padding=8)
         bottom.pack(fill=tk.X)
@@ -117,10 +123,84 @@ class CliChatApp:
 
         self.hint = ttk.Label(
             bottom,
-            text="Ctrl+Enter send · Ctrl+V / Shift+Insert paste · Relay: max 2 forwards · Stop anytime",
+            text="Ctrl+Enter send · Ctrl+V paste · Copy log / Open logs · Relay max 2 · Stop anytime",
             foreground="#666",
         )
         self.hint.pack(anchor=tk.W, pady=(6, 0))
+
+    def _bind_chat_clipboard(self, widget: scrolledtext.ScrolledText) -> None:
+        widget.bind("<Control-c>", self._copy_chat_selection)
+        widget.bind("<Control-C>", self._copy_chat_selection)
+        widget.bind("<Control-KeyPress>", self._on_chat_ctrl_key)
+        menu = tk.Menu(widget, tearoff=0)
+        menu.add_command(label="Copy selection", command=lambda: self._copy_chat_selection())
+        menu.add_command(label="Copy full log", command=self._copy_log)
+        menu.add_command(label="Open logs folder", command=self._open_logs_folder)
+
+        def _popup(event: tk.Event) -> None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        widget.bind("<Button-3>", _popup)
+
+    def _on_chat_ctrl_key(self, event: tk.Event):
+        if getattr(event, "keycode", None) == 67:  # C
+            return self._copy_chat_selection(event)
+        return None
+
+    def _copy_chat_selection(self, event: tk.Event | None = None):
+        try:
+            self.chat.configure(state=tk.NORMAL)
+            try:
+                text = self.chat.get("sel.first", "sel.last")
+            except tk.TclError:
+                text = ""
+            finally:
+                self.chat.configure(state=tk.DISABLED)
+        except tk.TclError:
+            text = ""
+        if not text:
+            return self._copy_log()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_var.set("Copied selection")
+        return "break"
+
+    def _history_export_text(self) -> str:
+        key = self._history_key()
+        mode = "Relay test" if self._is_relay_mode() else f"Single/{self.provider_name.get()}"
+        path = write_snapshot(
+            mode=mode,
+            status=self.status_var.get(),
+            sessions=self.session_var.get(),
+            messages=self.store.get_messages(key),
+        )
+        return path.read_text(encoding="utf-8")
+
+    def _copy_log(self) -> None:
+        text = self._history_export_text()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_var.set(f"Log copied · saved under {logs_dir()}")
+
+    def _open_logs_folder(self) -> None:
+        path = logs_dir()
+        path.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        else:
+            subprocess.run(["xdg-open", str(path)], check=False)
+
+    def _save_transcript(self) -> Path:
+        mode = "Relay test" if self._is_relay_mode() else f"Single/{self.provider_name.get()}"
+        return write_snapshot(
+            mode=mode,
+            status=self.status_var.get(),
+            sessions=self.session_var.get(),
+            messages=self.store.get_messages(self._history_key()),
+        )
 
     def _bind_input_clipboard(self, widget: scrolledtext.ScrolledText) -> None:
         """Tk on Windows often drops Ctrl+V (esp. RU layout) — bind by keycode too."""
@@ -488,6 +568,10 @@ class CliChatApp:
             self.status_var.set("Ready")
 
         self._stream_mark = None
+        try:
+            self._save_transcript()
+        except OSError:
+            pass
         self._set_busy(False)
 
     def _finish_relay(self, result) -> None:
@@ -545,6 +629,10 @@ class CliChatApp:
 
         self._relay_running = False
         self._active_provider.clear()
+        try:
+            self._save_transcript()
+        except OSError:
+            pass
         self._set_busy(False)
 
     def _on_close(self) -> None:
