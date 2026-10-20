@@ -449,16 +449,17 @@ def test_unknown_composer_blocks_prep_and_start(surfaces, side, fault):
 @pytest.mark.parametrize("surface", ["cg", "cu"])
 def test_in_page_send_guard_preserves_even_equal_draft(surface, draft):
     from bridge.adapters.cdp_cursor import _INSERT_JS_TMPL
-    from bridge.adapters.cdp_chatgpt import _SEND_JS_TMPL
+    from bridge.adapters.chatgpt_send_js import insert_js
     node = shutil.which("node")
     if not node: pytest.skip("Node required")
     js = (_INSERT_JS_TMPL.format(text=json.dumps("outbound only")) if surface == "cu"
-          else _SEND_JS_TMPL.format(text=json.dumps("outbound only"), pinned=json.dumps("abc")))
+          else insert_js("outbound only", "abc", "tok"))
     harness = r"""
 const draft = %s;
 const prompt = {innerText:draft,value:'',className:'',tagName:'DIV',offsetWidth:100,offsetHeight:20,
  getAttribute:()=>'',focus(){throw Error('must preserve focus') }};
 global.location={href:'https://chatgpt.com/c/abc'};
+global.window={getComputedStyle:()=>({display:'block',visibility:'visible',opacity:'1'})};
 global.document={querySelector:()=>null,querySelectorAll:()=>[prompt],
  execCommand(){throw Error('must not mutate')}};
 const result = %s;

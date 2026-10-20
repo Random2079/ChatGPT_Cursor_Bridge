@@ -1,0 +1,263 @@
+"""Synchronous, scoped ChatGPT send phases. Polling is owned by Python."""
+from __future__ import annotations
+
+import json
+import re
+
+
+def _inject(template: str, **values: str) -> str:
+    # Single pass: payload text that resembles a marker is never substituted again.
+    return re.sub(r"%%([A-Z_]+)%%", lambda m: values[m.group(1)], template)
+
+
+_COMMON_HELPERS = r"""
+  const convId = () => ((location.href || '').match(/\/c\/([a-zA-Z0-9_-]+)/i) || [])[1] || '';
+  const pinCheck = (pin) => (!pin || convId() !== pin)
+    ? {ok:false, reason:pin ? 'conversation_mismatch' : 'pin_required', href:location.href, id:convId()}
+    : null;
+  const isVisible = (el) => {
+    if (!el || !(el.offsetWidth || el.offsetHeight)) return false;
+    let n = el;
+    while (n) {
+      const st = window.getComputedStyle ? window.getComputedStyle(n) : null;
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0)) return false;
+      if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') return false;
+      if (n.hasAttribute && n.hasAttribute('inert')) return false;
+      n = n.parentElement;
+    }
+    return true;
+  };
+  const COMPOSER_SEL = '#prompt-textarea, [data-testid="prompt-textarea"], #mobile-composer-prompt, [contenteditable="true"][role="textbox"], textarea';
+  const pickUniqueComposer = () => {
+    const els = [...new Set(document.querySelectorAll(COMPOSER_SEL))].filter(el =>
+      isVisible(el) && !el.disabled && !el.readOnly && el.getAttribute('contenteditable') !== 'false');
+    if (els.length !== 1) return {ok:false, reason:els.length ? 'ambiguous_composer' : 'no composer'};
+    return {ok:true, el:els[0]};
+  };
+  const readComposerExact = (el) => el.tagName === 'TEXTAREA'
+    ? String(el.value || '') : String(el.innerText || '');
+  const composerScopeRoot = (el) => {
+    const root = el.closest('[data-composer-body]') || el.closest('[class*="ComposerLayoutRoot-"]')
+      || el.closest('[data-testid="composer"], [data-testid="composer-container"]') || el.closest('form');
+    if (!root || root === document.body || root === document.documentElement || !root.contains(el)) return null;
+    return root;
+  };
+  const sendCandidates = (root) => [...root.querySelectorAll('button, [role="button"]')].filter(b => {
+    if (!isVisible(b)) return false;
+    // A nested/different form is not this composer's submit area.
+    if (root.tagName === 'FORM' && b.closest('form') !== root) return false;
+    const tid = b.getAttribute('data-testid') || '';
+    const label = (b.getAttribute('aria-label') || '').trim().toLowerCase();
+    if (/stop|останов|voice|голос|dictat/i.test(tid + ' ' + label)) return false;
+    return tid === 'send-button' || ['send','send message','отправить','отправить сообщение'].includes(label)
+      || (b.getAttribute('type') === 'submit' && ['send','send message','отправить','отправить сообщение'].includes((b.innerText || '').trim().toLowerCase()));
+  });
+  const enabled = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+  const readOp = () => window.__bridgeChatGptSendOp || null;
+  const sameTurns = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+  const listUserTurns = () => {
+    const mains = [...new Set(document.querySelectorAll('main, [role="main"]'))].filter(isVisible);
+    if (mains.length !== 1) throw Error('transcript_scope_missing_or_ambiguous');
+    const main = mains[0];
+    let nodes = [...main.querySelectorAll('[data-message-author-role="user"], [data-turn="user"]')];
+    nodes = nodes.filter(n => !nodes.some(parent => parent !== n && parent.contains(n)));
+    if (!nodes.length) {
+      const articles = [...main.querySelectorAll('article[data-turn-id], article[data-testid^="conversation-turn-"]')];
+      for (const a of articles) {
+        // Trust a UI role header in a turn container, never strings in body/message content.
+        const head = a.querySelector(':scope > h5, :scope > h6, :scope > .sr-only');
+        const label = head ? (head.innerText || head.textContent || '').trim() : '';
+        if (/^(Вы сказали:|You said:)$/i.test(label)) nodes.push(a);
+        else if (!/^(ChatGPT сказал:|ChatGPT said:)$/i.test(label)) throw Error('unreadable_turn_role');
+      }
+    }
+    if (!nodes.length) {
+      const headers = [...main.querySelectorAll('h4.sr-only')].filter(h =>
+        /^(Вы сказали:|You said:)$/i.test((h.textContent || '').trim()));
+      if (headers.length) {
+        let identity = window.__bridgeChatGptTurnIds;
+        if (!identity || identity.root !== main || identity.pinned !== pinned) {
+          identity = {root:main,pinned,ids:new WeakMap()};
+          window.__bridgeChatGptTurnIds = identity;
+        }
+        return headers.map(head => {
+          const block = head.parentElement;
+          const bubbles = [...block.children].filter(n =>
+            (n.getAttribute('class') || '').split(/\s+/).includes('group/user-message'));
+          if (bubbles.length !== 1) throw Error('unverifiable_h4_user_container');
+          const bubble = bubbles[0];
+          const contents = [...bubble.querySelectorAll('.whitespace-pre-wrap')];
+          if (contents.length !== 1) throw Error('unverifiable_h4_user_content');
+          let id = identity.ids.get(bubble);
+          if (!id) {
+            window.__bridgeChatGptTurnSerial = (window.__bridgeChatGptTurnSerial || 0) + 1;
+            id = 'node:' + window.__bridgeChatGptTurnSerial;
+            identity.ids.set(bubble,id);
+          }
+          return {id,text:String(contents[0].innerText || '')};
+        });
+      }
+    }
+    const ids = new Set();
+    return nodes.map(el => {
+      const owner = el.closest('[data-message-id], [data-turn-id], article[data-testid]') || el;
+      const mid = el.getAttribute('data-message-id') || owner.getAttribute('data-message-id');
+      const tid = el.getAttribute('data-turn-id') || owner.getAttribute('data-turn-id');
+      const aid = owner.tagName === 'ARTICLE' ? owner.getAttribute('data-testid') : '';
+      const id = mid ? 'message:' + mid : tid ? 'turn:' + tid
+        : (aid && /^conversation-turn-/.test(aid) ? 'article:' + aid : '');
+      if (!id || ids.has(id)) throw Error('unverifiable_or_duplicate_user_turn_id');
+      ids.add(id);
+      const content = el.querySelector('[data-message-text], [data-message-content], .whitespace-pre-wrap') || el;
+      return {id, text:String(content.innerText || '')};
+    });
+  };
+  const ownedComposer = (token, expected) => {
+    const op = readOp();
+    if (!op || op.token !== token || op.text !== expected) return {ok:false,reason:'op_missing_or_changed'};
+    const picked = pickUniqueComposer();
+    if (!picked.ok) return picked;
+    const el = picked.el;
+    const root = composerScopeRoot(el);
+    if (el !== op.el || root !== op.root || !root) return {ok:false,reason:'composer_or_scope_replaced'};
+    if (readComposerExact(el) !== expected) return {ok:false,reason:'composer_text_changed'};
+    return {ok:true,op,el,root};
+  };
+"""
+
+BASELINE_USER_TURNS_JS_TMPL = r"""(() => {
+  // BRIDGE_CG_PHASE=baseline
+  const pinned = %%PINNED%%;
+""" + _COMMON_HELPERS + r"""
+  const bad = pinCheck(pinned); if (bad) return bad;
+  const picked = pickUniqueComposer(); if (!picked.ok) return picked;
+  if (readComposerExact(picked.el).trim()) return {ok:false,reason:'composer_draft'};
+  if (!composerScopeRoot(picked.el)) return {ok:false,reason:'composer_scope_missing'};
+  if (document.querySelector('.result-streaming, button[data-testid="stop-button"]'))
+    return {ok:false,reason:'busy'};
+  return {ok:true,turns:listUserTurns(),href:location.href,id:convId()};
+})()"""
+
+INSERT_JS_TMPL = r"""(() => {
+  // BRIDGE_CG_PHASE=insert
+  const text = %%TEXT%%;
+  const pinned = %%PINNED%%;
+  const opToken = %%OP_TOKEN%%;
+  const baseline = %%BASELINE%%;
+""" + _COMMON_HELPERS + r"""
+  const bad = pinCheck(pinned); if (bad) return bad;
+  const picked = pickUniqueComposer(); if (!picked.ok) return picked;
+  const el = picked.el;
+  if (readComposerExact(el).trim()) return {ok:false,reason:'composer_draft'};
+  const root = composerScopeRoot(el);
+  if (!root) return {ok:false,reason:'composer_scope_missing'};
+  if (!sameTurns(listUserTurns(), baseline)) return {ok:false,reason:'transcript_changed_before_insert'};
+  const previous = readOp();
+  if (previous && previous.token === opToken) return {ok:false,reason:'operation_already_entered'};
+  const op = {token:opToken,el,root,text,pinned,baseline,turnScope:document.querySelector('main, [role="main"]'),submitted:false,button:null};
+  window.__bridgeChatGptSendOp = op;
+  const bad2 = pinCheck(pinned); if (bad2) return bad2;
+  el.focus({preventScroll:true});
+  if (document.activeElement !== el && !el.contains(document.activeElement)) return {ok:false,reason:'focus_failed'};
+  if (el.tagName === 'TEXTAREA') {
+    const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+    if (desc && desc.set) desc.set.call(el,text); else el.value = text;
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+  } else {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range);
+    const inserted = document.execCommand('insertText', false, text);
+    if (!inserted) {
+      el.textContent = text;
+      el.dispatchEvent(new InputEvent('input',{bubbles:true,data:text,inputType:'insertText'}));
+    }
+  }
+  const bad3 = pinCheck(pinned); if (bad3) return bad3;
+  const owned = ownedComposer(opToken,text);
+  if (!owned.ok) return owned;
+  return {ok:true,phase:'insert',href:location.href,id:convId()};
+})()"""
+
+PROBE_SEND_JS_TMPL = r"""(() => {
+  // BRIDGE_CG_PHASE=probe_send
+  const pinned = %%PINNED%%;
+  const opToken = %%OP_TOKEN%%;
+  const expected = %%TEXT%%;
+""" + _COMMON_HELPERS + r"""
+  const bad = pinCheck(pinned); if (bad) return bad;
+  const owned = ownedComposer(opToken,expected); if (!owned.ok) return owned;
+  if (owned.op.submitted) return {ok:false,reason:'already_submitted'};
+  if (!sameTurns(listUserTurns(),owned.op.baseline)) return {ok:false,reason:'transcript_changed_before_submit'};
+  const buttons = sendCandidates(owned.root);
+  if (buttons.length > 1) return {ok:false,reason:'ambiguous_send'};
+  if (!buttons.length) return {ok:true,ready:false,reason:'no_scoped_send'};
+  if (!enabled(buttons[0])) return {ok:true,ready:false,reason:'send_disabled'};
+  owned.op.button = buttons[0];
+  return {ok:true,ready:true,href:location.href,id:convId()};
+})()"""
+
+CLICK_SEND_JS_TMPL = r"""(() => {
+  // BRIDGE_CG_PHASE=click_send
+  const pinned = %%PINNED%%;
+  const opToken = %%OP_TOKEN%%;
+  const expected = %%TEXT%%;
+""" + _COMMON_HELPERS + r"""
+  const bad = pinCheck(pinned); if (bad) return bad;
+  const owned = ownedComposer(opToken,expected); if (!owned.ok) return owned;
+  const op = owned.op;
+  if (op.submitted) return {ok:false,reason:'already_submitted',clicked:false};
+  if (!sameTurns(listUserTurns(),op.baseline)) return {ok:false,reason:'transcript_changed_before_submit'};
+  const buttons = sendCandidates(owned.root);
+  if (buttons.length !== 1 || buttons[0] !== op.button || !enabled(buttons[0]))
+    return {ok:false,reason:'send_changed_before_click',clicked:false};
+  const bad2 = pinCheck(pinned); if (bad2) return bad2;
+  // Latch BEFORE dispatch: a lost CDP result must not permit a second click.
+  op.submitted = true;
+  buttons[0].click();
+  return {ok:true,clicked:true,href:location.href,id:convId()};
+})()"""
+
+ACK_USER_TURN_JS_TMPL = r"""(() => {
+  // BRIDGE_CG_PHASE=ack
+  const pinned = %%PINNED%%;
+  const opToken = %%OP_TOKEN%%;
+  const expected = %%TEXT%%;
+  const baseline = %%BASELINE%%;
+""" + _COMMON_HELPERS + r"""
+  const bad = pinCheck(pinned); if (bad) return bad;
+  const op = readOp();
+  if (!op || op.token !== opToken || !op.submitted || !sameTurns(op.baseline,baseline))
+    return {ok:false,reason:'op_missing_or_changed'};
+  if (document.querySelector('main, [role="main"]') !== op.turnScope) return {ok:false,reason:'transcript_scope_replaced'};
+  const current = listUserTurns();
+  if (sameTurns(current,baseline)) return {ok:true,confirmed:false,reason:'no_new_user_turn'};
+  if (current.length !== baseline.length + 1 || !sameTurns(current.slice(0,-1),baseline))
+    return {ok:false,reason:'ambiguous_user_turn_delta'};
+  const last = current[current.length-1];
+  if (baseline.some(t=>t.id === last.id) || last.text !== expected)
+    return {ok:false,reason:'new_turn_text_or_id_mismatch'};
+  return {ok:true,confirmed:true,turnId:last.id,href:location.href,id:convId()};
+})()"""
+
+
+def baseline_js(pinned: str) -> str:
+    return _inject(BASELINE_USER_TURNS_JS_TMPL, PINNED=json.dumps(pinned))
+
+
+def insert_js(text: str, pinned: str, op_token: str, baseline_turns: list[dict] | None = None) -> str:
+    return _inject(INSERT_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned),
+                   OP_TOKEN=json.dumps(op_token), BASELINE=json.dumps(baseline_turns or []))
+
+
+def probe_send_js(text: str, pinned: str, op_token: str) -> str:
+    return _inject(PROBE_SEND_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned), OP_TOKEN=json.dumps(op_token))
+
+
+def click_send_js(text: str, pinned: str, op_token: str) -> str:
+    return _inject(CLICK_SEND_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned), OP_TOKEN=json.dumps(op_token))
+
+
+def ack_js(text: str, pinned: str, op_token: str, baseline_turns: list[dict]) -> str:
+    return _inject(ACK_USER_TURN_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned),
+                   OP_TOKEN=json.dumps(op_token), BASELINE=json.dumps(baseline_turns))

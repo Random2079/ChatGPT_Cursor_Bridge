@@ -8,7 +8,8 @@ import time
 import pytest
 
 from bridge.adapters.base import AdapterSendUncertain
-from bridge.adapters.cdp_chatgpt import _SEND_JS_TMPL as CG_SEND
+from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+from bridge.adapters.chatgpt_send_js import CLICK_SEND_JS_TMPL as CG_CLICK, INSERT_JS_TMPL as CG_INSERT
 from bridge.adapters.cdp_cursor import (
     _CLICK_SEND_JS,
     _INSERT_JS_TMPL,
@@ -43,7 +44,8 @@ def test_cursor_send_js_is_sync_no_promises():
     for src, label in (
         (_INSERT_JS_TMPL, "insert"),
         (_CLICK_SEND_JS, "click"),
-        (CG_SEND, "chatgpt"),
+        (CG_INSERT, "chatgpt-insert"),
+        (CG_CLICK, "chatgpt-click"),
     ):
         assert "async" not in src, label
         assert "await " not in src, label
@@ -152,6 +154,57 @@ def test_engine_send_uncertain_pauses_without_relay_or_retry():
     assert dst.sends == 1  # one attempt, no engine retry loop on same tick
     assert any(k == "SEND_UNCERTAIN" for _, k, _ in logs)
     assert not any(k == "OK" for _, k, _ in logs)
+
+
+def test_chatgpt_lost_click_after_insert_raises_uncertain():
+    ad = ChatGPTCdpAdapter.__new__(ChatGPTCdpAdapter)
+    ad.pinned_conversation_id = "PINNED-ID-111"
+    ad.require_conversation = True
+    ad.send_button_timeout = 0.05
+    ad.ack_timeout = 0.05
+    ad.send_poll_interval = 0.001
+    ad._pending_outbound = None
+    ad._bootstrap_seed_allowed = True
+
+    class FakeCdp:
+        def __init__(self):
+            self.n = 0
+
+        def evaluate(self, expression, await_promise=True, timeout=30.0):
+            self.n += 1
+            if "BRIDGE_CG_PHASE=baseline" in expression:
+                return {"ok": True, "turns": [], "href": "https://chatgpt.com/c/PINNED-ID-111", "id": "PINNED-ID-111"}
+            if "BRIDGE_CG_PHASE=insert" in expression:
+                return {"ok": True, "phase": "insert", "href": "https://chatgpt.com/c/PINNED-ID-111", "id": "PINNED-ID-111"}
+            if "BRIDGE_CG_PHASE=probe_send" in expression:
+                return {"ok": True, "ready": True}
+            if "BRIDGE_CG_PHASE=click_send" in expression:
+                from bridge.cdp.errors import CdpProtocolError
+
+                raise CdpProtocolError(
+                    "Runtime.evaluate",
+                    {"code": -32000, "message": "Promise was collected"},
+                    await_promise=False,
+                )
+            return {"ok": False}
+
+        def close(self):
+            return None
+
+    ad._cdp = FakeCdp()
+    ad._page_state = lambda: {  # type: ignore[method-assign]
+        "href": "https://chatgpt.com/c/PINNED-ID-111",
+        "conversationId": "PINNED-ID-111",
+        "streaming": False,
+        "draft": "",
+        "hasComposer": True,
+        "isConversation": True,
+        "body": "",
+    }
+
+    with pytest.raises(AdapterSendUncertain, match="refuse retry"):
+        ad.paste_and_send("test pong 1")
+    assert ad._cdp.n >= 4
 
 
 def test_engine_does_not_treat_uncertain_as_ambiguity_only():

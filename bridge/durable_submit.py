@@ -68,6 +68,7 @@ def durable_paste_and_send(
     fg_guard: FgGuard | None = None,
     fg_step: str = "control_send",
     on_fg_steal_pause: Callable[[], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> DurableSubmitOutcome:
     """Reserve durably before the adapter; no fallback, retry, or inferred delivery."""
     owned = journal is None
@@ -90,9 +91,15 @@ def durable_paste_and_send(
                 guard = FgGuard()
             guard.begin_action(f"before_send:{fg_step}")
             guard_started = True
+            if cancel and cancel():
+                raise RuntimeError("send cancelled before adapter entry")
             j.mark_adapter_started(op)
             entered = True
-            recipient.paste_and_send(payload)
+            from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+            if cancel is not None and isinstance(recipient, ChatGPTCdpAdapter):
+                recipient.paste_and_send(payload, cancel=cancel)
+            else:
+                recipient.paste_and_send(payload)
             j.complete_success(op)
         except Exception as exc:  # The adapter may side-effect before any error type.
             if entered:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-import json
+import secrets
+import math
+import threading
 import time
+from collections.abc import Callable
 
 from bridge.adapters.base import (
     AdapterAmbiguity,
@@ -17,6 +20,13 @@ from bridge.adapters.chatgpt_guard import (
     extract_conversation_id,
     pin_mismatch_message,
 )
+from bridge.adapters.chatgpt_send_js import (
+    ack_js,
+    baseline_js,
+    click_send_js,
+    insert_js,
+    probe_send_js,
+)
 from bridge.adapters.chatgpt_turns import (
     USER_TURNS_JS,
     last_chatgpt_assistant_turn,
@@ -25,7 +35,6 @@ from bridge.adapters.chatgpt_turns import (
 )
 from bridge.cdp.client import SyncCdp
 from bridge.cdp.discover import ChatTarget
-from bridge.cdp.errors import is_promise_collected_error
 from bridge.markers import SEND_MARKER
 
 
@@ -61,93 +70,6 @@ _PAGE_STATE_JS = r"""
 })()
 """
 
-# Sync IIFE — no page Promise/await (CDP awaitPromise → -32000 Promise was collected
-# often AFTER click already ran). Post-click settle is Python time.sleep.
-_SEND_JS_TMPL = """
-(() => {{
-  const text = {text};
-  const pinned = {pinned};
-  const convId = () => {{
-    const m = (location.href || '').match(/\\/c\\/([a-zA-Z0-9_-]+)/i);
-    return m ? m[1] : '';
-  }};
-  if (pinned && convId() !== pinned) {{
-    return {{ ok: false, reason: 'conversation_mismatch', href: location.href, id: convId(), pinned }};
-  }}
-  const candidates = [...document.querySelectorAll(
-    '#prompt-textarea, [data-testid="prompt-textarea"], #mobile-composer-prompt, [contenteditable="true"][role="textbox"], textarea'
-  )].filter(el => el.offsetWidth || el.offsetHeight);
-  candidates.sort((a, b) => {{
-    const score = (el) => {{
-      const a = (el.getAttribute('aria-label') || '').toLowerCase();
-      return (/спросить|chatgpt|message|chat/.test(a) ? 10 : 0) + (el.tagName === 'TEXTAREA' ? 1 : 2);
-    }};
-    return score(b) - score(a);
-  }});
-  const el = candidates[0];
-  if (!el) return {{ ok: false, reason: 'no composer' }};
-  const draft = ((el.innerText || el.value || '') + '').trim();
-  if (draft) {{
-    return {{ ok: false, reason: 'composer_draft', draft: draft.slice(0, 120) }};
-  }}
-  if (pinned && convId() !== pinned) {{
-    return {{ ok: false, reason: 'conversation_mismatch_before_mutate', href: location.href, id: convId(), pinned }};
-  }}
-  try {{ el.focus({{ preventScroll: true }}); }} catch (e) {{ try {{ el.focus(); }} catch (e2) {{}} }}
-  if (el.tagName === 'TEXTAREA') {{
-    const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-    if (desc && desc.set) desc.set.call(el, text); else el.value = text;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  }} else {{
-    document.execCommand('selectAll', false, null);
-    const ok = document.execCommand('insertText', false, text);
-    if (!ok) {{
-      el.textContent = text;
-      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: text, inputType: 'insertText' }}));
-    }}
-  }}
-  const filled = (el.innerText || el.value || '').trim();
-  if (filled.length < 2) return {{ ok: false, reason: 'insert failed', left: filled }};
-
-  if (pinned && convId() !== pinned) {{
-    return {{ ok: false, reason: 'conversation_mismatch_before_click', href: location.href, id: convId(), pinned }};
-  }}
-
-  const isSend = (b) => {{
-    const a = (b.getAttribute('aria-label') || '').trim();
-    return a === 'Отправить' || a === 'Send' || a === 'Send message';
-  }};
-  let root = el.parentElement;
-  let btn = null;
-  for (let i = 0; i < 8 && root && !btn; i++) {{
-    btn = [...root.querySelectorAll('button, [role="button"]')].find(isSend) || null;
-    root = root.parentElement;
-  }}
-  if (!btn) btn = [...document.querySelectorAll('button, [role="button"]')].find(isSend) || null;
-  if (!btn) return {{ ok: false, reason: 'no Отправить/Send button after insert' }};
-  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') {{
-    return {{ ok: false, reason: 'send disabled' }};
-  }}
-  if (pinned && convId() !== pinned) {{
-    return {{ ok: false, reason: 'conversation_mismatch_before_click', href: location.href, id: convId(), pinned }};
-  }}
-  const fire = (type) => btn.dispatchEvent(new MouseEvent(type, {{ bubbles: true, cancelable: true, view: window, buttons: 1 }}));
-  fire('pointerdown'); fire('mousedown'); fire('pointerup'); fire('mouseup'); fire('click');
-  btn.click();
-  const href = location.href;
-  const left = (el.innerText || el.value || '').trim();
-  return {{
-    ok: true,
-    method: 'Отправить',
-    href,
-    left: left.slice(0, 40),
-    id: convId(),
-    clicked: true
-  }};
-}})()
-"""
-
-
 class ChatGPTCdpAdapter(AgentAdapter):
     def __init__(
         self,
@@ -155,6 +77,9 @@ class ChatGPTCdpAdapter(AgentAdapter):
         *,
         settle_seconds: float = 2.0,
         require_conversation: bool = True,
+        send_button_timeout: float = 8.0,
+        ack_timeout: float = 15.0,
+        send_poll_interval: float = 0.15,
     ) -> None:
         if require_conversation and "/c/" not in (target.url or ""):
             raise AdapterAmbiguity(f"ChatGPT target is not a /c/ conversation: {target.url}")
@@ -166,6 +91,10 @@ class ChatGPTCdpAdapter(AgentAdapter):
         self.name = f"ChatGPT:{target.title[:40]}"
         self.settle_seconds = settle_seconds
         self.require_conversation = require_conversation
+        self._send_lock = threading.Lock()
+        self.send_button_timeout = send_button_timeout
+        self.ack_timeout = ack_timeout
+        self.send_poll_interval = send_poll_interval
         self.pinned_conversation_id: str | None = pinned
         self.pinned_target_id: str = target.target_id
         self._pending_outbound: str | None = None
@@ -299,50 +228,102 @@ class ChatGPTCdpAdapter(AgentAdapter):
             raise AdapterAmbiguity("ChatGPT composer not found — cannot verify drafts")
         return extract_composer_draft(state)
 
-    def paste_and_send(self, text: str) -> None:
-        state = self._page_state()
-        if state.get("streaming"):
-            raise AdapterAmbiguity("ChatGPT busy — refuse send")
-        draft = extract_composer_draft(state)
-        if draft:
-            raise AdapterAmbiguity("ChatGPT composer has user draft — refuse overwrite")
-        pinned = self.pinned_conversation_id or ""
-        js = _SEND_JS_TMPL.format(text=json.dumps(text), pinned=json.dumps(pinned))
+    def _raise_if_cancelled(self, cancel: Callable[[], bool] | None) -> None:
+        if cancel and cancel():
+            raise AdapterSendUncertain("ChatGPT send cancelled — outcome unknown; refuse retry")
+
+    def _evaluate_send_phase(
+        self, expression: str, *, phase: str, cancel: Callable[[], bool] | None,
+        timeout: float = 2.0,
+    ) -> dict:
+        self._raise_if_cancelled(cancel)
         try:
-            result = self._cdp.evaluate(js, await_promise=False, timeout=60.0)
-        except Exception as exc:  # noqa: BLE001
-            if is_promise_collected_error(exc):
-                raise AdapterSendUncertain(
-                    "ChatGPT CDP Promise was collected during send — "
-                    "click may have already fired; refuse retry "
-                    f"({exc})"
-                ) from exc
+            result = self._cdp.evaluate(expression, await_promise=False, timeout=max(.001, min(2.0, timeout)))
+        except Exception as exc:
             raise AdapterSendUncertain(
-                f"ChatGPT CDP send evaluate failed — may have fired; refuse retry ({exc})"
+                f"ChatGPT phase={phase}: CDP result lost; refuse retry ({exc})"
             ) from exc
+        self._raise_if_cancelled(cancel)
         if not isinstance(result, dict):
-            raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")
-        reason = str(result.get("reason") or "")
-        if reason.startswith("conversation_mismatch"):
-            raise AdapterAmbiguity(
-                pin_mismatch_message(
-                    pinned=pinned,
-                    current=result.get("id"),
-                    href=str(result.get("href") or ""),
-                )
-            )
-        if reason == "composer_draft":
-            raise AdapterAmbiguity(
-                "ChatGPT composer has user draft — refuse overwrite "
-                f"(draft={str(result.get('draft') or '')[:80]!r})"
-            )
-        if result.get("ok"):
-            # final pin check from send result
-            self._assert_pin(str(result.get("href") or ""), result.get("id"))
-            self._pending_outbound = text
-            self._bootstrap_seed_allowed = False
-            # Settle in Python (was page await 2.5s — source of Promise was collected).
-            time.sleep(0.8)
-            return
-        # No blind CDP click fallback — that could hit the wrong chat/composer.
-        raise AdapterAmbiguity(f"ChatGPT send failed: {result!r}")
+            raise AdapterSendUncertain(f"ChatGPT phase={phase}: invalid CDP result; refuse retry")
+        if not result.get("ok"):
+            reason = str(result.get("reason") or "unknown")
+            if reason.startswith("conversation_mismatch"):
+                detail = pin_mismatch_message(pinned=self.pinned_conversation_id or "",
+                    current=result.get("id"), href=str(result.get("href") or ""))
+            elif reason == "composer_draft":
+                detail = "ChatGPT composer has user draft — refuse overwrite"
+            else:
+                detail = reason
+            raise AdapterSendUncertain(f"ChatGPT phase={phase}: {detail}; refuse retry")
+        return result
+
+    def paste_and_send(
+        self, text: str, *, cancel: Callable[[], bool] | None = None,
+        send_button_timeout: float | None = None, ack_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> None:
+        self._raise_if_cancelled(cancel)
+        if not isinstance(text, str) or not text.strip():
+            raise AdapterAmbiguity("ChatGPT outbound text is empty")
+        if not self.pinned_conversation_id:
+            raise AdapterAmbiguity("ChatGPT send requires an explicitly pinned /c/ conversation")
+        btn_t = self.send_button_timeout if send_button_timeout is None else send_button_timeout
+        ack_t = self.ack_timeout if ack_timeout is None else ack_timeout
+        poll = self.send_poll_interval if poll_interval is None else poll_interval
+        if any(not math.isfinite(x) or x <= 0 for x in (btn_t, ack_t, poll)) or max(btn_t,ack_t) > 30:
+            raise ValueError("Send/ack timeouts must be positive and at most 30s; poll must be positive")
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            lock = self._send_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            raise AdapterAmbiguity("ChatGPT send already in progress; refuse concurrent send")
+        try:
+            self._send_phases(text, cancel=cancel, btn_timeout=btn_t, ack_timeout=ack_t, poll=poll)
+        finally:
+            lock.release()
+
+    def _send_phases(
+        self, text: str, *, cancel: Callable[[], bool] | None,
+        btn_timeout: float, ack_timeout: float, poll: float,
+    ) -> None:
+        pinned = self.pinned_conversation_id or ""
+        token = secrets.token_hex(16)
+        before = self._evaluate_send_phase(baseline_js(pinned), phase="baseline", cancel=cancel)
+        self._assert_pin(str(before.get("href") or ""), before.get("id"))
+        turns = before.get("turns")
+        if (not isinstance(turns, list) or any(not isinstance(t, dict)
+            or not isinstance(t.get("id"), str) or not t["id"]
+            or not isinstance(t.get("text"), str) for t in turns)
+            or len({t["id"] for t in turns}) != len(turns)):
+            raise AdapterAmbiguity("ChatGPT baseline turn identities invalid")
+        self._evaluate_send_phase(insert_js(text,pinned,token,turns), phase="insert", cancel=cancel)
+        deadline = time.monotonic() + btn_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterSendUncertain("ChatGPT scoped Send not ready within deadline; refuse retry")
+            ready = self._evaluate_send_phase(probe_send_js(text,pinned,token),
+                phase="probe_send", cancel=cancel, timeout=remaining)
+            if ready.get("ready"):
+                break
+            time.sleep(min(poll, max(0, deadline - time.monotonic())))
+        # Exactly one submit evaluate; no retry, synthetic clicks, Enter or global fallback.
+        clicked = self._evaluate_send_phase(click_send_js(text,pinned,token), phase="click_send", cancel=cancel)
+        if not clicked.get("clicked"):
+            raise AdapterSendUncertain("ChatGPT phase=click_send: submit not confirmed; refuse retry")
+        deadline = time.monotonic() + ack_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterSendUncertain("ChatGPT ack timeout: no confirmed new user turn; refuse retry")
+            ack = self._evaluate_send_phase(ack_js(text,pinned,token,turns),
+                phase="ack", cancel=cancel, timeout=remaining)
+            if ack.get("confirmed"):
+                if not ack.get("turnId") or ack["turnId"] in {t["id"] for t in turns}:
+                    raise AdapterSendUncertain("ChatGPT ack identity is not new; refuse retry")
+                self._assert_pin(str(ack.get("href") or ""), ack.get("id"))
+                self._pending_outbound = text
+                self._bootstrap_seed_allowed = False
+                return
+            time.sleep(min(poll, max(0, deadline - time.monotonic())))

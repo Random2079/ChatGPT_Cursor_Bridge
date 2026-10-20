@@ -266,7 +266,15 @@ class BridgeEngine:
                             self._journal.release_not_attempted(send_op_id, "cancelled before adapter entry")
                             self.logger.log("SYS", "SKIP_SEND", "paused/stopped before paste")
                             continue
-                        other.paste_and_send(parsed.payload)
+                        from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter as _CgAd
+
+                        if isinstance(other, _CgAd):
+                            other.paste_and_send(
+                                parsed.payload,
+                                cancel=lambda: self._stop.is_set() or not self._pause.is_set(),
+                            )
+                        else:
+                            other.paste_and_send(parsed.payload)
                         self._journal.complete_success(send_op_id)
                     except AdapterSendUncertain as exc:
                         self._journal_mark_send_unknown(send_op_id, SendResult.UNCERTAIN, exc)
