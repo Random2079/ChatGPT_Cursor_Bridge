@@ -105,6 +105,7 @@ class CliChatApp:
         self.input = scrolledtext.ScrolledText(bottom, height=4, wrap=tk.WORD, font=("Segoe UI", 10))
         self.input.pack(fill=tk.X, side=tk.TOP, pady=(0, 6))
         self.input.bind("<Control-Return>", lambda _e: self._send())
+        self._bind_input_clipboard(self.input)
 
         btns = ttk.Frame(bottom)
         btns.pack(fill=tk.X)
@@ -116,10 +117,83 @@ class CliChatApp:
 
         self.hint = ttk.Label(
             bottom,
-            text="Ctrl+Enter · Single: one provider · Relay: Codex↔Cursor, max 2 forwards · Stop anytime",
+            text="Ctrl+Enter send · Ctrl+V / Shift+Insert paste · Relay: max 2 forwards · Stop anytime",
             foreground="#666",
         )
         self.hint.pack(anchor=tk.W, pady=(6, 0))
+
+    def _bind_input_clipboard(self, widget: scrolledtext.ScrolledText) -> None:
+        """Tk on Windows often drops Ctrl+V (esp. RU layout) — bind by keycode too."""
+        widget.bind("<<Paste>>", self._paste_into_input)
+        widget.bind("<Control-v>", self._paste_into_input)
+        widget.bind("<Control-V>", self._paste_into_input)
+        widget.bind("<Shift-Insert>", self._paste_into_input)
+        widget.bind("<Control-KeyPress>", self._on_input_ctrl_key)
+        menu = tk.Menu(widget, tearoff=0)
+        menu.add_command(label="Paste", command=lambda: self._paste_into_input())
+        menu.add_command(label="Copy", command=lambda: self._copy_from_input())
+        menu.add_command(label="Cut", command=lambda: self._cut_from_input())
+        menu.add_separator()
+        menu.add_command(
+            label="Select all",
+            command=lambda: (widget.tag_add("sel", "1.0", "end-1c"), widget.mark_set(tk.INSERT, "1.0")),
+        )
+
+        def _popup(event: tk.Event) -> None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        widget.bind("<Button-3>", _popup)
+
+    def _on_input_ctrl_key(self, event: tk.Event):
+        # Physical keycodes survive RU/EN layout switch (V=86, C=67, X=88, A=65).
+        code = getattr(event, "keycode", None)
+        if code == 86:
+            return self._paste_into_input(event)
+        if code == 67:
+            return self._copy_from_input(event)
+        if code == 88:
+            return self._cut_from_input(event)
+        if code == 65:
+            self.input.tag_add("sel", "1.0", "end-1c")
+            return "break"
+        return None
+
+    def _clipboard_text(self) -> str:
+        try:
+            return self.root.clipboard_get()
+        except tk.TclError:
+            return ""
+
+    def _paste_into_input(self, event: tk.Event | None = None):
+        data = self._clipboard_text()
+        if not data:
+            return "break"
+        try:
+            self.input.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        self.input.insert(tk.INSERT, data)
+        return "break"
+
+    def _copy_from_input(self, event: tk.Event | None = None):
+        try:
+            text = self.input.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        return "break"
+
+    def _cut_from_input(self, event: tk.Event | None = None):
+        self._copy_from_input(event)
+        try:
+            self.input.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        return "break"
 
     def _is_relay_mode(self) -> bool:
         return self.mode_var.get() == "Relay test"
