@@ -80,6 +80,17 @@ def count_chatgpt_user_turns(body: str) -> int:
     return len(parse_chatgpt_user_turns(body))
 
 
+def last_chatgpt_assistant_turn(body: str) -> str:
+    """Last assistant payload only. Earlier turns are not a bootstrap seed."""
+    turns = parse_chatgpt_assistant_turns(body)
+    return (turns[-1] if turns else "").strip()
+
+
+def last_assistant_has_marker(body: str, marker: str) -> bool:
+    last = last_chatgpt_assistant_turn(body)
+    return bool(last) and bool(marker) and marker in last
+
+
 # CDP evaluate: same label strategy; attr selectors only as fallback.
 USER_TURNS_JS = r"""
 (() => {

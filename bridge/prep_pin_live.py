@@ -16,12 +16,20 @@ from bridge.adapters.base import AdapterAmbiguity
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
 from bridge.adapters.cdp_cursor import CursorCdpAdapter
 from bridge.adapters.chatgpt_guard import extract_conversation_id
+from bridge.adapters.chatgpt_turns import (
+    last_assistant_has_marker,
+    parse_chatgpt_assistant_turns,
+)
 from bridge.cdp.discover import ChatTarget, list_chatgpt_chats, list_cursor_workbenches
 from bridge.cdp.launch import diagnose_cursor, probe_cdp
 from bridge.markers import SEND_MARKER
 
 BRIDGE_CHATGPT_TITLE_RE = re.compile(r"bridge\s*test", re.I)
 BRIDGE_CURSOR_AGENT = "Bridge test protocol"
+LAST_UNMARKED = (
+    "ChatGPT last assistant has no [[BRIDGE:SEND]] "
+    "(older marker does not count; Start would pause)"
+)
 
 _FIND_AGENT_JS_TMPL = r"""
 (() => {{
@@ -141,12 +149,18 @@ def diagnose_pin_prep(*, chrome_port: int = 9222, cursor_port: int = 9226) -> Pr
                 info["busy"] = ad.is_generating()
                 state = ad._page_state()
                 body = str(state.get("body") or "")
-                info["has_send"] = SEND_MARKER in body
+                info["pin"] = ad.pinned_conversation_id
+                info["has_send"] = last_assistant_has_marker(body, SEND_MARKER)
                 info["draft"] = (state.get("composerDraft") or "")[:80]
                 if info["busy"]:
                     rep.blockers.append("ChatGPT Bridge test is BUSY")
                 if not info["has_send"]:
-                    rep.notes.append("ChatGPT seed with [[BRIDGE:SEND]] missing — Prep can send on Bridge test only")
+                    if parse_chatgpt_assistant_turns(body):
+                        rep.blockers.append(LAST_UNMARKED)
+                    else:
+                        rep.notes.append(
+                            "ChatGPT seed with [[BRIDGE:SEND]] missing — Prep can send on Bridge test only"
+                        )
             finally:
                 ad.close()
         except Exception as exc:  # noqa: BLE001
@@ -290,10 +304,20 @@ def ensure_chatgpt_bridge_seed(
     try:
         state = ad._page_state()
         body = str(state.get("body") or "")
-        if SEND_MARKER in body:
-            return {"ok": True, "already": True, "sent": False, "pin": ad.pinned_conversation_id}
+        pin = ad.pinned_conversation_id
+        if last_assistant_has_marker(body, SEND_MARKER):
+            return {"ok": True, "already": True, "sent": False, "pin": pin}
         if state.get("streaming"):
-            return {"ok": False, "reason": "busy"}
+            return {"ok": False, "reason": "busy", "sent": False, "pin": pin}
+        if parse_chatgpt_assistant_turns(body):
+            return {
+                "ok": False,
+                "already": False,
+                "sent": False,
+                "reason": "last_assistant_unmarked",
+                "pin": pin,
+                "message": LAST_UNMARKED,
+            }
         draft = str(state.get("composerDraft") or "").strip()
         if draft:
             return {

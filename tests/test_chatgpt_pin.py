@@ -157,6 +157,19 @@ def test_foreign_assistant_turn_refused_without_correlation():
         ad.copy_last_response()
 
 
+def test_bootstrap_ignores_older_send_marker():
+    ad = ChatGPTCdpAdapter(_target("https://chatgpt.com/c/PINNED-ID-111"))
+    cdp = FakeCdp.instances[-1]
+    cdp.state["body"] = (
+        "Вы сказали:\nold\n"
+        "ChatGPT сказал:\nold ping\n[[BRIDGE:SEND]]\n"
+        "Вы сказали:\nlater\n"
+        "ChatGPT сказал:\nnew reply without marker\n"
+    )
+    with pytest.raises(AdapterAmbiguity, match="bootstrap seed refused|no \\[\\[BRIDGE:SEND\\]\\]"):
+        ad.copy_last_response()
+
+
 def test_bootstrap_seed_with_send_ok_once():
     ad = ChatGPTCdpAdapter(_target("https://chatgpt.com/c/PINNED-ID-111"))
     cdp = FakeCdp.instances[-1]

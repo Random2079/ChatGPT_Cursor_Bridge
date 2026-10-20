@@ -159,26 +159,71 @@ def test_seed_refuses_non_bridge_title():
     assert r["reason"] == "refuse_non_bridge_title"
 
 
-def test_seed_skips_when_send_present(monkeypatch):
+def _body_turns(*turns: tuple[str, str]) -> str:
+    chunks = []
+    for role, text in turns:
+        label = "Вы сказали:" if role == "user" else "ChatGPT сказал:"
+        chunks.append(f"{label}\n{text}")
+    return "\n".join(chunks) + "\n"
+
+
+def _fake_cg(monkeypatch, body: str):
+    sent: list[str] = []
+
     class FakeCG:
         pinned_conversation_id = "abc-123"
 
-        def __init__(self, *_a, **_k):
-            pass
+        def __init__(self, target, *_a, **_k):
+            self.pin_url = target.url
 
         def _page_state(self):
-            return {"body": f"x\n[[BRIDGE:SEND]]\n", "streaming": False, "composerDraft": ""}
+            return {"body": body, "streaming": False, "composerDraft": ""}
 
-        def paste_and_send(self, _t):
-            raise AssertionError("must not send")
+        def paste_and_send(self, text):
+            sent.append(text)
 
         def close(self):
             pass
 
     monkeypatch.setattr(prep, "ChatGPTCdpAdapter", FakeCG)
+    return sent
+
+
+def test_seed_skips_when_last_assistant_has_send(monkeypatch):
+    body = _body_turns(("assistant", f"test ping 1\n[[BRIDGE:SEND]]"))
+    sent = _fake_cg(monkeypatch, body)
     r = prep.ensure_chatgpt_bridge_seed(_cg())
     assert r["ok"] is True
     assert r["already"] is True
+    assert r["sent"] is False
+    assert r["pin"] == "abc-123"
+    assert sent == []
+
+
+def test_seed_refuses_when_only_older_turn_has_send(monkeypatch):
+    body = _body_turns(
+        ("assistant", "old ping\n[[BRIDGE:SEND]]"),
+        ("user", "later"),
+        ("assistant", "new reply without marker"),
+    )
+    sent = _fake_cg(monkeypatch, body)
+    r = prep.ensure_chatgpt_bridge_seed(_cg())
+    assert r["ok"] is False
+    assert r["already"] is False
+    assert r["sent"] is False
+    assert r["reason"] == "last_assistant_unmarked"
+    assert r["pin"] == "abc-123"
+    assert sent == []
+
+
+def test_seed_refuses_new_reply_without_marker(monkeypatch):
+    body = _body_turns(("assistant", "hello without marker"))
+    sent = _fake_cg(monkeypatch, body)
+    r = prep.ensure_chatgpt_bridge_seed(_cg())
+    assert r["ok"] is False
+    assert r["reason"] == "last_assistant_unmarked"
+    assert r["sent"] is False
+    assert sent == []
 
 
 def test_seed_refuses_draft(monkeypatch):

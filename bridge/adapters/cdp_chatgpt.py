@@ -14,6 +14,7 @@ from bridge.adapters.chatgpt_guard import (
 )
 from bridge.adapters.chatgpt_turns import (
     USER_TURNS_JS,
+    last_chatgpt_assistant_turn,
     parse_chatgpt_assistant_turns,
     parse_chatgpt_user_turns,
 )
@@ -263,7 +264,7 @@ class ChatGPTCdpAdapter(AgentAdapter):
             return reply2
 
         if self._bootstrap_seed_allowed:
-            last = (assistants[-1] if assistants else "").strip()
+            last = last_chatgpt_assistant_turn(body)
             if not last:
                 raise AdapterAmbiguity("ChatGPT: no assistant reply readable for bootstrap seed")
             if SEND_MARKER not in last:
@@ -273,8 +274,7 @@ class ChatGPTCdpAdapter(AgentAdapter):
                 )
             time.sleep(0.4)
             state2 = self._page_state()
-            assists2 = parse_chatgpt_assistant_turns(str(state2.get("body") or ""))
-            last2 = (assists2[-1] if assists2 else "").strip()
+            last2 = last_chatgpt_assistant_turn(str(state2.get("body") or ""))
             if last2 != last:
                 raise AdapterAmbiguity("ChatGPT: seed reply unstable")
             self._bootstrap_seed_allowed = False
