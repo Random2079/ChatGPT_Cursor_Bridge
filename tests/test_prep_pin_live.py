@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
+import pytest
+
 from bridge.adapters.base import AdapterAmbiguity
 from bridge.cdp.discover import ChatTarget
 from bridge import prep_pin_live as prep
@@ -77,6 +83,73 @@ def test_select_clicks_when_idle(monkeypatch):
     r = prep.select_cursor_agent_safe(FakeAd())  # type: ignore[arg-type]
     assert r["ok"] is True
     assert r.get("clicked") is True
+
+
+def _run_find_js(nodes: list[dict]) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required to execute agent-find JS")
+    js = prep._FIND_AGENT_JS_TMPL.format(want=json.dumps("Bridge test protocol"))
+    harness = r"""
+const nodes = %s;
+function el(o) {
+  return {
+    innerText: o.text || '',
+    className: o.cls || '',
+    getAttribute: (n) => {
+      if (n === 'aria-label') return o.aria == null ? null : o.aria;
+      if (n === 'aria-selected') return o.ariaSelected == null ? null : o.ariaSelected;
+      if (n === 'aria-current') return o.ariaCurrent == null ? null : o.ariaCurrent;
+      if (n === 'data-state') return o.dataState == null ? null : o.dataState;
+      return null;
+    },
+  };
+}
+const rows = nodes.map(el);
+global.document = {
+  querySelectorAll: (sel) => (sel === 'button' ? [] : rows),
+};
+console.log(JSON.stringify(%s));
+""" % (json.dumps(nodes), js)
+    result = subprocess.run(
+        [node, "-e", harness],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise AssertionError(result.stderr or result.stdout)
+    return json.loads(result.stdout)
+
+
+def test_find_agent_treats_aria_current_page_as_selected():
+    """Sidebar row is current via aria-current, not aria-selected (live Cursor DOM)."""
+    found = _run_find_js(
+        [
+            {
+                "text": "Bridge test protocol\n10h",
+                "ariaCurrent": "page",
+            },
+            {
+                "text": "Other agent",
+                "ariaSelected": "true",
+            },
+        ]
+    )
+    assert found["found"] is True
+    assert found["already"] is True
+    assert found["text"] == "Bridge test protocol"
+
+
+def test_find_agent_not_selected_without_current_flag():
+    found = _run_find_js(
+        [
+            {"text": "Bridge test protocol", "cls": "ui-sidebar-menu-button-trigger"},
+            {"text": "Personal chat", "ariaCurrent": "page"},
+        ]
+    )
+    assert found["found"] is True
+    assert found["already"] is False
 
 
 def test_seed_refuses_non_bridge_title():

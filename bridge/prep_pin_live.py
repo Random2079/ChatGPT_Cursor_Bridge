@@ -34,8 +34,11 @@ _FIND_AGENT_JS_TMPL = r"""
     return {{ found: false, reason: 'agent_not_found', names }};
   }}
   const cls = (el.className || '').toString();
+  const cur = (el.getAttribute('aria-current') || '').trim().toLowerCase();
+  // Sidebar row is current via aria-current="page", not aria-selected (that flag is on the tab).
   const already = el.getAttribute('aria-selected') === 'true'
     || el.getAttribute('data-state') === 'active'
+    || (cur && cur !== 'false')
     || /selected|active|current/i.test(cls);
   return {{
     found: true,
