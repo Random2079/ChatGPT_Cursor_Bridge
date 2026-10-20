@@ -1,0 +1,37 @@
+"""Provider protocol for CLI-backed chat."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Protocol
+
+
+OnDelta = Callable[[str], None]
+OnStatus = Callable[[str], None]
+
+
+@dataclass
+class TurnResult:
+    text: str
+    session_id: str | None = None
+    raw_events: list[dict] = field(default_factory=list)
+    stopped: bool = False
+    error: str | None = None
+
+
+class ChatProvider(Protocol):
+    name: str
+
+    def send(
+        self,
+        prompt: str,
+        *,
+        session_id: str | None,
+        on_delta: OnDelta | None = None,
+        on_status: OnStatus | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> TurnResult:
+        ...
+
+    def stop(self) -> None:
+        ...
