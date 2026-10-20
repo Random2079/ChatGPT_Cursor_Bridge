@@ -64,8 +64,9 @@ app.py / tools/run_live_test.py
    - 2026-10-20: Prep `already` смотрел `[[BRIDGE:SEND]]` во всём body, Start — только последний ход `ChatGPT сказал:`. Старый маркер больше не считается готовым; сомнение → без seed и Start делает PAUSE. Живой повтор не делался.
 8. ~~Desktop `.lnk` + `app.ico` (wscript; C# stub опционально — ASR блокирует)~~ (2026-10-20)
 9. ~~CDP `Promise was collected` на Cursor send~~ (2026-10-20): async IIFE + `awaitPromise` → `-32000` часто *после* `click`; sync insert/click + `SEND_UNCERTAIN` без auto-retry. **Offline tests only — live pin-тест не гонялся.**
-10. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
-11. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
+10. ~~Mock Tk `main thread is not in main loop`~~ (2026-10-20): worker→Tk только в `MockChatWindow` (Test mock / offline); Live CDP не трогает Tk. UI через queue+`after` на Tk-потоке.
+11. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
+12. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish
 
 ## Live 2026-10-20 ~01:25
 

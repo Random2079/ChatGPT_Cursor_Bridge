@@ -52,11 +52,13 @@ def test_bidirectional_until_stop():
         assert engine.state == BridgeState.STOPPED
         assert engine.relays >= 2
         assert any("STOP_MARKER" in x or "[[BRIDGE:STOP]]" in x for x in lines)
-        # Markers must not appear in the other side's user messages as payload —
-        # receive_from_bridge gets stripped payload from engine.
+        # Markers must not appear in the other side's *user* lines as payload —
+        # engine strips them before paste. Assistant script lines may still contain markers.
         hist_b = b.history.get("1.0", "end")
-        assert SEND_MARKER not in hist_b
-        assert STOP_MARKER not in hist_b
+        user_lines = [ln for ln in hist_b.splitlines() if ln.startswith("user:")]
+        assert user_lines, "expected bridge pastes into B"
+        assert all(SEND_MARKER not in ln for ln in user_lines)
+        assert all(STOP_MARKER not in ln for ln in user_lines)
     finally:
         root.destroy()
 
