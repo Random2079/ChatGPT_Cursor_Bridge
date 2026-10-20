@@ -24,6 +24,15 @@ def foreground() -> FgSnapshot:
     return FgSnapshot(hwnd=hwnd, title=title)
 
 
+def should_pause_on_fg_step(step: str) -> bool:
+    """
+    Pause only around send steps. Wait/poll FG changes are WARN-only so the user
+    can use another ChatGPT tab / game while the bridge waits (pin-test scenario).
+    """
+    s = (step or "").lower()
+    return s.startswith("before_send") or s.startswith("after_send")
+
+
 class FgGuard:
     def __init__(self) -> None:
         self.baseline = foreground()
@@ -39,3 +48,9 @@ class FgGuard:
             )
             return False
         return True
+
+    def note_change(self, step: str) -> str | None:
+        """Like check, but always records; returns event text if changed."""
+        if self.check(step):
+            return None
+        return self.events[-1] if self.events else f"{step}: fg changed"

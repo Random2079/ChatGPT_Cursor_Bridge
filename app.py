@@ -235,11 +235,19 @@ class BridgeApp:
         logger = BridgeLogger(on_line=self._append_log)
 
         def on_fg(step: str) -> None:
+            # Wait/poll: WARN only (user may use personal ChatGPT tab / other apps).
+            # Send steps: PAUSE — possible focus steal during our paste/click.
+            from bridge.fg_guard import should_pause_on_fg_step
+
             assert self._fg is not None
             if not self._fg.check(step):
-                logger.log("SYS", "FG_CHANGE", self._fg.events[-1])
-                if self.engine:
-                    self.engine.pause()
+                detail = self._fg.events[-1]
+                if should_pause_on_fg_step(step):
+                    logger.log("SYS", "FG_CHANGE", detail)
+                    if self.engine:
+                        self.engine.pause()
+                else:
+                    logger.log("SYS", "FG_WARN", detail)
 
         try:
             if self.mode.get() == "test":

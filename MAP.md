@@ -70,7 +70,8 @@ app.py / tools/run_live_test.py
 
 - max relays (live тест: 2)
 - dedup + echo filter
-- pause on ambiguity / missing marker / FG change
+- pause on ambiguity / missing marker
+- **FG:** смена foreground на wait/poll → `FG_WARN` (не pause); на `before_send`/`after_send` → `FG_CHANGE` + pause (2026-10-20)
 - no git push / deletes from bridge
 
 ## Проверка BUSY/IDLE 2026-10-20
