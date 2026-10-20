@@ -117,7 +117,8 @@ _READ_JS = r"""
     blockCount: blocks.length,
     last,
     lastLen: last.length,
-    sendNow: !!document.querySelector('button[aria-label="Send Now"]')
+    sendNow: !!document.querySelector('button[aria-label="Send Now"]'),
+    promptDraft: promptText
   };
 })()
 """
@@ -129,12 +130,13 @@ _READ_JS = r"""
 _INSERT_JS_TMPL = """
 (() => {{
   const text = {text};
-  const skip = document.querySelector('button[aria-label*="Skip"]');
-  if (skip) skip.click();
-
   const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
     .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
   if (!prompt) return {{ ok: false, reason: 'no editable Prompt' }};
+  const existing = ((prompt.innerText || prompt.value || '') + '').trim();
+  if (existing) {{
+    return {{ ok: false, reason: 'composer_draft', draft: existing.slice(0, 120) }};
+  }}
   prompt.focus();
   document.execCommand('selectAll', false, null);
   let inserted = document.execCommand('insertText', false, text);
@@ -158,6 +160,13 @@ _INSERT_JS_TMPL = """
 
 _CLICK_SEND_JS = r"""
 (() => {
+  const expected = null; // Filled by paste_and_send; never infer ownership from an old draft.
+  const currentPrompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
+    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
+  if (!currentPrompt || expected === null
+      || ((currentPrompt.innerText || currentPrompt.value || '') + '').trim() !== expected.trim()) {
+    return { ok: false, reason: 'composer_changed_before_click', clicked: false };
+  }
   const findSend = () => document.querySelector('button[aria-label="Send Now"]')
     || [...document.querySelectorAll('button')].find(b => {
       const a = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -290,9 +299,17 @@ class CursorCdpAdapter(AgentAdapter):
             diag["snap_error"] = str(snap_exc)
         return diag
 
+    def read_composer_draft(self) -> str:
+        snap = self._snap()
+        if not snap.get("hasPrompt"):
+            raise AdapterAmbiguity("Cursor Prompt composer not found — cannot verify drafts")
+        return str(snap.get("promptDraft") or "").strip()
+
     def paste_and_send(self, text: str) -> None:
         if self.is_generating():
             raise AdapterAmbiguity("Cursor busy — refuse send")
+        if self.read_composer_draft():
+            raise AdapterAmbiguity("Cursor Prompt has user draft — refuse overwrite")
         # Sync evaluate only (awaitPromise=false): avoids CDP -32000 Promise was collected
         # after click already fired. Delays are in Python, not page Promises.
         insert_js = _INSERT_JS_TMPL.format(text=json.dumps(text))
@@ -308,12 +325,21 @@ class CursorCdpAdapter(AgentAdapter):
                 ) from exc
             raise
         if not isinstance(inserted, dict) or not inserted.get("ok"):
+            reason = str(inserted.get("reason") or "") if isinstance(inserted, dict) else ""
+            if reason == "composer_draft":
+                raise AdapterAmbiguity(
+                    "Cursor Prompt has user draft — refuse overwrite "
+                    f"(draft={str(inserted.get('draft') or '')[:80]!r})"
+                )
             raise AdapterAmbiguity(f"Cursor insert failed: {inserted}")
 
         time.sleep(0.55)
 
         try:
-            result = self._cdp.evaluate(_CLICK_SEND_JS, await_promise=False)
+            result = self._cdp.evaluate(
+                _CLICK_SEND_JS.replace("const expected = null;", f"const expected = {json.dumps(text)};", 1),
+                await_promise=False,
+            )
         except Exception as exc:  # noqa: BLE001
             # Click may already have run before CDP lost the result — never auto-retry.
             diag = self._send_diag_after_uncertain("click", exc)

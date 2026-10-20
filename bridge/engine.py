@@ -139,6 +139,20 @@ class BridgeEngine:
             return False
         return True
 
+    def _drafts_allow_progress(self) -> bool:
+        # Real CDP adapters expose a fresh, read-only composer check. Mock adapters
+        # have no browser composer. Check both sides before consuming the source.
+        try:
+            for agent in (self.source, self.target):
+                read_draft = getattr(agent, "read_composer_draft", None)
+                if callable(read_draft) and read_draft():
+                    raise AdapterAmbiguity(f"{agent.name}: unsent composer text; preserved, clear or send manually")
+        except Exception as exc:
+            self.logger.log("SYS", "DRAFT_BLOCK", str(exc))
+            self.pause()
+            return False
+        return True
+
     def _run(self, *, bootstrap_from_source: bool) -> None:
         current = self.source
         other = self.target
@@ -149,11 +163,12 @@ class BridgeEngine:
                     break
                 if not self._journal_allows_progress():
                     continue
-
                 if self.relays >= self.safety.max_relays:
                     self.logger.log("SYS", "LIMIT", f"max_relays={self.safety.max_relays}")
                     self.stop(reason="max relays")
                     break
+                if not self._drafts_allow_progress():
+                    continue
 
                 try:
                     if first and not bootstrap_from_source:

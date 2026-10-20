@@ -344,6 +344,26 @@ class BridgeApp:
             return
         self._append_log(f"SYS | JOURNAL | {send_journal.path}")
 
+        if self.mode.get() == "live":
+            from bridge.prep_pin_live import validate_live_start_pair
+
+            cg = source if source.role == AgentRole.CHATGPT else target
+            cu = source if source.role == AgentRole.CURSOR else target
+            start_blockers = validate_live_start_pair(
+                cg, cu, journal=send_journal
+            )
+            if start_blockers:
+                for b in start_blockers:
+                    self._append_log(f"SYS | START_BLOCK | {b}")
+                messagebox.showerror(
+                    "Bridge",
+                    "Start refused (read-only checks):\n\n"
+                    + "\n".join(f"• {b}" for b in start_blockers),
+                )
+                send_journal.close()
+                self._close_live()
+                return
+
         self.engine = BridgeEngine(
             source,
             target,
@@ -464,6 +484,15 @@ class BridgeApp:
                 self._append_log(f"SYS | PREP_BLOCK | {b}")
             for n in diag.notes:
                 self._append_log(f"SYS | PREP | {n}")
+
+            if diag.composer_blockers:
+                self.prep_status.set("PREP_BLOCK: " + "; ".join(diag.composer_blockers))
+                messagebox.showwarning(
+                    "Prep pin-test",
+                    "PREP_BLOCK — preparation stopped. Drafts were preserved.\n\n"
+                    + "\n".join(diag.composer_blockers),
+                )
+                return
 
             interrupt = any("refusing auto-switch" in b for b in diag.blockers)
             if interrupt:

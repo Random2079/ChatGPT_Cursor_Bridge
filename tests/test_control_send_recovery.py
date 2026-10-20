@@ -47,6 +47,9 @@ class Recipient:
     def is_generating(self):
         return False
 
+    def read_composer_draft(self):
+        return ''
+
     def copy_last_response(self):
         return ''
 
@@ -73,7 +76,7 @@ def test_prep_loss_blocks_button_resume_start_and_process_restart(monkeypatch, i
             constructed.append(self)
 
         def _page_state(self):
-            return {'body': '', 'streaming': False, 'draft': ''}
+            return {'body': '', 'hasComposer': True, 'streaming': False, 'draft': ''}
 
         def paste_and_send(self, text):
             accepted.append(text)

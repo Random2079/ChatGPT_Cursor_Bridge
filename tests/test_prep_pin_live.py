@@ -37,6 +37,9 @@ def test_select_refuses_when_busy_other_agent(monkeypatch):
         def is_generating(self):
             return True
 
+        def read_composer_draft(self):
+            return ""
+
     r = prep.select_cursor_agent_safe(FakeAd())  # type: ignore[arg-type]
     assert r["ok"] is False
     assert r["reason"] == "refuse_interrupt_busy_agent"
@@ -57,6 +60,9 @@ def test_select_skips_click_when_already(monkeypatch):
         def is_generating(self):
             return False
 
+        def read_composer_draft(self):
+            return ""
+
     ad = FakeAd()
     r = prep.select_cursor_agent_safe(ad)  # type: ignore[arg-type]
     assert r["ok"] is True
@@ -74,10 +80,13 @@ def test_select_clicks_when_idle(monkeypatch):
             self.n += 1
             if "el.click" in js:
                 return {"ok": True, "text": "Bridge test protocol"}
-            return {"found": True, "already": False, "busyStop": False}
+            return {"found": True, "already": self.n > 1, "busyStop": False}
 
         def is_generating(self):
             return False
+
+        def read_composer_draft(self):
+            return ""
 
     monkeypatch.setattr(prep.time, "sleep", lambda _s: None)
     r = prep.select_cursor_agent_safe(FakeAd())  # type: ignore[arg-type]
@@ -177,7 +186,7 @@ def _fake_cg(monkeypatch, body: str):
             self.pin_url = target.url
 
         def _page_state(self):
-            return {"body": body, "streaming": False, "composerDraft": ""}
+            return {"body": body, "hasComposer": True, "streaming": False, "composerDraft": ""}
 
         def paste_and_send(self, text):
             sent.append(text)
@@ -234,7 +243,7 @@ def test_seed_refuses_draft(monkeypatch):
             pass
 
         def _page_state(self):
-            return {"body": "hi", "streaming": False, "composerDraft": "user typing"}
+            return {"body": "hi", "hasComposer": True, "streaming": False, "composerDraft": "user typing"}
 
         def paste_and_send(self, _t):
             raise AssertionError("must not send")
@@ -274,6 +283,7 @@ def test_diagnose_sets_preset(monkeypatch):
         def _page_state(self):
             return {
                 "body": "ChatGPT сказал:\ntest ping 1\n[[BRIDGE:SEND]]",
+                "hasComposer": True,
                 "streaming": False,
                 "composerDraft": "",
             }

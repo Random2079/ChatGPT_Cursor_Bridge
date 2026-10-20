@@ -19,6 +19,13 @@ def normalize_turn(text: str) -> str:
     return " ".join((text or "").split()).strip()
 
 
+def extract_composer_draft(page_state: dict) -> str:
+    """Nonempty ChatGPT composer text from CDP page state (draft or legacy composerDraft)."""
+    return normalize_turn(
+        str(page_state.get("draft") or page_state.get("composerDraft") or "")
+    )
+
+
 def drafts_conflict(draft: str, outbound: str) -> bool:
     """True if composer has user text that is not the outbound we are about to send."""
     d = normalize_turn(draft)

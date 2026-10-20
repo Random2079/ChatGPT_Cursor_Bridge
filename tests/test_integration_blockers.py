@@ -163,6 +163,9 @@ def test_cursor_seed_uncertain_skips_chatgpt(monkeypatch):
     monkeypatch.setattr(prep, "list_cursor_workbenches", lambda _p: [SimpleNamespace(title="Agents", target_id="t")])
 
     class FakeCursor:
+        def read_composer_draft(self):
+            return ""
+
         def copy_last_response(self):
             return ""
 
@@ -252,7 +255,7 @@ def test_prep_seed_journaled_uncertain_no_second_submit(isolated_send_journal, m
             pass
 
         def _page_state(self):
-            return {"body": "", "streaming": False, "composerDraft": ""}
+            return {"body": "", "hasComposer": True, "streaming": False, "composerDraft": ""}
 
         def paste_and_send(self, text):
             sends.append(text)

@@ -13,7 +13,7 @@ from bridge.adapters.base import (
 )
 from bridge.adapters.chatgpt_guard import (
     correlate_assistant_to_outbound,
-    drafts_conflict,
+    extract_composer_draft,
     extract_conversation_id,
     pin_mismatch_message,
 )
@@ -71,7 +71,6 @@ _SEND_JS_TMPL = """
     const m = (location.href || '').match(/\\/c\\/([a-zA-Z0-9_-]+)/i);
     return m ? m[1] : '';
   }};
-  const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ');
   if (pinned && convId() !== pinned) {{
     return {{ ok: false, reason: 'conversation_mismatch', href: location.href, id: convId(), pinned }};
   }}
@@ -88,7 +87,7 @@ _SEND_JS_TMPL = """
   const el = candidates[0];
   if (!el) return {{ ok: false, reason: 'no composer' }};
   const draft = ((el.innerText || el.value || '') + '').trim();
-  if (draft && norm(draft) !== norm(text)) {{
+  if (draft) {{
     return {{ ok: false, reason: 'composer_draft', draft: draft.slice(0, 120) }};
   }}
   if (pinned && convId() !== pinned) {{
@@ -294,16 +293,19 @@ class ChatGPTCdpAdapter(AgentAdapter):
             "(bootstrap seed already consumed; send first or rebind)"
         )
 
+    def read_composer_draft(self) -> str:
+        state = self._page_state()
+        if not state.get("hasComposer"):
+            raise AdapterAmbiguity("ChatGPT composer not found — cannot verify drafts")
+        return extract_composer_draft(state)
+
     def paste_and_send(self, text: str) -> None:
         state = self._page_state()
         if state.get("streaming"):
             raise AdapterAmbiguity("ChatGPT busy — refuse send")
-        draft = str(state.get("draft") or "")
-        if drafts_conflict(draft, text):
-            raise AdapterAmbiguity(
-                "ChatGPT composer has user draft — refuse overwrite "
-                f"(draft={draft[:80]!r})"
-            )
+        draft = extract_composer_draft(state)
+        if draft:
+            raise AdapterAmbiguity("ChatGPT composer has user draft — refuse overwrite")
         pinned = self.pinned_conversation_id or ""
         js = _SEND_JS_TMPL.format(text=json.dumps(text), pinned=json.dumps(pinned))
         try:
