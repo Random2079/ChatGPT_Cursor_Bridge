@@ -126,14 +126,45 @@ _READ_JS = r"""
 # Sync IIFEs only — no async/await/Promise.
 # CDP awaitPromise + page Promise → Chrome -32000 "Promise was collected"
 # (often AFTER send.click already ran). Python sleeps between insert and click.
+#
+# Cursor Agents Prompt is often ProseMirror: after insertText the node may remount and
+# innerText can gain ZWSP/NBSP/trailing newlines. Blind `.trim()` equality then false-fires
+# composer_changed_before_click while the visible payload is still ours (live-r2).
+
+# Doubled {{ }} so INSERT .format(text=...) is safe; CLICK uses plain concat (no format).
+_CURSOR_COMPOSER_HELPERS_FMT = r"""
+  const normalizeComposerText = (s) => String(s || '')
+    .replace(/\uFEFF/g, '')
+    .replace(/[\u200B\u200C\u200D\u2060]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  const readPromptText = (el) => {{
+    if (!el) return '';
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return String(el.value || '');
+    return String(el.innerText != null ? el.innerText : (el.textContent || ''));
+  }};
+  const editablePrompts = () => [...document.querySelectorAll('[aria-label="Prompt"]')]
+    .filter(el => !(String(el.className || '').includes('readonly')) && (el.offsetWidth || el.offsetHeight));
+"""
+
+_CURSOR_COMPOSER_HELPERS = (
+    _CURSOR_COMPOSER_HELPERS_FMT.replace("{{", "{").replace("}}", "}")
+)
 
 _INSERT_JS_TMPL = """
 (() => {{
+""" + _CURSOR_COMPOSER_HELPERS_FMT + """
   const text = {text};
-  const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
-    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
-  if (!prompt) return {{ ok: false, reason: 'no editable Prompt' }};
-  const existing = ((prompt.innerText || prompt.value || '') + '').trim();
+  const prompts = editablePrompts();
+  if (!prompts.length) return {{ ok: false, reason: 'no editable Prompt' }};
+  // Prefer an empty Prompt; if every editable Prompt has text, refuse (draft).
+  const prompt = prompts.find(el => !normalizeComposerText(readPromptText(el)));
+  if (!prompt) {{
+    const draft = normalizeComposerText(readPromptText(prompts[0]));
+    return {{ ok: false, reason: 'composer_draft', draft: draft.slice(0, 120) }};
+  }}
+  const existing = normalizeComposerText(readPromptText(prompt));
   if (existing) {{
     return {{ ok: false, reason: 'composer_draft', draft: existing.slice(0, 120) }};
   }}
@@ -152,7 +183,7 @@ _INSERT_JS_TMPL = """
       inserted = true;
     }}
   }}
-  const promptText = ((prompt.innerText || prompt.value || '') + '').slice(0, 120);
+  const promptText = readPromptText(prompt).slice(0, 120);
   const sendNow = !!document.querySelector('button[aria-label="Send Now"]');
   return {{ ok: true, phase: 'insert', inserted, promptText, sendNow }};
 }})()
@@ -160,12 +191,28 @@ _INSERT_JS_TMPL = """
 
 _CLICK_SEND_JS = r"""
 (() => {
+""" + _CURSOR_COMPOSER_HELPERS + r"""
   const expected = null; // Filled by paste_and_send; never infer ownership from an old draft.
-  const currentPrompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
-    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
-  if (!currentPrompt || expected === null
-      || ((currentPrompt.innerText || currentPrompt.value || '') + '').trim() !== expected.trim()) {
-    return { ok: false, reason: 'composer_changed_before_click', clicked: false };
+  if (expected === null) {
+    return { ok: false, reason: 'composer_changed_before_click', clicked: false, detail: 'missing_expected' };
+  }
+  const want = normalizeComposerText(expected);
+  const prompts = editablePrompts();
+  // Prefer the Prompt that still holds our outbound (node remount / Prompt order churn).
+  const matching = prompts.filter(el => normalizeComposerText(readPromptText(el)) === want);
+  if (matching.length > 1) {
+    return { ok: false, reason: 'ambiguous_prompt_before_click', clicked: false, count: matching.length };
+  }
+  const currentPrompt = matching[0] || null;
+  if (!currentPrompt) {
+    const samples = prompts.map(el => normalizeComposerText(readPromptText(el)).slice(0, 80));
+    return {
+      ok: false,
+      reason: 'composer_changed_before_click',
+      clicked: false,
+      expected: want.slice(0, 80),
+      got: samples,
+    };
   }
   const findSend = () => document.querySelector('button[aria-label="Send Now"]')
     || [...document.querySelectorAll('button')].find(b => {
@@ -177,14 +224,9 @@ _CLICK_SEND_JS = r"""
     send.click();
     return { ok: true, method: 'send-button', aria: send.getAttribute('aria-label'), clicked: true };
   }
-  const prompt = [...document.querySelectorAll('[aria-label="Prompt"]')]
-    .find(el => !(el.className || '').includes('readonly') && (el.offsetWidth || el.offsetHeight));
-  if (!prompt) {
-    return { ok: false, reason: 'no Send Now and no Prompt', clicked: false };
-  }
-  // DOM Enter (not OS) as fallback for Agents composer
-  prompt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
-  prompt.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
+  // DOM Enter (not OS) as fallback for Agents composer — same matched Prompt only.
+  currentPrompt.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
+  currentPrompt.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', which: 13, keyCode: 13, bubbles: true, cancelable: true }));
   send = findSend();
   if (send && !send.disabled) {
     send.click();
@@ -194,7 +236,7 @@ _CLICK_SEND_JS = r"""
     ok: false,
     reason: 'no Send Now after insert',
     clicked: false,
-    promptText: (prompt.innerText || '').slice(0, 80),
+    promptText: readPromptText(currentPrompt).slice(0, 80),
     sampleArias: [...document.querySelectorAll('button')].map(b => b.getAttribute('aria-label')).filter(Boolean).slice(0, 25)
   };
 })()
