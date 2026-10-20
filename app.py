@@ -295,19 +295,23 @@ class BridgeApp:
         logger = BridgeLogger(on_line=self._append_log)
 
         def on_fg(step: str) -> None:
-            # Wait/poll: WARN only (user may use personal ChatGPT tab / other apps).
-            # Send steps: PAUSE — possible focus steal during our paste/click.
-            from bridge.fg_guard import should_pause_on_fg_step
+            # Steal = FG hwnd changed across paste/send (pre→post), not "user left Bridge GUI".
+            from bridge.fg_guard import is_send_begin_step, is_send_end_step
 
             assert self._fg is not None
-            if not self._fg.check(step):
-                detail = self._fg.events[-1]
-                if should_pause_on_fg_step(step):
-                    logger.log("SYS", "FG_CHANGE", detail)
+            if is_send_begin_step(step):
+                self._fg.begin_action(step)
+                return
+            if is_send_end_step(step):
+                if not self._fg.end_action(step):
+                    detail = self._fg.events[-1]
+                    logger.log("SYS", "FG_STEAL", detail)
                     if self.engine:
                         self.engine.pause()
-                else:
-                    logger.log("SYS", "FG_WARN", detail)
+                return
+            # Wait/poll: voluntary Alt-Tab is OK — warn only vs session baseline.
+            if not self._fg.check(step):
+                logger.log("SYS", "FG_WARN", self._fg.events[-1])
 
         try:
             if self.mode.get() == "test":

@@ -72,7 +72,7 @@ app.py / tools/run_live_test.py
 - max relays (live тест: 2)
 - dedup + echo filter
 - pause on ambiguity / missing marker
-- **FG:** смена foreground на wait/poll → `FG_WARN` (не pause); на `before_send`/`after_send` → `FG_CHANGE` + pause (2026-10-20)
+- **FG:** добровольный Alt-Tab OK. Steal = hwnd изменился *за время* paste/send (`begin_action`→`end_action`) → `FG_STEAL`+pause. Wait vs baseline → `FG_WARN`. Pause до paste → `SKIP_SEND` (без OK).
 - no git push / deletes from bridge
 
 ## Проверка BUSY/IDLE 2026-10-20

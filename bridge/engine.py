@@ -186,6 +186,10 @@ class BridgeEngine:
                     direction = f"{current.name}→{other.name}"
                     self.logger.log(direction, "RELAY", _preview(parsed.payload))
                     self._fg(f"before_send:{other.name}")
+                    # Pause from FG/other must abort BEFORE paste (no OK after PAUSE).
+                    if self._stop.is_set() or not self._pause.is_set():
+                        self.logger.log("SYS", "SKIP_SEND", "paused/stopped before paste")
+                        continue
                     other.paste_and_send(parsed.payload)
                     self._last_sent_to[other.name] = DedupStore.fingerprint(parsed.payload)
                     self._last_seen[current.name] = fp_raw
@@ -193,8 +197,10 @@ class BridgeEngine:
                     self.relays += 1
                     self.logger.log(direction, "OK", f"relay #{self.relays}")
                     self._fg(f"after_send:{other.name}")
-
+                    # Direction advances only after a completed send; pause waits at loop top.
                     current, other = other, current
+                    if self._stop.is_set() or not self._pause.is_set():
+                        continue
 
                 except AdapterAmbiguity as exc:
                     self.logger.log("SYS", "AMBIGUITY", str(exc))
