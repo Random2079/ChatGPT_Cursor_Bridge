@@ -143,15 +143,75 @@ class BridgeApp:
 
         log_frame = ttk.LabelFrame(self.root, text="Exchange log")
         log_frame.pack(fill="both", expand=True, **pad)
+        log_btns = ttk.Frame(log_frame)
+        log_btns.pack(fill="x", padx=6, pady=(6, 0))
+        ttk.Button(log_btns, text="Copy log", command=self._copy_log).pack(
+            side="left", padx=2
+        )
+        ttk.Button(log_btns, text="Save log", command=self._save_log).pack(
+            side="left", padx=2
+        )
+        ttk.Button(log_btns, text="Clear view", command=self._clear_log_view).pack(
+            side="left", padx=2
+        )
         self.log = scrolledtext.ScrolledText(log_frame, height=20, state="disabled")
         self.log.pack(fill="both", expand=True, padx=6, pady=6)
 
         self._refresh_targets()
 
-    def _append_log(self, line: str) -> None:
+    def _log_raw_text(self) -> str:
+        return self.log.get("1.0", "end-1c")
+
+    def _copy_log(self) -> None:
+        from bridge.log_export import exportable_log
+
+        text = exportable_log(self._log_raw_text())
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self._append_log("SYS | LOG | copied to clipboard (sanitized)")
+
+    def _save_log(self) -> None:
+        from tkinter import filedialog
+
+        from bridge.log_export import exportable_log
+
+        path = filedialog.asksaveasfilename(
+            title="Save Bridge log",
+            defaultextension=".log",
+            filetypes=[
+                ("Log files", "*.log"),
+                ("Text files", "*.txt"),
+                ("All files", "*.*"),
+            ],
+            initialfile="bridge-session.log",
+        )
+        if not path:
+            return
+        text = exportable_log(self._log_raw_text())
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        self._append_log(f"SYS | LOG | saved {path}")
+
+    def _clear_log_view(self) -> None:
+        """Clear on-screen journal only — does not delete diagnostic files on disk."""
+
         def ui() -> None:
             self.log.configure(state="normal")
-            self.log.insert("end", line + "\n")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+
+        self.root.after(0, ui)
+        # After clear, one breadcrumb line (timestamped via _append_log)
+        self.root.after(10, lambda: self._append_log("SYS | LOG | view cleared (files untouched)"))
+
+    def _append_log(self, line: str) -> None:
+        from bridge.log_export import format_log_line, sanitize_log_text
+
+        safe = sanitize_log_text(format_log_line(line))
+
+        def ui() -> None:
+            self.log.configure(state="normal")
+            self.log.insert("end", safe + "\n")
             self.log.configure(state="disabled")
             self.log.see("end")
 
