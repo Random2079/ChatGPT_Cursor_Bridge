@@ -26,6 +26,7 @@ from bridge.fg_guard import FgGuard
 from bridge.logging_util import BridgeLogger
 from bridge.idle_diag import IdleWaitDiag, adapter_idle_evidence
 from bridge.markers import SEND_MARKER, STOP_MARKER
+from bridge.durable_submit import durable_paste_and_send, find_progress_blocker, live_send_journal
 from bridge.safety import SafetyConfig
 
 SEED_TIMEOUT_S = 90.0
@@ -129,6 +130,9 @@ def wait_cursor_seed_ready(
 
 
 def open_fresh_chatgpt_home_ws() -> str:
+    blocked = find_progress_blocker()
+    if blocked:
+        raise LiveTestSetupError("chatgpt_home", blocked, {})
     homes = list_chatgpt_home(9222)
     if homes:
         return homes[0].ws_url
@@ -166,6 +170,9 @@ def ensure_chatgpt_conversation() -> object:
 
 
 def open_fresh_cursor() -> CursorCdpAdapter:
+    blocked = find_progress_blocker()
+    if blocked:
+        raise LiveTestSetupError("cursor_prepare", blocked, {})
     wbs = list_cursor_workbenches(9226)
     if not wbs:
         raise LiveTestSetupError("cursor_workbench", "No Cursor workbench on :9226", {})
@@ -191,13 +198,19 @@ def main() -> None:
     chatgpt: ChatGPTCdpAdapter | None = None
     cursor: CursorCdpAdapter | None = None
     engine: BridgeEngine | None = None
+    journal = None
     exit_code = 0
 
     try:
+        blocked = find_progress_blocker()
+        if blocked:
+            raise LiveTestSetupError("init", blocked, {})
+
         print("FG baseline…")
         fg = FgGuard()
         print("baseline:", fg.baseline.title)
         report["fg_baseline"] = fg.baseline.title
+        journal = live_send_journal()
 
         report["stage"] = "cursor_prepare"
         print("Prepare Cursor New Agent…")
@@ -213,7 +226,20 @@ def main() -> None:
         report["stage"] = "cursor_seed"
         print("Seed Cursor with test rules…")
         on_fg("seed_cursor")
-        cursor.paste_and_send(CURSOR_HINT)
+        seed_out = durable_paste_and_send(
+            cursor,
+            CURSOR_HINT,
+            action="runner.cursor_seed",
+            journal=journal,
+            fg_guard=fg,
+            fg_step="seed_cursor",
+        )
+        if seed_out.blocked or seed_out.uncertain:
+            raise LiveTestSetupError(
+                "cursor_seed",
+                seed_out.message or "cursor seed blocked",
+                {"operation_id": seed_out.operation_id},
+            )
         seed_ev = wait_cursor_seed_ready(cursor)
         lines.append(f"SEED_OK | {json.dumps(seed_ev, ensure_ascii=False)[:300]}")
         print("Cursor seed OK")
@@ -228,7 +254,20 @@ def main() -> None:
         on_fg("bootstrap_chatgpt")
         before_ids = {c.target_id for c in list_chatgpt_chats(9222)}
         before_urls = {c.url for c in list_chatgpt_chats(9222)}
-        chatgpt.paste_and_send(USER_BOOTSTRAP)
+        boot_out = durable_paste_and_send(
+            chatgpt,
+            USER_BOOTSTRAP,
+            action="runner.chatgpt_bootstrap",
+            journal=journal,
+            fg_guard=fg,
+            fg_step="bootstrap_chatgpt",
+        )
+        if boot_out.blocked or boot_out.uncertain:
+            raise LiveTestSetupError(
+                "chatgpt_bootstrap",
+                boot_out.message or "chatgpt bootstrap blocked",
+                {"operation_id": boot_out.operation_id},
+            )
         print("bootstrap send accepted")
 
         report["stage"] = "chatgpt_rebind"
@@ -353,6 +392,8 @@ def main() -> None:
             chatgpt.close()
         if cursor:
             cursor.close()
+        if journal is not None:
+            journal.close()
 
     if exit_code:
         sys.exit(exit_code)

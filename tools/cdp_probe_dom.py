@@ -83,18 +83,7 @@ CURSOR_JS = r"""
   })).filter(b => /send|submit|agent|run|go|arrow|prompt|stop|cancel|enter/i.test(
     JSON.stringify(b)
   ));
-  // Try insert into prompt without submitting
-  let insert = { tried: false };
-  if (prompt) {
-    prompt.focus();
-    document.execCommand('selectAll', false, null);
-    const ok = document.execCommand('insertText', false, '[[BRIDGE_PROBE]] dom-only');
-    insert = {
-      tried: true,
-      execOk: ok,
-      text: (prompt.innerText || '').slice(0, 80)
-    };
-  }
+  const insert = { tried: false, reason: 'read-only diagnostic: composer unchanged' };
   return {
     hasPrompt: !!prompt,
     promptAria: prompt && prompt.getAttribute('aria-label'),

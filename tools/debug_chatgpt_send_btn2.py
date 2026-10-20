@@ -12,10 +12,9 @@ JS = r"""
 (async () => {
   const el = [...document.querySelectorAll('[contenteditable="true"][role="textbox"]')]
     .find(e => e.offsetWidth || e.offsetHeight);
-  el.focus();
-  document.execCommand('selectAll', false, null);
-  document.execCommand('insertText', false, 'smoke3 please reply with word OK only');
-  await new Promise(r => setTimeout(r, 700));
+  if (!el) return { err: 'no composer' };
+  // Read-only: never insert a diagnostic draft or activate submit.
+
 
   const near = [];
   let root = el;

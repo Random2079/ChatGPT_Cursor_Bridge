@@ -317,6 +317,10 @@ def test_seed_failure_blocks_bootstrap_and_reports(tmp_path, monkeypatch):
         baseline = type('Baseline', (), {'title': 'test'})()
         def check(self, step):
             return True
+        def begin_action(self, step):
+            return None
+        def end_action(self, step):
+            return True
     monkeypatch.setattr(live, 'ROOT', tmp_path)
     monkeypatch.setattr(live, 'FgGuard', Guard)
     monkeypatch.setattr(live, 'open_fresh_cursor', Cursor)

@@ -220,49 +220,21 @@ async def probe_chatgpt() -> dict:
         out["focus_after_read"] = measure("chatgpt_read", fg0)
 
         fg1 = foreground_hwnd()
-        # Fill composer via DOM only (no Input.dispatch*, no mouse)
-        send_js = f"""
-(async () => {{
-  const marker = {json.dumps(PROBE_TAG + " chatgpt " + str(int(time.time())))};
-  const el = document.querySelector('#prompt-textarea')
-    || document.querySelector('div[contenteditable="true"]#prompt-textarea')
-    || document.querySelector('[contenteditable="true"]');
-  if (!el) return {{ ok: false, reason: 'no input' }};
-  el.focus();
-  if (el.tagName === 'TEXTAREA') {{
-    el.value = marker;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  }} else {{
-    el.textContent = '';
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
-    el.textContent = marker;
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: marker, inputType: 'insertText' }}));
-  }}
-  await new Promise(r => setTimeout(r, 200));
-  const btn = document.querySelector('button[data-testid="send-button"]')
-    || document.querySelector('button[aria-label*="Send"]')
-    || document.querySelector('button[aria-label*="Отправить"]');
-  if (btn && !btn.disabled) {{
-    btn.click();
-    return {{ ok: true, method: 'button.click', marker }};
-  }}
-  // fallback: form requestSubmit if present
-  const form = el.closest('form');
-  if (form && form.requestSubmit) {{
-    form.requestSubmit();
-    return {{ ok: true, method: 'form.requestSubmit', marker }};
-  }}
-  return {{ ok: false, reason: 'no send control', marker, hasBtn: !!btn }};
-}})()
-"""
-        sent = await session.evaluate(send_js)
-        out["send"] = sent
+        out["send"] = {
+            "ok": False,
+            "reason": "disabled",
+            "message": (
+                "Raw CDP submit removed — use journaled adapter sends "
+                "(tools/smoke_send.py, prep_pin_live, run_live_test)"
+            ),
+        }
         out["focus_after_send"] = measure("chatgpt_send", fg1)
-        out["ok"] = bool((sent or {}).get("ok")) and not out["focus_after_read"]["changed"] and not out["focus_after_send"]["changed"]
-        if out["focus_after_read"]["changed"] or out["focus_after_send"]["changed"]:
-            out["blocker"] = "Foreground window changed during ChatGPT CDP action"
-        elif not (sent or {}).get("ok"):
-            out["blocker"] = f"ChatGPT send failed: {sent}"
+        out["ok"] = bool((out.get("read") or {}).get("lastLen")) and not out[
+            "focus_after_read"
+        ]["changed"]
+        if not out["ok"] and not out.get("blocker"):
+            out["blocker"] = out["send"]["message"]
+        return out
     finally:
         await session.close()
     return out
@@ -391,63 +363,26 @@ async def probe_cursor() -> dict:
         out["focus_after_read"] = measure("cursor_read", fg1)
 
         fg2 = foreground_hwnd()
-        send_js = f"""
-(async () => {{
-  const marker = {json.dumps(PROBE_TAG + " cursor " + str(int(time.time())))};
-  const candidates = [...document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]')];
-  const el = candidates.reverse().find(e => e.offsetWidth || e.offsetHeight) || candidates[candidates.length - 1];
-  if (!el) return {{ ok: false, reason: 'no input' }};
-  el.focus();
-  if (el.tagName === 'TEXTAREA') {{
-    const proto = window.HTMLTextAreaElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-    if (desc && desc.set) desc.set.call(el, marker); else el.value = marker;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }} else {{
-    document.execCommand('selectAll', false, null);
-    const okIns = document.execCommand('insertText', false, marker);
-    if (!okIns) {{
-      el.textContent = marker;
-      el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: marker, inputType: 'insertText' }}));
-    }}
-  }}
-  await new Promise(r => setTimeout(r, 250));
-  const buttons = [...document.querySelectorAll('button')];
-  const sendBtn = buttons.find(b => {{
-    const al = (b.getAttribute('aria-label') || '').toLowerCase();
-    const tx = (b.innerText || '').toLowerCase();
-    return al.includes('send') || al.includes('submit') || tx === 'send'
-      || al.includes('отправить') || al.includes('send message');
-  }});
-  if (sendBtn && !sendBtn.disabled) {{
-    sendBtn.click();
-    return {{ ok: true, method: 'button.click', marker, aria: sendBtn.getAttribute('aria-label') }};
-  }}
-  el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }}));
-  el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }}));
-  return {{
-    ok: false,
-    reason: 'send button not found; synthesized Enter dispatched (may be noop)',
-    marker,
-    buttonCount: buttons.length,
-    sampleArias: buttons.slice(0, 15).map(b => b.getAttribute('aria-label'))
-  }};
-}})()
-"""
-        sent = await session.evaluate(send_js)
-        out["send"] = sent
+        out["send"] = {
+            "ok": False,
+            "reason": "disabled",
+            "message": (
+                "Raw CDP submit removed — use journaled adapter sends "
+                "(tools/smoke_send.py, prep_pin_live, run_live_test)"
+            ),
+        }
         out["focus_after_send"] = measure("cursor_send", fg2)
         focus_ok = (
             not out["focus_after_discover"]["changed"]
             and not out["focus_after_read"]["changed"]
             and not out["focus_after_send"]["changed"]
         )
-        out["ok"] = bool((sent or {}).get("ok")) and focus_ok
+        out["ok"] = bool((out.get("read") or {}).get("lastLen")) and focus_ok
         if not focus_ok:
             out["blocker"] = "Foreground window changed during Cursor CDP action"
-        elif not (sent or {}).get("ok"):
-            out["blocker"] = f"Cursor send incomplete: {sent}"
+        elif not out["ok"]:
+            out["blocker"] = out["send"]["message"]
+        return out
     finally:
         await session.close()
     return out

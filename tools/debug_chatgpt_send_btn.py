@@ -13,10 +13,9 @@ JS = r"""
   const el = [...document.querySelectorAll('[contenteditable="true"][role="textbox"]')]
     .find(e => e.offsetWidth || e.offsetHeight);
   if (!el) return { err: 'no el' };
-  el.focus();
-  document.execCommand('selectAll', false, null);
-  document.execCommand('insertText', false, 'smoke2 bridge please reply OK');
-  await new Promise(r => setTimeout(r, 600));
+  if (!el) return { err: 'no composer' };
+  // Read-only: never insert a diagnostic draft or activate submit.
+
   const buttons = [...document.querySelectorAll('button')].map(b => ({
     aria: b.getAttribute('aria-label'),
     testid: b.getAttribute('data-testid'),

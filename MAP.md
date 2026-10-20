@@ -38,6 +38,8 @@ app.py / tools/run_live_test.py
 |------|------|
 | `bridge/engine.py` | relays, dedup, echo skip, pause on doubt, send journal gate |
 | `bridge/send_journal/` | durable SQLite send ops + CLI inspect/resolve |
+| `bridge/durable_submit.py` | journaled prep/runner/smoke submits (Engine — свой gate) |
+| `bridge/mock_journal.py` | per-run mock session journal under `work/mock-sessions/` |
 | `bridge/adapters/cdp_*.py` | live CDP |
 | `bridge/adapters/simple_mock.py` | headless mock |
 | `bridge/cdp/` | client + discover (`/c/` only) + `launch.py` (probe/start Bridge Chrome) |
@@ -65,7 +67,8 @@ app.py / tools/run_live_test.py
    - 2026-10-20: Prep `already` смотрел `[[BRIDGE:SEND]]` во всём body, Start — только последний ход `ChatGPT сказал:`. Старый маркер больше не считается готовым; сомнение → без seed и Start делает PAUSE. Живой повтор не делался.
 8. ~~Desktop `.lnk` + `app.ico` (wscript; C# stub опционально — ASR блокирует)~~ (2026-10-20)
 9. ~~CDP `Promise was collected` на Cursor send~~ (2026-10-20): async IIFE + `awaitPromise` → `-32000` часто *после* `click`; sync insert/click + `SEND_UNCERTAIN` без auto-retry. **Offline tests only — live pin-тест не гонялся.**
-9b. ~~Durable send journal после `SEND_UNCERTAIN`~~ (2026-10-20, sandbox `task-uncertain-send`): SQLite `work/send_journal.sqlite3`, persist до `paste_and_send`, `SEND_BLOCKED` до `python -m bridge.send_journal resolve …`. Offline **117 passed** (88 прежних + 29 новых, headless без `test_engine_mock`); live не гонялся. Resume/Start/process restart не снимают блокировку; ручное разрешение не повторяет исходное сообщение.
+9b. ~~Durable send journal после `SEND_UNCERTAIN`~~ (2026-10-20, sandbox `task-uncertain-send`): SQLite `work/send_journal.sqlite3`, persist до `paste_and_send`, `SEND_BLOCKED` до `python -m bridge.send_journal resolve …`. Offline **117 passed** на этапе журнала; после двух integration fixes — **146 passed** (headless без `test_engine_mock`, `-p no:cacheprovider`); live не гонялся. Resume/Start/process restart не снимают блокировку; ручное разрешение не повторяет исходное сообщение.
+9c. ~~Integration blockers (mock isolation + journaled prep/bootstrap)~~ (2026-10-20): mock Start/`run_mock_bridge` → отдельный `work/mock-sessions/<uuid>/journal.sqlite3` только для proven mock-адаптеров (не по mode alone). Prep/runner/smoke через `bridge/durable_submit.py` (тот же live journal, persist до адаптера). GUI Prep и `run_prep` gate на `SEND_BLOCKED` до CDP. Raw submit в `tools/cdp_probe_send.py` и send-ветки `tools/cdp_probe.py` — fail-closed. Offline **146 passed**, отдельно GUI-controller **2 passed**. Новых live-отправок и переноса в основную ветку не было. Детали: `tasks/task-uncertain-send/INTEGRATION_BLOCKERS.md`.
 10. ~~Mock Tk `main thread is not in main loop`~~ (2026-10-20): worker→Tk только в `MockChatWindow` (Test mock / offline); Live CDP не трогает Tk. UI через queue+`after` на Tk-потоке.
 11. Один безопасный live pin-тест (только по команде): Preset → Prep → Start
 12. Harden Cursor agent-tab binding UX / IDEA-033 GUI polish

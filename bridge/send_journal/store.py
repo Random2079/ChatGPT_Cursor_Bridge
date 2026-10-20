@@ -109,6 +109,9 @@ def set_journal_path(path: Path | None) -> None:
 
 def adapter_identity(adapter: AgentAdapter) -> str:
     """Diagnostic endpoint identity; never use a mutable title as a live identity."""
+    override = getattr(adapter, "journal_identity", None)
+    if isinstance(override, str) and override.strip():
+        return override.strip()
     target = getattr(adapter, "target", None)
     pin = getattr(adapter, "pinned_conversation_id", None)
     if pin:
@@ -120,7 +123,12 @@ def adapter_identity(adapter: AgentAdapter) -> str:
         return f"cursor|port={port or 9226}|target={target_id or 'unknown'}"
     if target_id:
         return f"target={target_id}"
-    return f"local|name={adapter.name}|describe={adapter.describe()}"
+    name = getattr(adapter, "name", type(adapter).__name__)
+    try:
+        desc = adapter.describe()
+    except (AttributeError, TypeError):
+        desc = name
+    return f"local|name={name}|describe={desc}"
 
 
 def synthetic_source_message_id(raw_source: str, source_identity: str) -> str:

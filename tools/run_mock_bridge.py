@@ -12,11 +12,14 @@ sys.path.insert(0, str(ROOT))
 from bridge.adapters.simple_mock import demo_pair_limit3
 from bridge.engine import BridgeEngine, BridgeState
 from bridge.logging_util import BridgeLogger
+from bridge.mock_journal import open_isolated_mock_journal
 from bridge.safety import SafetyConfig
 
 
 def main() -> None:
     a, b = demo_pair_limit3()
+    journal_path, journal = open_isolated_mock_journal()
+    print(f"mock journal: {journal_path}")
     lines: list[str] = []
     engine = BridgeEngine(
         a,
@@ -28,6 +31,7 @@ def main() -> None:
             generate_timeout_seconds=10,
         ),
         logger=BridgeLogger(on_line=lambda x: (lines.append(x), print(x))),
+        send_journal=journal,
     )
     engine.start()
     deadline = time.time() + 10

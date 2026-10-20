@@ -334,6 +334,16 @@ class BridgeApp:
             messagebox.showerror("Bridge", str(exc))
             return
 
+        from bridge.mock_journal import journal_for_bridge_start
+
+        try:
+            send_journal = journal_for_bridge_start(source, target, mode=self.mode.get())
+        except Exception as exc:
+            self._append_log(f"SYS | SEND_BLOCKED | journal unavailable: {exc}")
+            messagebox.showerror("Bridge journal", str(exc))
+            return
+        self._append_log(f"SYS | JOURNAL | {send_journal.path}")
+
         self.engine = BridgeEngine(
             source,
             target,
@@ -341,6 +351,7 @@ class BridgeApp:
             logger=logger,
             on_state=self._on_state,
             on_fg_check=on_fg,
+            send_journal=send_journal,
         )
         self.engine.start(bootstrap_from_source=True)
 
@@ -432,7 +443,19 @@ class BridgeApp:
     def _prep_pin_test(self) -> None:
         """Safe CDP prep: diagnose, optional agent switch/seed. Never starts bridge."""
         try:
+            from bridge.durable_submit import find_progress_blocker
             from bridge.prep_pin_live import diagnose_pin_prep, run_prep
+            blocked = find_progress_blocker()
+            if blocked:
+                self._append_log(f"SYS | SEND_BLOCKED | {blocked}")
+                self.prep_status.set("SEND_BLOCKED — resolve journal before Prep")
+                messagebox.showwarning(
+                    "Prep pin-test",
+                    "Send journal blocks progress until resolved.\n\n"
+                    f"{blocked}\n\n"
+                    "Resolve with: python -m bridge.send_journal resolve …",
+                )
+                return
 
             self._apply_pin_preset()
             # If another agent is busy, only diagnose — do not switch/seed cursor

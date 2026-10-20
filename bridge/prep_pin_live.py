@@ -14,6 +14,11 @@ from typing import Any
 
 from bridge.adapters.base import AdapterAmbiguity
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+from bridge.durable_submit import (
+    durable_paste_and_send,
+    find_progress_blocker,
+    live_send_journal,
+)
 from bridge.adapters.cdp_cursor import CursorCdpAdapter
 from bridge.adapters.chatgpt_guard import extract_conversation_id
 from bridge.adapters.chatgpt_turns import (
@@ -23,6 +28,7 @@ from bridge.adapters.chatgpt_turns import (
 from bridge.cdp.discover import ChatTarget, list_chatgpt_chats, list_cursor_workbenches
 from bridge.cdp.launch import diagnose_cursor, probe_cdp
 from bridge.markers import SEND_MARKER
+from bridge.send_journal import SendJournal
 
 BRIDGE_CHATGPT_TITLE_RE = re.compile(r"bridge\s*test", re.I)
 BRIDGE_CURSOR_AGENT = "Bridge test protocol"
@@ -244,12 +250,17 @@ def diagnose_pin_prep(*, chrome_port: int = 9222, cursor_port: int = 9226) -> Pr
 def select_cursor_agent_safe(
     adapter: CursorCdpAdapter,
     agent_name: str = BRIDGE_CURSOR_AGENT,
+    *,
+    journal: SendJournal | None = None,
 ) -> dict[str, Any]:
     """
     DOM click to select agent. Refuses if UI is generating and target not already active.
     """
     import json
 
+    blocked = find_progress_blocker(journal)
+    if blocked:
+        return {"ok": False, "reason": "send_blocked", "message": blocked}
     find_js = _FIND_AGENT_JS_TMPL.format(want=json.dumps(agent_name))
     found = adapter._cdp.evaluate(find_js)
     if not isinstance(found, dict) or not found.get("found"):
@@ -295,50 +306,88 @@ def ensure_chatgpt_bridge_seed(
     target: ChatTarget,
     *,
     seed_text: str = CHATGPT_SEED,
+    journal: SendJournal | None = None,
 ) -> dict[str, Any]:
     """Send seed only into pinned Bridge-test chat; never touch other /c/."""
     if not BRIDGE_CHATGPT_TITLE_RE.search(target.title or ""):
         return {"ok": False, "reason": "refuse_non_bridge_title", "title": target.title}
 
-    ad = ChatGPTCdpAdapter(target)
+    j = journal if journal is not None else live_send_journal()
     try:
-        state = ad._page_state()
-        body = str(state.get("body") or "")
-        pin = ad.pinned_conversation_id
-        if last_assistant_has_marker(body, SEND_MARKER):
-            return {"ok": True, "already": True, "sent": False, "pin": pin}
-        if state.get("streaming"):
-            return {"ok": False, "reason": "busy", "sent": False, "pin": pin}
-        if parse_chatgpt_assistant_turns(body):
-            return {
-                "ok": False,
-                "already": False,
-                "sent": False,
-                "reason": "last_assistant_unmarked",
-                "pin": pin,
-                "message": LAST_UNMARKED,
-            }
-        draft = str(state.get("composerDraft") or "").strip()
-        if draft:
-            return {
-                "ok": False,
-                "reason": "composer_draft",
-                "draft": draft[:80],
-                "message": "Bridge test composer has a draft — clear it or send manually",
-            }
-        ad.paste_and_send(seed_text)
-        return {"ok": True, "already": False, "sent": True, "pin": ad.pinned_conversation_id}
-    except AdapterAmbiguity as exc:
-        return {"ok": False, "reason": "ambiguity", "message": str(exc)}
+        blocked = find_progress_blocker(j)
+        if blocked:
+            return {"ok": False, "reason": "send_blocked", "sent": False, "message": blocked}
+        ad = ChatGPTCdpAdapter(target)
+        try:
+            state = ad._page_state()
+            body = str(state.get("body") or "")
+            pin = ad.pinned_conversation_id
+            if last_assistant_has_marker(body, SEND_MARKER):
+                return {"ok": True, "already": True, "sent": False, "pin": pin}
+            if state.get("streaming"):
+                return {"ok": False, "reason": "busy", "sent": False, "pin": pin}
+            if parse_chatgpt_assistant_turns(body):
+                return {
+                    "ok": False,
+                    "already": False,
+                    "sent": False,
+                    "reason": "last_assistant_unmarked",
+                    "pin": pin,
+                    "message": LAST_UNMARKED,
+                }
+            draft = str(state.get("draft") or state.get("composerDraft") or "").strip()
+            if draft:
+                return {
+                    "ok": False,
+                    "reason": "composer_draft",
+                    "draft": draft[:80],
+                    "message": "Bridge test composer has a draft — clear it or send manually",
+                }
+            blocked = find_progress_blocker(j)
+            if blocked:
+                return {
+                    "ok": False,
+                    "reason": "send_blocked",
+                    "sent": False,
+                    "message": blocked,
+                }
+            outcome = durable_paste_and_send(
+                ad,
+                seed_text,
+                action="prep.chatgpt_seed",
+                journal=j,
+            )
+            if outcome.blocked:
+                return {
+                    "ok": False,
+                    "reason": "send_blocked",
+                    "sent": False,
+                    "message": outcome.message,
+                }
+            if outcome.uncertain:
+                return {
+                    "ok": False,
+                    "reason": "send_uncertain",
+                    "sent": False,
+                    "pin": ad.pinned_conversation_id,
+                    "message": outcome.message or "ChatGPT seed send uncertain",
+                }
+            return {"ok": True, "already": False, "sent": True, "pin": ad.pinned_conversation_id}
+        except AdapterAmbiguity as exc:
+            return {"ok": False, "reason": "ambiguity", "message": str(exc)}
+        finally:
+            ad.close()
     finally:
-        ad.close()
+        if journal is None:
+            j.close()
 
 
-def run_prep(
+def _run_prep(
     *,
     switch_cursor_agent: bool = True,
     send_chatgpt_seed: bool = True,
     send_cursor_seed: bool = False,
+    journal: SendJournal | None = None,
 ) -> PrepReport:
     """
     Diagnose + safe actions. Does not start the bridge loop.
@@ -346,9 +395,15 @@ def run_prep(
     ChatGPT seed only on Bridge test title.
     Cursor seed default off (needs agent selected + IDLE; optional).
     """
+    j = journal if journal is not None else live_send_journal()
+    blocked_msg = find_progress_blocker(j)
+    if blocked_msg:
+        return PrepReport(ok=False, blockers=[blocked_msg])
     rep = diagnose_pin_prep()
     if not rep.chrome_ok or not rep.cursor_cdp_ok:
         return rep
+
+    cursor_seed_uncertain = False
 
     # Cursor switch
     if switch_cursor_agent and rep.cursor_agent and rep.cursor_agent.get("find", {}).get("found"):
@@ -360,7 +415,7 @@ def run_prep(
             wb = next((w for w in wbs if "agent" in w.title.lower()), wbs[0])
             ad = CursorCdpAdapter(wb)
             try:
-                sel = select_cursor_agent_safe(ad, BRIDGE_CURSOR_AGENT)
+                sel = select_cursor_agent_safe(ad, BRIDGE_CURSOR_AGENT, journal=j)
                 rep.actions_done.append(f"cursor_select:{sel}")
                 if not sel.get("ok"):
                     rep.blockers.append(sel.get("message") or sel.get("reason") or "cursor select failed")
@@ -383,20 +438,43 @@ def run_prep(
                             except AdapterAmbiguity:
                                 last = ""
                             if last.strip() != "BRIDGE_READY" and SEND_MARKER not in last:
-                                ad.paste_and_send(CURSOR_SEED)
-                                rep.actions_done.append("cursor_seed_sent")
-                                rep.notes.append("Cursor seed sent (wait for BRIDGE_READY)")
+                                outcome = durable_paste_and_send(
+                                    ad,
+                                    CURSOR_SEED,
+                                    action="prep.cursor_seed",
+                                    journal=j,
+                                )
+                                if outcome.blocked:
+                                    rep.blockers.append(outcome.message)
+                                    rep.ok = False
+                                    return rep
+                                if outcome.uncertain:
+                                    rep.blockers.append(
+                                        outcome.message or "Cursor seed send uncertain"
+                                    )
+                                    cursor_seed_uncertain = True
+                                    rep.actions_done.append("cursor_seed_uncertain")
+                                else:
+                                    rep.actions_done.append("cursor_seed_sent")
+                                    rep.notes.append(
+                                        "Cursor seed sent (wait for BRIDGE_READY)"
+                                    )
                             else:
                                 rep.notes.append("Cursor already has READY/SEND reply")
                         except AdapterAmbiguity as exc:
                             rep.blockers.append(f"Cursor seed: {exc}")
+                            cursor_seed_uncertain = True
             finally:
                 ad.close()
+
+    if cursor_seed_uncertain:
+        rep.ok = False
+        return rep
 
     if send_chatgpt_seed:
         cg = find_bridge_chatgpt(9222)
         if cg:
-            seed = ensure_chatgpt_bridge_seed(cg)
+            seed = ensure_chatgpt_bridge_seed(cg, journal=j)
             rep.actions_done.append(f"chatgpt_seed:{seed}")
             if seed.get("ok"):
                 if seed.get("already"):
@@ -405,9 +483,15 @@ def run_prep(
                     rep.notes.append("ChatGPT seed sent to Bridge test — wait for reply with SEND")
                 rep.blockers = [b for b in rep.blockers if "[[BRIDGE:SEND]]" not in b]
             else:
-                rep.blockers.append(
-                    seed.get("message") or f"ChatGPT seed failed: {seed.get('reason')}"
-                )
+                reason = seed.get("reason") or ""
+                if reason in ("send_blocked", "send_uncertain"):
+                    rep.blockers.append(seed.get("message") or reason)
+                    rep.ok = False
+                    return rep
+                else:
+                    rep.blockers.append(
+                        seed.get("message") or f"ChatGPT seed failed: {reason}"
+                    )
 
     # Re-diagnose lightly
     final = diagnose_pin_prep()
@@ -420,6 +504,9 @@ def run_prep(
     # ready if CDP + bridge chat + no interrupt + has send (or seed just sent — may still wait)
     has_send = bool((final.chatgpt or {}).get("has_send"))
     interrupt = any("refusing auto-switch" in b or "interrupt" in b.lower() for b in final.blockers)
+    journal_block = find_progress_blocker(j)
+    if journal_block:
+        final.blockers.append(journal_block)
     final.ok = (
         final.chrome_ok
         and final.cursor_cdp_ok
@@ -427,7 +514,23 @@ def run_prep(
         and not interrupt
         and has_send
         and not any("BUSY" in b for b in final.blockers)
+        and journal_block is None
+        and not final.blockers
     )
     if not has_send and any("seed sent" in n.lower() for n in final.notes):
         final.notes.append("Wait for ChatGPT to finish seed reply, then Refresh / Prep again")
     return final
+
+
+def run_prep(
+    *, switch_cursor_agent: bool = True, send_chatgpt_seed: bool = True,
+    send_cursor_seed: bool = False, journal: SendJournal | None = None,
+) -> PrepReport:
+    """Prepare using one shared durable journal; never start the relay loop."""
+    j = journal if journal is not None else live_send_journal()
+    try:
+        return _run_prep(switch_cursor_agent=switch_cursor_agent,
+            send_chatgpt_seed=send_chatgpt_seed, send_cursor_seed=send_cursor_seed, journal=j)
+    finally:
+        if journal is None:
+            j.close()
