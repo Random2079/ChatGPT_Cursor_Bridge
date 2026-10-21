@@ -863,13 +863,16 @@ class CliChatApp:
             try:
                 from bridge.cdp.launch import probe_cdp, start_bridge_chrome
 
+                from bridge.cdp.launch import minimize_bridge_chrome_windows
+
                 probe = probe_cdp(port)
                 started = False
                 if not probe.get("cdp_ok"):
-                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port}…"))
+                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (фон)…"))
                     launch = start_bridge_chrome(
                         port=port,
                         log=lambda m: self._ui_q.put(("status", m)),
+                        background=True,  # off-screen + minimize; not headless
                     )
                     if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
                         self._ui_q.put(
@@ -879,6 +882,11 @@ class CliChatApp:
                     started = bool(launch.get("started"))
                     # Give ChatGPT home a moment; user may still need to open /c/
                     time.sleep(1.0)
+                else:
+                    # Already running — tuck it away so it doesn't fight visible Chrome
+                    minimize_bridge_chrome_windows(
+                        port, log=lambda m: self._ui_q.put(("status", m))
+                    )
 
                 chats = prov.list_pinned_targets()
                 # Brief retry if Chrome just started on home without /c/ yet

@@ -154,3 +154,43 @@ def test_ensure_uses_existing_chrome_cdp(monkeypatch):
 def test_status_label():
     assert launch.status_label(True, port=9222) == "OK :9222"
     assert "not_running" in launch.status_label(False, port=9226, detail="not_running")
+
+
+def test_start_bridge_chrome_background_flags(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://x"})
+    # First call (already up check) None, then after Popen OK — simulate cold start
+    states = {"n": 0}
+
+    def version_seq(*_a, **_k):
+        states["n"] += 1
+        if states["n"] == 1:
+            return None
+        return {"webSocketDebuggerUrl": "ws://x"}
+
+    monkeypatch.setattr(launch, "cdp_json_version", version_seq)
+    monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
+    monkeypatch.setattr(
+        launch,
+        "minimize_bridge_chrome_windows",
+        lambda *_a, **_k: {"ok": True, "minimized": 1},
+    )
+
+    def fake_popen(args, **_kw):
+        calls.append(list(args))
+
+        class _P:
+            pass
+
+        return _P()
+
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    r = launch.start_bridge_chrome(background=True)
+    assert r["started"] is True
+    assert calls
+    joined = " ".join(calls[0])
+    assert "--user-data-dir=" in joined
+    assert "--start-minimized" in joined
+    assert "--window-position=-32000,-32000" in joined
+    assert "--headless" not in joined
