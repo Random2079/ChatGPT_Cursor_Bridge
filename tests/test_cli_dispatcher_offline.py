@@ -160,8 +160,26 @@ def test_cursor_parses_stream_json(tmp_path: Path) -> None:
     assert "Hello from Cursor" in result.text
     cmd = popen.call_args[0][0]
     assert "--mode" in cmd and "ask" in cmd
+    assert "--force" in cmd  # Single/Relay default
     assert "--output-format" in cmd and "stream-json" in cmd
     assert "--resume" not in cmd
+
+
+def test_cursor_safe_plan_no_force(tmp_path: Path) -> None:
+    provider = CursorCliProvider(tmp_path)
+    with (
+        patch(
+            "cli_dispatcher.providers.cursor_cli.find_agent_cmd",
+            return_value=["C:/fake/agent.exe"],
+        ),
+        patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen") as popen,
+    ):
+        popen.return_value = _fake_popen_lines([])
+        provider.send("plan", session_id=None, mode="plan", force=False, workspace=tmp_path)
+    cmd = popen.call_args[0][0]
+    assert "--mode" in cmd and "plan" in cmd
+    assert "--force" not in cmd
+    assert "--sandbox" in cmd and "enabled" in cmd
 
 
 def test_cursor_resume_flag(tmp_path: Path) -> None:

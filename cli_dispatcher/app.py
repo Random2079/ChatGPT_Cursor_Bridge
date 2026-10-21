@@ -17,8 +17,18 @@ from cli_dispatcher.relay import (
     RELAY_HISTORY_KEY,
     run_relay,
 )
+from cli_dispatcher.safe_task import (
+    MAX_STEPS_DEFAULT,
+    MAX_STEPS_HARD_CAP,
+    SAFE_TASK_HISTORY_KEY,
+    PlanResult,
+    build_task_report,
+    run_approved_commands,
+    run_plan,
+)
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 from cli_dispatcher.transcript_log import logs_dir, write_snapshot
+from cli_dispatcher.worktree_ops import create_task_worktree
 
 
 def _default_workspace() -> Path:
@@ -50,6 +60,10 @@ class CliChatApp:
         self._stream_mark: str | None = None
         self._active_provider: list[str] = []
         self._relay_running = False
+        self._safe_plan: PlanResult | None = None
+        self.project_var = tk.StringVar(value="")
+        self.test_cmd_var = tk.StringVar(value="python -m pytest -q")
+        self.max_steps_var = tk.StringVar(value=str(MAX_STEPS_DEFAULT))
 
         self._build()
         self._load_history()
@@ -64,7 +78,7 @@ class CliChatApp:
         mode_box = ttk.Combobox(
             top,
             textvariable=self.mode_var,
-            values=("Single", "Relay test"),
+            values=("Single", "Relay test", "Safe task"),
             state="readonly",
             width=12,
         )
@@ -84,10 +98,24 @@ class CliChatApp:
         self.provider_box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
 
         ttk.Label(top, text="Session:").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self.session_var, width=36).pack(side=tk.LEFT, padx=4)
+        ttk.Entry(top, textvariable=self.session_var, width=28).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="New chat", command=self._new_chat).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
+
+        self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
+        ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
+        ttk.Entry(self.safe_row, textvariable=self.project_var, width=48).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Label(self.safe_row, text="Tests:").pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Entry(self.safe_row, textvariable=self.test_cmd_var, width=22).pack(
+            side=tk.LEFT, padx=4
+        )
+        ttk.Label(self.safe_row, text="Max steps:").pack(side=tk.LEFT)
+        ttk.Entry(self.safe_row, textvariable=self.max_steps_var, width=4).pack(
+            side=tk.LEFT, padx=4
+        )
 
         self.chat = scrolledtext.ScrolledText(
             self.root,
@@ -119,11 +147,19 @@ class CliChatApp:
         self.send_btn.pack(side=tk.LEFT)
         self.stop_btn = ttk.Button(btns, text="Stop", command=self._stop, state=tk.DISABLED)
         self.stop_btn.pack(side=tk.LEFT, padx=6)
+        self.approve_btn = ttk.Button(
+            btns, text="Approve", command=self._approve_safe_task, state=tk.DISABLED
+        )
+        self.approve_btn.pack(side=tk.LEFT, padx=6)
+        self.deny_btn = ttk.Button(
+            btns, text="Deny", command=self._deny_safe_task, state=tk.DISABLED
+        )
+        self.deny_btn.pack(side=tk.LEFT, padx=2)
         ttk.Label(btns, textvariable=self.status_var).pack(side=tk.LEFT, padx=12)
 
         self.hint = ttk.Label(
             bottom,
-            text="Ctrl+Enter send · Ctrl+V paste · Copy log / Open logs · Relay max 2 · Stop anytime",
+            text="Ctrl+Enter send · Ctrl+V paste · Copy log · Safe task: plan→Approve→capped cmds",
             foreground="#666",
         )
         self.hint.pack(anchor=tk.W, pady=(6, 0))
@@ -278,27 +314,55 @@ class CliChatApp:
     def _is_relay_mode(self) -> bool:
         return self.mode_var.get() == "Relay test"
 
+    def _is_safe_mode(self) -> bool:
+        return self.mode_var.get() == "Safe task"
+
     def _history_key(self) -> str:
-        return RELAY_HISTORY_KEY if self._is_relay_mode() else self.provider_name.get()
+        if self._is_relay_mode():
+            return RELAY_HISTORY_KEY
+        if self._is_safe_mode():
+            return SAFE_TASK_HISTORY_KEY
+        return self.provider_name.get()
 
     def _provider(self):
         return self.providers[self.provider_name.get()]
 
+    def _set_approve_enabled(self, enabled: bool) -> None:
+        st = tk.NORMAL if enabled else tk.DISABLED
+        self.approve_btn.configure(state=st)
+        self.deny_btn.configure(state=st)
+
     def _on_mode_change(self) -> None:
+        if self._is_safe_mode():
+            self.provider_label.configure(text="Agent:")
+            self.safe_row.pack_forget()
+            self.safe_row.pack(fill=tk.X, before=self.chat)
+            self.hint.configure(
+                text=(
+                    f"Safe task: Send=plan (read-only) → Approve runs ≤{MAX_STEPS_HARD_CAP} "
+                    "cmds in worktree · no --force/yolo · Stop aborts"
+                )
+            )
+            sid = self.store.get_session_id(SAFE_TASK_HISTORY_KEY)
+            self.session_var.set(sid or "")
+            self._reload_chat_view()
+            self._set_approve_enabled(self._safe_plan is not None)
+            return
+        self.safe_row.pack_forget()
+        self._set_approve_enabled(False)
         if self._is_relay_mode():
             self.provider_label.configure(text="Start with:")
             self.hint.configure(
                 text=f"Relay test: starter answers, then up to {MAX_RELAYS} forwards to the other · Stop aborts"
             )
             self._refresh_relay_session_label()
-        else:
-            self.provider_label.configure(text="Provider:")
-            self.hint.configure(
-                text="Ctrl+Enter to send · uses local Codex / Cursor CLI (subscription) · no Chrome"
-            )
-            self._on_provider_change()
+            self._reload_chat_view()
             return
-        self._reload_chat_view()
+        self.provider_label.configure(text="Provider:")
+        self.hint.configure(
+            text="Ctrl+Enter to send · uses local Codex / Cursor CLI (subscription) · no Chrome"
+        )
+        self._on_provider_change()
 
     def _refresh_relay_session_label(self) -> None:
         s = self.store.get_relay_sessions()
@@ -309,6 +373,9 @@ class CliChatApp:
     def _on_provider_change(self) -> None:
         if self._is_relay_mode():
             self._refresh_relay_session_label()
+            self._reload_chat_view()
+            return
+        if self._is_safe_mode():
             self._reload_chat_view()
             return
         name = self.provider_name.get()
@@ -331,14 +398,21 @@ class CliChatApp:
             elif m.role == "error":
                 tag, prefix = "error", "!"
             else:
-                tag = "relay" if key == RELAY_HISTORY_KEY else "assistant"
+                tag = (
+                    "relay"
+                    if key in (RELAY_HISTORY_KEY, SAFE_TASK_HISTORY_KEY)
+                    else "assistant"
+                )
                 prefix = m.provider or "assistant"
             self.chat.insert(tk.END, f"{prefix}: {m.text}\n\n", tag)
         self.chat.configure(state=tk.DISABLED)
         self.chat.see(tk.END)
 
     def _append_view(self, role: str, text: str, *, tag: str | None = None, prefix: str | None = None) -> None:
-        name = self.provider_name.get() if not self._is_relay_mode() else (prefix or role)
+        if self._is_relay_mode() or self._is_safe_mode():
+            name = prefix or role
+        else:
+            name = self.provider_name.get()
         use_prefix = prefix or {
             "user": "You",
             "assistant": name,
@@ -363,6 +437,16 @@ class CliChatApp:
             self._reload_chat_view()
             self.status_var.set("Relay: new chat")
             return
+        if self._is_safe_mode():
+            if not messagebox.askyesno("New chat", "Clear Safe task history and pending plan?"):
+                return
+            self.store.clear_session(SAFE_TASK_HISTORY_KEY)
+            self._safe_plan = None
+            self._set_approve_enabled(False)
+            self.session_var.set("")
+            self._reload_chat_view()
+            self.status_var.set("Safe task: new")
+            return
         name = self.provider_name.get()
         if not messagebox.askyesno("New chat", f"Clear {name} session and history?"):
             return
@@ -377,6 +461,10 @@ class CliChatApp:
         self.stop_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
         state = tk.DISABLED if busy else "readonly"
         self.provider_box.configure(state=state)
+        if busy:
+            self._set_approve_enabled(False)
+        elif self._is_safe_mode() and self._safe_plan is not None:
+            self._set_approve_enabled(True)
 
     def _send(self) -> None:
         if self._busy:
@@ -386,8 +474,175 @@ class CliChatApp:
             return
         if self._is_relay_mode():
             self._send_relay(prompt)
+        elif self._is_safe_mode():
+            self._send_safe_plan(prompt)
         else:
             self._send_single(prompt)
+
+    def _parse_max_steps(self) -> int:
+        try:
+            n = int((self.max_steps_var.get() or str(MAX_STEPS_DEFAULT)).strip())
+        except ValueError:
+            n = MAX_STEPS_DEFAULT
+        return max(1, min(n, MAX_STEPS_HARD_CAP))
+
+    def _send_safe_plan(self, prompt: str) -> None:
+        project = Path(self.project_var.get().strip())
+        if not project.exists():
+            messagebox.showerror("Safe task", f"Project path not found:\n{project}")
+            return
+        agent = self.provider_name.get()
+        self.input.delete("1.0", tk.END)
+        self._safe_plan = None
+        self._set_approve_enabled(False)
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(role="user", text=prompt, provider=agent),
+        )
+        self._append_view("user", prompt)
+        self._append_view(
+            "system",
+            f"Safe plan · agent={agent} · project={project}",
+            tag="system",
+            prefix="sys",
+        )
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(
+                role="system",
+                text=f"Safe plan · agent={agent} · project={project}",
+                provider="",
+            ),
+        )
+        self._stop_flag.clear()
+        self._relay_running = False
+        self._set_busy(True)
+        self.status_var.set("Safe task: creating worktree…")
+
+        def worker() -> None:
+            try:
+                wt = create_task_worktree(project, name=project.name)
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("safe_plan_done", ("error", str(exc))))
+                return
+            self._ui_q.put(
+                (
+                    "status",
+                    f"Safe task: planning in {wt.path.name}…",
+                )
+            )
+            self._ui_q.put(
+                (
+                    "safe_sys",
+                    f"worktree={wt.path}\nbranch={wt.branch}",
+                )
+            )
+            provider = self.providers[agent]
+
+            def on_delta(chunk: str) -> None:
+                self._ui_q.put(("delta", chunk))
+
+            def on_status(msg: str) -> None:
+                self._ui_q.put(("status", msg))
+
+            self._ui_q.put(("safe_stream_begin", agent))
+            plan = run_plan(
+                provider,
+                worktree=wt,
+                task=prompt,
+                session_id=None,
+                on_delta=on_delta,
+                on_status=on_status,
+                should_stop=self._stop_flag.is_set,
+            )
+            self._ui_q.put(("safe_plan_done", ("ok", plan)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _approve_safe_task(self) -> None:
+        if self._busy or self._safe_plan is None:
+            return
+        plan = self._safe_plan
+        if not plan.commands:
+            messagebox.showinfo(
+                "Safe task",
+                "No ```commands``` block in plan — nothing to run. Deny or re-plan.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Approve commands",
+            "Run these commands in the worktree only?\n\n"
+            + "\n".join(f"• {c}" for c in plan.commands[:MAX_STEPS_HARD_CAP]),
+        ):
+            return
+        max_steps = self._parse_max_steps()
+        test_cmd = self.test_cmd_var.get().strip()
+        self._stop_flag.clear()
+        self._set_busy(True)
+        self.status_var.set("Safe task: applying…")
+        self._append_view(
+            "system",
+            f"Approved · max_steps={max_steps}",
+            tag="system",
+            prefix="sys",
+        )
+
+        def worker() -> None:
+            apply = run_approved_commands(
+                plan.commands,
+                worktree=plan.worktree.path,
+                max_steps=max_steps,
+                should_stop=self._stop_flag.is_set,
+                on_status=lambda m: self._ui_q.put(("status", m)),
+            )
+            report = build_task_report(
+                plan=plan,
+                approved=True,
+                apply=apply,
+                test_cmd=test_cmd,
+                should_stop=self._stop_flag.is_set,
+            )
+            self._ui_q.put(("safe_apply_done", report))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _deny_safe_task(self) -> None:
+        if self._busy:
+            return
+        plan = self._safe_plan
+        self._safe_plan = None
+        self._set_approve_enabled(False)
+        if plan is None:
+            return
+        report = build_task_report(
+            plan=plan,
+            approved=False,
+            apply=None,
+            test_cmd=self.test_cmd_var.get().strip(),
+        )
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(role="system", text="Denied — no commands run", provider=""),
+        )
+        self._append_view("system", "Denied — no commands run", tag="system", prefix="sys")
+        self._append_view("system", report.text, tag="system", prefix="report")
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(role="system", text=report.text, provider="report"),
+        )
+        try:
+            path = write_snapshot(
+                mode="Safe task",
+                status="denied",
+                sessions=self.session_var.get(),
+                messages=self.store.get_messages(SAFE_TASK_HISTORY_KEY),
+            )
+            (logs_dir() / "latest_safe_task_report.txt").write_text(
+                report.text, encoding="utf-8"
+            )
+            self.status_var.set(f"Denied · report {path.name}")
+        except OSError:
+            self.status_var.set("Denied")
 
     def _send_single(self, prompt: str) -> None:
         name = self.provider_name.get()
@@ -505,10 +760,30 @@ class CliChatApp:
                     self.chat.see(tk.END)
                 elif kind == "status":
                     self.status_var.set(str(payload))
-                    if not self._is_relay_mode() and str(payload).startswith("session="):
+                    if (
+                        not self._is_relay_mode()
+                        and not self._is_safe_mode()
+                        and str(payload).startswith("session=")
+                    ):
                         sid = str(payload).split("=", 1)[1].strip()
                         if sid:
                             self.session_var.set(sid)
+                elif kind == "safe_sys":
+                    self._append_view("system", str(payload), tag="system", prefix="sys")
+                    self.store.append_message(
+                        SAFE_TASK_HISTORY_KEY,
+                        ChatMessage(role="system", text=str(payload), provider=""),
+                    )
+                elif kind == "safe_stream_begin":
+                    agent = str(payload)
+                    self.chat.configure(state=tk.NORMAL)
+                    self.chat.insert(tk.END, f"{agent}: ", "relay")
+                    self._stream_mark = self.chat.index(tk.INSERT)
+                    self.chat.configure(state=tk.DISABLED)
+                elif kind == "safe_plan_done":
+                    self._finish_safe_plan(payload)
+                elif kind == "safe_apply_done":
+                    self._finish_safe_apply(payload)
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line
@@ -530,6 +805,87 @@ class CliChatApp:
         except queue.Empty:
             pass
         self.root.after(80, self._drain_ui)
+
+    def _finish_safe_plan(self, payload) -> None:
+        if self._stream_mark is not None:
+            self.chat.configure(state=tk.NORMAL)
+            self.chat.insert(tk.END, "\n\n", "assistant")
+            self.chat.configure(state=tk.DISABLED)
+            self._stream_mark = None
+
+        kind, data = payload
+        if kind == "error":
+            self._append_view("error", str(data), tag="error", prefix="!")
+            self.store.append_message(
+                SAFE_TASK_HISTORY_KEY,
+                ChatMessage(role="system", text=f"error: {data}", provider=""),
+            )
+            self.status_var.set(f"Error: {data}")
+            self._safe_plan = None
+            self._set_busy(False)
+            return
+
+        plan: PlanResult = data
+        agent = plan.provider
+        text = (plan.plan_text or "").strip()
+        if text:
+            # stream may already show text; still persist
+            self.store.append_message(
+                SAFE_TASK_HISTORY_KEY,
+                ChatMessage(role="assistant", text=text, provider=agent),
+            )
+        if plan.turn.session_id:
+            self.session_var.set(plan.turn.session_id)
+            self.store.set_session_id(SAFE_TASK_HISTORY_KEY, plan.turn.session_id)
+
+        cmds = plan.commands
+        summary = (
+            f"Plan ready · commands={len(cmds)} · worktree={plan.worktree.path.name}\n"
+            + ("\n".join(f"  • {c}" for c in cmds) if cmds else "  (no ```commands``` block)")
+            + "\n→ Approve to run (capped) or Deny."
+        )
+        self._append_view("system", summary, tag="system", prefix="sys")
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(role="system", text=summary, provider=""),
+        )
+        if plan.error and not text:
+            self._append_view("error", plan.error, tag="error", prefix="!")
+            self.status_var.set(f"Error: {plan.error}")
+            self._safe_plan = None
+        else:
+            self._safe_plan = plan
+            self.status_var.set("Awaiting Approve / Deny")
+        try:
+            self._save_transcript()
+        except OSError:
+            pass
+        self._set_busy(False)
+
+    def _finish_safe_apply(self, report) -> None:
+        self._safe_plan = None
+        self._set_approve_enabled(False)
+        self._append_view("system", report.text, tag="system", prefix="report")
+        self.store.append_message(
+            SAFE_TASK_HISTORY_KEY,
+            ChatMessage(role="system", text=report.text, provider="report"),
+        )
+        try:
+            path = write_snapshot(
+                mode="Safe task",
+                status=self.status_var.get(),
+                sessions=self.session_var.get(),
+                messages=self.store.get_messages(SAFE_TASK_HISTORY_KEY),
+            )
+            (logs_dir() / "latest_safe_task_report.txt").write_text(
+                report.text, encoding="utf-8"
+            )
+            self.status_var.set(
+                f"Safe task done · steps={report.apply.steps_used if report.apply else 0} · {path.name}"
+            )
+        except OSError:
+            self.status_var.set("Safe task done")
+        self._set_busy(False)
 
     def _finish_single(self, result) -> None:
         name = self.provider_name.get()

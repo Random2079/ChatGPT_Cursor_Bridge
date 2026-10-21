@@ -67,30 +67,43 @@ class CursorCliProvider:
         on_delta: OnDelta | None = None,
         on_status: OnStatus | None = None,
         should_stop: Callable[[], bool] | None = None,
+        workspace: Path | None = None,
+        mode: str = "ask",
+        force: bool = True,
     ) -> TurnResult:
         base = find_agent_cmd()
         if base is None:
             return TurnResult(text="", error="Cursor agent CLI not found (agent / cursor-agent)")
 
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        cwd = workspace or self.workspace
+        cwd.mkdir(parents=True, exist_ok=True)
+        use_mode = mode if mode in ("ask", "plan") else "ask"
         cmd = [
             *base,
             "-p",
-            "--force",
             "--trust",
             "--mode",
-            "ask",
+            use_mode,
             "--output-format",
             "stream-json",
             "--workspace",
-            str(self.workspace),
+            str(cwd),
         ]
+        # Safe task passes force=False — never yolo / auto-approve tools.
+        if force:
+            cmd.insert(len(base) + 1, "--force")
+        else:
+            cmd.extend(["--sandbox", "enabled"])
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.append(prompt)
 
         if on_status:
-            on_status(f"Cursor agent → {'resume ' + session_id if session_id else 'new chat'}")
+            on_status(
+                f"Cursor agent → {use_mode}"
+                f"{' force' if force else ' no-force'}"
+                f" · {'resume ' + session_id if session_id else 'new chat'}"
+            )
 
         events: list[dict] = []
         chunks: list[str] = []
@@ -101,7 +114,7 @@ class CursorCliProvider:
 
         proc = subprocess.Popen(
             cmd,
-            cwd=str(self.workspace),
+            cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

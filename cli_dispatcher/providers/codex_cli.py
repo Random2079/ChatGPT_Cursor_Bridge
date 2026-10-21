@@ -61,14 +61,19 @@ class CodexCliProvider:
         on_delta: OnDelta | None = None,
         on_status: OnStatus | None = None,
         should_stop: Callable[[], bool] | None = None,
+        workspace: Path | None = None,
+        mode: str | None = None,  # noqa: ARG002 — API parity with Cursor (always read-only)
+        force: bool = False,  # noqa: ARG002 — Codex safe path never bypasses approvals
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
             return TurnResult(text="", error="codex.exe not found (OpenAI Codex CLI)")
 
-        self.workspace.mkdir(parents=True, exist_ok=True)
+        cwd = workspace or self.workspace
+        cwd.mkdir(parents=True, exist_ok=True)
         # Flags like --color / -C / --sandbox belong to `codex exec`, not to
         # the `resume` subcommand — put them before `resume` or CLI rejects them.
+        # Safe task / default: always read-only (no force/yolo).
         exec_opts = [
             str(exe),
             "exec",
@@ -79,7 +84,7 @@ class CodexCliProvider:
             "--sandbox",
             "read-only",
             "-C",
-            str(self.workspace),
+            str(cwd),
         ]
         if session_id:
             cmd = [*exec_opts, "resume", session_id, prompt]
@@ -97,7 +102,7 @@ class CodexCliProvider:
 
         proc = subprocess.Popen(
             cmd,
-            cwd=str(self.workspace),
+            cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
