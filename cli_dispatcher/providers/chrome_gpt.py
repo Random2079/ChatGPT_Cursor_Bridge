@@ -87,7 +87,7 @@ class ChromeGptProvider:
         want = (pin or self.pin or "").strip()
         if not want:
             raise RuntimeError("Chrome GPT: set pin (/c/ conversation id) before Connect")
-        from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+        from cli_dispatcher.providers.chrome_adapter import DispatcherChatGPTAdapter
         from bridge.cdp.discover import list_chatgpt_chats
 
         targets = list_chatgpt_chats(self.port)
@@ -103,7 +103,7 @@ class ChromeGptProvider:
                 f"Chrome GPT: pin {want!r} not found on :{self.port}. "
                 f"Open that chat in Bridge Chrome. Seen: {titles or 'none'}"
             )
-        adapter = ChatGPTCdpAdapter(match, require_conversation=True)
+        adapter = DispatcherChatGPTAdapter(match, require_conversation=True)
         with self._lock:
             old = self._adapter
             self._adapter = adapter
@@ -179,7 +179,8 @@ class ChromeGptProvider:
             # Direct adapter call — NEVER durable_submit / send_journal.
             adapter.paste_and_send(prompt, cancel=stopped)  # type: ignore[attr-defined]
         except AdapterSendUncertain as exc:
-            msg = str(exc)
+            msg = ("Не удалось подтвердить отправку. Сообщение могло появиться в браузере. "
+                   "Не отправляйте его повторно. Техническая причина: " + str(exc))
             if on_event:
                 on_event(CliEvent("error", "uncertain", msg, provider=self.name))
             return TurnResult(

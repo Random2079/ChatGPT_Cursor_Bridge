@@ -425,3 +425,33 @@ def test_native_storage_error_ends_busy_but_keeps_safety_block(gui, monkeypatch)
     assert not gui._busy
     assert 'SEND_UNCERTAIN' in gui.status_var.get()
     assert gui.store._data['chrome_operations']['disk-failure']['state'] == 'uncertain'
+
+
+def test_native_diagnostic_uses_operation_not_selected_screen(gui,monkeypatch):
+    import json
+    from cli_dispatcher.providers.base import TurnResult
+    gui.store.open_chrome_conversation('diag-chrome')
+    gui._open_connected_chrome_chat()
+    monkeypatch.setattr(gui.providers['Chrome GPT'],'send',lambda *a,**kw:TurnResult(text='',session_id='diag-chrome',outcome='uncertain',error='ACK ambiguous'))
+    gui.input.insert('1.0','offline-test'); gui.send_btn.invoke()
+    _pump(gui,lambda:not gui._busy)
+    gui.provider_name.set('Cursor');gui.mode_var.set('Relay test')
+    gui.copy_diagnostics_btn.invoke()
+    d=json.loads(gui.root.clipboard_get())
+    assert d['provider']=='Chrome GPT' and d['mode']=='Single'
+    assert d['session']=='diag-chrome' and d['ui_selection']['provider']=='Cursor'
+    assert d['operation']['detail']=='ACK ambiguous'
+    from cli_dispatcher.session_store import SessionStore
+    assert SessionStore(gui.store.path)._data['last_single_operation']['provider']=='Chrome GPT'
+
+
+def test_native_old_uncertain_diagnostic_does_not_inherit_relay_tab(gui):
+    import json
+    gui.store.chrome_begin('old-uncertain','offline payload')
+    gui.store.chrome_finish('old-uncertain',confirmed=False,detail='ambiguous_user_turn_delta')
+    gui.provider_name.set('Cursor');gui.mode_var.set('Relay test')
+    gui.copy_diagnostics_btn.invoke()
+    data=json.loads(gui.root.clipboard_get())
+    assert data['provider']=='Chrome GPT' and data['mode']=='Single'
+    assert data['operation']['state']=='uncertain'
+    assert data['ui_selection']['mode']=='Relay test'

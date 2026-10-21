@@ -58,6 +58,7 @@ class CliChatApp:
         self.root.geometry("1100x720")
 
         self.store = SessionStore()
+        self._single_context = dict(self.store._data.get("last_single_operation") or {})
         self.queue_store = TaskQueueStore()
         self.model_prefs = ModelPrefs()
         self.budget = BudgetStore()
@@ -363,11 +364,20 @@ class CliChatApp:
     def _copy_diagnostics(self) -> None:
         import json
         import platform
+        operation = self.store._data.get("last_single_operation") or {}
+        unresolved = [{"provider": "Chrome GPT", "mode": "Single", "session": cid, **op}
+                      for cid, op in self.store._data.get("chrome_operations", {}).items()
+                      if op.get("state") in ("pending", "uncertain")]
+        if not operation and unresolved:
+            operation = max(unresolved, key=lambda op: op.get("started", ""))
         data = {
+            "unresolved_chrome_operations": unresolved,
+            "operation": operation,
+            "ui_selection": {"provider": self.provider_name.get(), "mode": self.mode_var.get(), "session": self.session_var.get()},
             "app": "CLI Chat Dispatcher", "workspace": str(Path(__file__).resolve().parent.parent),
-            "python": platform.python_version(), "provider": self.provider_name.get(),
-            "mode": self.mode_var.get(), "status": self.status_var.get(), "busy": self._busy,
-            "session": self.session_var.get(), "setup": self.chrome_setup_var.get(),
+            "python": platform.python_version(), "provider": operation.get("provider", self.provider_name.get()),
+            "mode": operation.get("mode", self.mode_var.get()), "status": self.status_var.get(), "busy": self._busy,
+            "session": operation.get("session", self.session_var.get()), "setup": self.chrome_setup_var.get(),
             "worker_finished": self._single_finished.is_set(),
             "operations": self.store._data.get("chrome_operations", {}),
             "events": self.events.get("1.0", "end-1c")[-12000:],
@@ -1887,6 +1897,10 @@ class CliChatApp:
             except Exception as exc:
                 self.status_var.set(str(exc))
                 return
+        self._single_context = {"provider": name, "mode": "Single", "session": sid,
+                                "chat_id": self.store.get_active_chat_id(name), "state": "sending"}
+        self.store._data["last_single_operation"] = dict(self._single_context)
+        self.store.save()
         self.input.delete("1.0", tk.END)
         self._last_user_prompt = prompt
         self._set_resume_enabled(False)
@@ -2340,7 +2354,9 @@ class CliChatApp:
             self._set_busy(False)
 
     def _finish_single_impl(self, result) -> None:
-        name = self.provider_name.get()
+        name = self._single_context.get("provider") or self.provider_name.get()
+        self._single_context.update(state=result.outcome, detail=result.error or "Ответ получен")
+        self.store._data["last_single_operation"] = dict(self._single_context)
         if name == "Chrome GPT":
             confirmed = result.outcome == "ok" and bool((result.text or "").strip()) and not result.error
             self.store.chrome_finish(result.session_id or self.session_var.get(), confirmed=confirmed,
@@ -2406,7 +2422,7 @@ class CliChatApp:
                 ChatMessage(role="system", text=f"error: {result.error}", provider=name),
             )
         else:
-            self.status_var.set("Ready")
+            self.status_var.set("Ответ ChatGPT получен и сохранён ✅" if name == "Chrome GPT" else "Ready")
 
         self._stream_mark = None
         try:
