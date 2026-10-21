@@ -317,10 +317,13 @@ def _conv_from_url(url: str) -> str | None:
 
 def chrome_chat_kind(title: str) -> str:
     """Rough tag from tab title — helps separate Bridge-test vs old personal /c/."""
+    import re
+
     t = (title or "").lower()
     if any(x in t for x in ("bridge", "dispatcher", "cli chat", "[[bridge")):
         return "bridge"
-    if any(x in t for x in ("test", "smoke", "пин", "pin-test", "ping")):
+    # Word-ish tokens only — avoid "ping" matching inside "Shopping"
+    if re.search(r"(?i)(^|[^a-z0-9])(test|smoke|пин|pin-test|ping)([^a-z0-9]|$)", title or ""):
         return "test"
     return "other"
 
