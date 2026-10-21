@@ -158,7 +158,6 @@ def test_status_label():
 
 def test_start_bridge_chrome_background_flags(monkeypatch):
     calls: list[list[str]] = []
-    monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://x"})
     # First call (already up check) None, then after Popen OK — simulate cold start
     states = {"n": 0}
 
@@ -173,7 +172,7 @@ def test_start_bridge_chrome_background_flags(monkeypatch):
     monkeypatch.setattr(
         launch,
         "minimize_bridge_chrome_windows",
-        lambda *_a, **_k: {"ok": True, "minimized": 1},
+        lambda *_a, **_k: {"ok": True, "minimized": 1, "changed": 1},
     )
 
     def fake_popen(args, **_kw):
@@ -192,5 +191,105 @@ def test_start_bridge_chrome_background_flags(monkeypatch):
     joined = " ".join(calls[0])
     assert "--user-data-dir=" in joined
     assert "--start-minimized" in joined
-    assert "--window-position=-32000,-32000" in joined
+    assert "--window-position=80,80" in joined
+    assert "--window-position=-32000,-32000" not in joined
     assert "--headless" not in joined
+
+
+def test_start_bridge_chrome_visible_setup_no_minimize(monkeypatch):
+    calls: list[list[str]] = []
+    states = {"n": 0}
+    show_calls: list[dict] = []
+
+    def version_seq(*_a, **_k):
+        states["n"] += 1
+        if states["n"] == 1:
+            return None
+        return {"webSocketDebuggerUrl": "ws://x"}
+
+    monkeypatch.setattr(launch, "cdp_json_version", version_seq)
+    monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
+    monkeypatch.setattr(
+        launch,
+        "show_bridge_chrome_windows",
+        lambda *_a, **_k: show_calls.append({"ok": True}) or {"ok": True, "changed": 1, "state": "normal"},
+    )
+    monkeypatch.setattr(
+        launch,
+        "minimize_bridge_chrome_windows",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not minimize on visible setup")),
+    )
+
+    def fake_popen(args, **_kw):
+        calls.append(list(args))
+
+        class _P:
+            pass
+
+        return _P()
+
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    r = launch.start_bridge_chrome(background=False)
+    assert r["started"] is True
+    assert show_calls
+    joined = " ".join(calls[0])
+    assert "--start-minimized" not in joined
+    assert "--window-position=80,80" in joined
+    assert "--headless" not in joined
+
+
+def test_set_bridge_chrome_window_state_normal_and_minimized(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    class FakeCdp:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def call(self, method, params=None):
+            calls.append((method, params or {}))
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 7}
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://x"})
+    monkeypatch.setattr(
+        "bridge.cdp.client.SyncCdp",
+        FakeCdp,
+        raising=False,
+    )
+    # Import path used inside set_bridge_chrome_window_state
+    import bridge.cdp.client as client_mod
+
+    monkeypatch.setattr(client_mod, "SyncCdp", FakeCdp)
+    monkeypatch.setattr(client_mod, "browser_ws_url", lambda _p: "ws://fake")
+    monkeypatch.setattr(
+        client_mod,
+        "list_targets",
+        lambda _p: [{"type": "page", "id": "t1"}],
+    )
+
+    shown = launch.show_bridge_chrome_windows(port=9222)
+    assert shown["ok"] is True
+    assert shown["changed"] == 1
+    assert shown["state"] == "normal"
+    assert any(
+        m == "Browser.setWindowBounds" and p["bounds"].get("windowState") == "normal"
+        for m, p in calls
+    )
+    assert any(
+        m == "Browser.setWindowBounds" and p["bounds"].get("left") == 80
+        for m, p in calls
+    )
+
+    calls.clear()
+    hid = launch.minimize_bridge_chrome_windows(port=9222)
+    assert hid["ok"] is True
+    assert hid["minimized"] == 1
+    assert any(
+        m == "Browser.setWindowBounds" and p["bounds"].get("windowState") == "minimized"
+        for m, p in calls
+    )

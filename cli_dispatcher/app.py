@@ -188,6 +188,16 @@ class CliChatApp:
             text="Connect Chrome GPT",
             command=self._chrome_ready,
         ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(
+            self.chrome_row,
+            text="Show Bridge Chrome",
+            command=self._chrome_show_window,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            self.chrome_row,
+            text="Hide",
+            command=self._chrome_hide_window,
+        ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(self.chrome_row, text="pin (optional):").pack(side=tk.LEFT)
         self.chrome_pin_entry = ttk.Entry(
             self.chrome_row, textvariable=self.chrome_pin_var, width=28
@@ -845,8 +855,80 @@ class CliChatApp:
         win.wait_window()
         return picked["id"]
 
+    def _chrome_show_window(self) -> None:
+        """Explicit: bring .chrome-bridge window on-screen (manual /c/ setup)."""
+        port = int(self.budget.prefs.chrome_port or 9222)
+        self.status_var.set("Showing Bridge Chrome…")
+
+        def worker() -> None:
+            try:
+                from bridge.cdp.launch import (
+                    probe_cdp,
+                    show_bridge_chrome_windows,
+                    start_bridge_chrome,
+                )
+
+                if not probe_cdp(port).get("cdp_ok"):
+                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (visible)…"))
+                    launch = start_bridge_chrome(
+                        port=port,
+                        log=lambda m: self._ui_q.put(("status", m)),
+                        background=False,
+                    )
+                    if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
+                        self._ui_q.put(
+                            ("chrome_connect_fail", f"Chrome start failed: {launch['error']}")
+                        )
+                        return
+                out = show_bridge_chrome_windows(
+                    port, log=lambda m: self._ui_q.put(("status", m))
+                )
+                if out.get("error") and not out.get("changed"):
+                    self._ui_q.put(("chrome_connect_fail", f"Show failed: {out['error']}"))
+                    return
+                self._ui_q.put(
+                    (
+                        "status",
+                        "Bridge Chrome visible — open a /c/ chat, then Connect Chrome GPT. "
+                        "Hide only after setup.",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("chrome_connect_fail", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _chrome_hide_window(self) -> None:
+        """Explicit: minimize .chrome-bridge after user finished /c/ setup."""
+        port = int(self.budget.prefs.chrome_port or 9222)
+        self.status_var.set("Hiding Bridge Chrome…")
+
+        def worker() -> None:
+            try:
+                from bridge.cdp.launch import minimize_bridge_chrome_windows, probe_cdp
+
+                if not probe_cdp(port).get("cdp_ok"):
+                    self._ui_q.put(
+                        ("chrome_connect_fail", "Bridge Chrome not running — nothing to hide.")
+                    )
+                    return
+                out = minimize_bridge_chrome_windows(
+                    port, log=lambda m: self._ui_q.put(("status", m))
+                )
+                if out.get("error") and not out.get("changed") and not out.get("minimized"):
+                    self._ui_q.put(("chrome_connect_fail", f"Hide failed: {out['error']}"))
+                    return
+                self._ui_q.put(("status", "Bridge Chrome hidden (taskbar). Personal Chrome untouched."))
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("chrome_connect_fail", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _chrome_ready(self) -> None:
-        """One button: start Bridge Chrome if needed → discover /c/ → pin → connect."""
+        """One button: start Bridge Chrome if needed → discover /c/ → pin → connect.
+
+        Keeps Bridge Chrome visible until setup succeeds; Hide is explicit only.
+        """
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
@@ -861,18 +943,21 @@ class CliChatApp:
 
         def worker() -> None:
             try:
-                from bridge.cdp.launch import probe_cdp, start_bridge_chrome
-
-                from bridge.cdp.launch import minimize_bridge_chrome_windows
+                from bridge.cdp.launch import (
+                    probe_cdp,
+                    show_bridge_chrome_windows,
+                    start_bridge_chrome,
+                )
 
                 probe = probe_cdp(port)
                 started = False
                 if not probe.get("cdp_ok"):
-                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (фон)…"))
+                    # Visible until /c/ setup — do not background/minimize here.
+                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (visible setup)…"))
                     launch = start_bridge_chrome(
                         port=port,
                         log=lambda m: self._ui_q.put(("status", m)),
-                        background=True,  # off-screen + minimize; not headless
+                        background=False,
                     )
                     if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
                         self._ui_q.put(
@@ -880,11 +965,10 @@ class CliChatApp:
                         )
                         return
                     started = bool(launch.get("started"))
-                    # Give ChatGPT home a moment; user may still need to open /c/
                     time.sleep(1.0)
                 else:
-                    # Already running — tuck it away so it doesn't fight visible Chrome
-                    minimize_bridge_chrome_windows(
+                    # Already up — ensure window is findable for empty-/c/ recovery.
+                    show_bridge_chrome_windows(
                         port, log=lambda m: self._ui_q.put(("status", m))
                     )
 
@@ -902,16 +986,23 @@ class CliChatApp:
 
                 pin, reason = resolve_chrome_pin(chats, preferred=preferred or None)
                 if reason == "empty":
+                    show_bridge_chrome_windows(
+                        port, log=lambda m: self._ui_q.put(("status", m))
+                    )
                     self._ui_q.put(
                         (
                             "chrome_connect_fail",
                             "Chrome up, but no /c/ conversation tab. "
-                            "In Bridge Chrome open (or New chat) any ChatGPT thread, "
-                            "then press Connect Chrome GPT again.",
+                            "Bridge Chrome is shown — open (or New chat) a ChatGPT /c/ thread "
+                            "in that window, then press Connect again. "
+                            "Use Show Bridge Chrome if the window is still missing; Hide after setup.",
                         )
                     )
                     return
                 if reason == "need_pick":
+                    show_bridge_chrome_windows(
+                        port, log=lambda m: self._ui_q.put(("status", m))
+                    )
                     self._ui_q.put(("chrome_need_pick", chats))
                     return
 
@@ -1848,7 +1939,7 @@ class CliChatApp:
                     extra = " · Chrome started" if info.get("started") else ""
                     msg = (
                         f"Chrome GPT ready · {how}{extra} · pin={cid[:18]}… "
-                        f"· Bridge journal not used · Send when ready"
+                        f"· Bridge journal not used · Send when ready · Hide when done looking"
                     )
                     self._append_view("system", msg, tag="system", prefix="sys")
                     self.store.append_message(

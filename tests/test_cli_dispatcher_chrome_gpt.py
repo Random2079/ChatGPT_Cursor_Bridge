@@ -184,6 +184,25 @@ def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:
     assert calls and calls[0].get("port") == 9222
 
 
+def test_connect_keeps_chrome_visible_until_setup() -> None:
+    """Connect must not auto-minimize; Show/Hide are explicit buttons."""
+    from cli_dispatcher import app as app_mod
+
+    src = Path(app_mod.__file__).read_text(encoding="utf-8")
+    assert "Show Bridge Chrome" in src
+    assert "def _chrome_show_window" in src
+    assert "def _chrome_hide_window" in src
+    # Connect worker: visible setup, no background=True
+    ready = src[src.index("def _chrome_ready") : src.index("def _chrome_connect_picked")]
+    assert "background=False" in ready
+    assert "background=True" not in ready
+    assert "minimize_bridge_chrome_windows" not in ready
+    assert "show_bridge_chrome_windows" in ready
+    # Hide is only on the explicit Hide handler
+    hide = src[src.index("def _chrome_hide_window") : src.index("def _chrome_ready")]
+    assert "minimize_bridge_chrome_windows" in hide
+
+
 def test_provider_does_not_import_send_journal() -> None:
     """Guard: chrome_gpt module must not pull Bridge durable journal."""
     import cli_dispatcher.providers.chrome_gpt as mod

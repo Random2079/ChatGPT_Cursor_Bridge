@@ -286,30 +286,38 @@ def start_cursor_with_cdp(
     }
 
 
-def minimize_bridge_chrome_windows(
+def set_bridge_chrome_window_state(
     port: int = CHROME_PORT,
     *,
+    state: str = "normal",
+    left: int = 80,
+    top: int = 80,
+    width: int = 1280,
+    height: int = 900,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Best-effort minimize Bridge Chrome via CDP — non-fatal if it fails.
+    """Show or hide Bridge Chrome windows via CDP (profile .chrome-bridge only).
 
-    Full ``--headless`` breaks ChatGPT login/composer; minimize keeps a real
-    browser for CDP without fighting the user's visible Chrome.
+    ``state``: ``normal`` (show on-screen) or ``minimized`` (hide to taskbar).
+    Does not touch the user's personal Chrome. Non-fatal on partial failure.
     """
     _log = log or (lambda _m: None)
+    want = (state or "normal").strip().lower()
+    if want not in ("normal", "minimized"):
+        return {"ok": False, "changed": 0, "error": f"bad state={state!r}"}
     if not cdp_json_version(port):
-        return {"ok": False, "minimized": 0, "error": f"no CDP on :{port}"}
+        return {"ok": False, "changed": 0, "error": f"no CDP on :{port}"}
     try:
         from bridge.cdp.client import SyncCdp, browser_ws_url, list_targets
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "minimized": 0, "error": str(exc)}
+        return {"ok": False, "changed": 0, "error": str(exc)}
 
-    minimized = 0
+    changed = 0
     errors: list[str] = []
     try:
         cdp = SyncCdp(browser_ws_url(port), enable_runtime=False)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "minimized": 0, "error": f"browser ws: {exc}"}
+        return {"ok": False, "changed": 0, "error": f"browser ws: {exc}"}
     try:
         seen_windows: set[int] = set()
         for t in list_targets(port):
@@ -324,14 +332,16 @@ def minimize_bridge_chrome_windows(
                 if wid is None or int(wid) in seen_windows:
                     continue
                 seen_windows.add(int(wid))
+                bounds: dict[str, Any] = {"windowState": want}
+                if want == "normal":
+                    bounds.update(
+                        {"left": int(left), "top": int(top), "width": int(width), "height": int(height)}
+                    )
                 cdp.call(
                     "Browser.setWindowBounds",
-                    {
-                        "windowId": int(wid),
-                        "bounds": {"windowState": "minimized"},
-                    },
+                    {"windowId": int(wid), "bounds": bounds},
                 )
-                minimized += 1
+                changed += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
     finally:
@@ -339,12 +349,32 @@ def minimize_bridge_chrome_windows(
             cdp.close()
         except Exception:  # noqa: BLE001
             pass
-    _log(f"Bridge Chrome minimize :{port} windows={minimized}")
+    _log(f"Bridge Chrome windowState={want} :{port} windows={changed}")
     return {
-        "ok": minimized > 0 or not errors,
-        "minimized": minimized,
-        "error": "; ".join(errors[:3]) if errors and minimized == 0 else None,
+        "ok": changed > 0 or not errors,
+        "changed": changed,
+        "state": want,
+        "minimized": changed if want == "minimized" else 0,
+        "error": "; ".join(errors[:3]) if errors and changed == 0 else None,
     }
+
+
+def minimize_bridge_chrome_windows(
+    port: int = CHROME_PORT,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Hide Bridge Chrome to taskbar (CDP minimize)."""
+    return set_bridge_chrome_window_state(port, state="minimized", log=log)
+
+
+def show_bridge_chrome_windows(
+    port: int = CHROME_PORT,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Bring Bridge Chrome on-screen for manual /c/ setup (explicit user action)."""
+    return set_bridge_chrome_window_state(port, state="normal", log=log)
 
 
 def start_bridge_chrome(
@@ -359,7 +389,8 @@ def start_bridge_chrome(
     Start a separate Chrome with dedicated Bridge profile + remote debugging.
     Does not touch the user's default Chrome profile. Does not kill processes.
 
-    ``background=True`` (Dispatcher): start off-screen then minimize via CDP.
+    ``background=True``: start minimized (after CDP up). Prefer visible start for
+    first-time /c/ setup, then Hide via ``minimize_bridge_chrome_windows``.
     Not full headless — ChatGPT needs a real browser for login/composer.
     """
     _log = log or (lambda _m: None)
@@ -387,20 +418,16 @@ def start_bridge_chrome(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-mode",
+        "--window-size=1280,900",
+        "--window-position=80,80",
     ]
+    # Do not start minimized when background=False — user must see setup UI.
     if background:
-        # Real window (needed for ChatGPT) but not in the user's face.
-        args.extend(
-            [
-                "--window-position=-32000,-32000",
-                "--window-size=1280,900",
-                "--start-minimized",
-            ]
-        )
+        args.append("--start-minimized")
     args.append(url)
     _log(
         f"Starting Bridge Chrome profile={profile} port={port}"
-        + (" background" if background else "")
+        + (" background" if background else " visible-setup")
     )
     subprocess.Popen(  # noqa: S603
         args,
@@ -417,6 +444,9 @@ def start_bridge_chrome(
             if background:
                 time.sleep(0.6)
                 out["minimize"] = minimize_bridge_chrome_windows(port, log=_log)
+            else:
+                time.sleep(0.4)
+                out["show"] = show_bridge_chrome_windows(port, log=_log)
             return out
         time.sleep(0.4)
     return {
