@@ -189,6 +189,9 @@ class CliChatApp:
         self.chrome_pin_entry.pack(side=tk.LEFT, padx=4)
         self._bind_entry_clipboard(self.chrome_pin_entry)
         ttk.Button(
+            self.chrome_row, text="Start Chrome", command=self._chrome_start
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(
             self.chrome_row, text="Connect CDP", command=self._chrome_connect
         ).pack(side=tk.LEFT, padx=2)
         ttk.Checkbutton(
@@ -775,6 +778,66 @@ class CliChatApp:
         if show:
             self.chrome_row.pack(fill=tk.X, before=self._body)
 
+    def _chrome_start(self) -> None:
+        """Start Bridge Chrome profile with CDP :9222 — does not kill user Chrome."""
+        if self._busy:
+            messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        port = int(self.budget.prefs.chrome_port or 9222)
+        self.status_var.set(f"Starting Bridge Chrome :{port}…")
+
+        def worker() -> None:
+            try:
+                from bridge.cdp.launch import probe_cdp, start_bridge_chrome
+
+                before = probe_cdp(port)
+                if before.get("cdp_ok"):
+                    self._ui_q.put(
+                        (
+                            "chrome_start_done",
+                            {
+                                "ok": True,
+                                "already": True,
+                                "port": port,
+                                "detail": f"CDP already up :{port}",
+                            },
+                        )
+                    )
+                    return
+                result = start_bridge_chrome(
+                    port=port,
+                    log=lambda m: self._ui_q.put(("status", m)),
+                )
+                after = probe_cdp(port)
+                ok = bool(after.get("cdp_ok")) or bool(result.get("already"))
+                if result.get("error"):
+                    detail = str(result["error"])
+                elif result.get("started"):
+                    detail = "started"
+                elif result.get("already"):
+                    detail = "already"
+                else:
+                    detail = "done"
+                self._ui_q.put(
+                    (
+                        "chrome_start_done",
+                        {
+                            "ok": ok,
+                            "already": bool(result.get("already")),
+                            "started": bool(result.get("started")),
+                            "port": port,
+                            "detail": str(detail),
+                            "browser": after.get("browser"),
+                        },
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(
+                    ("chrome_start_done", {"ok": False, "detail": str(exc), "port": port})
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _chrome_connect(self) -> None:
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
@@ -794,6 +857,17 @@ class CliChatApp:
 
         def worker() -> None:
             try:
+                from bridge.cdp.launch import probe_cdp
+
+                if not probe_cdp(prov.port).get("cdp_ok"):
+                    self._ui_q.put(
+                        (
+                            "chrome_connect_fail",
+                            f"CDP :{prov.port} down — press Start Chrome first "
+                            f"(Bridge profile .chrome-bridge), then open /c/ chat",
+                        )
+                    )
+                    return
                 cid = prov.connect(pin=pin)
                 self.budget.set_pin(cid, port=prov.port)
                 self._ui_q.put(("chrome_connected", cid))
@@ -1709,6 +1783,25 @@ class CliChatApp:
                 elif kind == "chrome_connect_fail":
                     self._append_view("error", str(payload), tag="error", prefix="!")
                     self.status_var.set(f"Chrome connect failed: {payload}")
+                elif kind == "chrome_start_done":
+                    info = payload if isinstance(payload, dict) else {"ok": False, "detail": str(payload)}
+                    port = info.get("port", 9222)
+                    if info.get("ok"):
+                        msg = (
+                            f"Bridge Chrome CDP OK :{port}"
+                            + (" (already)" if info.get("already") else " (started)")
+                            + (f" · {info.get('browser')}" if info.get("browser") else "")
+                            + " · open /c/ chat, then Connect CDP"
+                        )
+                        self._append_view("system", msg, tag="system", prefix="sys")
+                        self._append_event(
+                            CliEvent("session", "chrome cdp ready", msg, provider="Chrome GPT")
+                        )
+                        self.status_var.set(msg)
+                    else:
+                        err = str(info.get("detail") or "Chrome start failed")
+                        self._append_view("error", err, tag="error", prefix="!")
+                        self.status_var.set(f"Chrome start failed: {err}")
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line

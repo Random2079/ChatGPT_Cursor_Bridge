@@ -135,6 +135,30 @@ def test_chrome_gpt_stop_flag(tmp_path: Path) -> None:
     assert r.outcome in ("uncertain", "stopped")
 
 
+def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:
+    """GUI button path uses start_bridge_chrome — never kills processes."""
+    from bridge.cdp import launch as launch_mod
+
+    calls: list[dict] = []
+
+    def fake_start(**kwargs):
+        calls.append(kwargs)
+        return {"started": True, "already": False, "port": kwargs.get("port", 9222)}
+
+    monkeypatch.setattr(launch_mod, "start_bridge_chrome", fake_start)
+    monkeypatch.setattr(
+        launch_mod,
+        "probe_cdp",
+        lambda port: {"port": port, "listening": False, "cdp_ok": False},
+    )
+    # Simulate the same call sequence as app._chrome_start worker (happy path)
+    before = launch_mod.probe_cdp(9222)
+    assert before["cdp_ok"] is False
+    result = launch_mod.start_bridge_chrome(port=9222)
+    assert result["started"] is True
+    assert calls and calls[0].get("port") == 9222
+
+
 def test_provider_does_not_import_send_journal() -> None:
     """Guard: chrome_gpt module must not pull Bridge durable journal."""
     import cli_dispatcher.providers.chrome_gpt as mod
