@@ -31,7 +31,7 @@ Workspace CLI: `%USERPROFILE%\.cli_chat_dispatcher\workspace`
 
 - **Single** — один провайдер, как раньше.
 - **Relay test** — стартер отвечает → диспетчер передаёт ответ другому → максимум **2** пересылки. Отдельная история `Relay` в `sessions.json`. Stop обрывает текущий CLI и следующие hops. Cursor: `--mode ask` (без авто-tool). Codex: `--sandbox read-only`.
-- **Safe task** — одна задача по коду в **отдельном git worktree** (`~/.cli_chat_dispatcher/task_worktrees/`). Send = plan (Codex read-only / Cursor `--mode plan`, **без** `--force`/`--yolo`). Показ команд → **Approve** / **Deny**. Apply выполняет только одобренные shell-команды внутри worktree, лимит шагов (hard cap 8), Stop. Итог: git diff + tests → `logs/latest_safe_task_report.txt`. CDP Bridge / SQLite не трогаются.
+- **Safe task** — одна задача по коду в **отдельном git worktree** (`~/.cli_chat_dispatcher/task_worktrees/`). Send = plan (Codex read-only / Cursor `--mode plan`, **без** `--force`/`--yolo`). Агент может предложить unified **`diff`** + `commands`. Показ diff → **Approve** / **Deny** (без авто-Approve). Apply: только проверенный патч внутри worktree (`git apply --check`→apply); пути с `..`/абсолютные/секреты — блок. Основная копия репо не меняется. После патча — только test/status-команды + поле Tests. Hard cap шагов 8, Stop. Отчёт: `logs/latest_safe_task_report.txt`. CDP Bridge / SQLite не трогаются.
 
 ## Smoke
 

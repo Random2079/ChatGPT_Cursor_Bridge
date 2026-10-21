@@ -22,8 +22,8 @@ from cli_dispatcher.safe_task import (
     MAX_STEPS_HARD_CAP,
     SAFE_TASK_HISTORY_KEY,
     PlanResult,
+    apply_approved_plan,
     build_task_report,
-    run_approved_commands,
     run_plan,
 )
 from cli_dispatcher.session_store import ChatMessage, SessionStore
@@ -536,7 +536,7 @@ class CliChatApp:
         if busy:
             self._set_approve_enabled(False)
         elif self._is_safe_mode() and self._safe_plan is not None:
-            self._set_approve_enabled(True)
+            self._set_approve_enabled(self._safe_plan.can_approve)
 
     def _send(self) -> None:
         if self._busy:
@@ -635,18 +635,39 @@ class CliChatApp:
         if self._busy or self._safe_plan is None:
             return
         plan = self._safe_plan
-        if not plan.commands:
-            messagebox.showinfo(
+        if plan.patch_error:
+            messagebox.showerror(
                 "Safe task",
-                "No ```commands``` block in plan — nothing to run. Deny or re-plan.",
+                f"Patch blocked — cannot Approve:\n{plan.patch_error}",
             )
             return
-        if not messagebox.askyesno(
-            "Approve commands",
-            "Run these commands in the worktree only?\n\n"
-            + "\n".join(f"• {c}" for c in plan.commands[:MAX_STEPS_HARD_CAP]),
-        ):
+        if not plan.can_approve:
+            messagebox.showinfo(
+                "Safe task",
+                "Nothing to apply (need valid ```diff``` and/or ```commands```).",
+            )
             return
+
+        lines: list[str] = []
+        if plan.has_valid_patch:
+            lines.append("PATCH (worktree only):")
+            for f in plan.patch_files:
+                lines.append(f"  • {f}")
+            preview = (plan.patch_text or "")[:1200]
+            lines.append("")
+            lines.append(preview)
+            if plan.patch_text and len(plan.patch_text) > 1200:
+                lines.append("…(truncated)")
+            lines.append("")
+        if plan.commands:
+            lines.append("COMMANDS:")
+            lines.extend(f"  • {c}" for c in plan.commands[:MAX_STEPS_HARD_CAP])
+        lines.append("")
+        lines.append(f"Worktree: {plan.worktree.path}")
+        lines.append(f"Main repo untouched: {plan.worktree.repo}")
+        if not messagebox.askyesno("Approve patch/commands", "\n".join(lines)):
+            return
+
         max_steps = self._parse_max_steps()
         test_cmd = self.test_cmd_var.get().strip()
         self._stop_flag.clear()
@@ -654,16 +675,16 @@ class CliChatApp:
         self.status_var.set("Safe task: applying…")
         self._append_view(
             "system",
-            f"Approved · max_steps={max_steps}",
+            f"Approved · patch_files={len(plan.patch_files)} · max_steps={max_steps}",
             tag="system",
             prefix="sys",
         )
 
         def worker() -> None:
-            apply = run_approved_commands(
-                plan.commands,
-                worktree=plan.worktree.path,
+            apply = apply_approved_plan(
+                plan,
                 max_steps=max_steps,
+                test_cmd=test_cmd,
                 should_stop=self._stop_flag.is_set,
                 on_status=lambda m: self._ui_q.put(("status", m)),
             )
@@ -911,10 +932,28 @@ class CliChatApp:
             self.store.set_session_id(SAFE_TASK_HISTORY_KEY, plan.turn.session_id)
 
         cmds = plan.commands
+        patch_lines: list[str] = []
+        if plan.patch_error:
+            patch_lines.append(f"PATCH BLOCKED: {plan.patch_error}")
+        elif plan.has_valid_patch:
+            patch_lines.append(f"PATCH ok · files={len(plan.patch_files)}")
+            patch_lines.extend(f"  • {f}" for f in plan.patch_files)
+            preview = (plan.patch_text or "")[:800]
+            patch_lines.append(preview)
+            if plan.patch_text and len(plan.patch_text) > 800:
+                patch_lines.append("…(truncated in chat; full in Approve)")
+        else:
+            patch_lines.append("(no ```diff``` block)")
         summary = (
-            f"Plan ready · commands={len(cmds)} · worktree={plan.worktree.path.name}\n"
-            + ("\n".join(f"  • {c}" for c in cmds) if cmds else "  (no ```commands``` block)")
-            + "\n→ Approve to run (capped) or Deny."
+            f"Plan ready · worktree={plan.worktree.path.name}\n"
+            + "\n".join(patch_lines)
+            + "\n"
+            + (
+                "\n".join(f"  cmd • {c}" for c in cmds)
+                if cmds
+                else "  (no ```commands``` block)"
+            )
+            + "\n→ Approve applies patch+tests in worktree only, or Deny."
         )
         self._append_view("system", summary, tag="system", prefix="sys")
         self.store.append_message(
@@ -925,9 +964,16 @@ class CliChatApp:
             self._append_view("error", plan.error, tag="error", prefix="!")
             self.status_var.set(f"Error: {plan.error}")
             self._safe_plan = None
+        elif plan.patch_error and not plan.commands:
+            self._append_view("error", plan.patch_error, tag="error", prefix="!")
+            self.status_var.set(f"Patch blocked: {plan.patch_error}")
+            self._safe_plan = plan  # keep for Deny/report, Approve disabled via can_approve
+            self._set_approve_enabled(False)
         else:
             self._safe_plan = plan
             self.status_var.set("Awaiting Approve / Deny")
+            if not plan.can_approve:
+                self._set_approve_enabled(False)
         try:
             self._save_transcript()
         except OSError:
