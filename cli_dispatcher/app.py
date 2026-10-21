@@ -785,27 +785,45 @@ class CliChatApp:
         return pin
 
     def _pick_chrome_chat(self, chats: list[dict]) -> str | None:
-        """Modal list when several /c/ tabs are open — no manual id hunting."""
+        """Modal list when several /c/ tabs are open — symbols separate old vs test."""
+        from cli_dispatcher.providers.chrome_gpt import format_chrome_chat_label
+
         win = tk.Toplevel(self.root)
-        win.title("Pick ChatGPT chat")
+        win.title("Pick ChatGPT chat (Bridge Chrome only)")
         win.transient(self.root)
         win.grab_set()
         ttk.Label(
             win,
-            text="Several /c/ chats open — pick one (title from Chrome tab):",
+            text=(
+                "Несколько /c/ во Bridge Chrome. Обычный Chrome сюда не попадает.\n"
+                "★ = bridge/dispatcher · ● = test/smoke · ○ = прочий старый чат"
+            ),
         ).pack(anchor=tk.W, padx=10, pady=(10, 4))
-        lb = tk.Listbox(win, width=72, height=min(12, max(4, len(chats))), font=("Segoe UI", 10))
+        lb = tk.Listbox(win, width=88, height=min(12, max(4, len(chats))), font=("Consolas", 10))
         lb.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
         ids: list[str] = []
+        n = 0
         for c in chats:
             cid = str(c.get("conversation_id") or "").strip()
             if not cid:
                 continue
-            title = str(c.get("title") or "ChatGPT")[:60]
-            lb.insert(tk.END, f"{title}  ·  {cid[:18]}…")
+            n += 1
+            lb.insert(tk.END, format_chrome_chat_label(c, index=n))
             ids.append(cid)
+        # Prefer selecting first ★/● if present
+        prefer_idx = 0
+        for i, c in enumerate(chats):
+            from cli_dispatcher.providers.chrome_gpt import chrome_chat_kind
+
+            if chrome_chat_kind(str(c.get("title") or "")) in ("bridge", "test"):
+                # map to listbox index among ids
+                cid = str(c.get("conversation_id") or "").strip()
+                if cid in ids:
+                    prefer_idx = ids.index(cid)
+                    break
         if ids:
-            lb.selection_set(0)
+            lb.selection_set(prefer_idx)
+            lb.see(prefer_idx)
         picked: dict[str, str | None] = {"id": None}
 
         def ok() -> None:
@@ -1816,6 +1834,7 @@ class CliChatApp:
                     how = {
                         "auto": "auto (only /c/ tab)",
                         "preferred": "from pin field",
+                        "tagged": "auto (★/● bridge|test title)",
                         "pick": "picked from list",
                     }.get(reason, reason or "ok")
                     extra = " · Chrome started" if info.get("started") else ""

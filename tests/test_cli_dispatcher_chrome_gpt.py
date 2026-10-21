@@ -9,7 +9,11 @@ import pytest
 
 from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
 from cli_dispatcher.budget import BudgetStore, PROVIDERS
-from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider, resolve_chrome_pin
+from cli_dispatcher.providers.chrome_gpt import (
+    ChromeGptProvider,
+    format_chrome_chat_label,
+    resolve_chrome_pin,
+)
 
 
 class FakeAdapter:
@@ -139,12 +143,21 @@ def test_resolve_chrome_pin_auto_preferred_pick() -> None:
     one = [{"conversation_id": "aaa", "title": "A"}]
     assert resolve_chrome_pin(one) == ("aaa", "auto")
     two = [
-        {"conversation_id": "aaa", "title": "A"},
+        {"conversation_id": "aaa", "title": "Old personal"},
         {"conversation_id": "bbb", "title": "B"},
     ]
     assert resolve_chrome_pin(two)[1] == "need_pick"
     assert resolve_chrome_pin(two, preferred="bbb") == ("bbb", "preferred")
     assert resolve_chrome_pin([])[1] == "empty"
+    # Exactly one Bridge/test title among many → auto tagged
+    mixed = [
+        {"conversation_id": "old1", "title": "Random notes"},
+        {"conversation_id": "tst1", "title": "Bridge test"},
+        {"conversation_id": "old2", "title": "Shopping"},
+    ]
+    assert resolve_chrome_pin(mixed) == ("tst1", "tagged")
+    label = format_chrome_chat_label(mixed[1], index=2)
+    assert "★" in label and "bridge" in label
 
 
 def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:
