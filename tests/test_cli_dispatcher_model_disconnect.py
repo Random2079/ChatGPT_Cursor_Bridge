@@ -86,6 +86,29 @@ def test_iter_stdout_stall() -> None:
     assert raised
 
 
+def test_list_codex_choices_from_cache(tmp_path: Path, monkeypatch) -> None:
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(
+        json.dumps({"models": [{"id": "gpt-6-astra"}, {"id": "gpt-6-luna"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "cli_dispatcher.model_prefs.Path.home",
+        lambda: tmp_path,
+    )
+    # read_codex_models_cache uses Path.home()/.codex/…
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "models_cache.json").write_text(
+        cache.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    from cli_dispatcher.model_prefs import list_codex_model_choices
+
+    choices = list_codex_model_choices()
+    assert "" in choices
+    assert "gpt-6-astra" in choices
+    assert "gpt-6-luna" in choices
+
+
 def test_model_prefs_persist(tmp_path: Path) -> None:
     path = tmp_path / "models.json"
     prefs = ModelPrefs(path)

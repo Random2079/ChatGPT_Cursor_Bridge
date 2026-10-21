@@ -14,15 +14,18 @@ from pathlib import Path
 from cli_dispatcher.model_info import read_codex_config_model, read_cursor_env_model
 from cli_dispatcher.session_store import default_data_dir
 
-# Soft suggestions only — user can type any id the CLI accepts.
+# Soft fallbacks if ~/.codex/models_cache.json missing.
+# ChatGPT-account Codex rejects many API ids (gpt-5.4/o3/…); prefer cache.
 CODEX_SUGGESTIONS = (
     "",  # = config / CLI default
-    "gpt-5.4",
-    "gpt-5.2",
-    "o3",
-    "o4-mini",
-    "gpt-6.1",
+    "gpt-6-astra",
+    "gpt-6-luna",
     "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-5.6-luna",
+    "gpt-5.6-terra",
+    "gpt-5.6-sol",
+    "gpt-reserve",
 )
 
 CURSOR_SUGGESTIONS = (
@@ -81,11 +84,43 @@ class ModelPrefs:
         return ov or None
 
 
+def read_codex_models_cache(path: Path | None = None) -> list[str]:
+    """Ids from Codex desktop cache (what ChatGPT account actually offers)."""
+    path = path or (Path.home() / ".codex" / "models_cache.json")
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    models = raw.get("models") if isinstance(raw, dict) else None
+    out: list[str] = []
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+            elif isinstance(item, dict):
+                for key in ("id", "slug", "model", "model_id"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        out.append(val.strip())
+                        break
+    # de-dupe preserve order
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for m in out:
+        if m not in seen:
+            seen.add(m)
+            uniq.append(m)
+    return uniq
+
+
 def list_codex_model_choices() -> list[str]:
     cfg = read_codex_config_model()
+    cached = read_codex_models_cache()
     out: list[str] = []
     seen: set[str] = set()
-    for m in CODEX_SUGGESTIONS:
+    for m in ("", *cached, *CODEX_SUGGESTIONS[1:]):
         if m not in seen:
             out.append(m)
             seen.add(m)
