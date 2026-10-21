@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from cli_dispatcher.providers.base import ChatProvider, OnDelta, OnStatus, TurnResult
+from cli_dispatcher.providers.base import ChatProvider, OnDelta, OnEvent, OnStatus, TurnResult
 from cli_dispatcher.safe_patch import (
     PatchApplyResult,
     apply_unified_diff,
@@ -188,6 +188,7 @@ def run_plan(
     session_id: str | None = None,
     on_delta: OnDelta | None = None,
     on_status: OnStatus | None = None,
+    on_event: OnEvent | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> PlanResult:
     prompt = build_plan_prompt(task, worktree=worktree.path, repo=worktree.repo)
@@ -196,6 +197,7 @@ def run_plan(
         session_id=session_id,
         on_delta=on_delta,
         on_status=on_status,
+        on_event=on_event,
         should_stop=should_stop,
     )
     send = provider.send
@@ -208,7 +210,14 @@ def run_plan(
             **kwargs,
         )
     except TypeError:
-        turn = send(prompt, **kwargs)
+        kwargs.pop("on_event", None)
+        try:
+            turn = send(prompt, **kwargs)
+        except TypeError:
+            kwargs.pop("workspace", None)
+            kwargs.pop("mode", None)
+            kwargs.pop("force", None)
+            turn = send(prompt, **kwargs)
 
     text = (turn.text or "").strip()
     cmds = parse_commands_block(text)

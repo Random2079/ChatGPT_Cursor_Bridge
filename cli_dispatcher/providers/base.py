@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
+from cli_dispatcher.cli_events import CliEvent
+
 
 OnDelta = Callable[[str], None]
 OnStatus = Callable[[str], None]
+OnEvent = Callable[[CliEvent], None]
 
 
 @dataclass
@@ -29,6 +32,7 @@ class ChatProvider(Protocol):
         session_id: str | None,
         on_delta: OnDelta | None = None,
         on_status: OnStatus | None = None,
+        on_event: OnEvent | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> TurnResult:
         ...

@@ -32,7 +32,9 @@ class FakeProvider:
         session_id: str | None,
         on_delta: Callable[[str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_event: Callable | None = None,  # noqa: ARG002
         should_stop: Callable[[], bool] | None = None,
+        **_kwargs: object,
     ) -> TurnResult:
         self.calls.append((prompt, session_id))
         if should_stop and should_stop():

@@ -7,10 +7,12 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
-from cli_dispatcher.providers.base import OnDelta, OnStatus, TurnResult
+from cli_dispatcher.cli_events import CliEvent, normalize_codex_event, turn_result_event
+from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -60,6 +62,7 @@ class CodexCliProvider:
         session_id: str | None,
         on_delta: OnDelta | None = None,
         on_status: OnStatus | None = None,
+        on_event: OnEvent | None = None,
         should_stop: Callable[[], bool] | None = None,
         workspace: Path | None = None,
         mode: str | None = None,  # noqa: ARG002 — API parity with Cursor (always read-only)
@@ -67,10 +70,16 @@ class CodexCliProvider:
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
-            return TurnResult(text="", error="codex.exe not found (OpenAI Codex CLI)")
+            err = "codex.exe not found (OpenAI Codex CLI)"
+            if on_event:
+                on_event(turn_result_event(provider=self.name, text="", error=err, stopped=False, elapsed_s=0.0))
+            return TurnResult(text="", error=err)
 
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        if on_event:
+            on_event(CliEvent("stage", "CLI started", provider=self.name))
         # Flags like --color / -C / --sandbox belong to `codex exec`, not to
         # the `resume` subcommand — put them before `resume` or CLI rejects them.
         # Safe task / default: always read-only (no force/yolo).
@@ -128,6 +137,10 @@ class CodexCliProvider:
                 except json.JSONDecodeError:
                     continue
                 events.append(ev)
+                if on_event:
+                    ne = normalize_codex_event(ev, provider=self.name)
+                    if ne:
+                        on_event(ne)
                 et = ev.get("type")
                 if et == "thread.started" and ev.get("thread_id"):
                     thread_id = str(ev["thread_id"])
@@ -156,6 +169,17 @@ class CodexCliProvider:
                 self._proc = None
 
         text = "\n".join(parts).strip()
+        elapsed = time.monotonic() - t0
+        if on_event:
+            on_event(
+                turn_result_event(
+                    provider=self.name,
+                    text=text,
+                    error=err if not text else None,
+                    stopped=stopped,
+                    elapsed_s=elapsed,
+                )
+            )
         return TurnResult(
             text=text,
             session_id=thread_id,

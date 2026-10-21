@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from cli_dispatcher.providers.base import ChatProvider, OnDelta, OnStatus, TurnResult
+from cli_dispatcher.providers.base import ChatProvider, OnDelta, OnEvent, OnStatus, TurnResult
 
 RELAY_HISTORY_KEY = "Relay"
 MAX_RELAYS = 2
@@ -66,6 +66,7 @@ def run_relay(
     on_turn_start: OnTurnStart | None = None,
     on_delta: OnDelta | None = None,
     on_status: OnStatus | None = None,
+    on_event: OnEvent | None = None,
     should_stop: Callable[[], bool] | None = None,
     active_provider_out: list[str] | None = None,
 ) -> RelayRunResult:
@@ -130,6 +131,7 @@ def run_relay(
             session_id=sess.get(current_provider),
             on_delta=on_delta,
             on_status=on_status,
+            on_event=on_event,
             should_stop=should_stop,
         )
         if result.session_id:

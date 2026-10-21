@@ -26,6 +26,7 @@ from cli_dispatcher.safe_task import (
     build_task_report,
     run_plan,
 )
+from cli_dispatcher.cli_events import CliEvent
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 from cli_dispatcher.transcript_log import logs_dir, write_snapshot
 from cli_dispatcher.worktree_ops import create_task_worktree
@@ -39,8 +40,8 @@ class CliChatApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("CLI Chat Dispatcher")
-        self.root.minsize(720, 520)
-        self.root.geometry("900x640")
+        self.root.minsize(960, 620)
+        self.root.geometry("1100x720")
 
         self.store = SessionStore()
         self.workspace = _default_workspace()
@@ -62,8 +63,9 @@ class CliChatApp:
         self._relay_running = False
         self._safe_plan: PlanResult | None = None
         self.project_var = tk.StringVar(value="")
-        self.test_cmd_var = tk.StringVar(value="python -m pytest -q")
+        self.test_cmd_var = tk.StringVar(value="git status --short")
         self.max_steps_var = tk.StringVar(value=str(MAX_STEPS_DEFAULT))
+        self._chat_id_by_list_index: list[str] = []
 
         self._build()
         self._load_history()
@@ -100,6 +102,7 @@ class CliChatApp:
         ttk.Label(top, text="Session:").pack(side=tk.LEFT)
         ttk.Entry(top, textvariable=self.session_var, width=28).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="New chat", command=self._new_chat).pack(side=tk.LEFT, padx=4)
+        ttk.Button(top, text="Open chat", command=self._open_selected_chat).pack(side=tk.LEFT, padx=2)
         ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
 
@@ -120,21 +123,55 @@ class CliChatApp:
         self.steps_entry.pack(side=tk.LEFT, padx=4)
         self._bind_entry_clipboard(self.steps_entry)
 
+        body = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
+        body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+
+        left = ttk.Frame(body, padding=4)
+        body.add(left, weight=1)
+        ttk.Label(left, text="Saved chats").pack(anchor=tk.W)
+        self.chats_list = tk.Listbox(left, exportselection=False, font=("Segoe UI", 9), height=12)
+        self.chats_list.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        self.chats_list.bind("<Double-Button-1>", lambda _e: self._open_selected_chat())
+
+        right = ttk.Panedwindow(body, orient=tk.VERTICAL)
+        body.add(right, weight=4)
+
+        chat_frame = ttk.Frame(right)
+        right.add(chat_frame, weight=3)
         self.chat = scrolledtext.ScrolledText(
-            self.root,
+            chat_frame,
             wrap=tk.WORD,
             state=tk.DISABLED,
             font=("Segoe UI", 10),
             padx=8,
             pady=8,
         )
-        self.chat.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+        self.chat.pack(fill=tk.BOTH, expand=True)
         self.chat.tag_configure("user", foreground="#0b57d0")
         self.chat.tag_configure("assistant", foreground="#1a1a1a")
         self.chat.tag_configure("system", foreground="#666666", font=("Segoe UI", 9, "italic"))
         self.chat.tag_configure("error", foreground="#b00020")
         self.chat.tag_configure("relay", foreground="#5b21b6")
         self._bind_chat_clipboard(self.chat)
+
+        ev_frame = ttk.Frame(right)
+        right.add(ev_frame, weight=1)
+        ttk.Label(ev_frame, text="Live CLI events (real JSONL only)").pack(anchor=tk.W)
+        self.events = scrolledtext.ScrolledText(
+            ev_frame,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("Consolas", 9),
+            height=8,
+            padx=6,
+            pady=4,
+        )
+        self.events.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+        self.events.tag_configure("error", foreground="#b00020")
+        self.events.tag_configure("tool", foreground="#5b21b6")
+        self.events.tag_configure("result", foreground="#0b57d0")
+        self.events.tag_configure("session", foreground="#066")
+        self.events.tag_configure("stage", foreground="#444")
 
         bottom = ttk.Frame(self.root, padding=8)
         bottom.pack(fill=tk.X)
@@ -162,10 +199,73 @@ class CliChatApp:
 
         self.hint = ttk.Label(
             bottom,
-            text="Ctrl+Enter send · Ctrl+V paste · Copy log · Safe task: plan→Approve→capped cmds",
+            text="Ctrl+Enter · events=real CLI JSONL · New chat keeps old chats · Open/double-click to resume",
             foreground="#666",
         )
         self.hint.pack(anchor=tk.W, pady=(6, 0))
+
+    def _store_key(self) -> str:
+        return self._history_key()
+
+    def _refresh_chats_list(self) -> None:
+        key = self._store_key()
+        active = self.store.get_active_chat_id(key)
+        self.chats_list.delete(0, tk.END)
+        self._chat_id_by_list_index = []
+        for meta in self.store.list_chats(key=key):
+            mark = "● " if meta.id == active else "  "
+            sid = (meta.session_id or "—")[:10]
+            label = f"{mark}{meta.title}  [{sid}]  ·{meta.message_count}"
+            self.chats_list.insert(tk.END, label)
+            self._chat_id_by_list_index.append(meta.id)
+
+    def _open_selected_chat(self) -> None:
+        if self._busy:
+            messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        sel = self.chats_list.curselection()
+        if not sel:
+            messagebox.showinfo("Chats", "Select a chat in the list.")
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._chat_id_by_list_index):
+            return
+        chat_id = self._chat_id_by_list_index[idx]
+        meta = self.store.open_chat(chat_id)
+        if meta is None:
+            return
+        # Align mode/provider with opened chat when possible
+        if meta.mode in ("Single", "Relay test", "Safe task"):
+            self.mode_var.set(meta.mode)
+        if meta.key in ("Codex", "Cursor") and meta.mode == "Single":
+            self.provider_name.set(meta.key)
+        elif meta.provider in self.providers and meta.mode == "Single":
+            self.provider_name.set(meta.provider)
+        self._on_mode_change()
+        self._append_event(
+            CliEvent(
+                "session",
+                "opened saved chat",
+                f"{meta.title} · session={meta.session_id or '—'}",
+                provider=meta.provider or meta.key,
+            )
+        )
+        self.status_var.set(f"Opened: {meta.title}")
+
+    def _clear_events(self) -> None:
+        self.events.configure(state=tk.NORMAL)
+        self.events.delete("1.0", tk.END)
+        self.events.configure(state=tk.DISABLED)
+
+    def _append_event(self, ev: CliEvent) -> None:
+        tag = ev.kind if ev.kind in ("error", "tool", "result", "session", "stage") else "stage"
+        self.events.configure(state=tk.NORMAL)
+        self.events.insert(tk.END, ev.line() + "\n", tag)
+        self.events.configure(state=tk.DISABLED)
+        self.events.see(tk.END)
+
+    def _emit_cli_event(self, ev: CliEvent) -> None:
+        self._ui_q.put(("cli_event", ev))
 
     def _browse_project(self) -> None:
         path = filedialog.askdirectory(
@@ -418,6 +518,7 @@ class CliChatApp:
             sid = self.store.get_session_id(SAFE_TASK_HISTORY_KEY)
             self.session_var.set(sid or "")
             self._reload_chat_view()
+            self._refresh_chats_list()
             self._set_approve_enabled(self._safe_plan is not None)
             return
         self.safe_row.pack_forget()
@@ -429,10 +530,11 @@ class CliChatApp:
             )
             self._refresh_relay_session_label()
             self._reload_chat_view()
+            self._refresh_chats_list()
             return
         self.provider_label.configure(text="Provider:")
         self.hint.configure(
-            text="Ctrl+Enter to send · uses local Codex / Cursor CLI (subscription) · no Chrome"
+            text="Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
         )
         self._on_provider_change()
 
@@ -454,6 +556,7 @@ class CliChatApp:
         sid = self.store.get_session_id(name)
         self.session_var.set(sid or "")
         self._reload_chat_view()
+        self._refresh_chats_list()
 
     def _load_history(self) -> None:
         self._on_mode_change()
@@ -502,30 +605,45 @@ class CliChatApp:
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
         if self._is_relay_mode():
-            if not messagebox.askyesno("New chat", "Clear Relay test history and both session IDs?"):
+            if not messagebox.askyesno(
+                "New chat",
+                "Start a new Relay chat? Previous Relay chats stay in the list.",
+            ):
                 return
             self.store.clear_relay()
             self._refresh_relay_session_label()
             self._reload_chat_view()
-            self.status_var.set("Relay: new chat")
+            self._refresh_chats_list()
+            self._clear_events()
+            self.status_var.set("Relay: new chat (old kept)")
             return
         if self._is_safe_mode():
-            if not messagebox.askyesno("New chat", "Clear Safe task history and pending plan?"):
+            if not messagebox.askyesno(
+                "New chat",
+                "Start a new Safe task chat? Previous Safe chats stay in the list.",
+            ):
                 return
             self.store.clear_session(SAFE_TASK_HISTORY_KEY)
             self._safe_plan = None
             self._set_approve_enabled(False)
             self.session_var.set("")
             self._reload_chat_view()
-            self.status_var.set("Safe task: new")
+            self._refresh_chats_list()
+            self._clear_events()
+            self.status_var.set("Safe task: new (old kept)")
             return
         name = self.provider_name.get()
-        if not messagebox.askyesno("New chat", f"Clear {name} session and history?"):
+        if not messagebox.askyesno(
+            "New chat",
+            f"Start a new {name} chat? Previous chats stay in the list (resume via Open).",
+        ):
             return
         self.store.clear_session(name)
         self.session_var.set("")
         self._reload_chat_view()
-        self.status_var.set(f"{name}: new chat")
+        self._refresh_chats_list()
+        self._clear_events()
+        self.status_var.set(f"{name}: new chat (old kept)")
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -625,6 +743,7 @@ class CliChatApp:
                 session_id=None,
                 on_delta=on_delta,
                 on_status=on_status,
+                on_event=self._emit_cli_event,
                 should_stop=self._stop_flag.is_set,
             )
             self._ui_q.put(("safe_plan_done", ("ok", plan)))
@@ -768,6 +887,7 @@ class CliChatApp:
                 session_id=sid,
                 on_delta=on_delta,
                 on_status=on_status,
+                on_event=self._emit_cli_event,
                 should_stop=self._stop_flag.is_set,
             )
             self._ui_q.put(("done_single", result))
@@ -814,6 +934,7 @@ class CliChatApp:
             def on_status(msg: str) -> None:
                 self._ui_q.put(("status", msg))
 
+            self._emit_cli_event(CliEvent("stage", "relay run started", provider=starter))
             result = run_relay(
                 self.providers,
                 starter=starter,
@@ -823,8 +944,17 @@ class CliChatApp:
                 on_turn_start=on_turn_start,
                 on_delta=on_delta,
                 on_status=on_status,
+                on_event=self._emit_cli_event,
                 should_stop=self._stop_flag.is_set,
                 active_provider_out=self._active_provider,
+            )
+            self._emit_cli_event(
+                CliEvent(
+                    "result",
+                    "relay finished",
+                    f"turns={len(result.turns)} relays={result.relays_done}",
+                    provider=starter,
+                )
             )
             self._ui_q.put(("done_relay", result))
 
@@ -861,6 +991,8 @@ class CliChatApp:
                         sid = str(payload).split("=", 1)[1].strip()
                         if sid:
                             self.session_var.set(sid)
+                elif kind == "cli_event":
+                    self._append_event(payload)
                 elif kind == "safe_sys":
                     self._append_view("system", str(payload), tag="system", prefix="sys")
                     self.store.append_message(
@@ -978,6 +1110,7 @@ class CliChatApp:
             self._save_transcript()
         except OSError:
             pass
+        self._refresh_chats_list()
         self._set_busy(False)
 
     def _finish_safe_apply(self, report) -> None:
@@ -1003,6 +1136,7 @@ class CliChatApp:
             )
         except OSError:
             self.status_var.set("Safe task done")
+        self._refresh_chats_list()
         self._set_busy(False)
 
     def _finish_single(self, result) -> None:
@@ -1046,6 +1180,7 @@ class CliChatApp:
             self._save_transcript()
         except OSError:
             pass
+        self._refresh_chats_list()
         self._set_busy(False)
 
     def _finish_relay(self, result) -> None:
@@ -1107,6 +1242,7 @@ class CliChatApp:
             self._save_transcript()
         except OSError:
             pass
+        self._refresh_chats_list()
         self._set_busy(False)
 
     def _on_close(self) -> None:

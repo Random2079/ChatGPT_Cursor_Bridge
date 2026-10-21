@@ -7,10 +7,12 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
-from cli_dispatcher.providers.base import OnDelta, OnStatus, TurnResult
+from cli_dispatcher.cli_events import CliEvent, normalize_cursor_event, turn_result_event
+from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -66,6 +68,7 @@ class CursorCliProvider:
         session_id: str | None,
         on_delta: OnDelta | None = None,
         on_status: OnStatus | None = None,
+        on_event: OnEvent | None = None,
         should_stop: Callable[[], bool] | None = None,
         workspace: Path | None = None,
         mode: str = "ask",
@@ -73,10 +76,16 @@ class CursorCliProvider:
     ) -> TurnResult:
         base = find_agent_cmd()
         if base is None:
-            return TurnResult(text="", error="Cursor agent CLI not found (agent / cursor-agent)")
+            err = "Cursor agent CLI not found (agent / cursor-agent)"
+            if on_event:
+                on_event(turn_result_event(provider=self.name, text="", error=err, stopped=False, elapsed_s=0.0))
+            return TurnResult(text="", error=err)
 
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        if on_event:
+            on_event(CliEvent("stage", f"CLI started · mode={mode}", provider=self.name))
         use_mode = mode if mode in ("ask", "plan") else "ask"
         cmd = [
             *base,
@@ -140,6 +149,10 @@ class CursorCliProvider:
                 except json.JSONDecodeError:
                     continue
                 events.append(ev)
+                if on_event:
+                    ne = normalize_cursor_event(ev, provider=self.name)
+                    if ne:
+                        on_event(ne)
                 et = ev.get("type")
                 if et == "system" and ev.get("subtype") == "init":
                     if ev.get("session_id"):
@@ -183,6 +196,17 @@ class CursorCliProvider:
                 self._proc = None
 
         text = (result_text or "".join(chunks)).strip()
+        elapsed = time.monotonic() - t0
+        if on_event:
+            on_event(
+                turn_result_event(
+                    provider=self.name,
+                    text=text,
+                    error=err if not text else None,
+                    stopped=stopped,
+                    elapsed_s=elapsed,
+                )
+            )
         return TurnResult(
             text=text,
             session_id=chat_id,
