@@ -28,18 +28,8 @@ CODEX_SUGGESTIONS = (
     "gpt-reserve",
 )
 
-CURSOR_SUGGESTIONS = (
-    "",
-    "auto",
-    "composer-2.5",
-    "composer-2.5-fast",
-    "gpt-5.2",
-    "gpt-5.3-codex",
-    "gpt-5.3-codex-high",
-    "claude-sonnet-5-thinking-high",
-    "claude-opus-5-5-medium",
-    "grok-4.7-high",
-)
+# Verified locally by Cursor CLI; other choices come only from its catalog.
+CURSOR_SUGGESTIONS = ("", "auto", "composer-2.5")
 
 
 class ModelPrefs:
@@ -116,23 +106,20 @@ def read_codex_models_cache(path: Path | None = None) -> list[str]:
 
 
 def list_codex_model_choices() -> list[str]:
-    cfg = read_codex_config_model()
     cached = read_codex_models_cache()
     out: list[str] = []
     seen: set[str] = set()
-    for m in ("", *cached, *CODEX_SUGGESTIONS[1:]):
+    for m in ("", *(cached or CODEX_SUGGESTIONS[1:])):
         if m not in seen:
             out.append(m)
             seen.add(m)
-    if cfg and cfg not in seen:
-        out.insert(1, cfg)
     return out
 
 
 def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
     cached = default_data_dir() / "cursor_models_cache.txt"
     lines: list[str] = []
-    if refresh or not cached.is_file():
+    if refresh:
         try:
             from cli_dispatcher.providers.cursor_cli import find_agent_cmd
 
@@ -148,7 +135,7 @@ def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
                     check=False,
                 )
                 text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                for line in text.splitlines():
+                for line in (text.splitlines() if proc.returncode == 0 else []):
                     # "gpt-5.2 - GPT-5.2"
                     m = re.match(r"^([a-zA-Z0-9._\[\]=,+\-]+)\s+- ", line.strip())
                     if m:
@@ -169,13 +156,10 @@ def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
             lines = []
     out: list[str] = []
     seen: set[str] = set()
-    for m in ("", *CURSOR_SUGGESTIONS[1:], *lines):
+    for m in ("", *(lines or CURSOR_SUGGESTIONS[1:])):
         if m not in seen:
             out.append(m)
             seen.add(m)
-    env_m = read_cursor_env_model()
-    if env_m and env_m not in seen:
-        out.insert(1, env_m)
     return out
 
 

@@ -206,7 +206,7 @@ def test_connect_keeps_chrome_visible_until_setup() -> None:
     assert "chrome_setup_var" in app_src
     hide = app_src[app_src.index("def _chrome_hide_window") : app_src.index("def _chrome_ready")]
     assert "minimize_bridge_chrome_windows" in hide
-    assert "Setup is not finished yet" in hide or "не подключ" in hide.lower()
+    assert "Подключение ещё не завершено" in hide
 
 
 def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
@@ -224,8 +224,8 @@ def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
         app.chrome_pin_var = tk.StringVar(value="")
         app.chrome_setup_var = tk.StringVar(value="")
         steps = CliChatApp._chrome_setup_steps_text(app)
-        assert dispatcher_ux.CHROME_BTN_SHOW in steps
-        assert dispatcher_ux.CHROME_BTN_CONNECT in steps
+        assert "Подключить ChatGPT" in steps
+        assert "не отправляет сообщения" in steps
     finally:
         root.destroy()
 

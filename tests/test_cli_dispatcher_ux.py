@@ -132,10 +132,10 @@ def test_chrome_setup_copy_uses_button_constants() -> None:
         app.root = root
         app.chrome_setup_var = tk.StringVar(value="")
         steps = CliChatApp._chrome_setup_steps_text(app)
-        assert dispatcher_ux.CHROME_BTN_SHOW in steps
-        assert dispatcher_ux.CHROME_BTN_CONNECT in steps
+        assert "Подключить ChatGPT" in steps
+        assert "не отправляет сообщения" in steps
         CliChatApp._set_chrome_setup(app, 2, "тест")
         line = app.chrome_setup_var.get()
-        assert "шаг 2/5" in line
+        assert line == "тест"
     finally:
         root.destroy()

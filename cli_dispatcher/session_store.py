@@ -85,6 +85,10 @@ class SessionStore:
             for c in chats
         }
         changed = False
+        for chat in chats:
+            if chat.get("key") == "Chrome GPT" and chat.get("provider") != "Chrome GPT":
+                chat["provider"] = "Chrome GPT"
+                changed = True
         for key, bucket in providers.items():
             if not isinstance(bucket, dict):
                 continue
@@ -127,7 +131,7 @@ class SessionStore:
 
     @staticmethod
     def _default_provider_for_key(key: str) -> str:
-        if key in ("Codex", "Cursor"):
+        if key in ("Codex", "Cursor", "Chrome GPT"):
             return key
         return "Codex"
 
@@ -267,6 +271,20 @@ class SessionStore:
             updated_at=str(chat.get("updated_at") or ""),
             message_count=len(chat.get("messages") or []),
         )
+
+    def open_chrome_conversation(self, conversation_id: str) -> str:
+        """Bind explicit browser selection without mixing different conversations."""
+        if not conversation_id.strip():
+            raise ValueError("Chrome conversation id is required")
+        for meta in self.list_chats(key="Chrome GPT"):
+            if meta.session_id == conversation_id:
+                self.open_chat(meta.id)
+                return meta.id
+        active = self._ensure_active("Chrome GPT")
+        if active.get("session_id") or active.get("messages"):
+            self.start_new_chat("Chrome GPT")
+        self.set_session_id("Chrome GPT", conversation_id)
+        return str(self.get_active_chat_id("Chrome GPT"))
 
     def get_session_id(self, provider: str) -> str | None:
         chat = self._ensure_active(provider)

@@ -47,7 +47,10 @@ class ChromeGptProvider:
         return "chatgpt-web"
 
     def set_pin(self, conversation_id: str | None, *, port: int | None = None) -> None:
-        self.pin = (conversation_id or "").strip() or None
+        wanted = (conversation_id or "").strip() or None
+        if wanted == self.pin and (port is None or int(port) == self.port):
+            return
+        self.pin = wanted
         if port is not None:
             self.port = int(port)
         # Drop live adapter so next send rebinds to new pin
@@ -221,7 +224,7 @@ class ChromeGptProvider:
             on_status("Chrome GPT → waiting for reply…")
 
         deadline = time.monotonic() + self.reply_timeout
-        generating_seen = False
+        text = ""
         while time.monotonic() < deadline:
             if stopped():
                 return TurnResult(
@@ -245,12 +248,25 @@ class ChromeGptProvider:
                     model=self.configured_model(),
                 )
             if busy:
-                generating_seen = True
                 time.sleep(self.poll_interval)
                 continue
-            # Not streaming — if we never saw streaming, still try read after short settle
-            if not generating_seen:
-                time.sleep(min(0.8, self.poll_interval * 2))
+            try:
+                text = str(adapter.copy_last_response() or "")
+            except AdapterAmbiguity as exc:
+                msg = str(exc)
+                transient = (
+                    "ChatGPT still generating", "ChatGPT streaming during read",
+                    "ChatGPT streaming during correlated read", "ChatGPT: correlated reply unstable",
+                    "ChatGPT: refuse uncorrelated assistant turn — no reply paired to outbound",
+                )
+                if any(msg.startswith(prefix) for prefix in transient):
+                    time.sleep(self.poll_interval)
+                    continue
+                return TurnResult(text="", session_id=self.pin, error=msg,
+                                  outcome="uncertain", model=self.configured_model())
+            except Exception as exc:
+                return TurnResult(text="", session_id=self.pin, error=str(exc),
+                                  outcome="disconnect", model=self.configured_model())
             break
         else:
             err = f"Chrome GPT reply timeout after {self.reply_timeout:.0f}s (no auto-retry)"
@@ -261,28 +277,6 @@ class ChromeGptProvider:
                 session_id=self.pin,
                 error=err,
                 outcome="stalled",
-                model=self.configured_model(),
-            )
-
-        try:
-            text = str(adapter.copy_last_response() or "")  # type: ignore[attr-defined]
-        except AdapterAmbiguity as exc:
-            msg = str(exc)
-            if on_event:
-                on_event(CliEvent("error", "read failed", msg, provider=self.name))
-            return TurnResult(
-                text="",
-                session_id=self.pin,
-                error=msg,
-                outcome="uncertain",
-                model=self.configured_model(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            return TurnResult(
-                text="",
-                session_id=self.pin,
-                error=str(exc),
-                outcome="error",
                 model=self.configured_model(),
             )
 

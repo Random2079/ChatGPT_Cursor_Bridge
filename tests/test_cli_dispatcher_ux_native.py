@@ -243,3 +243,91 @@ def test_native_approval_receives_full_patch_and_cancel_never_applies(gui, tmp_p
     assert patch in seen[0]
     assert not gui._busy
     assert gui._safe_plan is plan
+
+
+def test_native_chrome_connect_open_send_reply_and_reopen(gui, monkeypatch):
+    from cli_dispatcher.providers.base import TurnResult
+    calls = []
+    provider = gui.providers['Chrome GPT']
+    monkeypatch.setattr(provider, 'connect', lambda **kw: kw['pin'])
+    monkeypatch.setattr(provider, 'send', lambda text, **kw: (calls.append((text, kw['session_id'])) or TurnResult(text='chrome reply', session_id=kw['session_id'], outcome='ok')))
+    gui.chrome_pin_var.set('old-pin')
+    gui._ux.chrome_chat_ids[:] = ['selected-pin']
+    gui._ux.chrome_chat_list.insert('end', 'Dispatcher test')
+    gui._ux.chrome_chat_list.selection_set(0)
+    gui._chrome_connect_selected()
+    _pump(gui, lambda: gui.store.get_session_id('Chrome GPT') == 'selected-pin')
+    gui._open_connected_chrome_chat()
+    gui.root.update()
+    assert gui.provider_name.get() == 'Chrome GPT'
+    assert gui.session_var.get() == 'selected-pin'
+    gui.input.insert('1.0', 'test')
+    gui._send()
+    _pump(gui, lambda: not gui._busy)
+    assert calls == [('test', 'selected-pin')]
+    assert 'chrome reply' in gui.chat.get('1.0', 'end')
+    meta = gui.store.list_chats(key='Chrome GPT')[0]
+    gui.budget.set_pin('different-global-pin')
+    gui.provider_name.set('Codex')
+    gui._on_provider_change()
+    gui._chat_id_by_list_index = [meta.id]
+    gui.chats_list.delete(0, 'end')
+    gui.chats_list.insert('end', meta.title)
+    gui.chats_list.selection_set(0)
+    gui._open_selected_chat()
+    assert gui.provider_name.get() == 'Chrome GPT'
+    assert gui.session_var.get() == 'selected-pin'
+
+
+def test_native_technical_fields_and_models_are_readonly(gui):
+    for widget in (gui.session_entry, gui.chrome_pin_entry, gui.codex_model_box, gui.cursor_model_box):
+        assert str(widget.cget('state')) == 'readonly'
+    gui.session_var.set('copy-me')
+    gui.session_entry.delete(0, 'end')
+    gui.session_entry.insert(0, 'changed')
+    assert gui.session_var.get() == 'copy-me'
+
+
+def test_native_first_run_connects_after_manual_message_without_provider_send(gui, monkeypatch):
+    import cli_dispatcher.chrome_setup as setup_mod
+    import bridge.cdp.launch as launch
+    calls=[]
+    class Setup:
+        def __init__(self, **kw): pass
+        def prepare(self):
+            calls.append('prepare')
+            return 'manual setup text'
+        def check(self):
+            calls.append('check')
+            return 'owned-conversation'
+    monkeypatch.setattr(setup_mod, 'ChromeSetup', Setup)
+    monkeypatch.setattr(launch, 'probe_cdp', lambda port: {'cdp_ok': True})
+    monkeypatch.setattr(launch, 'show_bridge_chrome_windows', lambda port: None)
+    monkeypatch.setattr(gui.providers['Chrome GPT'], 'connect', lambda **kw: calls.append(('connect',kw['pin'])))
+    gui.chrome_connect_btn.invoke()
+    _pump(gui, lambda: gui.store.get_session_id('Chrome GPT') == 'owned-conversation')
+    assert gui.provider_name.get() == 'Chrome GPT'
+    assert gui.session_var.get() == 'owned-conversation'
+    assert calls == ['prepare', 'check', ('connect', 'owned-conversation')]
+    assert 'подключён' in gui.status_var.get()
+    assert not gui.store.get_messages('Chrome GPT')  # no invented sent/received turn
+
+
+def test_native_cancel_ignores_late_setup_result(gui):
+    import threading
+    cancel=threading.Event()
+    gui._chrome_setup_cancel=cancel
+    gui._chrome_connecting=True
+    gui._cancel_chrome_setup()
+    gui._ui_q.put(('chrome_first_done', (cancel, 'late-conversation')))
+    gui._drain_ui()
+    assert cancel.is_set()
+    assert not gui.store.get_session_id('Chrome GPT')
+    assert not gui._chrome_connecting
+
+
+def test_native_setup_copy_contains_no_technical_address(gui):
+    text=gui.chrome_setup_var.get()
+    assert 'Подключить ChatGPT' in text
+    assert '/c/' not in text and 'profile' not in text
+    assert str(gui.chrome_connect_btn.cget('text')) == 'Подключить ChatGPT'
