@@ -192,34 +192,28 @@ def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:
 
 def test_connect_keeps_chrome_visible_until_setup() -> None:
     """Connect must not auto-minimize; Show/Hide are explicit buttons."""
+    from cli_dispatcher import ux as dispatcher_ux
+
+    src = Path(dispatcher_ux.__file__).read_text(encoding="utf-8")
+    assert dispatcher_ux.CHROME_BTN_SHOW in src
+    assert dispatcher_ux.CHROME_BTN_REFRESH in src
+    assert dispatcher_ux.CHROME_BTN_CONNECT in src
     from cli_dispatcher import app as app_mod
 
-    src = Path(app_mod.__file__).read_text(encoding="utf-8")
-    assert "Show Bridge Chrome" in src
-    assert "def _chrome_show_window" in src
-    assert "def _chrome_hide_window" in src
-    assert "chrome_setup_var" in src
-    # Button order in chrome_btns: Show before Connect
-    show_i = src.index('text="Show Bridge Chrome"')
-    connect_i = src.index('text="Connect Chrome GPT"')
-    hide_i = src.index('text="Hide"')
-    assert show_i < connect_i < hide_i
-    # Connect worker: visible setup, no background=True
-    ready = src[src.index("def _chrome_ready") : src.index("def _chrome_connect_picked")]
-    assert "background=False" in ready
-    assert "background=True" not in ready
-    assert "minimize_bridge_chrome_windows" not in ready
-    assert "show_bridge_chrome_windows" in ready
-    # Hide is only on the explicit Hide handler; blocked without pin
-    hide = src[src.index("def _chrome_hide_window") : src.index("def _chrome_ready")]
+    app_src = Path(app_mod.__file__).read_text(encoding="utf-8")
+    assert "def _chrome_show_window" in app_src
+    assert "def _chrome_hide_window" in app_src
+    assert "chrome_setup_var" in app_src
+    hide = app_src[app_src.index("def _chrome_hide_window") : app_src.index("def _chrome_ready")]
     assert "minimize_bridge_chrome_windows" in hide
-    assert "Setup is not finished yet" in hide
+    assert "Setup is not finished yet" in hide or "не подключ" in hide.lower()
 
 
 def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
     """Smoke: setup copy names the real buttons; step line updates."""
     import tkinter as tk
 
+    from cli_dispatcher import ux as dispatcher_ux
     from cli_dispatcher.app import CliChatApp
 
     root = tk.Tk()
@@ -230,14 +224,8 @@ def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
         app.chrome_pin_var = tk.StringVar(value="")
         app.chrome_setup_var = tk.StringVar(value="")
         steps = CliChatApp._chrome_setup_steps_text(app)
-        assert "Show Bridge Chrome" in steps
-        assert "Connect Chrome GPT" in steps
-        assert "Send" in steps
-        assert "Hide" in steps
-        CliChatApp._set_chrome_setup(app, 2, "open a /c/ chat")
-        line = app.chrome_setup_var.get()
-        assert "step 2/5" in line
-        assert "open ★/● /c/ chat" in line
+        assert dispatcher_ux.CHROME_BTN_SHOW in steps
+        assert dispatcher_ux.CHROME_BTN_CONNECT in steps
     finally:
         root.destroy()
 

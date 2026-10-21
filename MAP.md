@@ -141,3 +141,9 @@ app.py / tools/run_live_test.py
 ✅ Budget foundation: `budget.json` request counts + escalate=OFF · pin `/c/`  
 ⬜ Live Chrome GPT — только по разрешению · Queue ещё без Chrome GPT hops  
 🚫 Нет parallel / yolo / auto-retry / merge-push / правок `send_journal`
+
+## UX Dispatcher — 2026-10-21
+
+Ветка `ai/cli-chat-dispatcher`: основной путь «Задачи», отдельные «Чаты», «Агенты и подключения», «Диагностика». Канон запуска и названий кнопок — `cli_dispatcher/README.md`. Контекстная кнопка, очередь принимает задачи во время работы, полный scrollable approval, отдельное окно результата, статусы/модели, wizard выбора Chrome-чата, раздельные черновики. Backend ролей сохранён (Codex plan/review, Cursor readonly notes); произвольный выбор ролей не реализован. Старый Bridge/SQLite не менялись. Native GUI визуально проверен в изолированном OFFLINE окне; реальные CLI/CDP запросы не выполнялись. Новые регрессии: `tests/test_cli_dispatcher_ux*.py`.
+
+Проверки UX: полный набор Dispatcher — **98 passed, 2 skipped** (повторная инициализация Tcl); после добавления проверки полного approval отдельно native **11 passed**, без предупреждений. Visual: Tasks, Agents/Chrome discovery в настоящем OFFLINE Tk-окне; после небольших финальных правок подписей повторный visual не выполнялся. Посторонняя правка `model_prefs.py` оставлена вне UX-коммита.

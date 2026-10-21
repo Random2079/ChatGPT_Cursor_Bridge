@@ -1,4 +1,4 @@
-"""Minimal Windows Tk chat dispatcher — Codex / Cursor CLI, no Chrome."""
+"""Windows Tk chat dispatcher — Codex / Cursor CLI + optional Chrome GPT."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from cli_dispatcher import ux as dispatcher_ux
 from cli_dispatcher.budget import BudgetStore
 from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider, resolve_chrome_pin
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
@@ -51,7 +52,7 @@ def _default_workspace() -> Path:
 class CliChatApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("CLI Chat Dispatcher")
+        self.root.title("CLI Chat Dispatcher — диспетчер чатов")
         self.root.minsize(960, 620)
         self.root.geometry("1100x720")
 
@@ -76,7 +77,7 @@ class CliChatApp:
             ),
             "Chrome GPT": chrome,
         }
-        self.mode_var = tk.StringVar(value="Single")
+        self.mode_var = tk.StringVar(value="Queue")
         self.provider_name = tk.StringVar(value="Codex")
         self.session_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
@@ -104,6 +105,7 @@ class CliChatApp:
         self._chat_id_by_list_index: list[str] = []
 
         self._build()
+        self._refresh_budget_label()
         notes = self.queue_store.recover_after_restart()
         self._load_history()
         if notes:
@@ -112,218 +114,91 @@ class CliChatApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build(self) -> None:
-        top = ttk.Frame(self.root, padding=8)
-        top.pack(fill=tk.X)
+        dispatcher_ux.build_dispatcher_ui(self)
+        self._sync_shell_from_mode(self.mode_var.get(), select_tab=True)
 
-        ttk.Label(top, text="Mode:").pack(side=tk.LEFT)
-        mode_box = ttk.Combobox(
-            top,
-            textvariable=self.mode_var,
-            values=("Single", "Relay test", "Safe task", "Queue"),
-            state="readonly",
-            width=12,
-        )
-        mode_box.pack(side=tk.LEFT, padx=(4, 12))
-        mode_box.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_change())
+    def _shell_tab_key(self) -> str:
+        sel = self._ux.notebook.select()
+        for key, tid in self._ux.tab_ids.items():
+            if str(tid) == str(sel):
+                return key
+        return self._ux._last_tab
 
-        self.provider_label = ttk.Label(top, text="Provider:")
-        self.provider_label.pack(side=tk.LEFT)
-        self.provider_box = ttk.Combobox(
-            top,
-            textvariable=self.provider_name,
-            values=list(self.providers.keys()),
-            state="readonly",
-            width=14,
-        )
-        self.provider_box.pack(side=tk.LEFT, padx=(4, 12))
-        self.provider_box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
+    def _on_shell_tab_changed(self) -> None:
+        if self._busy:
+            dispatcher_ux.select_tab(self._ux, self._ux._last_tab)
+            return
+        tab = self._shell_tab_key()
+        self._ux._last_tab = tab
+        self._layout_shell_page(tab)
+        if tab == dispatcher_ux.TAB_AGENTS:
+            return
+        if tab == dispatcher_ux.TAB_DIAG:
+            self._on_relay_starter_change()
+        self._apply_mode_from_shell()
 
-        ttk.Label(top, text="Session:").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self.session_var, width=22).pack(side=tk.LEFT, padx=4)
-        ttk.Label(top, textvariable=self.model_var).pack(side=tk.LEFT, padx=(8, 4))
-        ttk.Button(top, text="New chat", command=self._new_chat).pack(side=tk.LEFT, padx=4)
-        ttk.Button(top, text="Open chat", command=self._open_selected_chat).pack(side=tk.LEFT, padx=2)
-        self.resume_btn = ttk.Button(
-            top, text="Resume", command=self._manual_resume, state=tk.DISABLED
-        )
-        self.resume_btn.pack(side=tk.LEFT, padx=2)
-        ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
-        ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
+    def _layout_shell_page(self, tab: str) -> None:
+        """Reserve actions first; notebook height follows its selected page only."""
+        if not hasattr(self, "_shell_pages"):
+            return
+        self._selected_page = tab
+        page = self._shell_pages[tab]
+        if tab == dispatcher_ux.TAB_AGENTS:
+            self._body.pack_forget()
+            self._compose_panel.pack_forget()
+            self._ux.notebook.pack_configure(fill=tk.BOTH, expand=True)
+        else:
+            self._ux.notebook.pack_configure(fill=tk.X, expand=False)
+            self._compose_panel.pack(side=tk.BOTTOM, fill=tk.X, padx=0)
+            self._body.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
+        self.root.update_idletasks()
+        self._ux.notebook.configure(height=page.winfo_reqheight())
 
-        models_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        models_row.pack(fill=tk.X)
-        ttk.Label(models_row, text="Codex model:").pack(side=tk.LEFT)
-        self.codex_model_box = ttk.Combobox(
-            models_row,
-            textvariable=self.codex_model_var,
-            values=list_codex_model_choices(),
-            width=22,
-        )
-        self.codex_model_box.pack(side=tk.LEFT, padx=(4, 12))
-        self.codex_model_box.bind("<<ComboboxSelected>>", lambda _e: self._on_model_pref("Codex"))
-        self.codex_model_box.bind("<FocusOut>", lambda _e: self._on_model_pref("Codex"))
-        self.codex_model_box.bind("<Return>", lambda _e: self._on_model_pref("Codex"))
-        ttk.Label(models_row, text="Cursor model:").pack(side=tk.LEFT)
-        self.cursor_model_box = ttk.Combobox(
-            models_row,
-            textvariable=self.cursor_model_var,
-            values=list_cursor_model_choices(refresh=False),
-            width=28,
-        )
-        self.cursor_model_box.pack(side=tk.LEFT, padx=(4, 8))
-        self.cursor_model_box.bind("<<ComboboxSelected>>", lambda _e: self._on_model_pref("Cursor"))
-        self.cursor_model_box.bind("<FocusOut>", lambda _e: self._on_model_pref("Cursor"))
-        self.cursor_model_box.bind("<Return>", lambda _e: self._on_model_pref("Cursor"))
-        ttk.Button(
-            models_row, text="Refresh list", command=self._refresh_cursor_models
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Label(
-            models_row,
-            text="empty = CLI/config default · override via --model (не трогает ~/.codex)",
-            foreground="#666",
-        ).pack(side=tk.LEFT, padx=(8, 0))
+    def _on_relay_starter_change(self) -> None:
+        if self._shell_tab_key() != dispatcher_ux.TAB_DIAG:
+            return
+        starter = self.relay_starter_box.get().strip() or "Codex"
+        if starter in self.providers:
+            self.provider_name.set(starter)
+        self.mode_var.set("Relay test")
+        self._on_mode_change()
 
-        self.chrome_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        chrome_btns = ttk.Frame(self.chrome_row)
-        chrome_btns.pack(fill=tk.X)
-        # Order = setup order: open window → connect → optional hide
-        ttk.Button(
-            chrome_btns,
-            text="Show Bridge Chrome",
-            command=self._chrome_show_window,
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            chrome_btns,
-            text="Connect Chrome GPT",
-            command=self._chrome_ready,
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(
-            chrome_btns,
-            text="Hide",
-            command=self._chrome_hide_window,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Label(chrome_btns, text="pin (optional):").pack(side=tk.LEFT)
-        self.chrome_pin_entry = ttk.Entry(
-            chrome_btns, textvariable=self.chrome_pin_var, width=28
-        )
-        self.chrome_pin_entry.pack(side=tk.LEFT, padx=4)
-        self._bind_entry_clipboard(self.chrome_pin_entry)
-        ttk.Checkbutton(
-            chrome_btns,
-            text="Allow auto-escalate",
-            variable=self.escalate_var,
-            command=self._on_escalate_toggle,
-        ).pack(side=tk.LEFT, padx=(12, 4))
-        ttk.Label(chrome_btns, textvariable=self.budget_var, foreground="#444").pack(
-            side=tk.LEFT, padx=(8, 0)
-        )
-        ttk.Label(
-            self.chrome_row,
-            textvariable=self.chrome_setup_var,
-            foreground="#335577",
-            wraplength=960,
-            justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(4, 0))
+    def _apply_mode_from_shell(self) -> None:
+        if self._busy:
+            return
+        tab = self._shell_tab_key()
+        if tab == dispatcher_ux.TAB_AGENTS:
+            return
+        kind = dispatcher_ux.normalize_task_kind(self._ux.task_kind_var.get())
+        mode = dispatcher_ux.mode_for_tab(tab, kind)
+        if self.mode_var.get() != mode:
+            self.mode_var.set(mode)
+        self._on_mode_change()
 
-        self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
-        self.project_entry = ttk.Entry(self.safe_row, textvariable=self.project_var, width=42)
-        self.project_entry.pack(side=tk.LEFT, padx=4)
-        self._bind_entry_clipboard(self.project_entry)
-        ttk.Button(self.safe_row, text="Browse…", command=self._browse_project).pack(
-            side=tk.LEFT, padx=2
-        )
-        ttk.Label(self.safe_row, text="Tests:").pack(side=tk.LEFT, padx=(8, 0))
-        self.test_entry = ttk.Entry(self.safe_row, textvariable=self.test_cmd_var, width=22)
-        self.test_entry.pack(side=tk.LEFT, padx=4)
-        self._bind_entry_clipboard(self.test_entry)
-        ttk.Label(self.safe_row, text="Max steps:").pack(side=tk.LEFT)
-        self.steps_entry = ttk.Entry(self.safe_row, textvariable=self.max_steps_var, width=4)
-        self.steps_entry.pack(side=tk.LEFT, padx=4)
-        self._bind_entry_clipboard(self.steps_entry)
-
-        body = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
-        self._body = body
-
-        left = ttk.Frame(body, padding=4)
-        body.add(left, weight=1)
-        self.left_list_label = ttk.Label(left, text="Saved chats")
-        self.left_list_label.pack(anchor=tk.W)
-        self.chats_list = tk.Listbox(left, exportselection=False, font=("Segoe UI", 9), height=12)
-        self.chats_list.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
-        self.chats_list.bind("<Double-Button-1>", lambda _e: self._on_left_list_activate())
-
-        right = ttk.Panedwindow(body, orient=tk.VERTICAL)
-        body.add(right, weight=4)
-
-        chat_frame = ttk.Frame(right)
-        right.add(chat_frame, weight=3)
-        self.chat = scrolledtext.ScrolledText(
-            chat_frame,
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-            font=("Segoe UI", 10),
-            padx=8,
-            pady=8,
-        )
-        self.chat.pack(fill=tk.BOTH, expand=True)
-        self.chat.tag_configure("user", foreground="#0b57d0")
-        self.chat.tag_configure("assistant", foreground="#1a1a1a")
-        self.chat.tag_configure("system", foreground="#666666", font=("Segoe UI", 9, "italic"))
-        self.chat.tag_configure("error", foreground="#b00020")
-        self.chat.tag_configure("relay", foreground="#5b21b6")
-        self._bind_chat_clipboard(self.chat)
-
-        ev_frame = ttk.Frame(right)
-        right.add(ev_frame, weight=1)
-        ttk.Label(ev_frame, text="Live CLI events (real JSONL only)").pack(anchor=tk.W)
-        self.events = scrolledtext.ScrolledText(
-            ev_frame,
-            wrap=tk.WORD,
-            state=tk.DISABLED,
-            font=("Consolas", 9),
-            height=8,
-            padx=6,
-            pady=4,
-        )
-        self.events.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
-        self.events.tag_configure("error", foreground="#b00020")
-        self.events.tag_configure("tool", foreground="#5b21b6")
-        self.events.tag_configure("result", foreground="#0b57d0")
-        self.events.tag_configure("session", foreground="#066")
-        self.events.tag_configure("stage", foreground="#444")
-
-        bottom = ttk.Frame(self.root, padding=8)
-        bottom.pack(fill=tk.X)
-
-        self.input = scrolledtext.ScrolledText(bottom, height=4, wrap=tk.WORD, font=("Segoe UI", 10))
-        self.input.pack(fill=tk.X, side=tk.TOP, pady=(0, 6))
-        self.input.bind("<Control-Return>", lambda _e: self._send())
-        self._bind_input_clipboard(self.input)
-
-        btns = ttk.Frame(bottom)
-        btns.pack(fill=tk.X)
-        self.send_btn = ttk.Button(btns, text="Send", command=self._send)
-        self.send_btn.pack(side=tk.LEFT)
-        self.stop_btn = ttk.Button(btns, text="Stop", command=self._stop, state=tk.DISABLED)
-        self.stop_btn.pack(side=tk.LEFT, padx=6)
-        self.approve_btn = ttk.Button(
-            btns, text="Approve", command=self._approve_clicked, state=tk.DISABLED
-        )
-        self.approve_btn.pack(side=tk.LEFT, padx=6)
-        self.deny_btn = ttk.Button(
-            btns, text="Deny", command=self._deny_clicked, state=tk.DISABLED
-        )
-        self.deny_btn.pack(side=tk.LEFT, padx=2)
-        ttk.Label(btns, textvariable=self.status_var).pack(side=tk.LEFT, padx=12)
-
-        self.hint = ttk.Label(
-            bottom,
-            text="Ctrl+Enter · events=real CLI JSONL · New chat keeps old chats · Open/double-click to resume",
-            foreground="#666",
-        )
-        self.hint.pack(anchor=tk.W, pady=(6, 0))
+    def _sync_shell_from_mode(self, mode: str, *, select_tab: bool = False) -> None:
+        tab, kind = dispatcher_ux.tab_for_mode(mode)
+        self._ux.task_kind_var.set(dispatcher_ux.TASK_KIND_DISPLAY.get(kind, kind))
+        if select_tab:
+            dispatcher_ux.select_tab(self._ux, tab)
+        if tab == dispatcher_ux.TAB_DIAG and hasattr(self, "relay_starter_box"):
+            starter = self.provider_name.get()
+            if starter in ("Codex", "Cursor"):
+                self.relay_starter_box.set(starter)
+        dispatcher_ux.sync_primary_button(self)
+        self.resume_btn.configure(text="Продолжить очередь" if mode == "Queue" else "Продолжить чат")
+        if hasattr(self, "safe_agent_row"):
+            self.safe_agent_row.pack_forget()
+            if mode == "Safe task":
+                self.safe_agent_row.pack(fill=tk.X)
+            if mode == "Queue":
+                self.steps_entry.grid_remove()
+                self.queue_step_cap_label.grid()
+            else:
+                self.queue_step_cap_label.grid_remove()
+                self.steps_entry.grid()
+                self.steps_entry.configure(state=tk.NORMAL)
+        if hasattr(self, "_shell_pages"):
+            self._layout_shell_page(self._shell_tab_key())
 
     def _store_key(self) -> str:
         return self._history_key()
@@ -333,6 +208,8 @@ class CliChatApp:
             val = self.codex_model_var.get().strip()
         else:
             val = self.cursor_model_var.get().strip()
+        if self.model_prefs.get(provider) == val:
+            return
         self.model_prefs.set(provider, val)
         prov = self.providers.get(provider)
         if prov is not None and hasattr(prov, "set_model_override"):
@@ -355,7 +232,7 @@ class CliChatApp:
         if self._is_queue_mode() or self._is_relay_mode() or self._is_safe_mode():
             cdx = display_model_label("Codex", self.model_prefs)
             cur = display_model_label("Cursor", self.model_prefs)
-            self.model_var.set(f"Models: Codex={cdx} · Cursor={cur}")
+            self.model_var.set(f"Модели: Codex={cdx} · Cursor={cur}")
             return
         if model:
             shown = model
@@ -367,7 +244,7 @@ class CliChatApp:
                 if not self.model_prefs.get(name):
                     shown = prov.last_model or shown
             shown = shown or UNKNOWN
-        self.model_var.set(f"Model: {shown}")
+        self.model_var.set(f"Модель: {shown}")
 
     def _set_resume_enabled(self, enabled: bool) -> None:
         self._resume_ready = enabled
@@ -458,7 +335,10 @@ class CliChatApp:
         aid = self.queue_store.active_id()
         for task in self.queue_store.list_tasks():
             mark = "● " if task.id == aid else "  "
-            label = f"{mark}[{task.state}] {task.title}"
+            state = {"waiting": "Ожидает", "planning": "Составляет план", "awaiting_approve": "Нужно подтверждение",
+                     "applying": "Применяет патч", "executing": "Замечания Cursor", "reviewing": "Проверка Codex",
+                     "done": "Готово", "failed": "Ошибка", "stopped": "Остановлено"}.get(task.state, task.state)
+            label = f"{mark}[{state}] {task.title}"
             self.chats_list.insert(tk.END, label)
             self._queue_task_ids.append(task.id)
 
@@ -489,18 +369,40 @@ class CliChatApp:
             *(task.actions[-20:] or ["(none)"]),
         ]
         if task.report:
-            lines.extend(["", "## Report", task.report[:6000]])
+            lines.extend(["", "## Report", task.report])
         elif task.plan_text:
-            lines.extend(["", "## Plan", task.plan_text[:4000]])
-        self._append_view(
-            "system",
-            "\n".join(lines),
-            tag="system",
-            prefix="queue",
-        )
-        self.status_var.set(f"Queue task · {task.state} · {task.title}")
-        if task.state == "awaiting_approve":
+            lines.extend(["", "## Plan", task.plan_text])
+        self._show_text_window("Результат задачи — " + task.title, "\n".join(lines))
+        if task.state == "awaiting_approve" and not self._busy:
             self._restore_queue_approve_gate(task_id=task.id)
+
+    def _show_text_window(self, title: str, text: str, *, confirm: bool = False) -> bool:
+        """Full scrollable proposal/report; closing never approves an operation."""
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry("850x600")
+        win.minsize(600, 400)
+        win.transient(self.root)
+        result = [False]
+        controls = ttk.Frame(win, padding=8)
+        controls.pack(side=tk.BOTTOM, fill=tk.X)
+        viewer = scrolledtext.ScrolledText(win, wrap=tk.WORD, font=("Consolas", 10), padx=8, pady=8)
+        viewer.pack(fill=tk.BOTH, expand=True)
+        viewer.insert("1.0", text)
+        viewer.configure(state=tk.DISABLED)
+        def approve():
+            result[0] = True
+            win.destroy()
+        if confirm:
+            ttk.Button(controls, text="Подтвердить изменения", command=approve).pack(side=tk.LEFT)
+        ttk.Button(controls, text="Отмена" if confirm else "Закрыть", command=win.destroy).pack(side=tk.RIGHT)
+        if confirm:
+            win.grab_set()
+            win.wait_window()
+        return result[0]
+
+    def _confirm_changes(self, text: str) -> bool:
+        return self._show_text_window("Проверьте полный патч и команды", text, confirm=True)
 
     def _open_selected_chat(self) -> None:
         if self._busy:
@@ -527,6 +429,7 @@ class CliChatApp:
             self.provider_name.set(meta.key)
         elif meta.provider in self.providers and meta.mode == "Single":
             self.provider_name.set(meta.provider)
+        self._sync_shell_from_mode(meta.mode, select_tab=True)
         self._on_mode_change()
         self._append_event(
             CliEvent(
@@ -544,6 +447,8 @@ class CliChatApp:
         self.events.configure(state=tk.DISABLED)
 
     def _append_event(self, ev: CliEvent) -> None:
+        if hasattr(self, "agent_activity_var"):
+            self.agent_activity_var.set(f"{ev.provider or 'Диспетчер'}: {ev.summary} · {ev.detail[:140]}")
         tag = ev.kind if ev.kind in ("error", "tool", "result", "session", "stage") else "stage"
         self.events.configure(state=tk.NORMAL)
         self.events.insert(tk.END, ev.line() + "\n", tag)
@@ -784,7 +689,8 @@ class CliChatApp:
         return self.provider_name.get() == "Chrome GPT"
 
     def _refresh_budget_label(self) -> None:
-        self.budget_var.set(self.budget.summary_line())
+        counts = self.budget.prefs.request_counts
+        self.budget_var.set("Попытки отправки в чатах: " + " · ".join(f"{p}: {n}" for p, n in counts.items()))
 
     def _on_escalate_toggle(self) -> None:
         self.budget.set_auto_escalation(bool(self.escalate_var.get()))
@@ -795,28 +701,82 @@ class CliChatApp:
         )
 
     def _show_chrome_row(self, show: bool) -> None:
-        self.chrome_row.pack_forget()
-        if show:
-            self.chrome_row.pack(fill=tk.X, before=self._body)
+        """Chrome controls live on the Agents tab; keep no-op for compatibility."""
+        _ = show
 
     def _chrome_setup_steps_text(self) -> str:
-        return (
-            "Setup: 1) Show Bridge Chrome  →  2) in THAT window New chat "
-            "(title with Bridge/test → ★/●, URL …/c/…)  →  "
-            "3) Connect Chrome GPT  →  4) status Ready → Send  →  5) Hide (optional)"
-        )
+        return dispatcher_ux.chrome_setup_steps_text()
 
     def _set_chrome_setup(self, step: int, detail: str) -> None:
         """Update the in-app setup line (step numbers match button order)."""
         names = {
-            1: "Show Bridge Chrome",
-            2: "open ★/● /c/ chat in Bridge Chrome",
-            3: "Connect Chrome GPT",
-            4: "Ready — press Send",
-            5: "Hide (optional)",
+            1: dispatcher_ux.CHROME_BTN_SHOW,
+            2: "чат ★/● /c/ в Bridge Chrome",
+            3: dispatcher_ux.CHROME_BTN_REFRESH,
+            4: "готово — «Отправить сообщение» во вкладке Чаты",
+            5: dispatcher_ux.CHROME_BTN_HIDE,
         }
-        label = names.get(step, f"step {step}")
-        self.chrome_setup_var.set(f"Chrome GPT · step {step}/5 · {label} · {detail}")
+        label = names.get(step, f"шаг {step}")
+        self.chrome_setup_var.set(f"Chrome GPT · шаг {step}/5 · {label} · {detail}")
+
+    def _populate_chrome_chat_list(self, chats: list[dict]) -> None:
+        from cli_dispatcher.providers.chrome_gpt import format_chrome_chat_label
+
+        lb = self._ux.chrome_chat_list
+        lb.delete(0, tk.END)
+        self._ux.chrome_chat_ids = []
+        n = 0
+        for c in chats:
+            cid = str(c.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            n += 1
+            lb.insert(tk.END, format_chrome_chat_label(c, index=n))
+            self._ux.chrome_chat_ids.append(cid)
+
+    def _chrome_refresh_chat_list(self) -> None:
+        if self._busy:
+            messagebox.showinfo("Занято", "Сначала нажмите «Стоп».")
+            return
+        prov = self.providers.get("Chrome GPT")
+        if not isinstance(prov, ChromeGptProvider):
+            return
+        port = int(self.budget.prefs.chrome_port or prov.port or 9222)
+        self._set_chrome_setup(3, "поиск вкладок /c/…")
+        self.status_var.set(f"{dispatcher_ux.CHROME_BTN_REFRESH}…")
+
+        def worker() -> None:
+            try:
+                from bridge.cdp.launch import probe_cdp, show_bridge_chrome_windows
+
+                if not probe_cdp(port).get("cdp_ok"):
+                    self._ui_q.put(
+                        (
+                            "chrome_connect_fail",
+                            "Bridge Chrome не запущен. Сначала «Показать браузер».",
+                        )
+                    )
+                    return
+                show_bridge_chrome_windows(port, log=lambda m: self._ui_q.put(("status", m)))
+                chats = prov.list_pinned_targets()
+                self._ui_q.put(("chrome_chat_list", chats))
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("chrome_connect_fail", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _chrome_connect_selected(self) -> None:
+        pin = self._normalize_chrome_pin(self.chrome_pin_var.get())
+        sel = self._ux.chrome_chat_list.curselection()
+        if sel and not pin:
+            idx = int(sel[0])
+            if 0 <= idx < len(self._ux.chrome_chat_ids):
+                pin = self._ux.chrome_chat_ids[idx]
+        if pin:
+            self.chrome_pin_var.set(pin)
+            self._chrome_connect_picked(pin)
+            return
+        self._chrome_ready()
 
     def _normalize_chrome_pin(self, raw: str) -> str:
         pin = (raw or "").strip()
@@ -1182,20 +1142,27 @@ class CliChatApp:
         st = tk.NORMAL if enabled else tk.DISABLED
         self.approve_btn.configure(state=st)
         self.deny_btn.configure(state=st)
+        if hasattr(self, "approval_hint"):
+            self.approval_hint.configure(text=(
+                "Требуется ваше решение: проверьте план и патч, затем «Подтвердить изменения» "
+                "или «Отклонить». Изменения выполняются только в отдельной рабочей копии."
+                if enabled else ""))
 
     def _on_mode_change(self) -> None:
+        if not self._busy:
+            self._sync_shell_from_mode(self.mode_var.get(), select_tab=False)
+        dispatcher_ux.sync_primary_button(self)
         if self._is_safe_mode():
-            self._show_chrome_row(False)
             if self.provider_name.get() == "Chrome GPT":
                 self.provider_name.set("Codex")
-            self.provider_label.configure(text="Agent:")
-            self.left_list_label.configure(text="Saved chats")
-            self.safe_row.pack_forget()
-            self.safe_row.pack(fill=tk.X, before=self._body)
+            self.provider_label.configure(text="Агент:")
+            self.left_list_label.configure(text="Сохранённые чаты")
+            self.queue_roles_label.grid_remove()
+            self.safe_row.pack(fill=tk.X)
             self.hint.configure(
                 text=(
-                    f"Safe task: Send=plan (read-only) → Approve runs ≤{MAX_STEPS_HARD_CAP} "
-                    "cmds in worktree · no --force/yolo · Stop aborts"
+                    f"Одна задача: план (read-only) → «{dispatcher_ux.BTN_APPROVE}» "
+                    f"≤{MAX_STEPS_HARD_CAP} команд в worktree · без --force/yolo · {dispatcher_ux.BTN_STOP}"
                 )
             )
             sid = self.store.get_session_id(SAFE_TASK_HISTORY_KEY)
@@ -1207,17 +1174,16 @@ class CliChatApp:
             )
             return
         if self._is_queue_mode():
-            self._show_chrome_row(False)
-            self.provider_label.configure(text="Roles:")
+            self.provider_label.configure(text="Роли:")
             self.provider_name.set("Codex")
-            self.left_list_label.configure(text="Task queue")
-            self.safe_row.pack_forget()
-            self.safe_row.pack(fill=tk.X, before=self._body)
-            paused = " · PAUSED" if self.queue_store.is_paused() else ""
+            self.left_list_label.configure(text="Очередь задач")
+            self.queue_roles_label.grid()
+            self.safe_row.pack(fill=tk.X)
+            paused = " · ПАУЗА" if self.queue_store.is_paused() else ""
             self.hint.configure(
                 text=(
-                    "Queue: Send=add task · Codex plan → Approve → apply → Cursor notes → "
-                    f"Codex review · sequential · no auto-retry{paused} · Resume=unpause+next"
+                    f"Можно добавлять следующие задачи во время работы. После ошибки — пауза{paused}. "
+                    "«Продолжить очередь» запускает следующую ожидающую задачу, без повтора неудавшейся."
                 )
             )
             self.session_var.set(self.queue_store.active_id() or "—")
@@ -1227,30 +1193,35 @@ class CliChatApp:
             self._set_resume_enabled(self.queue_store.is_paused())
             return
         self.safe_row.pack_forget()
+        self.queue_roles_label.grid_remove()
         self._set_approve_enabled(False)
-        self.left_list_label.configure(text="Saved chats")
+        self.left_list_label.configure(text="Сохранённые чаты")
         if self._is_relay_mode():
-            self._show_chrome_row(False)
-            self.provider_label.configure(text="Start with:")
-            # Relay stays Codex↔Cursor for now — Chrome GPT not in auto hops
+            self.provider_label.configure(text="Старт:")
             if self.provider_name.get() == "Chrome GPT":
                 self.provider_name.set("Codex")
             self.hint.configure(
-                text=f"Relay test: starter answers, then up to {MAX_RELAYS} forwards to the other · Stop aborts"
+                text=(
+                    f"Relay test: до {MAX_RELAYS} пересылок Codex ↔ Cursor · "
+                    f"{dispatcher_ux.BTN_STOP} прерывает"
+                )
             )
             self._refresh_relay_session_label()
             self._reload_chat_view()
             self._refresh_chats_list()
             return
-        self.provider_label.configure(text="Provider:")
-        self.hint.configure(
-            text=(
-                "Ctrl+Enter=Send · Chrome GPT setup: Show Bridge Chrome → ★/● /c/ → "
-                "Connect Chrome GPT → Ready → Send → Hide"
+        self.provider_label.configure(text="Провайдер:")
+        if self._is_chrome_gpt():
+            self.hint.configure(
+                text=(
+                    f"Chrome GPT: настройка на вкладке «{dispatcher_ux.TAB_TITLES[dispatcher_ux.TAB_AGENTS]}» · "
+                    f"○ личные чаты не выбираются автоматически"
+                )
             )
-            if self._is_chrome_gpt()
-            else "Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
-        )
+        else:
+            self.hint.configure(
+                text="Ctrl+Enter · события из реального JSONL · «Открыть чат» восстанавливает session_id"
+            )
         self._on_provider_change()
 
     def _refresh_relay_session_label(self) -> None:
@@ -1268,7 +1239,6 @@ class CliChatApp:
             self._reload_chat_view()
             return
         name = self.provider_name.get()
-        self._show_chrome_row(name == "Chrome GPT" and not self._is_queue_mode())
         if name == "Chrome GPT":
             pin = self.budget.prefs.chrome_pin or self.chrome_pin_var.get().strip()
             if pin:
@@ -1283,8 +1253,8 @@ class CliChatApp:
                 self.chrome_setup_var.set(self._chrome_setup_steps_text())
             self.hint.configure(
                 text=(
-                    "Buttons: Show Bridge Chrome → Connect Chrome GPT → Send → Hide · "
-                    "○ personal chats are never auto-picked · Bridge journal off"
+                    f"{dispatcher_ux.chrome_setup_steps_text()} · "
+                    "журнал Bridge не используется"
                 )
             )
         else:
@@ -1292,7 +1262,7 @@ class CliChatApp:
             self.session_var.set(sid or "")
             if not self._is_relay_mode() and not self._is_safe_mode() and not self._is_queue_mode():
                 self.hint.configure(
-                    text="Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
+                    text="Ctrl+Enter · события из реального JSONL · «Открыть чат» восстанавливает session_id"
                 )
         self._refresh_model_label()
         self._reload_chat_view()
@@ -1304,13 +1274,25 @@ class CliChatApp:
 
     def _reload_chat_view(self) -> None:
         key = self._history_key()
+        if hasattr(self, "input"):
+            context = (key, self.store.get_active_chat_id(key))
+            previous = getattr(self, "_composer_context", None)
+            if not hasattr(self, "_composer_drafts"):
+                self._composer_drafts = {}
+            if previous != context:
+                if previous is not None:
+                    self._composer_drafts[previous] = self.input.get("1.0", "end-1c")
+                self.input.delete("1.0", tk.END)
+                self.input.insert("1.0", self._composer_drafts.get(context, ""))
+                self._composer_context = context
         self.chat.configure(state=tk.NORMAL)
         self.chat.delete("1.0", tk.END)
         for m in self.store.get_messages(key):
             if m.role == "user":
                 tag, prefix = "user", "You"
             elif m.role == "system":
-                tag, prefix = "system", "sys"
+                is_error = m.text.lower().startswith(("error:", "uncertain:", "disconnect:", "stalled:"))
+                tag, prefix = ("error", "!") if is_error else ("system", "sys")
             elif m.role == "error":
                 tag, prefix = "error", "!"
             else:
@@ -1401,10 +1383,14 @@ class CliChatApp:
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        self.send_btn.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        self.send_btn.configure(state=tk.NORMAL if self._is_queue_mode() or not busy else tk.DISABLED)
         self.stop_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
         state = tk.DISABLED if busy else "readonly"
         self.provider_box.configure(state=state)
+        if hasattr(self, "_task_kind_box"):
+            self._task_kind_box.configure(state=state)
+        if hasattr(self, "_ux"):
+            dispatcher_ux.set_notebook_busy(self._ux, busy)
         if busy:
             self._set_approve_enabled(False)
         elif self._is_safe_mode() and self._safe_plan is not None:
@@ -1413,11 +1399,13 @@ class CliChatApp:
             self._restore_queue_approve_gate()
 
     def _send(self) -> None:
-        if self._busy:
+        if self._busy and not self._is_queue_mode():
             return
         prompt = self.input.get("1.0", tk.END).strip()
         if not prompt:
             return
+        if hasattr(self, "current_task_var") and not self._is_queue_mode():
+            self.current_task_var.set("Сейчас: " + prompt.replace("\n", " ")[:160])
         if self._is_relay_mode():
             self._send_relay(prompt)
         elif self._is_safe_mode():
@@ -1458,8 +1446,12 @@ class CliChatApp:
             self._set_approve_enabled(False)
 
     def _queue_add_task(self, prompt: str) -> None:
-        project = Path(self.project_var.get().strip())
-        if not project.exists():
+        raw_project = self.project_var.get().strip()
+        if not raw_project:
+            messagebox.showerror("Проект не выбран", "Выберите git-проект кнопкой «Обзор…».")
+            return
+        project = Path(raw_project)
+        if not project.is_dir():
             messagebox.showerror("Queue", f"Project path not found:\n{project}")
             return
         self.input.delete("1.0", tk.END)
@@ -1486,7 +1478,7 @@ class CliChatApp:
         self._append_event(CliEvent("stage", "task queued", task.title, provider="Queue"))
         # New work unpauses only for this kick if nothing active — still respect pause
         # after failure unless user hit Resume. Adding while paused just waits.
-        if not self.queue_store.has_active() and not self.queue_store.is_paused():
+        if not self._busy and not self.queue_store.has_active() and not self.queue_store.is_paused():
             self._queue_kick_next()
         else:
             self.status_var.set(
@@ -1504,9 +1496,11 @@ class CliChatApp:
             self.status_var.set("Queue idle · nothing waiting")
             self._refresh_queue_list()
             return
+        if hasattr(self, "current_task_var"):
+            self.current_task_var.set("Сейчас: " + self.queue_store.next_waiting().title)
         self._stop_flag.clear()
         self._set_busy(True)
-        self.status_var.set("Queue: Codex planning…")
+        self.status_var.set("Очередь: Codex составляет план…")
         runner = self._ensure_queue_runner()
 
         def worker() -> None:
@@ -1553,13 +1547,14 @@ class CliChatApp:
         if plan.has_valid_patch:
             lines.append("PATCH (worktree only):")
             lines.extend(f"  • {f}" for f in plan.patch_files)
-            lines.append((plan.patch_text or "")[:1000])
+            lines.append(plan.patch_text or "")
             lines.append("")
         if plan.commands:
             lines.append("COMMANDS:")
             lines.extend(f"  • {c}" for c in plan.commands[:MAX_STEPS_HARD_CAP])
         lines.append(f"\nWorktree: {plan.worktree.path}")
-        if not messagebox.askyesno("Approve queue task", "\n".join(lines)):
+        lines.append(f"Тесты: {task.test_cmd} · максимум команд: 5")
+        if not self._confirm_changes("\n".join(lines)):
             return
         self._stop_flag.clear()
         self._set_busy(True)
@@ -1672,7 +1667,11 @@ class CliChatApp:
             self.root.after(200, self._queue_kick_next)
 
     def _send_safe_plan(self, prompt: str) -> None:
-        project = Path(self.project_var.get().strip())
+        raw_project = self.project_var.get().strip()
+        if not raw_project:
+            messagebox.showerror("Проект не выбран", "Выберите git-проект кнопкой «Обзор…».")
+            return
+        project = Path(raw_project)
         if not project.exists():
             messagebox.showerror("Safe task", f"Project path not found:\n{project}")
             return
@@ -1767,11 +1766,9 @@ class CliChatApp:
             lines.append("PATCH (worktree only):")
             for f in plan.patch_files:
                 lines.append(f"  • {f}")
-            preview = (plan.patch_text or "")[:1200]
+            preview = plan.patch_text or ""
             lines.append("")
             lines.append(preview)
-            if plan.patch_text and len(plan.patch_text) > 1200:
-                lines.append("…(truncated)")
             lines.append("")
         if plan.commands:
             lines.append("COMMANDS:")
@@ -1779,7 +1776,8 @@ class CliChatApp:
         lines.append("")
         lines.append(f"Worktree: {plan.worktree.path}")
         lines.append(f"Main repo untouched: {plan.worktree.repo}")
-        if not messagebox.askyesno("Approve patch/commands", "\n".join(lines)):
+        lines.append(f"Тесты: {self.test_cmd_var.get()} · максимум команд: {self._parse_max_steps()}")
+        if not self._confirm_changes("\n".join(lines)):
             return
 
         max_steps = self._parse_max_steps()
@@ -2065,7 +2063,8 @@ class CliChatApp:
                     cid = str(info.get("id") or "")
                     reason = str(info.get("reason") or "")
                     self.chrome_pin_var.set(cid)
-                    self.session_var.set(cid)
+                    if self.mode_var.get() == "Single" and self.provider_name.get() == "Chrome GPT":
+                        self.session_var.set(cid)
                     self.store.set_session_id("Chrome GPT", cid)
                     how = {
                         "preferred": "from pin field",
@@ -2075,7 +2074,7 @@ class CliChatApp:
                     extra = " · Bridge Chrome was started" if info.get("started") else ""
                     msg = (
                         f"Ready · connected via {how}{extra} · pin={cid[:18]}… · "
-                        f"press Send · Hide is optional (does not disconnect)"
+                        f"во вкладке «Чаты» выберите Chrome GPT и «Отправить сообщение». «Скрыть» — по желанию"
                     )
                     self._append_view("system", msg, tag="system", prefix="sys")
                     self.store.append_message(
@@ -2090,12 +2089,22 @@ class CliChatApp:
                     self._set_chrome_setup(
                         4, f"connected · pin={cid[:16]}… · press Send (Hide optional)"
                     )
-                    self.status_var.set(f"Ready · Chrome GPT · {cid[:16]}… · Send")
+                    self.status_var.set(f"Chrome GPT подключён · {cid[:16]}… · перейдите в «Чаты»")
                     self._append_event(
                         CliEvent("session", "chrome pin bound", cid, provider="Chrome GPT")
                     )
+                elif kind == "chrome_chat_list":
+                    chats = payload if isinstance(payload, list) else []
+                    self._populate_chrome_chat_list(chats)
+                    n = len(self._ux.chrome_chat_ids)
+                    self._set_chrome_setup(
+                        3,
+                        f"найдено {n} · выберите /c/ и «{dispatcher_ux.CHROME_BTN_CONNECT}»",
+                    )
+                    self.status_var.set(f"Чаты /c/: {n}")
                 elif kind == "chrome_need_pick":
                     chats = payload if isinstance(payload, list) else []
+                    self._populate_chrome_chat_list(chats)
                     chosen = self._pick_chrome_chat(chats)
                     if chosen:
                         self._chrome_connect_picked(chosen)

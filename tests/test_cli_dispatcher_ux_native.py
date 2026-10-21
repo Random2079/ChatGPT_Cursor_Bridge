@@ -1,0 +1,245 @@
+"""Actual Tcl/Tk controller regressions, isolated home and no external providers.
+
+Opt in with DISPATCHER_NATIVE_TESTS=1. No CLI/CDP request may escape the fixture.
+"""
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("DISPATCHER_NATIVE_TESTS") != "1",
+    reason="requires a Windows desktop/Tk; run explicitly",
+)
+
+
+@pytest.fixture(scope="module")
+def desktop_root():
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def gui(tmp_path, monkeypatch, desktop_root):
+    import tkinter as tk
+    import gc
+    gc.collect()
+    import cli_dispatcher.app as mod
+    import cli_dispatcher.ux as ux
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(ux, "list_codex_model_choices", lambda: ["", "offline-model"])
+    monkeypatch.setattr(ux, "list_cursor_model_choices", lambda **kw: ["", "offline-model"])
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A native GUI test attempted a real provider call")
+    for provider in (mod.CodexCliProvider, mod.CursorCliProvider, mod.ChromeGptProvider):
+        monkeypatch.setattr(provider, "send", forbidden)
+    monkeypatch.setattr(mod.messagebox, "showinfo", lambda *a, **k: None)
+    monkeypatch.setattr(mod.messagebox, "showerror", lambda *a, **k: None)
+    root = tk.Toplevel(desktop_root)
+    root.withdraw()
+    app = mod.CliChatApp(root)
+    root.update()
+    yield app
+    for callback in root.tk.call("after", "info"):
+        root.after_cancel(callback)
+    root.destroy()
+    del app
+    gc.collect()
+
+
+def test_native_starts_on_tasks_with_real_tab_ids(gui):
+    assert gui.mode_var.get() == "Queue"
+    assert gui.send_btn.cget("text") == "Добавить задачу"
+    assert len(gui._ux.notebook.tabs()) == 4
+    assert all(gui._ux.tab_ids.values())
+    assert gui._shell_tab_key() == "tasks"
+
+
+def test_native_tabs_select_chats_and_restore_queue(gui):
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    assert gui.mode_var.get() == "Single"
+    assert gui.send_btn.cget("text") == "Отправить сообщение"
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
+    assert gui.mode_var.get() == "Queue"
+
+
+def test_native_busy_does_not_allow_mode_change(gui):
+    from cli_dispatcher.ux import select_tab
+    gui._set_busy(True)
+    # Even a queued tab callback must not route the in-flight completion elsewhere.
+    gui._ux.notebook.event_generate("<<NotebookTabChanged>>")
+    gui.root.update()
+    assert gui.mode_var.get() == "Queue"
+    assert str(gui.stop_btn.cget("state")) == "normal"
+    gui._set_busy(False)
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    assert gui.mode_var.get() == "Single"
+
+
+def test_native_queue_accepts_second_task_while_first_busy(gui, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui, "_queue_kick_next", lambda: None)
+    gui.project_var.set(str(tmp_path))
+    gui.input.insert("1.0", "first task")
+    gui._send()
+    gui._set_busy(True)
+    gui.input.insert("1.0", "second task")
+    gui._send()
+    assert [t.prompt for t in gui.queue_store.list_tasks()] == ["first task", "second task"]
+    assert gui._busy
+
+
+def test_native_single_success_persists_and_renders_result(gui, monkeypatch):
+    from cli_dispatcher.providers.base import TurnResult
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    def send(prompt, **kw):
+        kw["on_delta"]("Offline answer")
+        return TurnResult(text="Offline answer", session_id="offline-session", model="offline-model")
+    monkeypatch.setattr(gui.providers["Codex"], "send", send)
+    gui.input.insert("1.0", "Offline question")
+    gui._send()
+    deadline = time.monotonic() + 3
+    while gui._busy and time.monotonic() < deadline:
+        gui.root.update()
+        time.sleep(.01)
+    assert not gui._busy
+    assert "Offline answer" in gui.chat.get("1.0", "end")
+    assert gui.store.get_session_id("Codex") == "offline-session"
+    assert "offline-model" in gui.model_var.get()
+
+
+def test_native_chrome_no_selection_never_connects(gui, monkeypatch):
+    called = []
+    monkeypatch.setattr(gui, "_chrome_connect_picked", lambda cid: called.append(cid))
+    gui._chrome_connect_selected()
+    assert called == []
+
+
+def _pump(gui, until, timeout=8):
+    deadline = time.monotonic() + timeout
+    while not until() and time.monotonic() < deadline:
+        gui.root.update()
+        time.sleep(.01)
+    assert until(), gui.status_var.get()
+
+
+def test_native_queue_plan_approve_apply_report(gui, tmp_path, monkeypatch):
+    """Real git worktree + real guarded apply; only agent replies are substituted."""
+    import subprocess
+    import cli_dispatcher.app as mod
+    from cli_dispatcher.providers.base import TurnResult
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init"], ["config", "user.email", "offline@example.invalid"],
+                 ["config", "user.name", "Offline test"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                   cwd=repo, check=True, capture_output=True)
+    plan = """Plan: add marker.
+```diff
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1,2 @@
+ hi
++offline-marker
+```
+"""
+    replies = iter([TurnResult(text=plan, session_id="brain-offline"),
+                    TurnResult(text="PASS\nOffline change verified", session_id="brain-offline")])
+    monkeypatch.setattr(gui.providers["Codex"], "send", lambda *a, **k: next(replies))
+    monkeypatch.setattr(gui.providers["Cursor"], "send",
+                        lambda *a, **k: TurnResult(text="Offline notes", session_id="executor-offline"))
+    monkeypatch.setattr(gui, "_confirm_changes", lambda text: True)
+    gui.project_var.set(str(repo))
+    gui.input.insert("1.0", "Add offline marker")
+    gui._send()
+    _pump(gui, lambda: not gui._busy)
+    task = gui.queue_store.list_tasks()[0]
+    assert task.state == "awaiting_approve"
+    assert (repo / "README.md").read_text() == "hi\n"
+    assert (Path(task.worktree) / "README.md").read_text() == "hi\n"
+    assert str(gui.approve_btn.cget("state")) == "normal"
+    gui.approve_btn.invoke()
+    _pump(gui, lambda: not gui._busy)
+    task = gui.queue_store.get(task.id)
+    assert task.state == "done"
+    assert "PASS" in task.report
+    assert "PASS" in gui.chat.get("1.0", "end")
+    assert (Path(task.worktree) / "README.md").read_text() == "hi\noffline-marker\n"
+    assert (repo / "README.md").read_text() == "hi\n"
+
+
+def test_native_uncertain_error_visible_and_resume_does_not_resend(gui, monkeypatch):
+    from cli_dispatcher.providers.base import TurnResult
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    calls = []
+    def send(prompt, **kw):
+        calls.append(prompt)
+        return TurnResult(text="", session_id="uncertain-offline", error="Confirmation lost",
+                          outcome="uncertain")
+    monkeypatch.setattr(gui.providers["Codex"], "send", send)
+    gui.input.insert("1.0", "Offline uncertain")
+    gui.send_btn.invoke()
+    _pump(gui, lambda: not gui._busy)
+    assert "Confirmation lost" in gui.chat.get("1.0", "end")
+    gui.resume_btn.invoke()
+    gui.root.update()
+    assert calls == ["Offline uncertain"]
+    assert gui.session_var.get() == "uncertain-offline"
+
+
+def test_native_drafts_stay_with_their_chat(gui):
+    from cli_dispatcher.ux import select_tab
+    gui.input.insert("1.0", "Draft for tasks")
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    assert gui.input.get("1.0", "end-1c") == ""
+    gui.input.insert("1.0", "Draft for Codex")
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
+    assert gui.input.get("1.0", "end-1c") == "Draft for tasks"
+    select_tab(gui._ux, "chats")
+    gui.root.update()
+    assert gui.input.get("1.0", "end-1c") == "Draft for Codex"
+
+
+def test_native_empty_project_preserves_prompt_without_running(gui, monkeypatch):
+    called = []
+    monkeypatch.setattr(gui, "_queue_kick_next", lambda: called.append(True))
+    gui.project_var.set("")
+    gui.input.insert("1.0", "Keep this task")
+    gui._send()
+    assert called == []
+    assert gui.queue_store.list_tasks() == []
+    assert gui.input.get("1.0", "end-1c") == "Keep this task"
+
+
+def test_native_approval_receives_full_patch_and_cancel_never_applies(gui, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    patch = 'full proposal\n' + ('line\n' * 500) + 'END-OF-PATCH'
+    plan = SimpleNamespace(patch_error=None, can_approve=True, has_valid_patch=True,
+                           patch_text=patch, patch_files=['README.md'], commands=[],
+                           worktree=SimpleNamespace(path=tmp_path / 'isolated', repo=tmp_path))
+    gui._safe_plan = plan
+    seen = []
+    monkeypatch.setattr(gui, '_confirm_changes', lambda text: seen.append(text) or False)
+    gui._approve_safe_task()
+    assert len(seen) == 1
+    assert patch in seen[0]
+    assert not gui._busy
+    assert gui._safe_plan is plan

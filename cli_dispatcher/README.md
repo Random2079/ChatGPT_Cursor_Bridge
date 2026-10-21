@@ -1,65 +1,70 @@
 # CLI Chat Dispatcher
 
-Минимальный Windows Tk-чат поверх **Codex CLI** и **Cursor Agent CLI** (подписки). Без Chrome, без платного API, без Bridge SQLite / CDP.
+Пульт задач и отдельных чатов для Codex CLI, Cursor CLI и Chrome GPT. Подключения используют существующую авторизацию. Старый CDP Bridge и его SQLite-журнал не изменяются.
 
 ## Запуск
 
-Без консоли (как Bridge) — ярлык на `pythonw` + `launch_gui.py`:
-
-```
-Target:  C:\Users\Home\AppData\Local\Programs\Python\Python312\pythonw.exe
-Args:    "C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\launch_gui.py"
-Start in: C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher
-```
-
-Создать ярлык на рабочий стол (с AppUserModelID — иначе pin на панели превращается в Python):
+Из этой рабочей копии:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\install_cli_dispatcher_shortcut.ps1
-# сразу на панель:
-powershell -ExecutionPolicy Bypass -File tools\install_cli_dispatcher_shortcut.ps1 -PinTaskbar
+cd C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher
+python launch_gui.py
 ```
 
-Если уже закрепился голый Python: открепи его → переустанови ярлык скриптом выше → закрепи **CLI Chat Dispatcher** с Desktop → один раз открой из нового ярлыка.
+Для запуска без консоли используйте существующий ярлык CLI Chat Dispatcher или `pythonw launch_gui.py`. Уже открытое приложение нужно закрыть штатно и открыть снова, чтобы загрузить изменения.
 
-Или bat (с окном консоли на ошибках):
+## Первая задача
 
-```bat
-C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\cli_dispatcher\run.bat
+1. Откроется вкладка **Задачи**, тип **Очередь**.
+2. Нажмите **Обзор…** и выберите локальный git-проект.
+3. В поле **Тесты** укажите разрешённую проверочную команду. По умолчанию `git status --short` проверяет состояние Git, а не корректность программы.
+4. Опишите цель в нижнем поле и нажмите **Добавить задачу**. Следующие задачи можно добавлять, пока выполняется первая.
+5. Сверху видны текущая задача, модели и последнее событие агента; слева — очередь со статусами. Подробности появляются справа.
+6. При запросе решения нажмите **Подтвердить изменения**, прочитайте полный патч, команды и путь рабочей копии. Подтвердите в открывшемся окне либо нажмите **Отмена**. Кнопка **Отклонить** завершает задачу без применения.
+7. Для результата выберите задачу слева и нажмите **Открыть выбранное**. **Папка отчётов** открывает сохранённые отчёты.
+
+Роли очереди пока фиксированы: **Codex** составляет план и проверяет результат, **Cursor** даёт замечания в режиме чтения. Проверенный патч применяет сам диспетчер после подтверждения пользователя в отдельном git-worktree. Это не произвольная автономная команда агентов. Очередь выполняется последовательно, максимум 5 команд на применение. После ошибки или неопределённого результата очередь останавливается. **Продолжить очередь** запускает следующую ожидающую задачу; не повторяет неудавшуюся.
+
+Тип **Одна задача** сохраняет Safe task: выберите **Агент плана** (Codex или Cursor), задайте проект, тесты и лимит шагов, нажмите **Подготовить план**. Подтверждение и рабочая копия изолированы; верхний предел — 8 шагов.
+
+## Чаты
+
+Вкладка **Чаты** → выберите **Провайдер** → введите сообщение → **Отправить сообщение** (или Ctrl+Enter). **Новый чат** сохраняет прежнюю историю; **Открыть чат** продолжает выбранный чат. Черновики разных чатов и режимов разделены в памяти до закрытия приложения. **Продолжить чат** сохраняет сессию, но ничего самостоятельно не отправляет.
+
+**Стоп** доступен во время выполнения. Переключение режимов блокируется до завершения текущего вызова. История ошибок сохраняется и выделяется при повторном открытии.
+
+## Chrome GPT
+
+Во вкладке **Агенты и подключения**:
+
+1. **Показать браузер** открывает отдельный Bridge Chrome. Вход в аккаунт выполняйте самостоятельно.
+2. В этом браузере откройте существующий чат ChatGPT с адресом `/c/…`. Совершенно новый пустой чат может ещё не иметь такого адреса.
+3. Нажмите **Обновить список чатов**, выберите нужную строку.
+4. Нажмите **Подключить выбранный чат** и дождитесь сообщения о подключении. Список сам не выбирает личный чат. При необходимости URL/ID можно указать вручную.
+5. Перейдите в **Чаты**, выберите провайдер **Chrome GPT**, затем **Отправить сообщение**.
+6. **Скрыть** — необязательное сворачивание Bridge Chrome, не отключение соединения.
+
+Chrome GPT доступен в отдельных чатах, не в автоматической очереди и не в Relay. Неопределённая отправка не повторяется автоматически; перед новым действием проверьте фактическое состояние чата. Dispatcher не использует SQLite-журнал старого Bridge.
+
+## Модели, учёт, диагностика
+
+**Агенты и подключения** содержит модели Codex/Cursor и локальные счётчики попыток отдельных чатов. Пустая модель означает настройки CLI. Счётчики не включают очередь/Relay, не показывают остаток подписки и не устанавливают денежный лимит. Автосмена моделей пока не используется; соответствующий элемент недоступен.
+
+Технический **Relay test** сохранён во вкладке **Диагностика**: выбор стартующего CLI → сообщение → **Запустить проверку**, не более двух пересылок. Это настоящие запросы провайдерам, не бесплатный offline mock.
+
+Данные сохраняются в `%USERPROFILE%\.cli_chat_dispatcher\`: `sessions.json`, `task_queue.json`, `models.json`, `budget.json`, `logs/`, `task_worktrees/`. Ревизия не требует удаления этих данных.
+
+## Проверки без реальных агентов
+
+```powershell
+python -m pytest tests/test_cli_dispatcher_offline.py tests/test_cli_dispatcher_queue.py tests/test_cli_dispatcher_chrome_gpt.py tests/test_cli_dispatcher_ux.py -q -p no:cacheprovider
 ```
 
-Данные сессий: `%USERPROFILE%\.cli_chat_dispatcher\sessions.json`  
-(v2: каталог `chats[]` + `active` — New chat не стирает старые; Open/double-click → resume `session_id`)  
-Workspace CLI: `%USERPROFILE%\.cli_chat_dispatcher\workspace`  
+Для native Tk-проверок в доступной Windows-сессии:
 
-GUI: слева Saved chats, снизу Live CLI events (реальный JSONL: status/stage/tool/error/result + duration; без фейкового %).  
-Model: в GUI два combobox (**Codex model** / **Cursor model**) → override через CLI `-m` / `--model` на каждый вызов. Пусто = default из `~/.codex/config.toml` / Cursor. Сохраняется в `~\.cli_chat_dispatcher\models.json` (config.toml не переписываем). Live-событие по-прежнему может уточнить label.  
-Обрыв/stall (idle timeout): статус + session ID сохраняются; **Resume** только вручную, без авто-повтора.
-
-## Modes
-
-- **Single** — один провайдер: **Codex** / **Cursor** / **Chrome GPT** (CDP `:9222`). Chrome GPT setup в UI: **Show Bridge Chrome** → в том окне ★/● `/c/` чат → **Connect Chrome GPT** → Ready → **Send** → **Hide** (опционально). Профиль `.chrome-bridge`, не личный Chrome. ○ personal не авто-пинится. Uncertain без авто-повтора; journal Bridge не пишем. Budget: счётчики + escalate=OFF.
-- **Relay test** — стартер отвечает → диспетчер передаёт ответ другому → максимум **2** пересылки. Отдельная история `Relay` в `sessions.json`. Stop обрывает текущий CLI и следующие hops. Cursor: `--mode ask` (без авто-tool). Codex: `--sandbox read-only`.
-- **Safe task** — одна задача по коду в **отдельном git worktree** (`~/.cli_chat_dispatcher/task_worktrees/`). Send = plan (Codex read-only / Cursor `--mode plan`, **без** `--force`/`--yolo`). Агент может предложить unified **`diff`** + `commands`. Показ diff → **Approve** / **Deny** (без авто-Approve). Apply: только проверенный патч внутри worktree (`git apply --check`→apply); пути с `..`/абсолютные/секреты — блок. Основная копия репо не меняется. После патча — только test/status-команды + поле Tests. Hard cap шагов 8, Stop. Отчёт: `logs/latest_safe_task_report.txt`. CDP Bridge / SQLite не трогаются.
-- **Queue** — последовательная очередь задач (одна активная). **Codex** = план + ревью, **Cursor** = read-only заметки после apply. Send = добавить задачу; остальные ждут. Цикл: Codex plan → **Approve** → apply в worktree → Cursor ask → Codex review → отчёт. Ошибка / uncertain / Stop → очередь **paused**, без авто-повтора и без перехода к следующей (Resume = unpause + next waiting). Состояние: `%USERPROFILE%\.cli_chat_dispatcher\task_queue.json` (переживает перезапуск GUI; mid-flight → failed). Параллели / yolo / автопокупка лимитов — нет. Отчёт: `logs/latest_queue_report.txt`.
-
-## Smoke
-
-```bat
-python tools\smoke_cli_dispatcher.py --provider both
+```powershell
+$env:DISPATCHER_NATIVE_TESTS='1'
+python -m pytest tests/test_cli_dispatcher_ux.py tests/test_cli_dispatcher_ux_native.py -q -p no:cacheprovider
 ```
 
-## Offline tests
-
-```bat
-python -m pytest tests\test_cli_dispatcher_offline.py tests\test_cli_dispatcher_relay.py tests\test_cli_dispatcher_safe_task.py tests\test_cli_dispatcher_transcript_log.py tests\test_cli_dispatcher_queue.py -q
-```
-
-## Ручной прогон Queue (один цикл)
-
-1. Ярлык **CLI Chat Dispatcher** (не Bridge) → Mode **Queue**.
-2. Project → Browse на git-репо; Tests оставить `git status --short`.
-3. В input: простая задача («добавь строку-маркер в README.md») → **Send** (Codex planning).
-4. Дождаться **Awaiting Approve** → проверить diff → **Approve** (или Deny).
-5. Дождаться отчёта (Cursor notes + Codex PASS/FAIL). При FAIL/ошибке очередь paused → **Resume** только вручную для следующей waiting.
-6. Опционально: Send ещё 1–2 задачи до/после — они видны слева как `[waiting]` / `[done]`. Перезапуск GUI: `task_queue.json` сохраняет очередь; mid-flight помечается failed.
+Все новые native сценарии используют изолированные данные и подставные ответы; сквозной тест действительно применяет патч в git-worktree временного тестового репозитория. `tools/smoke_cli_dispatcher.py` вызывает реальные CLI и к offline-проверкам не относится.
