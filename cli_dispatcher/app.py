@@ -28,7 +28,9 @@ from cli_dispatcher.safe_task import (
 )
 from cli_dispatcher.cli_events import CliEvent
 from cli_dispatcher.model_info import UNKNOWN
+from cli_dispatcher.queue_runner import QueueRunner, QueueStepResult
 from cli_dispatcher.session_store import ChatMessage, SessionStore
+from cli_dispatcher.task_queue import QUEUE_HISTORY_KEY, TaskQueueStore
 from cli_dispatcher.transcript_log import logs_dir, write_snapshot
 from cli_dispatcher.worktree_ops import create_task_worktree
 
@@ -45,6 +47,7 @@ class CliChatApp:
         self.root.geometry("1100x720")
 
         self.store = SessionStore()
+        self.queue_store = TaskQueueStore()
         self.workspace = _default_workspace()
         self.workspace.mkdir(parents=True, exist_ok=True)
 
@@ -64,6 +67,8 @@ class CliChatApp:
         self._active_provider: list[str] = []
         self._relay_running = False
         self._safe_plan: PlanResult | None = None
+        self._queue_runner: QueueRunner | None = None
+        self._queue_task_ids: list[str] = []
         self._resume_ready = False
         self._last_user_prompt: str | None = None
         self.project_var = tk.StringVar(value="")
@@ -72,7 +77,10 @@ class CliChatApp:
         self._chat_id_by_list_index: list[str] = []
 
         self._build()
+        notes = self.queue_store.recover_after_restart()
         self._load_history()
+        if notes:
+            self.status_var.set("Queue recovered · " + "; ".join(notes[:2]))
         self.root.after(80, self._drain_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -84,7 +92,7 @@ class CliChatApp:
         mode_box = ttk.Combobox(
             top,
             textvariable=self.mode_var,
-            values=("Single", "Relay test", "Safe task"),
+            values=("Single", "Relay test", "Safe task", "Queue"),
             state="readonly",
             width=12,
         )
@@ -134,13 +142,15 @@ class CliChatApp:
 
         body = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
         body.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+        self._body = body
 
         left = ttk.Frame(body, padding=4)
         body.add(left, weight=1)
-        ttk.Label(left, text="Saved chats").pack(anchor=tk.W)
+        self.left_list_label = ttk.Label(left, text="Saved chats")
+        self.left_list_label.pack(anchor=tk.W)
         self.chats_list = tk.Listbox(left, exportselection=False, font=("Segoe UI", 9), height=12)
         self.chats_list.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
-        self.chats_list.bind("<Double-Button-1>", lambda _e: self._open_selected_chat())
+        self.chats_list.bind("<Double-Button-1>", lambda _e: self._on_left_list_activate())
 
         right = ttk.Panedwindow(body, orient=tk.VERTICAL)
         body.add(right, weight=4)
@@ -197,11 +207,11 @@ class CliChatApp:
         self.stop_btn = ttk.Button(btns, text="Stop", command=self._stop, state=tk.DISABLED)
         self.stop_btn.pack(side=tk.LEFT, padx=6)
         self.approve_btn = ttk.Button(
-            btns, text="Approve", command=self._approve_safe_task, state=tk.DISABLED
+            btns, text="Approve", command=self._approve_clicked, state=tk.DISABLED
         )
         self.approve_btn.pack(side=tk.LEFT, padx=6)
         self.deny_btn = ttk.Button(
-            btns, text="Deny", command=self._deny_safe_task, state=tk.DISABLED
+            btns, text="Deny", command=self._deny_clicked, state=tk.DISABLED
         )
         self.deny_btn.pack(side=tk.LEFT, padx=2)
         ttk.Label(btns, textvariable=self.status_var).pack(side=tk.LEFT, padx=12)
@@ -235,9 +245,31 @@ class CliChatApp:
         self.resume_btn.configure(state=tk.NORMAL if enabled else tk.DISABLED)
 
     def _manual_resume(self) -> None:
-        """Safe manual resume: keep session_id, do NOT auto-resend last prompt."""
+        """Safe manual resume: keep session_id, do NOT auto-resend last prompt.
+
+        In Queue mode: unpause and start the next waiting task (no auto-retry of failed).
+        """
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        if self._is_queue_mode():
+            self.queue_store.set_paused(False)
+            self._append_view(
+                "system",
+                "Queue unpaused · starting next waiting task (if any)",
+                tag="system",
+                prefix="queue",
+            )
+            self.store.append_message(
+                QUEUE_HISTORY_KEY,
+                ChatMessage(
+                    role="system",
+                    text="queue unpaused · start next waiting",
+                    provider="Queue",
+                ),
+            )
+            self.status_var.set("Queue unpaused")
+            self._queue_kick_next()
             return
         sid = self.session_var.get().strip()
         if not sid:
@@ -275,10 +307,14 @@ class CliChatApp:
         )
 
     def _refresh_chats_list(self) -> None:
+        if self._is_queue_mode():
+            self._refresh_queue_list()
+            return
         key = self._store_key()
         active = self.store.get_active_chat_id(key)
         self.chats_list.delete(0, tk.END)
         self._chat_id_by_list_index = []
+        self._queue_task_ids = []
         for meta in self.store.list_chats(key=key):
             mark = "● " if meta.id == active else "  "
             sid = (meta.session_id or "—")[:10]
@@ -286,9 +322,63 @@ class CliChatApp:
             self.chats_list.insert(tk.END, label)
             self._chat_id_by_list_index.append(meta.id)
 
+    def _refresh_queue_list(self) -> None:
+        self.chats_list.delete(0, tk.END)
+        self._chat_id_by_list_index = []
+        self._queue_task_ids = []
+        aid = self.queue_store.active_id()
+        for task in self.queue_store.list_tasks():
+            mark = "● " if task.id == aid else "  "
+            label = f"{mark}[{task.state}] {task.title}"
+            self.chats_list.insert(tk.END, label)
+            self._queue_task_ids.append(task.id)
+
+    def _on_left_list_activate(self) -> None:
+        if self._is_queue_mode():
+            self._open_selected_queue_task()
+        else:
+            self._open_selected_chat()
+
+    def _open_selected_queue_task(self) -> None:
+        sel = self.chats_list.curselection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx < 0 or idx >= len(self._queue_task_ids):
+            return
+        task = self.queue_store.get(self._queue_task_ids[idx])
+        if not task:
+            return
+        lines = [
+            f"id={task.id}",
+            f"state={task.state}",
+            f"project={task.project}",
+            f"worktree={task.worktree or '—'}",
+            f"error={task.error or '—'}",
+            "",
+            "## Actions",
+            *(task.actions[-20:] or ["(none)"]),
+        ]
+        if task.report:
+            lines.extend(["", "## Report", task.report[:6000]])
+        elif task.plan_text:
+            lines.extend(["", "## Plan", task.plan_text[:4000]])
+        self._append_view(
+            "system",
+            "\n".join(lines),
+            tag="system",
+            prefix="queue",
+        )
+        self.status_var.set(f"Queue task · {task.state} · {task.title}")
+        if task.state == "awaiting_approve":
+            self._restore_queue_approve_gate(task_id=task.id)
+
     def _open_selected_chat(self) -> None:
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        if self._is_queue_mode():
+            self._open_selected_queue_task()
             return
         sel = self.chats_list.curselection()
         if not sel:
@@ -302,7 +392,7 @@ class CliChatApp:
         if meta is None:
             return
         # Align mode/provider with opened chat when possible
-        if meta.mode in ("Single", "Relay test", "Safe task"):
+        if meta.mode in ("Single", "Relay test", "Safe task", "Queue"):
             self.mode_var.set(meta.mode)
         if meta.key in ("Codex", "Cursor") and meta.mode == "Single":
             self.provider_name.set(meta.key)
@@ -443,6 +533,8 @@ class CliChatApp:
             return "Relay test"
         if self._is_safe_mode():
             return "Safe task"
+        if self._is_queue_mode():
+            return "Queue"
         return f"Single/{self.provider_name.get()}"
 
     def _history_export_text(self) -> str:
@@ -556,15 +648,33 @@ class CliChatApp:
     def _is_safe_mode(self) -> bool:
         return self.mode_var.get() == "Safe task"
 
+    def _is_queue_mode(self) -> bool:
+        return self.mode_var.get() == "Queue"
+
     def _history_key(self) -> str:
         if self._is_relay_mode():
             return RELAY_HISTORY_KEY
         if self._is_safe_mode():
             return SAFE_TASK_HISTORY_KEY
+        if self._is_queue_mode():
+            return QUEUE_HISTORY_KEY
         return self.provider_name.get()
 
     def _provider(self):
         return self.providers[self.provider_name.get()]
+
+    def _ensure_queue_runner(self) -> QueueRunner:
+        if self._queue_runner is None:
+            self._queue_runner = QueueRunner(
+                self.queue_store,
+                codex=self.providers["Codex"],
+                cursor=self.providers["Cursor"],
+                on_event=self._emit_cli_event,
+                on_status=lambda m: self._ui_q.put(("status", m)),
+                on_delta=lambda c: self._ui_q.put(("delta", c)),
+                should_stop=self._stop_flag.is_set,
+            )
+        return self._queue_runner
 
     def _set_approve_enabled(self, enabled: bool) -> None:
         st = tk.NORMAL if enabled else tk.DISABLED
@@ -574,8 +684,9 @@ class CliChatApp:
     def _on_mode_change(self) -> None:
         if self._is_safe_mode():
             self.provider_label.configure(text="Agent:")
+            self.left_list_label.configure(text="Saved chats")
             self.safe_row.pack_forget()
-            self.safe_row.pack(fill=tk.X, before=self.chat)
+            self.safe_row.pack(fill=tk.X, before=self._body)
             self.hint.configure(
                 text=(
                     f"Safe task: Send=plan (read-only) → Approve runs ≤{MAX_STEPS_HARD_CAP} "
@@ -586,10 +697,32 @@ class CliChatApp:
             self.session_var.set(sid or "")
             self._reload_chat_view()
             self._refresh_chats_list()
-            self._set_approve_enabled(self._safe_plan is not None)
+            self._set_approve_enabled(
+                self._safe_plan is not None and self._safe_plan.can_approve
+            )
+            return
+        if self._is_queue_mode():
+            self.provider_label.configure(text="Roles:")
+            self.provider_name.set("Codex")
+            self.left_list_label.configure(text="Task queue")
+            self.safe_row.pack_forget()
+            self.safe_row.pack(fill=tk.X, before=self._body)
+            paused = " · PAUSED" if self.queue_store.is_paused() else ""
+            self.hint.configure(
+                text=(
+                    "Queue: Send=add task · Codex plan → Approve → apply → Cursor notes → "
+                    f"Codex review · sequential · no auto-retry{paused} · Resume=unpause+next"
+                )
+            )
+            self.session_var.set(self.queue_store.active_id() or "—")
+            self._reload_chat_view()
+            self._refresh_queue_list()
+            self._restore_queue_approve_gate()
+            self._set_resume_enabled(self.queue_store.is_paused())
             return
         self.safe_row.pack_forget()
         self._set_approve_enabled(False)
+        self.left_list_label.configure(text="Saved chats")
         if self._is_relay_mode():
             self.provider_label.configure(text="Start with:")
             self.hint.configure(
@@ -644,7 +777,7 @@ class CliChatApp:
             else:
                 tag = (
                     "relay"
-                    if key in (RELAY_HISTORY_KEY, SAFE_TASK_HISTORY_KEY)
+                    if key in (RELAY_HISTORY_KEY, SAFE_TASK_HISTORY_KEY, QUEUE_HISTORY_KEY)
                     else "assistant"
                 )
                 prefix = m.provider or "assistant"
@@ -653,7 +786,7 @@ class CliChatApp:
         self.chat.see(tk.END)
 
     def _append_view(self, role: str, text: str, *, tag: str | None = None, prefix: str | None = None) -> None:
-        if self._is_relay_mode() or self._is_safe_mode():
+        if self._is_relay_mode() or self._is_safe_mode() or self._is_queue_mode():
             name = prefix or role
         else:
             name = self.provider_name.get()
@@ -701,6 +834,19 @@ class CliChatApp:
             self._clear_events()
             self.status_var.set("Safe task: new (old kept)")
             return
+        if self._is_queue_mode():
+            if not messagebox.askyesno(
+                "Queue",
+                "Clear finished tasks and unpause? Waiting/active tasks stay. "
+                "Transcript history is kept.",
+            ):
+                return
+            n = self.queue_store.clear_finished()
+            self.queue_store.set_paused(False)
+            self._set_approve_enabled(False)
+            self._refresh_queue_list()
+            self.status_var.set(f"Queue: cleared {n} finished · unpaused")
+            return
         name = self.provider_name.get()
         if not messagebox.askyesno(
             "New chat",
@@ -724,6 +870,8 @@ class CliChatApp:
             self._set_approve_enabled(False)
         elif self._is_safe_mode() and self._safe_plan is not None:
             self._set_approve_enabled(self._safe_plan.can_approve)
+        elif self._is_queue_mode():
+            self._restore_queue_approve_gate()
 
     def _send(self) -> None:
         if self._busy:
@@ -735,6 +883,8 @@ class CliChatApp:
             self._send_relay(prompt)
         elif self._is_safe_mode():
             self._send_safe_plan(prompt)
+        elif self._is_queue_mode():
+            self._queue_add_task(prompt)
         else:
             self._send_single(prompt)
 
@@ -744,6 +894,243 @@ class CliChatApp:
         except ValueError:
             n = MAX_STEPS_DEFAULT
         return max(1, min(n, MAX_STEPS_HARD_CAP))
+
+    def _restore_queue_approve_gate(self, task_id: str | None = None) -> None:
+        runner = self._ensure_queue_runner()
+        aid = task_id or self.queue_store.active_id()
+        if not aid:
+            self._set_approve_enabled(False)
+            return
+        task = self.queue_store.get(aid)
+        if not task or task.state != "awaiting_approve":
+            self._set_approve_enabled(False)
+            return
+        plan = runner.get_pending_plan()
+        wt = (task.worktree or "").replace("\\", "/").rstrip("/").lower()
+        plan_wt = ""
+        if plan is not None:
+            plan_wt = str(plan.worktree.path).replace("\\", "/").rstrip("/").lower()
+        if plan is None or (wt and plan_wt != wt):
+            plan = runner.rebuild_plan_from_task(task)
+        if plan and plan.can_approve:
+            self._set_approve_enabled(True)
+            self.status_var.set(f"Queue awaiting Approve · {task.title}")
+        else:
+            self._set_approve_enabled(False)
+
+    def _queue_add_task(self, prompt: str) -> None:
+        project = Path(self.project_var.get().strip())
+        if not project.exists():
+            messagebox.showerror("Queue", f"Project path not found:\n{project}")
+            return
+        self.input.delete("1.0", tk.END)
+        test_cmd = self.test_cmd_var.get().strip() or "git status --short"
+        try:
+            task = self.queue_store.add_task(
+                prompt, str(project), test_cmd=test_cmd
+            )
+        except ValueError as exc:
+            messagebox.showerror("Queue", str(exc))
+            return
+        msg = f"queued · {task.title} · id={task.id[:8]}…"
+        self.store.append_message(
+            QUEUE_HISTORY_KEY,
+            ChatMessage(role="user", text=prompt, provider="Queue"),
+        )
+        self.store.append_message(
+            QUEUE_HISTORY_KEY,
+            ChatMessage(role="system", text=msg, provider="Queue"),
+        )
+        self._append_view("user", prompt, prefix="You")
+        self._append_view("system", msg, tag="system", prefix="queue")
+        self._refresh_queue_list()
+        self._append_event(CliEvent("stage", "task queued", task.title, provider="Queue"))
+        # New work unpauses only for this kick if nothing active — still respect pause
+        # after failure unless user hit Resume. Adding while paused just waits.
+        if not self.queue_store.has_active() and not self.queue_store.is_paused():
+            self._queue_kick_next()
+        else:
+            self.status_var.set(
+                f"Queued (waiting) · active={self.queue_store.active_id() or 'none'} · "
+                f"paused={self.queue_store.is_paused()}"
+            )
+
+    def _queue_kick_next(self) -> None:
+        if self._busy:
+            return
+        if self.queue_store.is_paused() or self.queue_store.has_active():
+            self._refresh_queue_list()
+            return
+        if not self.queue_store.next_waiting():
+            self.status_var.set("Queue idle · nothing waiting")
+            self._refresh_queue_list()
+            return
+        self._stop_flag.clear()
+        self._set_busy(True)
+        self.status_var.set("Queue: Codex planning…")
+        runner = self._ensure_queue_runner()
+
+        def worker() -> None:
+            result = runner.start_next_waiting()
+            self._ui_q.put(("queue_step_done", result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _approve_clicked(self) -> None:
+        if self._is_queue_mode():
+            self._approve_queue_task()
+        else:
+            self._approve_safe_task()
+
+    def _deny_clicked(self) -> None:
+        if self._is_queue_mode():
+            self._deny_queue_task()
+        else:
+            self._deny_safe_task()
+
+    def _approve_queue_task(self) -> None:
+        if self._busy:
+            return
+        runner = self._ensure_queue_runner()
+        aid = self.queue_store.active_id()
+        if not aid:
+            messagebox.showinfo("Queue", "No active task awaiting Approve.")
+            return
+        task = self.queue_store.get(aid)
+        if not task or task.state != "awaiting_approve":
+            messagebox.showinfo("Queue", "Active task is not awaiting Approve.")
+            return
+        plan = runner.get_pending_plan() or runner.rebuild_plan_from_task(task)
+        if plan is None:
+            messagebox.showerror("Queue", "Cannot rebuild plan for Approve (missing worktree/plan).")
+            return
+        if plan.patch_error:
+            messagebox.showerror("Queue", f"Patch blocked:\n{plan.patch_error}")
+            return
+        if not plan.can_approve:
+            messagebox.showinfo("Queue", "Nothing to apply.")
+            return
+        lines: list[str] = [f"Task: {task.title}", ""]
+        if plan.has_valid_patch:
+            lines.append("PATCH (worktree only):")
+            lines.extend(f"  • {f}" for f in plan.patch_files)
+            lines.append((plan.patch_text or "")[:1000])
+            lines.append("")
+        if plan.commands:
+            lines.append("COMMANDS:")
+            lines.extend(f"  • {c}" for c in plan.commands[:MAX_STEPS_HARD_CAP])
+        lines.append(f"\nWorktree: {plan.worktree.path}")
+        if not messagebox.askyesno("Approve queue task", "\n".join(lines)):
+            return
+        self._stop_flag.clear()
+        self._set_busy(True)
+        self.status_var.set("Queue: applying → Cursor → Codex review…")
+        self._append_view(
+            "system",
+            f"Approved · {task.title}",
+            tag="system",
+            prefix="queue",
+        )
+        self.store.append_message(
+            QUEUE_HISTORY_KEY,
+            ChatMessage(role="system", text=f"Approved · {task.title}", provider="Queue"),
+        )
+
+        def worker() -> None:
+            result = runner.approve_and_continue(task, plan)
+            self._ui_q.put(("queue_step_done", result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _deny_queue_task(self) -> None:
+        if self._busy:
+            return
+        runner = self._ensure_queue_runner()
+        aid = self.queue_store.active_id()
+        task = self.queue_store.get(aid) if aid else None
+        if not task or task.state != "awaiting_approve":
+            self._set_approve_enabled(False)
+            return
+        result = runner.deny(task)
+        self.queue_store.set_paused(True)
+        self._finish_queue_step(result)
+
+    def _finish_queue_step(self, result: QueueStepResult | None) -> None:
+        if self._stream_mark is not None:
+            self.chat.configure(state=tk.NORMAL)
+            self.chat.insert(tk.END, "\n\n", "assistant")
+            self.chat.configure(state=tk.DISABLED)
+            self._stream_mark = None
+        if result is None:
+            self._set_busy(False)
+            self._refresh_queue_list()
+            return
+        task = result.task
+        self.session_var.set(task.codex_session_id or task.id[:12])
+        if result.need_approve:
+            summary = (
+                f"Plan ready · awaiting Approve · {task.title}\n"
+                f"worktree={task.worktree}\n"
+                f"patch_files={len(task.patch_files)} · cmds={len(task.commands)}"
+            )
+            if task.patch_error:
+                summary += f"\nPATCH ERROR: {task.patch_error}"
+            self._append_view("system", summary, tag="system", prefix="queue")
+            if task.plan_text:
+                self._append_view(
+                    "assistant",
+                    task.plan_text[:8000],
+                    tag="relay",
+                    prefix="Codex",
+                )
+                self.store.append_message(
+                    QUEUE_HISTORY_KEY,
+                    ChatMessage(role="assistant", text=task.plan_text, provider="Codex"),
+                )
+            self.store.append_message(
+                QUEUE_HISTORY_KEY,
+                ChatMessage(role="system", text=summary, provider="Queue"),
+            )
+            self.status_var.set(f"Awaiting Approve · {task.title}")
+            self._set_busy(False)
+            self._set_approve_enabled(bool(result.ok))
+            self._refresh_queue_list()
+            return
+
+        if task.report:
+            self._append_view("system", task.report, tag="system", prefix="report")
+            self.store.append_message(
+                QUEUE_HISTORY_KEY,
+                ChatMessage(role="system", text=task.report, provider="report"),
+            )
+            try:
+                (logs_dir() / "latest_queue_report.txt").write_text(
+                    task.report, encoding="utf-8"
+                )
+            except OSError:
+                pass
+        if result.error:
+            self._append_view("error", result.error, tag="error", prefix="!")
+            self.store.append_message(
+                QUEUE_HISTORY_KEY,
+                ChatMessage(role="system", text=f"error: {result.error}", provider="Queue"),
+            )
+            self.status_var.set(f"Queue stopped · {result.error}")
+            self._set_resume_enabled(True)
+        elif result.ok and task.state == "done":
+            self.status_var.set(f"Queue task done · {task.title}")
+        else:
+            self.status_var.set(f"Queue · {task.state} · {task.title}")
+
+        self._set_approve_enabled(False)
+        self._set_busy(False)
+        self._refresh_queue_list()
+        try:
+            self._save_transcript()
+        except OSError:
+            pass
+        if result.advance_next and not self.queue_store.is_paused():
+            self.root.after(200, self._queue_kick_next)
 
     def _send_safe_plan(self, prompt: str) -> None:
         project = Path(self.project_var.get().strip())
@@ -1034,9 +1421,12 @@ class CliChatApp:
 
     def _stop(self) -> None:
         self._stop_flag.set()
-        names = list(self._active_provider) if self._relay_running else [self.provider_name.get()]
-        if self._relay_running and not names:
+        if self._is_queue_mode() or self._relay_running:
             names = list(self.providers.keys())
+        else:
+            names = list(self._active_provider) if self._relay_running else [self.provider_name.get()]
+            if self._relay_running and not names:
+                names = list(self.providers.keys())
         for name in names:
             try:
                 self.providers[name].stop()
@@ -1058,6 +1448,7 @@ class CliChatApp:
                     if (
                         not self._is_relay_mode()
                         and not self._is_safe_mode()
+                        and not self._is_queue_mode()
                         and str(payload).startswith("session=")
                     ):
                         sid = str(payload).split("=", 1)[1].strip()
@@ -1088,6 +1479,8 @@ class CliChatApp:
                     self._finish_safe_plan(payload)
                 elif kind == "safe_apply_done":
                     self._finish_safe_apply(payload)
+                elif kind == "queue_step_done":
+                    self._finish_queue_step(payload)
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line

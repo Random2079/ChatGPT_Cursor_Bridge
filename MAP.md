@@ -132,3 +132,10 @@ app.py / tools/run_live_test.py
 - Финальная доп. проверка user-turn сначала падала: `[data-message-author-role="user"]` → []. **Исправлено:** label-парсер `Вы сказали:` / `You said:` (`bridge/adapters/chatgpt_turns.py` + `list_user_turns`), harness `work/live_selector_cycle.py` обновлён. Live confirm не перезапускался.
 - Одноразовый harness использовал single-click ChatGPT send без fallback retries. Это проверка engine/selector cycle, не полного штатного bootstrap runner.
 - Отчёт: work/live-selector-cycle-report.json. Live BUSY/selector blocker пройден; отдельная проблема проверочного DOM-счётчика осталась.
+
+## CLI Chat Dispatcher (отдельный продукт, не CDP Bridge)
+
+📍 Песочница `ai/cli-chat-dispatcher` · канон: `cli_dispatcher/README.md`  
+🎯 Modes: Single · Relay · Safe task · **Queue** (sequential Codex plan→Approve→apply→Cursor→Codex review)  
+✅ Queue store `~\.cli_chat_dispatcher\task_queue.json` · offline **65 passed** (incl. `test_cli_dispatcher_queue`)  
+🚫 Нет parallel / yolo / auto-retry / merge-push Bridge

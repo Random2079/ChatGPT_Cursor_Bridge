@@ -37,6 +37,7 @@ Model: из CLI-события или `~/.codex/config.toml` / env Cursor; ин�
 - **Single** — один провайдер, как раньше.
 - **Relay test** — стартер отвечает → диспетчер передаёт ответ другому → максимум **2** пересылки. Отдельная история `Relay` в `sessions.json`. Stop обрывает текущий CLI и следующие hops. Cursor: `--mode ask` (без авто-tool). Codex: `--sandbox read-only`.
 - **Safe task** — одна задача по коду в **отдельном git worktree** (`~/.cli_chat_dispatcher/task_worktrees/`). Send = plan (Codex read-only / Cursor `--mode plan`, **без** `--force`/`--yolo`). Агент может предложить unified **`diff`** + `commands`. Показ diff → **Approve** / **Deny** (без авто-Approve). Apply: только проверенный патч внутри worktree (`git apply --check`→apply); пути с `..`/абсолютные/секреты — блок. Основная копия репо не меняется. После патча — только test/status-команды + поле Tests. Hard cap шагов 8, Stop. Отчёт: `logs/latest_safe_task_report.txt`. CDP Bridge / SQLite не трогаются.
+- **Queue** — последовательная очередь задач (одна активная). **Codex** = план + ревью, **Cursor** = read-only заметки после apply. Send = добавить задачу; остальные ждут. Цикл: Codex plan → **Approve** → apply в worktree → Cursor ask → Codex review → отчёт. Ошибка / uncertain / Stop → очередь **paused**, без авто-повтора и без перехода к следующей (Resume = unpause + next waiting). Состояние: `%USERPROFILE%\.cli_chat_dispatcher\task_queue.json` (переживает перезапуск GUI; mid-flight → failed). Параллели / yolo / автопокупка лимитов — нет. Отчёт: `logs/latest_queue_report.txt`.
 
 ## Smoke
 
@@ -47,5 +48,14 @@ python tools\smoke_cli_dispatcher.py --provider both
 ## Offline tests
 
 ```bat
-python -m pytest tests\test_cli_dispatcher_offline.py tests\test_cli_dispatcher_relay.py tests\test_cli_dispatcher_safe_task.py tests\test_cli_dispatcher_transcript_log.py -q
+python -m pytest tests\test_cli_dispatcher_offline.py tests\test_cli_dispatcher_relay.py tests\test_cli_dispatcher_safe_task.py tests\test_cli_dispatcher_transcript_log.py tests\test_cli_dispatcher_queue.py -q
 ```
+
+## Ручной прогон Queue (один цикл)
+
+1. Ярлык **CLI Chat Dispatcher** (не Bridge) → Mode **Queue**.
+2. Project → Browse на git-репо; Tests оставить `git status --short`.
+3. В input: простая задача («добавь строку-маркер в README.md») → **Send** (Codex planning).
+4. Дождаться **Awaiting Approve** → проверить diff → **Approve** (или Deny).
+5. Дождаться отчёта (Cursor notes + Codex PASS/FAIL). При FAIL/ошибке очередь paused → **Resume** только вручную для следующей waiting.
+6. Опционально: Send ещё 1–2 задачи до/после — они видны слева как `[waiting]` / `[done]`. Перезапуск GUI: `task_queue.json` сохраняет очередь; mid-flight помечается failed.
