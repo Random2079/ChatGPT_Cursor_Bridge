@@ -12,11 +12,15 @@ Args:    "C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\l
 Start in: C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher
 ```
 
-Создать ярлык на рабочий стол:
+Создать ярлык на рабочий стол (с AppUserModelID — иначе pin на панели превращается в Python):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\install_cli_dispatcher_shortcut.ps1
+# сразу на панель:
+powershell -ExecutionPolicy Bypass -File tools\install_cli_dispatcher_shortcut.ps1 -PinTaskbar
 ```
+
+Если уже закрепился голый Python: открепи его → переустанови ярлык скриптом выше → закрепи **CLI Chat Dispatcher** с Desktop → один раз открой из нового ярлыка.
 
 Или bat (с окном консоли на ошибках):
 

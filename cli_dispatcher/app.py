@@ -1982,7 +1982,24 @@ def main() -> None:
         root.call("tk", "scaling", 1.25)
     except tk.TclError:
         pass
-    CliChatApp(root)
+    # Taskbar pin: custom ico + AUMID so Windows does not collapse to bare Python.
+    try:
+        from cli_dispatcher.win_taskbar import apply_to_tk_root, icon_path
+
+        ico = icon_path()
+        if ico is not None:
+            try:
+                root.iconbitmap(default=str(ico))
+            except tk.TclError:
+                try:
+                    root.iconbitmap(str(ico))
+                except tk.TclError:
+                    pass
+        CliChatApp(root)
+        root.update_idletasks()
+        apply_to_tk_root(root)
+    except Exception:  # noqa: BLE001
+        CliChatApp(root)
     root.mainloop()
 
 
