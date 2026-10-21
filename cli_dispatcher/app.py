@@ -27,6 +27,7 @@ from cli_dispatcher.safe_task import (
     run_plan,
 )
 from cli_dispatcher.cli_events import CliEvent
+from cli_dispatcher.model_info import UNKNOWN
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 from cli_dispatcher.transcript_log import logs_dir, write_snapshot
 from cli_dispatcher.worktree_ops import create_task_worktree
@@ -55,6 +56,7 @@ class CliChatApp:
         self.provider_name = tk.StringVar(value="Codex")
         self.session_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
+        self.model_var = tk.StringVar(value=f"Model: {UNKNOWN}")
         self._busy = False
         self._stop_flag = threading.Event()
         self._ui_q: queue.Queue[tuple] = queue.Queue()
@@ -62,6 +64,8 @@ class CliChatApp:
         self._active_provider: list[str] = []
         self._relay_running = False
         self._safe_plan: PlanResult | None = None
+        self._resume_ready = False
+        self._last_user_prompt: str | None = None
         self.project_var = tk.StringVar(value="")
         self.test_cmd_var = tk.StringVar(value="git status --short")
         self.max_steps_var = tk.StringVar(value=str(MAX_STEPS_DEFAULT))
@@ -100,9 +104,14 @@ class CliChatApp:
         self.provider_box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
 
         ttk.Label(top, text="Session:").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self.session_var, width=28).pack(side=tk.LEFT, padx=4)
+        ttk.Entry(top, textvariable=self.session_var, width=22).pack(side=tk.LEFT, padx=4)
+        ttk.Label(top, textvariable=self.model_var).pack(side=tk.LEFT, padx=(8, 4))
         ttk.Button(top, text="New chat", command=self._new_chat).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Open chat", command=self._open_selected_chat).pack(side=tk.LEFT, padx=2)
+        self.resume_btn = ttk.Button(
+            top, text="Resume", command=self._manual_resume, state=tk.DISABLED
+        )
+        self.resume_btn.pack(side=tk.LEFT, padx=2)
         ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
 
@@ -206,6 +215,64 @@ class CliChatApp:
 
     def _store_key(self) -> str:
         return self._history_key()
+
+    def _refresh_model_label(self, model: str | None = None) -> None:
+        name = self.provider_name.get()
+        if model:
+            shown = model
+        else:
+            prov = self.providers.get(name)
+            shown = None
+            if prov is not None and hasattr(prov, "configured_model"):
+                shown = prov.configured_model()  # type: ignore[misc]
+            if not shown and prov is not None and getattr(prov, "last_model", None):
+                shown = prov.last_model
+            shown = shown or UNKNOWN
+        self.model_var.set(f"Model: {shown}")
+
+    def _set_resume_enabled(self, enabled: bool) -> None:
+        self._resume_ready = enabled
+        self.resume_btn.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+
+    def _manual_resume(self) -> None:
+        """Safe manual resume: keep session_id, do NOT auto-resend last prompt."""
+        if self._busy:
+            messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        sid = self.session_var.get().strip()
+        if not sid:
+            messagebox.showinfo(
+                "Resume",
+                "No session ID to resume. Open a saved chat or wait until a session starts.",
+            )
+            return
+        self._set_resume_enabled(False)
+        self.status_var.set(
+            f"Resume ready · session={sid[:20]}… · Send to continue (no auto-retry)"
+        )
+        self._append_event(
+            CliEvent(
+                "session",
+                "manual resume armed",
+                f"session={sid} · will use on next Send; last prompt not auto-resent",
+                provider=self.provider_name.get(),
+            )
+        )
+        self._append_view(
+            "system",
+            f"Manual Resume armed for session {sid}. Press Send with a new/continued message "
+            f"(previous request was NOT auto-retried).",
+            tag="system",
+            prefix="sys",
+        )
+        self.store.append_message(
+            self._store_key(),
+            ChatMessage(
+                role="system",
+                text=f"manual resume armed · session={sid} · no auto-retry",
+                provider=self.provider_name.get(),
+            ),
+        )
 
     def _refresh_chats_list(self) -> None:
         key = self._store_key()
@@ -555,11 +622,13 @@ class CliChatApp:
         name = self.provider_name.get()
         sid = self.store.get_session_id(name)
         self.session_var.set(sid or "")
+        self._refresh_model_label()
         self._reload_chat_view()
         self._refresh_chats_list()
 
     def _load_history(self) -> None:
         self._on_mode_change()
+        self._refresh_model_label()
 
     def _reload_chat_view(self) -> None:
         key = self._history_key()
@@ -861,11 +930,14 @@ class CliChatApp:
         sid = self.session_var.get().strip() or None
 
         self.input.delete("1.0", tk.END)
+        self._last_user_prompt = prompt
+        self._set_resume_enabled(False)
         self.store.append_message(name, ChatMessage(role="user", text=prompt, provider=name))
         self._append_view("user", prompt)
         self._stop_flag.clear()
         self._relay_running = False
         self._set_busy(True)
+        self._refresh_model_label()
         self.status_var.set(f"{name}: sending…")
 
         self.chat.configure(state=tk.NORMAL)
@@ -993,6 +1065,13 @@ class CliChatApp:
                             self.session_var.set(sid)
                 elif kind == "cli_event":
                     self._append_event(payload)
+                    if (
+                        isinstance(payload, CliEvent)
+                        and payload.kind == "status"
+                        and payload.summary == "model"
+                        and payload.detail
+                    ):
+                        self._refresh_model_label(payload.detail)
                 elif kind == "safe_sys":
                     self._append_view("system", str(payload), tag="system", prefix="sys")
                     self.store.append_message(
@@ -1148,6 +1227,8 @@ class CliChatApp:
         if result.session_id:
             self.session_var.set(result.session_id)
             self.store.set_session_id(name, result.session_id)
+        if getattr(result, "model", None):
+            self._refresh_model_label(result.model)
 
         text = (result.text or "").strip()
         if text:
@@ -1161,11 +1242,26 @@ class CliChatApp:
                     self.chat.insert(self._stream_mark, text, "assistant")
                     self.chat.configure(state=tk.DISABLED)
 
+        outcome = getattr(result, "outcome", "ok") or "ok"
         if result.stopped:
             self.status_var.set("Stopped")
             self.store.append_message(
                 name, ChatMessage(role="system", text="(stopped)", provider=name)
             )
+        elif outcome in ("stalled", "disconnect", "uncertain"):
+            msg = result.error or f"Turn ended with outcome={outcome}"
+            self.status_var.set(f"{outcome}: session kept — use Resume, then Send")
+            self._append_view("error", msg, tag="error")
+            self.store.append_message(
+                name,
+                ChatMessage(
+                    role="system",
+                    text=f"{outcome}: {msg}",
+                    provider=name,
+                ),
+            )
+            if result.session_id or self.session_var.get().strip():
+                self._set_resume_enabled(True)
         elif result.error and not text:
             self.status_var.set(f"Error: {result.error}")
             self._append_view("error", result.error, tag="error")

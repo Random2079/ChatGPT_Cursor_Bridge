@@ -20,6 +20,9 @@ class TurnResult:
     raw_events: list[dict] = field(default_factory=list)
     stopped: bool = False
     error: str | None = None
+    model: str | None = None
+    # ok | stopped | error | stalled | disconnect | uncertain
+    outcome: str = "ok"
 
 
 class ChatProvider(Protocol):

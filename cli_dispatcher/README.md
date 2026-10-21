@@ -28,7 +28,9 @@ C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\cli_dispatc
 (v2: каталог `chats[]` + `active` — New chat не стирает старые; Open/double-click → resume `session_id`)  
 Workspace CLI: `%USERPROFILE%\.cli_chat_dispatcher\workspace`  
 
-GUI: слева Saved chats, снизу Live CLI events (реальный JSONL: status/stage/tool/error/result + duration; без фейкового %).
+GUI: слева Saved chats, снизу Live CLI events (реальный JSONL: status/stage/tool/error/result + duration; без фейкового %).  
+Model: из CLI-события или `~/.codex/config.toml` / env Cursor; иначе `unknown` (не выдумываем).  
+Обрыв/stall (idle timeout): статус + session ID сохраняются; **Resume** только вручную, без авто-повтора.
 
 ## Modes
 

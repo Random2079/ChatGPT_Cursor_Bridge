@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Callable
 
 from cli_dispatcher.cli_events import CliEvent, normalize_codex_event, turn_result_event
+from cli_dispatcher.model_info import UNKNOWN, extract_model_from_event, read_codex_config_model
 from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
+from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, iter_stdout_lines
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -35,11 +37,22 @@ def find_codex_exe() -> Path | None:
 class CodexCliProvider:
     name = "Codex"
 
-    def __init__(self, workspace: Path, *, timeout: float = 600.0) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        timeout: float = 600.0,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
+    ) -> None:
         self.workspace = workspace
         self.timeout = timeout
+        self.idle_timeout = idle_timeout
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self.last_model: str | None = None
+
+    def configured_model(self) -> str | None:
+        return read_codex_config_model()
 
     def stop(self) -> None:
         with self._lock:
@@ -65,24 +78,36 @@ class CodexCliProvider:
         on_event: OnEvent | None = None,
         should_stop: Callable[[], bool] | None = None,
         workspace: Path | None = None,
-        mode: str | None = None,  # noqa: ARG002 — API parity with Cursor (always read-only)
-        force: bool = False,  # noqa: ARG002 — Codex safe path never bypasses approvals
+        mode: str | None = None,  # noqa: ARG002
+        force: bool = False,  # noqa: ARG002
+        idle_timeout: float | None = None,
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
             err = "codex.exe not found (OpenAI Codex CLI)"
             if on_event:
                 on_event(turn_result_event(provider=self.name, text="", error=err, stopped=False, elapsed_s=0.0))
-            return TurnResult(text="", error=err)
+            return TurnResult(text="", error=err, model=UNKNOWN, outcome="error")
 
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
+        cfg_model = self.configured_model()
+        model: str | None = cfg_model
+        self.last_model = model
+        idle = self.idle_timeout if idle_timeout is None else idle_timeout
+
         if on_event:
             on_event(CliEvent("stage", "CLI started", provider=self.name))
-        # Flags like --color / -C / --sandbox belong to `codex exec`, not to
-        # the `resume` subcommand — put them before `resume` or CLI rejects them.
-        # Safe task / default: always read-only (no force/yolo).
+            on_event(
+                CliEvent(
+                    "status",
+                    "model",
+                    model or UNKNOWN,
+                    provider=self.name,
+                )
+            )
+
         exec_opts = [
             str(exe),
             "exec",
@@ -108,6 +133,7 @@ class CodexCliProvider:
         thread_id = session_id
         stopped = False
         err: str | None = None
+        outcome = "ok"
 
         proc = subprocess.Popen(
             cmd,
@@ -124,9 +150,14 @@ class CodexCliProvider:
 
         try:
             assert proc.stdout is not None
-            for line in proc.stdout:
+            for line in iter_stdout_lines(
+                proc.stdout,
+                idle_timeout=idle,
+                should_stop=should_stop,
+            ):
                 if should_stop and should_stop():
                     stopped = True
+                    outcome = "stopped"
                     self.stop()
                     break
                 line = line.strip()
@@ -137,6 +168,12 @@ class CodexCliProvider:
                 except json.JSONDecodeError:
                     continue
                 events.append(ev)
+                ev_model = extract_model_from_event(ev)
+                if ev_model:
+                    model = ev_model
+                    self.last_model = model
+                    if on_event:
+                        on_event(CliEvent("status", "model", model, provider=self.name))
                 if on_event:
                     ne = normalize_codex_event(ev, provider=self.name)
                     if ne:
@@ -155,13 +192,34 @@ class CodexCliProvider:
                             on_delta(text if not parts[:-1] else "\n" + text)
                 elif et == "error" or et == "turn.failed":
                     err = str(ev.get("message") or ev.get("error") or ev)
+                    outcome = "error"
             stderr = ""
             if proc.stderr:
                 stderr = proc.stderr.read()
             code = proc.wait(timeout=5)
             if code not in (0, None) and not stopped and not parts:
                 err = err or (stderr.strip() or f"codex exit {code}")
+                outcome = "error"
+        except StreamStall as stall:
+            outcome = "stalled"
+            err = (
+                f"Connection stalled: no CLI output for {stall.idle_timeout:.0f}s. "
+                f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
+            )
+            if on_event:
+                on_event(CliEvent("error", "stalled / disconnect", err, provider=self.name))
+            self.stop()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            outcome = "disconnect"
+            err = (
+                f"Connection broken: {exc}. "
+                f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
+            )
+            if on_event:
+                on_event(CliEvent("error", "disconnect", err, provider=self.name))
+            self.stop()
         except Exception as exc:  # noqa: BLE001
+            outcome = "uncertain"
             err = str(exc)
             self.stop()
         finally:
@@ -170,20 +228,29 @@ class CodexCliProvider:
 
         text = "\n".join(parts).strip()
         elapsed = time.monotonic() - t0
+        if stopped:
+            outcome = "stopped"
+        elif outcome == "ok" and err and not text:
+            outcome = "error"
         if on_event:
             on_event(
                 turn_result_event(
                     provider=self.name,
                     text=text,
-                    error=err if not text else None,
+                    error=err if not text or outcome in ("stalled", "disconnect") else None,
                     stopped=stopped,
                     elapsed_s=elapsed,
                 )
             )
+        keep_err = bool(err) and (
+            not text or outcome in ("stalled", "disconnect", "uncertain", "error")
+        )
         return TurnResult(
             text=text,
             session_id=thread_id,
             raw_events=events,
             stopped=stopped,
-            error=err if not text else None,
+            error=err if keep_err else None,
+            model=model or UNKNOWN,
+            outcome=outcome,
         )

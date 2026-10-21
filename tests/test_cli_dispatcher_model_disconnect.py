@@ -1,0 +1,221 @@
+"""Offline: model detection + stalled stream / no auto-retry."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import time
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from cli_dispatcher.model_info import (
+    UNKNOWN,
+    extract_model_from_event,
+    read_codex_config_model,
+    resolve_display_model,
+)
+from cli_dispatcher.providers.codex_cli import CodexCliProvider
+from cli_dispatcher.providers.cursor_cli import CursorCliProvider
+from cli_dispatcher.stream_watch import StreamStall, iter_stdout_lines
+
+
+def test_read_codex_config_model(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'notify = ["x"]\nmodel = "gpt-6.1-sol"\nmodel_reasoning_effort = "medium"\n[desktop]\n',
+        encoding="utf-8",
+    )
+    assert read_codex_config_model(cfg) == "gpt-6.1-sol"
+
+
+def test_read_codex_config_missing(tmp_path: Path) -> None:
+    assert read_codex_config_model(tmp_path / "nope.toml") is None
+
+
+def test_resolve_display_unknown_when_empty() -> None:
+    # Avoid reading real ~/.codex — unknown provider + no hints
+    assert resolve_display_model(provider="Other", event_model=None, config_model=None) == UNKNOWN
+    assert resolve_display_model(provider="Codex", event_model="x", config_model=None) == "x"
+    assert resolve_display_model(provider="Codex", event_model=None, config_model="y") == "y"
+
+
+def test_extract_model_from_event() -> None:
+    assert extract_model_from_event({"model": "composer-2.5"}) == "composer-2.5"
+    assert extract_model_from_event({"type": "x"}) is None
+    assert extract_model_from_event({"item": {"model_id": "gpt-5.2"}}) == "gpt-5.2"
+
+
+def test_iter_stdout_stall() -> None:
+    # Empty stream that never closes — reader blocks; we use a custom file-like
+    class SlowStdout(io.StringIO):
+        def __iter__(self):  # type: ignore[override]
+            time.sleep(5)
+            return iter(())
+
+    # Better: queue that never gets lines
+    class HangStdout:
+        def __iter__(self):
+            while True:
+                time.sleep(10)
+                yield ""
+
+    # Use a pipe-like: generator that never yields via thread sleep
+    buf = io.StringIO()
+
+    def gen():
+        time.sleep(10)
+        return
+        yield  # pragma: no cover
+
+    # Simpler unit: mock get timeout by feeding nothing
+    class FakeOut:
+        def __iter__(self):
+            # block forever unless thread killed — use Event wait
+            threading.Event().wait(timeout=30)
+            return
+            yield  # pragma: no cover
+
+    raised = False
+    try:
+        list(iter_stdout_lines(FakeOut(), idle_timeout=0.3))  # type: ignore[arg-type]
+    except StreamStall as e:
+        raised = True
+        assert e.idle_timeout == 0.3
+    assert raised
+
+
+def test_codex_stall_preserves_session_no_auto_retry(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=0.4)
+
+    class HangStdout:
+        def __iter__(self):
+            threading.Event().wait(timeout=30)
+            return
+            yield  # pragma: no cover
+
+    proc = MagicMock()
+    proc.pid = 1
+    proc.poll.return_value = None
+    proc.stdout = HangStdout()
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 1
+
+    with (
+        patch("cli_dispatcher.providers.codex_cli.find_codex_exe", return_value=Path("C:/fake/codex.exe")),
+        patch("cli_dispatcher.providers.codex_cli.subprocess.Popen", return_value=proc),
+        patch.object(provider, "stop"),
+    ):
+        result = provider.send("hi", session_id="sess-keep")
+
+    assert result.outcome == "stalled"
+    assert result.session_id == "sess-keep"
+    assert result.error and "Manual Resume" in result.error
+    assert "auto-retry" in result.error.lower() or "Manual Resume" in result.error
+
+
+def test_codex_reports_config_model(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('model = "from-config-test"\n', encoding="utf-8")
+    provider = CodexCliProvider(tmp_path, idle_timeout=5.0)
+
+    lines = [
+        json.dumps({"type": "thread.started", "thread_id": "t1"}),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "pong"},
+            }
+        ),
+    ]
+    proc = MagicMock()
+    proc.pid = 2
+    proc.poll.return_value = 0
+    proc.stdout = iter([ln + "\n" for ln in lines])
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 0
+
+    with (
+        patch("cli_dispatcher.providers.codex_cli.find_codex_exe", return_value=Path("C:/fake/codex.exe")),
+        patch("cli_dispatcher.providers.codex_cli.subprocess.Popen", return_value=proc),
+        patch(
+            "cli_dispatcher.providers.codex_cli.read_codex_config_model",
+            return_value="from-config-test",
+        ),
+    ):
+        result = provider.send("ping", session_id=None)
+
+    assert result.text == "pong"
+    assert result.model == "from-config-test"
+    assert result.outcome == "ok"
+
+
+def test_cursor_event_model_overrides_unknown(tmp_path: Path) -> None:
+    provider = CursorCliProvider(tmp_path, idle_timeout=5.0)
+    lines = [
+        json.dumps(
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": "c1",
+                "model": "composer-2.5",
+            }
+        ),
+        json.dumps({"type": "result", "session_id": "c1", "result": "hi"}),
+    ]
+    proc = MagicMock()
+    proc.pid = 3
+    proc.poll.return_value = 0
+    proc.stdout = iter([ln + "\n" for ln in lines])
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 0
+
+    with (
+        patch(
+            "cli_dispatcher.providers.cursor_cli.find_agent_cmd",
+            return_value=["C:/fake/agent.exe"],
+        ),
+        patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen", return_value=proc),
+        patch(
+            "cli_dispatcher.providers.cursor_cli.read_cursor_env_model",
+            return_value=None,
+        ),
+    ):
+        result = provider.send("x", session_id=None, force=False, mode="ask")
+
+    assert result.model == "composer-2.5"
+    assert result.session_id == "c1"
+
+
+def test_cursor_disconnect_oserror(tmp_path: Path) -> None:
+    provider = CursorCliProvider(tmp_path, idle_timeout=5.0)
+
+    class BoomStdout:
+        def __iter__(self):
+            raise ConnectionResetError("simulated drop")
+            yield  # pragma: no cover
+
+    proc = MagicMock()
+    proc.pid = 4
+    proc.poll.return_value = None
+    proc.stdout = BoomStdout()
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 1
+
+    with (
+        patch(
+            "cli_dispatcher.providers.cursor_cli.find_agent_cmd",
+            return_value=["C:/fake/agent.exe"],
+        ),
+        patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen", return_value=proc),
+        patch.object(provider, "stop"),
+    ):
+        result = provider.send("x", session_id="keep-me")
+
+    assert result.outcome == "disconnect"
+    assert result.session_id == "keep-me"
+    assert result.error and "Manual Resume" in result.error

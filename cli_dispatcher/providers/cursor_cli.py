@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Callable
 
 from cli_dispatcher.cli_events import CliEvent, normalize_cursor_event, turn_result_event
+from cli_dispatcher.model_info import UNKNOWN, extract_model_from_event, read_cursor_env_model
 from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
+from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, iter_stdout_lines
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -41,11 +43,22 @@ def find_agent_cmd() -> list[str] | None:
 class CursorCliProvider:
     name = "Cursor"
 
-    def __init__(self, workspace: Path, *, timeout: float = 600.0) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        timeout: float = 600.0,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
+    ) -> None:
         self.workspace = workspace
         self.timeout = timeout
+        self.idle_timeout = idle_timeout
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self.last_model: str | None = None
+
+    def configured_model(self) -> str | None:
+        return read_cursor_env_model()
 
     def stop(self) -> None:
         with self._lock:
@@ -73,19 +86,27 @@ class CursorCliProvider:
         workspace: Path | None = None,
         mode: str = "ask",
         force: bool = True,
+        idle_timeout: float | None = None,
     ) -> TurnResult:
         base = find_agent_cmd()
         if base is None:
             err = "Cursor agent CLI not found (agent / cursor-agent)"
             if on_event:
                 on_event(turn_result_event(provider=self.name, text="", error=err, stopped=False, elapsed_s=0.0))
-            return TurnResult(text="", error=err)
+            return TurnResult(text="", error=err, model=UNKNOWN, outcome="error")
 
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
+        cfg_model = self.configured_model()
+        model: str | None = cfg_model
+        self.last_model = model
+        idle = self.idle_timeout if idle_timeout is None else idle_timeout
+
         if on_event:
             on_event(CliEvent("stage", f"CLI started · mode={mode}", provider=self.name))
+            on_event(CliEvent("status", "model", model or UNKNOWN, provider=self.name))
+
         use_mode = mode if mode in ("ask", "plan") else "ask"
         cmd = [
             *base,
@@ -120,6 +141,7 @@ class CursorCliProvider:
         stopped = False
         err: str | None = None
         result_text = ""
+        outcome = "ok"
 
         proc = subprocess.Popen(
             cmd,
@@ -136,9 +158,14 @@ class CursorCliProvider:
 
         try:
             assert proc.stdout is not None
-            for line in proc.stdout:
+            for line in iter_stdout_lines(
+                proc.stdout,
+                idle_timeout=idle,
+                should_stop=should_stop,
+            ):
                 if should_stop and should_stop():
                     stopped = True
+                    outcome = "stopped"
                     self.stop()
                     break
                 line = line.strip()
@@ -149,6 +176,12 @@ class CursorCliProvider:
                 except json.JSONDecodeError:
                     continue
                 events.append(ev)
+                ev_model = extract_model_from_event(ev)
+                if ev_model:
+                    model = ev_model
+                    self.last_model = model
+                    if on_event:
+                        on_event(CliEvent("status", "model", model, provider=self.name))
                 if on_event:
                     ne = normalize_cursor_event(ev, provider=self.name)
                     if ne:
@@ -164,7 +197,6 @@ class CursorCliProvider:
                     for part in msg.get("content") or []:
                         if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
                             t = str(part["text"])
-                            # stream-json often re-sends full text; prefer deltas when present
                             if chunks and t.startswith("".join(chunks)):
                                 delta = t[len("".join(chunks)) :]
                                 if delta:
@@ -182,13 +214,34 @@ class CursorCliProvider:
                         result_text = str(ev["result"])
                     if ev.get("is_error"):
                         err = str(ev.get("result") or "cursor agent error")
+                        outcome = "error"
             stderr = ""
             if proc.stderr:
                 stderr = proc.stderr.read()
             code = proc.wait(timeout=5)
             if code not in (0, None) and not stopped and not result_text and not chunks:
                 err = err or (stderr.strip() or f"agent exit {code}")
+                outcome = "error"
+        except StreamStall as stall:
+            outcome = "stalled"
+            err = (
+                f"Connection stalled: no CLI output for {stall.idle_timeout:.0f}s. "
+                f"Session kept ({chat_id or 'none'}). Manual Resume only — no auto-retry."
+            )
+            if on_event:
+                on_event(CliEvent("error", "stalled / disconnect", err, provider=self.name))
+            self.stop()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            outcome = "disconnect"
+            err = (
+                f"Connection broken: {exc}. "
+                f"Session kept ({chat_id or 'none'}). Manual Resume only — no auto-retry."
+            )
+            if on_event:
+                on_event(CliEvent("error", "disconnect", err, provider=self.name))
+            self.stop()
         except Exception as exc:  # noqa: BLE001
+            outcome = "uncertain"
             err = str(exc)
             self.stop()
         finally:
@@ -197,20 +250,29 @@ class CursorCliProvider:
 
         text = (result_text or "".join(chunks)).strip()
         elapsed = time.monotonic() - t0
+        if stopped:
+            outcome = "stopped"
+        elif outcome == "ok" and err and not text:
+            outcome = "error"
         if on_event:
             on_event(
                 turn_result_event(
                     provider=self.name,
                     text=text,
-                    error=err if not text else None,
+                    error=err if not text or outcome in ("stalled", "disconnect") else None,
                     stopped=stopped,
                     elapsed_s=elapsed,
                 )
             )
+        keep_err = bool(err) and (
+            not text or outcome in ("stalled", "disconnect", "uncertain", "error")
+        )
         return TurnResult(
             text=text,
             session_id=chat_id,
             raw_events=events,
             stopped=stopped,
-            error=err if not text else None,
+            error=err if keep_err else None,
+            model=model or UNKNOWN,
+            outcome=outcome,
         )
