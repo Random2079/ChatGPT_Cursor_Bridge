@@ -8,7 +8,7 @@ import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
@@ -105,17 +105,20 @@ class CliChatApp:
 
         self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
-        ttk.Entry(self.safe_row, textvariable=self.project_var, width=48).pack(
-            side=tk.LEFT, padx=4
+        self.project_entry = ttk.Entry(self.safe_row, textvariable=self.project_var, width=42)
+        self.project_entry.pack(side=tk.LEFT, padx=4)
+        self._bind_entry_clipboard(self.project_entry)
+        ttk.Button(self.safe_row, text="Browse…", command=self._browse_project).pack(
+            side=tk.LEFT, padx=2
         )
         ttk.Label(self.safe_row, text="Tests:").pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Entry(self.safe_row, textvariable=self.test_cmd_var, width=22).pack(
-            side=tk.LEFT, padx=4
-        )
+        self.test_entry = ttk.Entry(self.safe_row, textvariable=self.test_cmd_var, width=22)
+        self.test_entry.pack(side=tk.LEFT, padx=4)
+        self._bind_entry_clipboard(self.test_entry)
         ttk.Label(self.safe_row, text="Max steps:").pack(side=tk.LEFT)
-        ttk.Entry(self.safe_row, textvariable=self.max_steps_var, width=4).pack(
-            side=tk.LEFT, padx=4
-        )
+        self.steps_entry = ttk.Entry(self.safe_row, textvariable=self.max_steps_var, width=4)
+        self.steps_entry.pack(side=tk.LEFT, padx=4)
+        self._bind_entry_clipboard(self.steps_entry)
 
         self.chat = scrolledtext.ScrolledText(
             self.root,
@@ -163,6 +166,70 @@ class CliChatApp:
             foreground="#666",
         )
         self.hint.pack(anchor=tk.W, pady=(6, 0))
+
+    def _browse_project(self) -> None:
+        path = filedialog.askdirectory(
+            title="Select git project folder",
+            mustexist=True,
+            initialdir=self.project_var.get().strip() or "C:\\Dev\\DS",
+        )
+        if path:
+            self.project_var.set(path)
+            self.status_var.set(f"Project: {path}")
+
+    def _bind_entry_clipboard(self, widget: ttk.Entry) -> None:
+        """ttk.Entry also drops Ctrl+V on RU layout — bind by keycode + context menu."""
+
+        def paste(_event: tk.Event | None = None):
+            data = self._clipboard_text()
+            if not data:
+                return "break"
+            try:
+                if widget.selection_present():
+                    widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            except tk.TclError:
+                pass
+            widget.insert(tk.INSERT, data.strip().strip('"'))
+            return "break"
+
+        def copy(_event: tk.Event | None = None):
+            try:
+                if widget.selection_present():
+                    text = widget.selection_get()
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(text)
+            except tk.TclError:
+                pass
+            return "break"
+
+        def on_ctrl(event: tk.Event):
+            code = getattr(event, "keycode", None)
+            if code == 86:
+                return paste(event)
+            if code == 67:
+                return copy(event)
+            if code == 65:
+                widget.select_range(0, tk.END)
+                widget.icursor(tk.END)
+                return "break"
+            return None
+
+        widget.bind("<<Paste>>", paste)
+        widget.bind("<Control-v>", paste)
+        widget.bind("<Control-V>", paste)
+        widget.bind("<Shift-Insert>", paste)
+        widget.bind("<Control-KeyPress>", on_ctrl)
+        menu = tk.Menu(widget, tearoff=0)
+        menu.add_command(label="Paste", command=lambda: paste())
+        menu.add_command(label="Copy", command=lambda: copy())
+
+        def popup(event: tk.Event) -> None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        widget.bind("<Button-3>", popup)
 
     def _bind_chat_clipboard(self, widget: scrolledtext.ScrolledText) -> None:
         widget.bind("<Control-c>", self._copy_chat_selection)
