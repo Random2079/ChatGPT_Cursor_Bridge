@@ -9,7 +9,7 @@ import pytest
 
 from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
 from cli_dispatcher.budget import BudgetStore, PROVIDERS
-from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider
+from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider, resolve_chrome_pin
 
 
 class FakeAdapter:
@@ -133,6 +133,18 @@ def test_chrome_gpt_stop_flag(tmp_path: Path) -> None:
     prov.stop()
     r = prov.send("x", session_id="p", should_stop=lambda: True)
     assert r.outcome in ("uncertain", "stopped")
+
+
+def test_resolve_chrome_pin_auto_preferred_pick() -> None:
+    one = [{"conversation_id": "aaa", "title": "A"}]
+    assert resolve_chrome_pin(one) == ("aaa", "auto")
+    two = [
+        {"conversation_id": "aaa", "title": "A"},
+        {"conversation_id": "bbb", "title": "B"},
+    ]
+    assert resolve_chrome_pin(two)[1] == "need_pick"
+    assert resolve_chrome_pin(two, preferred="bbb") == ("bbb", "preferred")
+    assert resolve_chrome_pin([])[1] == "empty"
 
 
 def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:

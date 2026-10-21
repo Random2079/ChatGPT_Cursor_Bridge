@@ -313,3 +313,28 @@ def _conv_from_url(url: str) -> str | None:
     from bridge.adapters.chatgpt_guard import extract_conversation_id
 
     return extract_conversation_id(url or "")
+
+
+def resolve_chrome_pin(
+    chats: list[dict],
+    *,
+    preferred: str | None = None,
+) -> tuple[str | None, str]:
+    """Pick a /c/ id without manual hunting.
+
+    Returns (conversation_id | None, reason) where reason is:
+    preferred | auto | need_pick | empty
+    """
+    want = (preferred or "").strip() or None
+    ids = [
+        str(c.get("conversation_id") or "").strip()
+        for c in chats
+        if str(c.get("conversation_id") or "").strip()
+    ]
+    if want and want in ids:
+        return want, "preferred"
+    if len(ids) == 1:
+        return ids[0], "auto"
+    if len(ids) > 1:
+        return None, "need_pick"
+    return None, "empty"

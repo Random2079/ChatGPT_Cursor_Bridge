@@ -6,12 +6,13 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from cli_dispatcher.budget import BudgetStore
-from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider
+from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider, resolve_chrome_pin
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 from cli_dispatcher.relay import (
@@ -182,18 +183,17 @@ class CliChatApp:
         ).pack(side=tk.LEFT, padx=(8, 0))
 
         self.chrome_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        ttk.Label(self.chrome_row, text="Chrome pin /c/:").pack(side=tk.LEFT)
+        ttk.Button(
+            self.chrome_row,
+            text="Connect Chrome GPT",
+            command=self._chrome_ready,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(self.chrome_row, text="pin (optional):").pack(side=tk.LEFT)
         self.chrome_pin_entry = ttk.Entry(
-            self.chrome_row, textvariable=self.chrome_pin_var, width=36
+            self.chrome_row, textvariable=self.chrome_pin_var, width=28
         )
         self.chrome_pin_entry.pack(side=tk.LEFT, padx=4)
         self._bind_entry_clipboard(self.chrome_pin_entry)
-        ttk.Button(
-            self.chrome_row, text="Start Chrome", command=self._chrome_start
-        ).pack(side=tk.LEFT, padx=2)
-        ttk.Button(
-            self.chrome_row, text="Connect CDP", command=self._chrome_connect
-        ).pack(side=tk.LEFT, padx=2)
         ttk.Checkbutton(
             self.chrome_row,
             text="Allow auto-escalate",
@@ -778,99 +778,144 @@ class CliChatApp:
         if show:
             self.chrome_row.pack(fill=tk.X, before=self._body)
 
-    def _chrome_start(self) -> None:
-        """Start Bridge Chrome profile with CDP :9222 — does not kill user Chrome."""
+    def _normalize_chrome_pin(self, raw: str) -> str:
+        pin = (raw or "").strip()
+        if "/c/" in pin:
+            pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
+        return pin
+
+    def _pick_chrome_chat(self, chats: list[dict]) -> str | None:
+        """Modal list when several /c/ tabs are open — no manual id hunting."""
+        win = tk.Toplevel(self.root)
+        win.title("Pick ChatGPT chat")
+        win.transient(self.root)
+        win.grab_set()
+        ttk.Label(
+            win,
+            text="Several /c/ chats open — pick one (title from Chrome tab):",
+        ).pack(anchor=tk.W, padx=10, pady=(10, 4))
+        lb = tk.Listbox(win, width=72, height=min(12, max(4, len(chats))), font=("Segoe UI", 10))
+        lb.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        ids: list[str] = []
+        for c in chats:
+            cid = str(c.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            title = str(c.get("title") or "ChatGPT")[:60]
+            lb.insert(tk.END, f"{title}  ·  {cid[:18]}…")
+            ids.append(cid)
+        if ids:
+            lb.selection_set(0)
+        picked: dict[str, str | None] = {"id": None}
+
+        def ok() -> None:
+            sel = lb.curselection()
+            if not sel:
+                return
+            picked["id"] = ids[int(sel[0])]
+            win.destroy()
+
+        def cancel() -> None:
+            picked["id"] = None
+            win.destroy()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill=tk.X, padx=10, pady=8)
+        ttk.Button(btns, text="Connect", command=ok).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Cancel", command=cancel).pack(side=tk.LEFT, padx=6)
+        lb.bind("<Double-Button-1>", lambda _e: ok())
+        win.wait_window()
+        return picked["id"]
+
+    def _chrome_ready(self) -> None:
+        """One button: start Bridge Chrome if needed → discover /c/ → pin → connect."""
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
-        port = int(self.budget.prefs.chrome_port or 9222)
-        self.status_var.set(f"Starting Bridge Chrome :{port}…")
+        prov = self.providers.get("Chrome GPT")
+        if not isinstance(prov, ChromeGptProvider):
+            return
+        preferred = self._normalize_chrome_pin(self.chrome_pin_var.get())
+        if preferred:
+            self.chrome_pin_var.set(preferred)
+        port = int(self.budget.prefs.chrome_port or prov.port or 9222)
+        self.status_var.set("Chrome GPT: Connect…")
 
         def worker() -> None:
             try:
                 from bridge.cdp.launch import probe_cdp, start_bridge_chrome
 
-                before = probe_cdp(port)
-                if before.get("cdp_ok"):
-                    self._ui_q.put(
-                        (
-                            "chrome_start_done",
-                            {
-                                "ok": True,
-                                "already": True,
-                                "port": port,
-                                "detail": f"CDP already up :{port}",
-                            },
+                probe = probe_cdp(port)
+                started = False
+                if not probe.get("cdp_ok"):
+                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port}…"))
+                    launch = start_bridge_chrome(
+                        port=port,
+                        log=lambda m: self._ui_q.put(("status", m)),
+                    )
+                    if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
+                        self._ui_q.put(
+                            ("chrome_connect_fail", f"Chrome start failed: {launch['error']}")
                         )
+                        return
+                    started = bool(launch.get("started"))
+                    # Give ChatGPT home a moment; user may still need to open /c/
+                    time.sleep(1.0)
+
+                chats = prov.list_pinned_targets()
+                # Brief retry if Chrome just started on home without /c/ yet
+                if not chats and started:
+                    self._ui_q.put(
+                        ("status", "No /c/ chat yet — waiting a few seconds…")
                     )
-                    return
-                result = start_bridge_chrome(
-                    port=port,
-                    log=lambda m: self._ui_q.put(("status", m)),
-                )
-                after = probe_cdp(port)
-                ok = bool(after.get("cdp_ok")) or bool(result.get("already"))
-                if result.get("error"):
-                    detail = str(result["error"])
-                elif result.get("started"):
-                    detail = "started"
-                elif result.get("already"):
-                    detail = "already"
-                else:
-                    detail = "done"
-                self._ui_q.put(
-                    (
-                        "chrome_start_done",
-                        {
-                            "ok": ok,
-                            "already": bool(result.get("already")),
-                            "started": bool(result.get("started")),
-                            "port": port,
-                            "detail": str(detail),
-                            "browser": after.get("browser"),
-                        },
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._ui_q.put(
-                    ("chrome_start_done", {"ok": False, "detail": str(exc), "port": port})
-                )
+                    for _ in range(6):
+                        time.sleep(1.0)
+                        chats = prov.list_pinned_targets()
+                        if chats:
+                            break
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _chrome_connect(self) -> None:
-        if self._busy:
-            messagebox.showinfo("Busy", "Stop the current turn first.")
-            return
-        pin = self.chrome_pin_var.get().strip()
-        # Accept full URL or bare id
-        if "/c/" in pin:
-            pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
-            self.chrome_pin_var.set(pin)
-        if not pin:
-            messagebox.showerror("Chrome GPT", "Paste /c/ conversation id (or full chat URL).")
-            return
-        prov = self.providers.get("Chrome GPT")
-        if not isinstance(prov, ChromeGptProvider):
-            return
-        self.status_var.set("Chrome GPT: connecting CDP…")
-
-        def worker() -> None:
-            try:
-                from bridge.cdp.launch import probe_cdp
-
-                if not probe_cdp(prov.port).get("cdp_ok"):
+                pin, reason = resolve_chrome_pin(chats, preferred=preferred or None)
+                if reason == "empty":
                     self._ui_q.put(
                         (
                             "chrome_connect_fail",
-                            f"CDP :{prov.port} down — press Start Chrome first "
-                            f"(Bridge profile .chrome-bridge), then open /c/ chat",
+                            "Chrome up, but no /c/ conversation tab. "
+                            "In Bridge Chrome open (or New chat) any ChatGPT thread, "
+                            "then press Connect Chrome GPT again.",
                         )
                     )
                     return
+                if reason == "need_pick":
+                    self._ui_q.put(("chrome_need_pick", chats))
+                    return
+
+                assert pin
+                cid = prov.connect(pin=pin)
+                self.budget.set_pin(cid, port=port)
+                self._ui_q.put(
+                    (
+                        "chrome_connected",
+                        {"id": cid, "reason": reason, "started": started},
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("chrome_connect_fail", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _chrome_connect_picked(self, pin: str) -> None:
+        prov = self.providers.get("Chrome GPT")
+        if not isinstance(prov, ChromeGptProvider):
+            return
+        pin = self._normalize_chrome_pin(pin)
+        self.chrome_pin_var.set(pin)
+        self.status_var.set("Chrome GPT: connecting…")
+
+        def worker() -> None:
+            try:
                 cid = prov.connect(pin=pin)
                 self.budget.set_pin(cid, port=prov.port)
-                self._ui_q.put(("chrome_connected", cid))
+                self._ui_q.put(("chrome_connected", {"id": cid, "reason": "pick"}))
             except Exception as exc:  # noqa: BLE001
                 self._ui_q.put(("chrome_connect_fail", str(exc)))
 
@@ -1002,8 +1047,8 @@ class CliChatApp:
             self._refresh_budget_label()
             self.hint.configure(
                 text=(
-                    "Chrome GPT: paste /c/ id → Connect CDP → Send · "
-                    "pinned chat only · uncertain=no auto-retry · journal Bridge не пишем"
+                    "Chrome GPT: Connect Chrome GPT (start+find /c/) → Send · "
+                    "несколько вкладок — выбор из списка · journal Bridge не пишем"
                 )
             )
         else:
@@ -1574,19 +1619,24 @@ class CliChatApp:
         name = self.provider_name.get()
         sid = self.session_var.get().strip() or None
         if name == "Chrome GPT":
-            pin = self.chrome_pin_var.get().strip()
-            if "/c/" in pin:
-                pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
+            pin = self._normalize_chrome_pin(self.chrome_pin_var.get())
+            if pin:
                 self.chrome_pin_var.set(pin)
-            if not pin:
-                messagebox.showerror(
+            prov = self.providers["Chrome GPT"]
+            if isinstance(prov, ChromeGptProvider) and not (pin or prov.pin):
+                messagebox.showinfo(
                     "Chrome GPT",
-                    "Pin a /c/ conversation id and press Connect CDP first.",
+                    "Сначала Connect Chrome GPT (одна кнопка: поднимет Chrome и найдёт /c/ чат).",
                 )
+                self._chrome_ready()
+                return
+            if not pin and isinstance(prov, ChromeGptProvider):
+                pin = prov.pin or ""
+            if not pin:
+                messagebox.showerror("Chrome GPT", "Connect Chrome GPT first.")
                 return
             sid = pin
             self.session_var.set(pin)
-            prov = self.providers["Chrome GPT"]
             if isinstance(prov, ChromeGptProvider):
                 prov.set_pin(pin, port=self.budget.prefs.chrome_port)
             self.budget.set_pin(pin)
@@ -1757,51 +1807,46 @@ class CliChatApp:
                 elif kind == "queue_step_done":
                     self._finish_queue_step(payload)
                 elif kind == "chrome_connected":
-                    cid = str(payload)
+                    info = payload if isinstance(payload, dict) else {"id": str(payload)}
+                    cid = str(info.get("id") or "")
+                    reason = str(info.get("reason") or "")
                     self.chrome_pin_var.set(cid)
                     self.session_var.set(cid)
                     self.store.set_session_id("Chrome GPT", cid)
-                    self._append_view(
-                        "system",
-                        f"Chrome GPT connected · pin={cid} · Bridge journal not used",
-                        tag="system",
-                        prefix="sys",
+                    how = {
+                        "auto": "auto (only /c/ tab)",
+                        "preferred": "from pin field",
+                        "pick": "picked from list",
+                    }.get(reason, reason or "ok")
+                    extra = " · Chrome started" if info.get("started") else ""
+                    msg = (
+                        f"Chrome GPT ready · {how}{extra} · pin={cid[:18]}… "
+                        f"· Bridge journal not used · Send when ready"
                     )
+                    self._append_view("system", msg, tag="system", prefix="sys")
                     self.store.append_message(
                         "Chrome GPT",
                         ChatMessage(
                             role="system",
-                            text=f"connected pin={cid}",
+                            text=f"connected pin={cid} · {how}",
                             provider="Chrome GPT",
                         ),
                     )
                     self._refresh_budget_label()
-                    self.status_var.set(f"Chrome GPT connected · {cid[:16]}…")
+                    self.status_var.set(f"Chrome GPT ready · {cid[:16]}…")
                     self._append_event(
                         CliEvent("session", "chrome pin bound", cid, provider="Chrome GPT")
                     )
+                elif kind == "chrome_need_pick":
+                    chats = payload if isinstance(payload, list) else []
+                    chosen = self._pick_chrome_chat(chats)
+                    if chosen:
+                        self._chrome_connect_picked(chosen)
+                    else:
+                        self.status_var.set("Chrome GPT: pick cancelled")
                 elif kind == "chrome_connect_fail":
                     self._append_view("error", str(payload), tag="error", prefix="!")
                     self.status_var.set(f"Chrome connect failed: {payload}")
-                elif kind == "chrome_start_done":
-                    info = payload if isinstance(payload, dict) else {"ok": False, "detail": str(payload)}
-                    port = info.get("port", 9222)
-                    if info.get("ok"):
-                        msg = (
-                            f"Bridge Chrome CDP OK :{port}"
-                            + (" (already)" if info.get("already") else " (started)")
-                            + (f" · {info.get('browser')}" if info.get("browser") else "")
-                            + " · open /c/ chat, then Connect CDP"
-                        )
-                        self._append_view("system", msg, tag="system", prefix="sys")
-                        self._append_event(
-                            CliEvent("session", "chrome cdp ready", msg, provider="Chrome GPT")
-                        )
-                        self.status_var.set(msg)
-                    else:
-                        err = str(info.get("detail") or "Chrome start failed")
-                        self._append_view("error", err, tag="error", prefix="!")
-                        self.status_var.set(f"Chrome start failed: {err}")
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line
