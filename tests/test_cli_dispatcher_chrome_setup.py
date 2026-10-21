@@ -56,7 +56,7 @@ def test_personal_conversation_in_same_tab_not_bound(browser, tmp_path):
     setup = ChromeSetup(tmp_path/'setup.json'); setup.prepare()
     browser['targets'][0]['url'] = 'https://chatgpt.com/c/personal'
     browser['snap'] = {'href': 'https://chatgpt.com/c/personal', 'firstUser': 'my personal message'}
-    with pytest.raises(SetupError, match='не новый тестовый чат'):
+    with pytest.raises(SetupError, match='не в новом пустом чате'):
         setup.check()
     assert not setup.record.get('conversation_id')
 

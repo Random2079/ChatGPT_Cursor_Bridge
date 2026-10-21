@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from cli_dispatcher import ux as dispatcher_ux
+from cli_dispatcher.providers.base import TurnResult
 from cli_dispatcher.budget import BudgetStore
 from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider, resolve_chrome_pin
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
@@ -89,6 +90,10 @@ class CliChatApp:
         self.budget_var = tk.StringVar(value=self.budget.summary_line())
         self.escalate_var = tk.BooleanVar(value=self.budget.prefs.allow_auto_escalation)
         self._busy = False
+        self._single_token = None
+        self._single_finished = threading.Event()
+        self._single_finished.set()
+        self._chrome_total_timeout = 120.0
         self._stop_flag = threading.Event()
         self._ui_q: queue.Queue[tuple] = queue.Queue()
         self._stream_mark: str | None = None
@@ -102,6 +107,7 @@ class CliChatApp:
         self.project_var = tk.StringVar(value="")
         self.test_cmd_var = tk.StringVar(value="git status --short")
         self.max_steps_var = tk.StringVar(value=str(MAX_STEPS_DEFAULT))
+        self.show_archived_var = tk.BooleanVar(value=False)
         self._chat_id_by_list_index: list[str] = []
 
         self._build()
@@ -297,6 +303,11 @@ class CliChatApp:
             self._queue_kick_next()
             return
         sid = self.session_var.get().strip()
+        if self.provider_name.get() == "Chrome GPT":
+            op = self.store._data.get("chrome_operations", {}).get(sid, {})
+            if op.get("state") in ("pending", "uncertain"):
+                self.status_var.set("SEND_UNCERTAIN: Resume не снимает блокировку. Сначала проверьте результат в браузере.")
+                return
         if not sid:
             messagebox.showinfo(
                 "Resume",
@@ -340,12 +351,58 @@ class CliChatApp:
         self.chats_list.delete(0, tk.END)
         self._chat_id_by_list_index = []
         self._queue_task_ids = []
-        for meta in self.store.list_chats(key=key):
+        for meta in self.store.list_chats(key=key, include_archived=self.show_archived_var.get()):
             mark = "● " if meta.id == active else "  "
+            if (self.store._find_chat(meta.id) or {}).get("archived"):
+                mark += "[архив] "
             sid = (meta.session_id or "—")[:10]
-            label = f"{mark}{meta.title}  [{sid}]  ·{meta.message_count}"
+            label = f"{mark}{meta.title} · {meta.updated_at[:10]} · #{meta.id[:6]} · {meta.message_count} сообщ."
             self.chats_list.insert(tk.END, label)
             self._chat_id_by_list_index.append(meta.id)
+
+    def _copy_diagnostics(self) -> None:
+        import json
+        import platform
+        data = {
+            "app": "CLI Chat Dispatcher", "workspace": str(Path(__file__).resolve().parent.parent),
+            "python": platform.python_version(), "provider": self.provider_name.get(),
+            "mode": self.mode_var.get(), "status": self.status_var.get(), "busy": self._busy,
+            "session": self.session_var.get(), "setup": self.chrome_setup_var.get(),
+            "worker_finished": self._single_finished.is_set(),
+            "operations": self.store._data.get("chrome_operations", {}),
+            "events": self.events.get("1.0", "end-1c")[-12000:],
+        }
+        self.root.clipboard_clear()
+        self.root.clipboard_append(json.dumps(data, ensure_ascii=False, indent=2))
+        self.status_var.set("Диагностика скопирована. Перед пересылкой проверьте содержимое: события могут содержать текст задачи.")
+
+    def _manage_local_chat(self, action: str) -> None:
+        if self._busy or self._is_queue_mode():
+            self.status_var.set("Управление доступно для локальной истории чатов после завершения запроса.")
+            return
+        selected = self.chats_list.curselection()
+        if not selected:
+            self.status_var.set("Выберите запись локальной истории слева.")
+            return
+        cid = self._chat_id_by_list_index[int(selected[0])]
+        if action == "rename":
+            from tkinter import simpledialog
+            title = simpledialog.askstring("Название локальной истории", "Новое название (в ChatGPT ничего не изменится):", parent=self.root)
+            if title:
+                self.store.rename_chat(cid, title)
+        else:
+            self.store.archive_chat(cid, archived=action == "archive")
+        self._refresh_chats_list()
+
+    def _chrome_result_checked(self) -> None:
+        if self._busy or not self._single_finished.is_set():
+            self.status_var.set("Операция ещё завершается. Разблокировка пока недоступна.")
+            return
+        cid = self.store.get_session_id("Chrome GPT")
+        if cid and messagebox.askyesno("Проверка результата", "Вы проверили в браузере, отправилось ли последнее сообщение?\n"
+                "Это разрешит НОВЫЕ сообщения, но не повтор спорного текста. Доставка не будет объявлена подтверждённой.", parent=self.root):
+            self.store.chrome_checked(cid)
+            self.status_var.set("Проверка отмечена. Ничего не отправлено; повтор спорного текста запрещён.")
 
     def _refresh_queue_list(self) -> None:
         self.chats_list.delete(0, tk.END)
@@ -996,7 +1053,7 @@ class CliChatApp:
         self._chrome_setup_cancel = threading.Event()
         cancel = self._chrome_setup_cancel
         port = int(self.budget.prefs.chrome_port or 9222)
-        self.chrome_setup_var.set("Открываю отдельный чат… Если потребуется вход, выполните его в браузере.")
+        self.chrome_setup_var.set("Шаг 1/3 — открываю отдельную вкладку. Личные чаты не выбираются.")
         self.status_var.set("Подключаем ChatGPT…")
         def worker():
             try:
@@ -1110,7 +1167,7 @@ class CliChatApp:
             if self.provider_name.get() == "Chrome GPT":
                 self.provider_name.set("Codex")
             self.provider_label.configure(text="Агент:")
-            self.left_list_label.configure(text="Сохранённые чаты")
+            self.left_list_label.configure(text="Локальная история")
             self.queue_roles_label.grid_remove()
             self.safe_row.pack(fill=tk.X)
             self.hint.configure(
@@ -1149,7 +1206,7 @@ class CliChatApp:
         self.safe_row.pack_forget()
         self.queue_roles_label.grid_remove()
         self._set_approve_enabled(False)
-        self.left_list_label.configure(text="Сохранённые чаты")
+        self.left_list_label.configure(text="Локальная история")
         if self._is_relay_mode():
             self.provider_label.configure(text="Старт:")
             if self.provider_name.get() == "Chrome GPT":
@@ -1819,8 +1876,17 @@ class CliChatApp:
             sid = pin
             prov = self.providers["Chrome GPT"]
             if isinstance(prov, ChromeGptProvider):
-                prov.set_pin(pin, port=self.budget.prefs.chrome_port)
+                prov.port = self.budget.prefs.chrome_port  # Binding/close happens in the worker, not Tk.
 
+        if name == "Chrome GPT":
+            if not self._single_finished.is_set():
+                self.status_var.set("Предыдущая операция ещё завершается. Повторная отправка запрещена.")
+                return
+            try:
+                self.store.chrome_begin(sid, prompt)
+            except Exception as exc:
+                self.status_var.set(str(exc))
+                return
         self.input.delete("1.0", tk.END)
         self._last_user_prompt = prompt
         self._set_resume_enabled(False)
@@ -1839,24 +1905,50 @@ class CliChatApp:
 
         provider = self._provider()
 
+        token = threading.Event()
+        finished = threading.Event()
+        self._single_token = token
+        self._single_finished = finished
+        started = time.monotonic()
+        self._single_started = started
+        self._single_expected_sid = sid
+        self._single_phase = "1/3 Проверяем чат и отправляем один раз"
+
+        def emit(kind, value):
+            self._ui_q.put(("single_message", (token, kind, value)))
+
         def worker() -> None:
-            def on_delta(chunk: str) -> None:
-                self._ui_q.put(("delta", chunk))
-
-            def on_status(msg: str) -> None:
-                self._ui_q.put(("status", msg))
-
-            result = provider.send(
-                prompt,
-                session_id=sid,
-                on_delta=on_delta,
-                on_status=on_status,
-                on_event=self._emit_cli_event,
-                should_stop=self._stop_flag.is_set,
-            )
-            self._ui_q.put(("done_single", result))
+            try:
+                result = provider.send(
+                    prompt, session_id=sid,
+                    on_delta=lambda value: emit("delta", value),
+                    on_status=lambda value: emit("status", value),
+                    on_event=lambda value: emit("event", value),
+                    should_stop=lambda: token.is_set() or self._stop_flag.is_set(),
+                )
+            except Exception as exc:
+                result = TurnResult(text="", session_id=sid,
+                    error=f"{type(exc).__name__}: {exc}",
+                    outcome="uncertain" if name == "Chrome GPT" else "error")
+            finally:
+                finished.set()
+            emit("done_single", result)
 
         threading.Thread(target=worker, daemon=True).start()
+        if name == "Chrome GPT":
+            self.root.after(250, lambda: self._watch_chrome_turn(token, sid, started))
+
+    def _watch_chrome_turn(self, token, sid, started) -> None:
+        if token is not self._single_token or token.is_set():
+            return
+        elapsed = time.monotonic() - started
+        if elapsed >= self._chrome_total_timeout or self._stop_flag.is_set():
+            token.set()
+            self._finish_single(TurnResult(text="", session_id=sid, outcome="uncertain",
+                error="SEND_UNCERTAIN: ожидание завершено. Сообщение могло уйти; проверьте браузер. Автоповтора нет."))
+            return
+        self.status_var.set(f"{self._single_phase} · {int(elapsed)} с / {int(self._chrome_total_timeout)} с")
+        self.root.after(250, lambda: self._watch_chrome_turn(token, sid, started))
 
     def _send_relay(self, prompt: str) -> None:
         starter = self.provider_name.get()
@@ -1944,6 +2036,17 @@ class CliChatApp:
         try:
             while True:
                 kind, payload = self._ui_q.get_nowait()
+                if kind == "single_message":
+                    token, kind, payload = payload
+                    if token is not self._single_token or token.is_set():
+                        continue
+                    if kind == "status":
+                        self._single_phase = str(payload)
+                    if kind == "event":
+                        self._append_event(payload)
+                        continue
+                    if kind == "done_single":
+                        token.set()
                 if kind == "delta":
                     self.chat.configure(state=tk.NORMAL)
                     self.chat.insert(tk.END, payload, "assistant")
@@ -2009,7 +2112,7 @@ class CliChatApp:
                         continue
                     if kind == "chrome_first_step":
                         self.chrome_seed_var.set(value)
-                        self.chrome_setup_var.set("Один шаг 🙂 В открывшемся браузере войдите, если нужно, затем вставьте и отправьте текст ниже. Я подключусь сам. Если уже отправили — не повторяйте.")
+                        self.chrome_setup_var.set("Шаг 2/3 — войдите в открывшемся браузере, если нужно. Отправьте текст ниже ОДИН РАЗ в новом пустом чате. Шаг 3/3 выполню сам: проверю код и подключусь. Уже отправили — не повторяйте.")
                         self.status_var.set("Жду ваше первое сообщение в отдельном чате.")
                     elif kind == "chrome_first_error":
                         self._chrome_setup_cancel = None
@@ -2218,7 +2321,33 @@ class CliChatApp:
         self._set_busy(False)
 
     def _finish_single(self, result) -> None:
+        try:
+            if self.provider_name.get() == "Chrome GPT":
+                expected = getattr(self, "_single_expected_sid", None) or self.session_var.get()
+                if result.session_id and result.session_id != expected:
+                    result.outcome = "uncertain"
+                    result.text = ""
+                    result.error = "Ответ относится к другому чату. Отправка не подтверждена."
+                result.session_id = expected
+            self._finish_single_impl(result)
+        except Exception as exc:
+            cid = self.session_var.get()
+            op = self.store._data.get("chrome_operations", {}).get(cid)
+            if op:
+                op["state"] = "uncertain"
+            self.status_var.set(f"SEND_UNCERTAIN: не удалось сохранить результат ({type(exc).__name__}). Проверьте браузер; повтор запрещён.")
+        finally:
+            self._set_busy(False)
+
+    def _finish_single_impl(self, result) -> None:
         name = self.provider_name.get()
+        if name == "Chrome GPT":
+            confirmed = result.outcome == "ok" and bool((result.text or "").strip()) and not result.error
+            self.store.chrome_finish(result.session_id or self.session_var.get(), confirmed=confirmed,
+                                     detail=result.error or result.outcome)
+            if not confirmed:
+                result.outcome = "uncertain"
+                result.stopped = False
         self.chat.configure(state=tk.NORMAL)
         self.chat.insert(tk.END, "\n\n", "assistant")
         self.chat.configure(state=tk.DISABLED)
@@ -2256,7 +2385,8 @@ class CliChatApp:
             )
         elif outcome in ("stalled", "disconnect", "uncertain"):
             msg = result.error or f"Turn ended with outcome={outcome}"
-            self.status_var.set(f"{outcome}: session kept — use Resume, then Send")
+            self.status_var.set("SEND_UNCERTAIN — проверьте сообщение в браузере. Автоповтора нет."
+                                if name == "Chrome GPT" else f"{outcome}: сессия сохранена")
             self._append_view("error", msg, tag="error")
             self.store.append_message(
                 name,

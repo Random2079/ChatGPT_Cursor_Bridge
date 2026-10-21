@@ -369,6 +369,8 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     header = ttk.Frame(root, padding=(PAD_S, PAD_S, PAD_S, 0))
     header.pack(fill=tk.X)
+    app.copy_diagnostics_btn = ttk.Button(header, text="Скопировать диагностику", command=app._copy_diagnostics)
+    app.copy_diagnostics_btn.pack(side=tk.RIGHT)
     ttk.Label(header, text="CLI Chat Dispatcher", style="Header.TLabel").pack(anchor=tk.W)
 
     status_row = ttk.Frame(header)
@@ -526,6 +528,13 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     chat_toolbar = ttk.Frame(tab_chats)
     chat_toolbar.pack(fill=tk.X, pady=(PAD_S, 0))
+    manage_row = ttk.Frame(tab_chats)
+    manage_row.pack(fill=tk.X, pady=4)
+    ttk.Label(manage_row, text="Только локальная история:").pack(side=tk.LEFT)
+    for label, action in (("Переименовать", "rename"), ("В архив", "archive"), ("Вернуть", "restore")):
+        ttk.Button(manage_row, text=label, command=lambda a=action: app._manage_local_chat(a)).pack(side=tk.LEFT, padx=4)
+    ttk.Checkbutton(manage_row, text="Показать архив", variable=app.show_archived_var, command=app._refresh_chats_list).pack(side=tk.LEFT)
+
     ttk.Button(
         chat_toolbar,
         text="Новый чат",
@@ -630,6 +639,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     seed_row.pack(fill=tk.X)
     ttk.Entry(seed_row, textvariable=app.chrome_seed_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True)
     ttk.Button(seed_row, text="Копировать текст", command=lambda: copy_stringvar_to_clipboard(root, app.chrome_seed_var)).pack(side=tk.LEFT, padx=8)
+    ttk.Button(app.chrome_row, text="Я проверил результат отправки в браузере", command=app._chrome_result_checked).pack(anchor=tk.W, pady=4)
     chrome_advanced, _advanced_open = _collapsible_section(app.chrome_row, "Выбрать существующий чат / дополнительные настройки")
     chrome_grid = ttk.Frame(chrome_advanced)
     chrome_grid.pack(fill=tk.X)
@@ -702,7 +712,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     chrome_list_frame.pack(fill=tk.X, pady=(PAD_S, 0))
     ttk.Label(
         chrome_list_frame,
-        text="Выберите существующий разговор (подключение только после вашего выбора):",
+        text="Открытые вкладки Chrome — отдельный список, не локальная история. Изменения в ChatGPT здесь не выполняются:",
         style="Muted.TLabel",
     ).pack(anchor=tk.W)
     chrome_chat_list = tk.Listbox(

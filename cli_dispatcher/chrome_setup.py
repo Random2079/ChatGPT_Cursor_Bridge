@@ -111,7 +111,7 @@ class ChromeSetup:
         if not str(snapshot.get('firstUser') or '').strip():
             return None  # DOM may still be rendering after navigation.
         if str(snapshot.get('firstUser') or '').strip() != self.seed:
-            raise SetupError('Это не новый тестовый чат с вашим кодом подключения. Ничего не отправлено. Выберите нужный чат вручную или вернитесь в окно подготовки.')
+            raise SetupError('Код находится не в новом пустом чате. Диспетчер ничего не отправлял. Чтобы использовать этот разговор, откройте «Выбрать существующий чат», обновите список и явно выберите его. Повторять код не нужно.')
         self.record.update(conversation_id=cid, state='connected')
         self._save()
         return cid

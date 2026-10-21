@@ -331,3 +331,97 @@ def test_native_setup_copy_contains_no_technical_address(gui):
     assert 'Подключить ChatGPT' in text
     assert '/c/' not in text and 'profile' not in text
     assert str(gui.chrome_connect_btn.cget('text')) == 'Подключить ChatGPT'
+
+
+def test_native_chrome_worker_exception_finishes_and_blocks_retry(gui, monkeypatch):
+    gui.store.open_chrome_conversation('failure-chat')
+    gui._open_connected_chrome_chat()
+    def fail(*args, **kw):
+        raise RuntimeError('CDP worker crashed')
+    monkeypatch.setattr(gui.providers['Chrome GPT'], 'send', fail)
+    gui.input.insert('1.0','check-once')
+    gui.send_btn.invoke()
+    _pump(gui, lambda: not gui._busy)
+    assert 'SEND_UNCERTAIN' in gui.status_var.get()
+    assert gui.store._data['chrome_operations']['failure-chat']['state'] == 'uncertain'
+    gui.input.insert('1.0','check-once')
+    gui.send_btn.invoke()
+    assert not gui._busy
+    assert 'заблокирован' in gui.status_var.get()
+
+
+def test_native_chrome_deadline_ignores_late_response(gui, monkeypatch):
+    import threading
+    from cli_dispatcher.providers.base import TurnResult
+    gate=threading.Event()
+    gui.store.open_chrome_conversation('slow-chat')
+    gui._open_connected_chrome_chat()
+    gui._chrome_total_timeout=.01
+    calls=[]
+    def delayed(*args, **kw):
+        calls.append('submit')
+        gate.wait(4)
+        kw['on_delta']('late reply')
+        return TurnResult(text='late reply', session_id='slow-chat')
+    monkeypatch.setattr(gui.providers['Chrome GPT'], 'send', delayed)
+    try:
+        gui.input.insert('1.0','one')
+        gui.send_btn.invoke()
+        _pump(gui, lambda: not gui._busy)
+        assert 'SEND_UNCERTAIN' in gui.status_var.get()
+        gate.set()
+        _pump(gui, lambda: gui._single_finished.is_set())
+        gui._drain_ui()
+        assert 'late reply' not in gui.chat.get('1.0','end')
+        assert calls == ['submit']
+        assert gui.store._data['chrome_operations']['slow-chat']['state'] == 'uncertain'
+    finally:
+        gate.set()
+
+
+def test_native_copy_diagnostics_button_copies_failure_and_state(gui):
+    import json
+    gui.status_var.set('SEND_UNCERTAIN test')
+    gui.copy_diagnostics_btn.invoke()
+    data=json.loads(gui.root.clipboard_get())
+    assert data['status'] == 'SEND_UNCERTAIN test'
+    assert data['app'] == 'CLI Chat Dispatcher'
+    assert 'workspace' in data and 'events' in data
+
+
+def test_native_archive_restore_local_history_preserves_browser_binding(gui):
+    gui.store.open_chrome_conversation('browser-conversation')
+    gui._open_connected_chrome_chat()
+    cid=gui.store.get_active_chat_id('Chrome GPT')
+    gui.chats_list.selection_set(0)
+    gui._manage_local_chat('archive')
+    assert not gui.store.list_chats(key='Chrome GPT')
+    assert gui.store.get_session_id('Chrome GPT') == 'browser-conversation'
+    gui.show_archived_var.set(True)
+    gui._refresh_chats_list()
+    gui.chats_list.selection_set(0)
+    gui._manage_local_chat('restore')
+    assert gui.store.list_chats(key='Chrome GPT')[0].id == cid
+
+
+def test_native_resume_does_not_unlock_chrome_uncertainty(gui):
+    gui.store.open_chrome_conversation('blocked')
+    gui._open_connected_chrome_chat()
+    gui.store.chrome_begin('blocked','already attempted')
+    gui._manual_resume()
+    assert 'не снимает блокировку' in gui.status_var.get()
+    assert gui.store._data['chrome_operations']['blocked']['state'] == 'pending'
+
+
+def test_native_storage_error_ends_busy_but_keeps_safety_block(gui, monkeypatch):
+    from cli_dispatcher.providers.base import TurnResult
+    gui.store.open_chrome_conversation('disk-failure')
+    gui._open_connected_chrome_chat()
+    gui.store.chrome_begin('disk-failure','one')
+    gui._set_busy(True)
+    def failure(): raise OSError('disk full')
+    monkeypatch.setattr(gui.store,'save',failure)
+    gui._finish_single(TurnResult(text='reply',session_id='disk-failure'))
+    assert not gui._busy
+    assert 'SEND_UNCERTAIN' in gui.status_var.get()
+    assert gui.store._data['chrome_operations']['disk-failure']['state'] == 'uncertain'

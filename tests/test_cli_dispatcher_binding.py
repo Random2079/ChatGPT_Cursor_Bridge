@@ -80,3 +80,32 @@ def test_catalog_uses_cache_without_inventing_choices(tmp_path, monkeypatch):
     assert mod.list_cursor_model_choices() == ['', 'actual-model']
     monkeypatch.setattr(mod, 'read_codex_models_cache', lambda: ['available'])
     assert mod.list_codex_model_choices() == ['', 'available']
+
+
+def test_uncertain_operation_blocks_after_restart_and_manual_check_never_repeats(tmp_path):
+    path=tmp_path/'sessions.json'
+    store=SessionStore(path)
+    store.chrome_begin('conversation','payload')
+    restored=SessionStore(path)
+    import pytest
+    with pytest.raises(RuntimeError, match='SEND_UNCERTAIN'):
+        restored.chrome_begin('conversation','payload')
+    restored.chrome_checked('conversation')
+    with pytest.raises(RuntimeError):
+        SessionStore(path).chrome_begin('conversation','payload')
+    restored.chrome_begin('conversation','different message')
+    restored.chrome_finish('conversation',confirmed=False,detail='lost response')
+    with pytest.raises(RuntimeError):
+        SessionStore(path).chrome_begin('conversation','third message')
+
+
+def test_archived_browser_conversation_is_reused_without_erasing_history(tmp_path):
+    store=SessionStore(tmp_path/'sessions.json')
+    cid=store.open_chrome_conversation('a')
+    store.append_message('Chrome GPT',ChatMessage('user','keep'))
+    store.rename_chat(cid,'friendly title')
+    store.archive_chat(cid)
+    assert not store.list_chats(key='Chrome GPT')
+    assert store.open_chrome_conversation('a') == cid
+    assert store.list_chats(key='Chrome GPT')[0].title == 'friendly title'
+    assert store.get_messages('Chrome GPT')[0].text == 'keep'

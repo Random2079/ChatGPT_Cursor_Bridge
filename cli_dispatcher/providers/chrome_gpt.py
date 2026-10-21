@@ -171,7 +171,7 @@ class ChromeGptProvider:
             )
 
         if on_status:
-            on_status(f"Chrome GPT → send pin={self.pin}")
+            on_status("1/3 Проверяем закреплённый чат и отправляем один раз")
 
         from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
 
@@ -221,7 +221,7 @@ class ChromeGptProvider:
             )
 
         if on_status:
-            on_status("Chrome GPT → waiting for reply…")
+            on_status("2/3 Отправка завершена; ждём подтверждённый ответ ChatGPT")
 
         deadline = time.monotonic() + self.reply_timeout
         text = ""
@@ -284,7 +284,7 @@ class ChromeGptProvider:
             on_delta(text)
         elapsed = time.monotonic() - t0
         if on_status:
-            on_status(f"session={self.pin}")
+            on_status("3/3 Ответ получен и проверен")
         if on_event:
             on_event(
                 CliEvent(

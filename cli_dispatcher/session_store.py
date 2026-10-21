@@ -215,9 +215,11 @@ class SessionStore:
                 "Cursor": None,
             }
 
-    def list_chats(self, *, key: str | None = None) -> list[ChatMeta]:
+    def list_chats(self, *, key: str | None = None, include_archived: bool = False) -> list[ChatMeta]:
         out: list[ChatMeta] = []
         for c in self._chats():
+            if c.get("archived") and not include_archived:
+                continue
             if key and c.get("key") != key:
                 continue
             msgs = c.get("messages") or []
@@ -276,8 +278,9 @@ class SessionStore:
         """Bind explicit browser selection without mixing different conversations."""
         if not conversation_id.strip():
             raise ValueError("Chrome conversation id is required")
-        for meta in self.list_chats(key="Chrome GPT"):
+        for meta in self.list_chats(key="Chrome GPT", include_archived=True):
             if meta.session_id == conversation_id:
+                self.archive_chat(meta.id, False)
                 self.open_chat(meta.id)
                 return meta.id
         active = self._ensure_active("Chrome GPT")
@@ -285,6 +288,48 @@ class SessionStore:
             self.start_new_chat("Chrome GPT")
         self.set_session_id("Chrome GPT", conversation_id)
         return str(self.get_active_chat_id("Chrome GPT"))
+
+    def rename_chat(self, chat_id: str, title: str) -> None:
+        chat = self._find_chat(chat_id)
+        if chat and title.strip():
+            chat["title"] = title.strip()[:120]
+            self.save()
+
+    def archive_chat(self, chat_id: str, archived: bool = True) -> None:
+        chat = self._find_chat(chat_id)
+        if chat:
+            chat["archived"] = archived
+            self.save()
+
+    def chrome_begin(self, cid: str, prompt: str) -> str:
+        import hashlib
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        ops = self._data.setdefault("chrome_operations", {})
+        op = ops.get(cid) or {}
+        if op.get("state") in ("pending", "uncertain") or digest in op.get("blocked", []):
+            raise RuntimeError("SEND_UNCERTAIN: сначала проверьте результат в браузере. Повтор исходного сообщения заблокирован.")
+        ops[cid] = {"state": "pending", "digest": digest, "started": _utc_now(),
+                    "blocked": op.get("blocked", []), "detail": "Отправка начата; результат ещё не подтверждён"}
+        self.save()
+        return digest
+
+    def chrome_finish(self, cid: str, *, confirmed: bool, detail: str) -> None:
+        op = self._data.setdefault("chrome_operations", {}).get(cid)
+        if not op:
+            return
+        op["state"] = "ok" if confirmed else "uncertain"
+        op["detail"] = detail
+        if not confirmed and op["digest"] not in op["blocked"]:
+            op["blocked"].append(op["digest"])
+        self.save()
+
+    def chrome_checked(self, cid: str) -> None:
+        op = self._data.setdefault("chrome_operations", {}).get(cid)
+        if op and op.get("state") in ("pending", "uncertain"):
+            if op["digest"] not in op["blocked"]:
+                op["blocked"].append(op["digest"])
+            op["state"] = "manually_checked"  # NOT delivered; never submits anything.
+            self.save()
 
     def get_session_id(self, provider: str) -> str | None:
         chat = self._ensure_active(provider)
