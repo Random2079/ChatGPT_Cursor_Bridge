@@ -43,16 +43,21 @@ class CodexCliProvider:
         *,
         timeout: float = 600.0,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
+        model: str | None = None,
     ) -> None:
         self.workspace = workspace
         self.timeout = timeout
         self.idle_timeout = idle_timeout
+        self.model_override: str | None = (model or "").strip() or None
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self.last_model: str | None = None
 
+    def set_model_override(self, model: str | None) -> None:
+        self.model_override = (model or "").strip() or None
+
     def configured_model(self) -> str | None:
-        return read_codex_config_model()
+        return self.model_override or read_codex_config_model()
 
     def stop(self) -> None:
         with self._lock:
@@ -81,6 +86,7 @@ class CodexCliProvider:
         mode: str | None = None,  # noqa: ARG002
         force: bool = False,  # noqa: ARG002
         idle_timeout: float | None = None,
+        model: str | None = None,
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
@@ -92,10 +98,12 @@ class CodexCliProvider:
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
-        cfg_model = self.configured_model()
-        model: str | None = cfg_model
-        self.last_model = model
+        use_model = (model or "").strip() or self.model_override or read_codex_config_model()
+        reported: str | None = use_model
+        self.last_model = reported
         idle = self.idle_timeout if idle_timeout is None else idle_timeout
+        # Explicit override for this call (arg or provider setting) → pass -m
+        pass_model = (model or "").strip() or self.model_override
 
         if on_event:
             on_event(CliEvent("stage", "CLI started", provider=self.name))
@@ -103,7 +111,7 @@ class CodexCliProvider:
                 CliEvent(
                     "status",
                     "model",
-                    model or UNKNOWN,
+                    reported or UNKNOWN,
                     provider=self.name,
                 )
             )
@@ -120,6 +128,8 @@ class CodexCliProvider:
             "-C",
             str(cwd),
         ]
+        if pass_model:
+            exec_opts.extend(["-m", pass_model])
         if session_id:
             cmd = [*exec_opts, "resume", session_id, prompt]
         else:
@@ -170,10 +180,10 @@ class CodexCliProvider:
                 events.append(ev)
                 ev_model = extract_model_from_event(ev)
                 if ev_model:
-                    model = ev_model
-                    self.last_model = model
+                    reported = ev_model
+                    self.last_model = reported
                     if on_event:
-                        on_event(CliEvent("status", "model", model, provider=self.name))
+                        on_event(CliEvent("status", "model", reported, provider=self.name))
                 if on_event:
                     ne = normalize_codex_event(ev, provider=self.name)
                     if ne:
@@ -251,6 +261,6 @@ class CodexCliProvider:
             raw_events=events,
             stopped=stopped,
             error=err if keep_err else None,
-            model=model or UNKNOWN,
+            model=reported or UNKNOWN,
             outcome=outcome,
         )

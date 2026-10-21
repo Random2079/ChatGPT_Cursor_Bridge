@@ -28,6 +28,12 @@ from cli_dispatcher.safe_task import (
 )
 from cli_dispatcher.cli_events import CliEvent
 from cli_dispatcher.model_info import UNKNOWN
+from cli_dispatcher.model_prefs import (
+    ModelPrefs,
+    display_model_label,
+    list_codex_model_choices,
+    list_cursor_model_choices,
+)
 from cli_dispatcher.queue_runner import QueueRunner, QueueStepResult
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 from cli_dispatcher.task_queue import QUEUE_HISTORY_KEY, TaskQueueStore
@@ -48,18 +54,25 @@ class CliChatApp:
 
         self.store = SessionStore()
         self.queue_store = TaskQueueStore()
+        self.model_prefs = ModelPrefs()
         self.workspace = _default_workspace()
         self.workspace.mkdir(parents=True, exist_ok=True)
 
         self.providers = {
-            "Codex": CodexCliProvider(self.workspace),
-            "Cursor": CursorCliProvider(self.workspace),
+            "Codex": CodexCliProvider(
+                self.workspace, model=self.model_prefs.effective("Codex")
+            ),
+            "Cursor": CursorCliProvider(
+                self.workspace, model=self.model_prefs.effective("Cursor")
+            ),
         }
         self.mode_var = tk.StringVar(value="Single")
         self.provider_name = tk.StringVar(value="Codex")
         self.session_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="Ready")
         self.model_var = tk.StringVar(value=f"Model: {UNKNOWN}")
+        self.codex_model_var = tk.StringVar(value=self.model_prefs.get("Codex"))
+        self.cursor_model_var = tk.StringVar(value=self.model_prefs.get("Cursor"))
         self._busy = False
         self._stop_flag = threading.Event()
         self._ui_q: queue.Queue[tuple] = queue.Queue()
@@ -122,6 +135,39 @@ class CliChatApp:
         self.resume_btn.pack(side=tk.LEFT, padx=2)
         ttk.Button(top, text="Copy log", command=self._copy_log).pack(side=tk.LEFT, padx=4)
         ttk.Button(top, text="Open logs", command=self._open_logs_folder).pack(side=tk.LEFT, padx=2)
+
+        models_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
+        models_row.pack(fill=tk.X)
+        ttk.Label(models_row, text="Codex model:").pack(side=tk.LEFT)
+        self.codex_model_box = ttk.Combobox(
+            models_row,
+            textvariable=self.codex_model_var,
+            values=list_codex_model_choices(),
+            width=22,
+        )
+        self.codex_model_box.pack(side=tk.LEFT, padx=(4, 12))
+        self.codex_model_box.bind("<<ComboboxSelected>>", lambda _e: self._on_model_pref("Codex"))
+        self.codex_model_box.bind("<FocusOut>", lambda _e: self._on_model_pref("Codex"))
+        self.codex_model_box.bind("<Return>", lambda _e: self._on_model_pref("Codex"))
+        ttk.Label(models_row, text="Cursor model:").pack(side=tk.LEFT)
+        self.cursor_model_box = ttk.Combobox(
+            models_row,
+            textvariable=self.cursor_model_var,
+            values=list_cursor_model_choices(refresh=False),
+            width=28,
+        )
+        self.cursor_model_box.pack(side=tk.LEFT, padx=(4, 8))
+        self.cursor_model_box.bind("<<ComboboxSelected>>", lambda _e: self._on_model_pref("Cursor"))
+        self.cursor_model_box.bind("<FocusOut>", lambda _e: self._on_model_pref("Cursor"))
+        self.cursor_model_box.bind("<Return>", lambda _e: self._on_model_pref("Cursor"))
+        ttk.Button(
+            models_row, text="Refresh list", command=self._refresh_cursor_models
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Label(
+            models_row,
+            text="empty = CLI/config default · override via --model (не трогает ~/.codex)",
+            foreground="#666",
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
@@ -226,17 +272,44 @@ class CliChatApp:
     def _store_key(self) -> str:
         return self._history_key()
 
+    def _on_model_pref(self, provider: str) -> None:
+        if provider == "Codex":
+            val = self.codex_model_var.get().strip()
+        else:
+            val = self.cursor_model_var.get().strip()
+        self.model_prefs.set(provider, val)
+        prov = self.providers.get(provider)
+        if prov is not None and hasattr(prov, "set_model_override"):
+            prov.set_model_override(val or None)  # type: ignore[misc]
+        self._refresh_model_label()
+        shown = display_model_label(provider, self.model_prefs)
+        self.status_var.set(
+            f"{provider} model → {shown}"
+            + (" (CLI -m/--model)" if val else " (config/default)")
+        )
+
+    def _refresh_cursor_models(self) -> None:
+        choices = list_cursor_model_choices(refresh=True)
+        self.cursor_model_box.configure(values=choices)
+        self.codex_model_box.configure(values=list_codex_model_choices())
+        self.status_var.set(f"Model lists refreshed · Cursor choices={len(choices)}")
+
     def _refresh_model_label(self, model: str | None = None) -> None:
         name = self.provider_name.get()
+        if self._is_queue_mode() or self._is_relay_mode() or self._is_safe_mode():
+            cdx = display_model_label("Codex", self.model_prefs)
+            cur = display_model_label("Cursor", self.model_prefs)
+            self.model_var.set(f"Models: Codex={cdx} · Cursor={cur}")
+            return
         if model:
             shown = model
         else:
+            shown = display_model_label(name, self.model_prefs)
             prov = self.providers.get(name)
-            shown = None
-            if prov is not None and hasattr(prov, "configured_model"):
-                shown = prov.configured_model()  # type: ignore[misc]
-            if not shown and prov is not None and getattr(prov, "last_model", None):
-                shown = prov.last_model
+            if prov is not None and getattr(prov, "last_model", None):
+                # Prefer last live report when no override
+                if not self.model_prefs.get(name):
+                    shown = prov.last_model or shown
             shown = shown or UNKNOWN
         self.model_var.set(f"Model: {shown}")
 

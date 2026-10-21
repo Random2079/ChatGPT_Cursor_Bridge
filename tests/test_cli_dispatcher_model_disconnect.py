@@ -15,6 +15,7 @@ from cli_dispatcher.model_info import (
     read_codex_config_model,
     resolve_display_model,
 )
+from cli_dispatcher.model_prefs import ModelPrefs
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 from cli_dispatcher.stream_watch import StreamStall, iter_stdout_lines
@@ -83,6 +84,94 @@ def test_iter_stdout_stall() -> None:
         raised = True
         assert e.idle_timeout == 0.3
     assert raised
+
+
+def test_model_prefs_persist(tmp_path: Path) -> None:
+    path = tmp_path / "models.json"
+    prefs = ModelPrefs(path)
+    prefs.set("Codex", "gpt-5.4")
+    prefs.set("Cursor", "composer-2.5")
+    prefs2 = ModelPrefs(path)
+    assert prefs2.get("Codex") == "gpt-5.4"
+    assert prefs2.effective("Cursor") == "composer-2.5"
+    prefs2.set("Codex", "")
+    assert prefs2.effective("Codex") is None
+
+
+def test_codex_passes_model_flag(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, model="gpt-5.4", idle_timeout=5.0)
+    lines = [
+        json.dumps({"type": "thread.started", "thread_id": "t1"}),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"type": "agent_message", "text": "ok"},
+            }
+        ),
+    ]
+    proc = MagicMock()
+    proc.pid = 9
+    proc.poll.return_value = 0
+    proc.stdout = iter([ln + "\n" for ln in lines])
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 0
+    captured: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        captured.append(list(cmd))
+        return proc
+
+    with (
+        patch(
+            "cli_dispatcher.providers.codex_cli.find_codex_exe",
+            return_value=Path("C:/fake/codex.exe"),
+        ),
+        patch("cli_dispatcher.providers.codex_cli.subprocess.Popen", side_effect=fake_popen),
+        patch(
+            "cli_dispatcher.providers.codex_cli.read_codex_config_model",
+            return_value="gpt-6.1-sol",
+        ),
+    ):
+        result = provider.send("hi", session_id=None)
+
+    assert result.outcome == "ok"
+    assert "-m" in captured[0]
+    assert captured[0][captured[0].index("-m") + 1] == "gpt-5.4"
+    assert result.model == "gpt-5.4"
+
+
+def test_cursor_passes_model_flag(tmp_path: Path) -> None:
+    provider = CursorCliProvider(tmp_path, idle_timeout=5.0)
+    provider.set_model_override("composer-2.5")
+    lines = [
+        json.dumps({"type": "result", "session_id": "c1", "result": "hi"}),
+    ]
+    proc = MagicMock()
+    proc.pid = 10
+    proc.poll.return_value = 0
+    proc.stdout = iter([ln + "\n" for ln in lines])
+    proc.stderr = MagicMock()
+    proc.stderr.read.return_value = ""
+    proc.wait.return_value = 0
+    captured: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        captured.append(list(cmd))
+        return proc
+
+    with (
+        patch(
+            "cli_dispatcher.providers.cursor_cli.find_agent_cmd",
+            return_value=["C:/fake/agent.exe"],
+        ),
+        patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen", side_effect=fake_popen),
+    ):
+        result = provider.send("x", session_id=None, force=False, mode="ask")
+
+    assert "--model" in captured[0]
+    assert captured[0][captured[0].index("--model") + 1] == "composer-2.5"
+    assert result.session_id == "c1"
 
 
 def test_codex_stall_preserves_session_no_auto_retry(tmp_path: Path) -> None:
