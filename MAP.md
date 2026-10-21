@@ -136,6 +136,8 @@ app.py / tools/run_live_test.py
 ## CLI Chat Dispatcher (отдельный продукт, не CDP Bridge)
 
 📍 Песочница `ai/cli-chat-dispatcher` · канон: `cli_dispatcher/README.md`  
-🎯 Modes: Single · Relay · Safe task · **Queue** (sequential Codex plan→Approve→apply→Cursor→Codex review)  
-✅ Queue store `~\.cli_chat_dispatcher\task_queue.json` · offline **65 passed** (incl. `test_cli_dispatcher_queue`)  
-🚫 Нет parallel / yolo / auto-retry / merge-push Bridge
+🎯 Modes: Single · Relay · Safe task · Queue  
+✅ Providers: Codex CLI · Cursor CLI · **Chrome GPT** (CDP reuse adapter, **no** Bridge journal)  
+✅ Budget foundation: `budget.json` request counts + escalate=OFF · pin `/c/`  
+⬜ Live Chrome GPT — только по разрешению · Queue ещё без Chrome GPT hops  
+🚫 Нет parallel / yolo / auto-retry / merge-push / правок `send_journal`

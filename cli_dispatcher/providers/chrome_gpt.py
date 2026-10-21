@@ -1,0 +1,315 @@
+"""ChatGPT via Bridge Chrome CDP — manual turns only, no send_journal.
+
+Reuses ``bridge.adapters.cdp_chatgpt.ChatGPTCdpAdapter`` and discover helpers.
+Does NOT touch Bridge SQLite journal / durable_submit. No auto-retry on
+uncertain/ambiguous outcomes.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from cli_dispatcher.cli_events import CliEvent
+from cli_dispatcher.model_info import UNKNOWN
+from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
+
+# Lazy/optional bridge imports kept inside methods where possible for offline
+# unit tests that inject a fake adapter.
+
+
+class ChromeGptProvider:
+    name = "Chrome GPT"
+
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        *,
+        port: int = 9222,
+        pin: str | None = None,
+        reply_timeout: float = 180.0,
+        poll_interval: float = 0.5,
+        adapter: object | None = None,
+    ) -> None:
+        self.workspace = workspace or Path.home() / ".cli_chat_dispatcher" / "workspace"
+        self.port = int(port)
+        self.pin = (pin or "").strip() or None
+        self.reply_timeout = reply_timeout
+        self.poll_interval = poll_interval
+        self._adapter = adapter  # injected for offline tests
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self.last_model: str | None = "chatgpt-web"  # free web UI — not a paid CLI id
+
+    def configured_model(self) -> str | None:
+        return "chatgpt-web"
+
+    def set_pin(self, conversation_id: str | None, *, port: int | None = None) -> None:
+        self.pin = (conversation_id or "").strip() or None
+        if port is not None:
+            self.port = int(port)
+        # Drop live adapter so next send rebinds to new pin
+        with self._lock:
+            old = self._adapter
+            self._adapter = None
+        if old is not None and hasattr(old, "close"):
+            try:
+                old.close()  # type: ignore[misc]
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def list_pinned_targets(self) -> list[dict]:
+        """Discover /c/ chats on Bridge Chrome (live). Offline tests mock this."""
+        from bridge.cdp.discover import list_chatgpt_chats
+
+        out = []
+        for t in list_chatgpt_chats(self.port):
+            out.append(
+                {
+                    "target_id": t.target_id,
+                    "title": t.title,
+                    "url": t.url,
+                    "conversation_id": _conv_from_url(t.url),
+                }
+            )
+        return out
+
+    def connect(self, *, pin: str | None = None) -> str:
+        """Bind adapter to pinned /c/ conversation. Returns conversation id."""
+        want = (pin or self.pin or "").strip()
+        if not want:
+            raise RuntimeError("Chrome GPT: set pin (/c/ conversation id) before Connect")
+        from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+        from bridge.cdp.discover import list_chatgpt_chats
+
+        targets = list_chatgpt_chats(self.port)
+        match = None
+        for t in targets:
+            cid = _conv_from_url(t.url)
+            if cid == want:
+                match = t
+                break
+        if match is None:
+            titles = [f"{_conv_from_url(t.url)}:{t.title[:40]}" for t in targets[:8]]
+            raise RuntimeError(
+                f"Chrome GPT: pin {want!r} not found on :{self.port}. "
+                f"Open that chat in Bridge Chrome. Seen: {titles or 'none'}"
+            )
+        adapter = ChatGPTCdpAdapter(match, require_conversation=True)
+        with self._lock:
+            old = self._adapter
+            self._adapter = adapter
+            self.pin = want
+        if old is not None and hasattr(old, "close") and old is not adapter:
+            try:
+                old.close()  # type: ignore[misc]
+            except Exception:  # noqa: BLE001
+                pass
+        return want
+
+    def ensure_adapter(self) -> object:
+        with self._lock:
+            if self._adapter is not None:
+                return self._adapter
+        if not self.pin:
+            raise RuntimeError("Chrome GPT: not connected — pin a /c/ chat first")
+        self.connect(pin=self.pin)
+        with self._lock:
+            assert self._adapter is not None
+            return self._adapter
+
+    def send(
+        self,
+        prompt: str,
+        *,
+        session_id: str | None,
+        on_delta: OnDelta | None = None,
+        on_status: OnStatus | None = None,
+        on_event: OnEvent | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        workspace: Path | None = None,  # noqa: ARG002
+        mode: str | None = None,  # noqa: ARG002
+        force: bool = False,  # noqa: ARG002
+        idle_timeout: float | None = None,  # noqa: ARG002
+        model: str | None = None,  # noqa: ARG002 — web UI model not set via CDP here
+    ) -> TurnResult:
+        self._stop.clear()
+        t0 = time.monotonic()
+        pin = (session_id or self.pin or "").strip() or None
+        if pin and pin != self.pin:
+            self.set_pin(pin)
+
+        def stopped() -> bool:
+            return self._stop.is_set() or bool(should_stop and should_stop())
+
+        if on_event:
+            on_event(CliEvent("stage", "Chrome GPT CDP", f"pin={self.pin or '—'}", provider=self.name))
+            on_event(CliEvent("status", "model", self.configured_model() or UNKNOWN, provider=self.name))
+
+        if not (prompt or "").strip():
+            return TurnResult(text="", error="empty prompt", outcome="error", model=self.configured_model())
+
+        try:
+            adapter = self.ensure_adapter()
+        except Exception as exc:  # noqa: BLE001
+            if on_event:
+                on_event(CliEvent("error", "connect failed", str(exc), provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=str(exc),
+                outcome="error",
+                model=self.configured_model(),
+            )
+
+        if on_status:
+            on_status(f"Chrome GPT → send pin={self.pin}")
+
+        from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
+
+        try:
+            # Direct adapter call — NEVER durable_submit / send_journal.
+            adapter.paste_and_send(prompt, cancel=stopped)  # type: ignore[attr-defined]
+        except AdapterSendUncertain as exc:
+            msg = str(exc)
+            if on_event:
+                on_event(CliEvent("error", "uncertain", msg, provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=msg,
+                outcome="uncertain",
+                model=self.configured_model(),
+            )
+        except AdapterAmbiguity as exc:
+            msg = str(exc)
+            if on_event:
+                on_event(CliEvent("error", "ambiguity", msg, provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=msg,
+                outcome="error",
+                model=self.configured_model(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if stopped():
+                return TurnResult(
+                    text="",
+                    session_id=self.pin,
+                    error="Stopped by user",
+                    stopped=True,
+                    outcome="stopped",
+                    model=self.configured_model(),
+                )
+            if on_event:
+                on_event(CliEvent("error", "send failed", str(exc), provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=str(exc),
+                outcome="error",
+                model=self.configured_model(),
+            )
+
+        if on_status:
+            on_status("Chrome GPT → waiting for reply…")
+
+        deadline = time.monotonic() + self.reply_timeout
+        generating_seen = False
+        while time.monotonic() < deadline:
+            if stopped():
+                return TurnResult(
+                    text="",
+                    session_id=self.pin,
+                    error="Stopped while waiting for reply",
+                    stopped=True,
+                    outcome="stopped",
+                    model=self.configured_model(),
+                )
+            try:
+                busy = bool(adapter.is_generating())  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001
+                if on_event:
+                    on_event(CliEvent("error", "poll failed", str(exc), provider=self.name))
+                return TurnResult(
+                    text="",
+                    session_id=self.pin,
+                    error=str(exc),
+                    outcome="disconnect",
+                    model=self.configured_model(),
+                )
+            if busy:
+                generating_seen = True
+                time.sleep(self.poll_interval)
+                continue
+            # Not streaming — if we never saw streaming, still try read after short settle
+            if not generating_seen:
+                time.sleep(min(0.8, self.poll_interval * 2))
+            break
+        else:
+            err = f"Chrome GPT reply timeout after {self.reply_timeout:.0f}s (no auto-retry)"
+            if on_event:
+                on_event(CliEvent("error", "stalled", err, provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=err,
+                outcome="stalled",
+                model=self.configured_model(),
+            )
+
+        try:
+            text = str(adapter.copy_last_response() or "")  # type: ignore[attr-defined]
+        except AdapterAmbiguity as exc:
+            msg = str(exc)
+            if on_event:
+                on_event(CliEvent("error", "read failed", msg, provider=self.name))
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=msg,
+                outcome="uncertain",
+                model=self.configured_model(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=str(exc),
+                outcome="error",
+                model=self.configured_model(),
+            )
+
+        if on_delta and text:
+            on_delta(text)
+        elapsed = time.monotonic() - t0
+        if on_status:
+            on_status(f"session={self.pin}")
+        if on_event:
+            on_event(
+                CliEvent(
+                    "result",
+                    "turn done",
+                    f"{elapsed:.1f}s · chars={len(text)}",
+                    provider=self.name,
+                )
+            )
+        return TurnResult(
+            text=text,
+            session_id=self.pin,
+            outcome="ok" if text.strip() else "uncertain",
+            error=None if text.strip() else "Empty reply from ChatGPT (no auto-retry)",
+            model=self.configured_model(),
+        )
+
+
+def _conv_from_url(url: str) -> str | None:
+    from bridge.adapters.chatgpt_guard import extract_conversation_id
+
+    return extract_conversation_id(url or "")

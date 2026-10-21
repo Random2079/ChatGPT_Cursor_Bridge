@@ -10,6 +10,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from cli_dispatcher.budget import BudgetStore
+from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 from cli_dispatcher.relay import (
@@ -55,9 +57,15 @@ class CliChatApp:
         self.store = SessionStore()
         self.queue_store = TaskQueueStore()
         self.model_prefs = ModelPrefs()
+        self.budget = BudgetStore()
         self.workspace = _default_workspace()
         self.workspace.mkdir(parents=True, exist_ok=True)
 
+        chrome = ChromeGptProvider(
+            self.workspace,
+            port=self.budget.prefs.chrome_port,
+            pin=self.budget.prefs.chrome_pin,
+        )
         self.providers = {
             "Codex": CodexCliProvider(
                 self.workspace, model=self.model_prefs.effective("Codex")
@@ -65,6 +73,7 @@ class CliChatApp:
             "Cursor": CursorCliProvider(
                 self.workspace, model=self.model_prefs.effective("Cursor")
             ),
+            "Chrome GPT": chrome,
         }
         self.mode_var = tk.StringVar(value="Single")
         self.provider_name = tk.StringVar(value="Codex")
@@ -73,6 +82,9 @@ class CliChatApp:
         self.model_var = tk.StringVar(value=f"Model: {UNKNOWN}")
         self.codex_model_var = tk.StringVar(value=self.model_prefs.get("Codex"))
         self.cursor_model_var = tk.StringVar(value=self.model_prefs.get("Cursor"))
+        self.chrome_pin_var = tk.StringVar(value=self.budget.prefs.chrome_pin or "")
+        self.budget_var = tk.StringVar(value=self.budget.summary_line())
+        self.escalate_var = tk.BooleanVar(value=self.budget.prefs.allow_auto_escalation)
         self._busy = False
         self._stop_flag = threading.Event()
         self._ui_q: queue.Queue[tuple] = queue.Queue()
@@ -119,7 +131,7 @@ class CliChatApp:
             textvariable=self.provider_name,
             values=list(self.providers.keys()),
             state="readonly",
-            width=12,
+            width=14,
         )
         self.provider_box.pack(side=tk.LEFT, padx=(4, 12))
         self.provider_box.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
@@ -168,6 +180,26 @@ class CliChatApp:
             text="empty = CLI/config default · override via --model (не трогает ~/.codex)",
             foreground="#666",
         ).pack(side=tk.LEFT, padx=(8, 0))
+
+        self.chrome_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
+        ttk.Label(self.chrome_row, text="Chrome pin /c/:").pack(side=tk.LEFT)
+        self.chrome_pin_entry = ttk.Entry(
+            self.chrome_row, textvariable=self.chrome_pin_var, width=36
+        )
+        self.chrome_pin_entry.pack(side=tk.LEFT, padx=4)
+        self._bind_entry_clipboard(self.chrome_pin_entry)
+        ttk.Button(
+            self.chrome_row, text="Connect CDP", command=self._chrome_connect
+        ).pack(side=tk.LEFT, padx=2)
+        ttk.Checkbutton(
+            self.chrome_row,
+            text="Allow auto-escalate",
+            variable=self.escalate_var,
+            command=self._on_escalate_toggle,
+        ).pack(side=tk.LEFT, padx=(12, 4))
+        ttk.Label(self.chrome_row, textvariable=self.budget_var, foreground="#444").pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
 
         self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
@@ -724,6 +756,52 @@ class CliChatApp:
     def _is_queue_mode(self) -> bool:
         return self.mode_var.get() == "Queue"
 
+    def _is_chrome_gpt(self) -> bool:
+        return self.provider_name.get() == "Chrome GPT"
+
+    def _refresh_budget_label(self) -> None:
+        self.budget_var.set(self.budget.summary_line())
+
+    def _on_escalate_toggle(self) -> None:
+        self.budget.set_auto_escalation(bool(self.escalate_var.get()))
+        self._refresh_budget_label()
+        self.status_var.set(
+            "Auto-escalate "
+            + ("ENABLED (not used by Queue yet)" if self.escalate_var.get() else "OFF")
+        )
+
+    def _show_chrome_row(self, show: bool) -> None:
+        self.chrome_row.pack_forget()
+        if show:
+            self.chrome_row.pack(fill=tk.X, before=self._body)
+
+    def _chrome_connect(self) -> None:
+        if self._busy:
+            messagebox.showinfo("Busy", "Stop the current turn first.")
+            return
+        pin = self.chrome_pin_var.get().strip()
+        # Accept full URL or bare id
+        if "/c/" in pin:
+            pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
+            self.chrome_pin_var.set(pin)
+        if not pin:
+            messagebox.showerror("Chrome GPT", "Paste /c/ conversation id (or full chat URL).")
+            return
+        prov = self.providers.get("Chrome GPT")
+        if not isinstance(prov, ChromeGptProvider):
+            return
+        self.status_var.set("Chrome GPT: connecting CDP…")
+
+        def worker() -> None:
+            try:
+                cid = prov.connect(pin=pin)
+                self.budget.set_pin(cid, port=prov.port)
+                self._ui_q.put(("chrome_connected", cid))
+            except Exception as exc:  # noqa: BLE001
+                self._ui_q.put(("chrome_connect_fail", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _history_key(self) -> str:
         if self._is_relay_mode():
             return RELAY_HISTORY_KEY
@@ -756,6 +834,9 @@ class CliChatApp:
 
     def _on_mode_change(self) -> None:
         if self._is_safe_mode():
+            self._show_chrome_row(False)
+            if self.provider_name.get() == "Chrome GPT":
+                self.provider_name.set("Codex")
             self.provider_label.configure(text="Agent:")
             self.left_list_label.configure(text="Saved chats")
             self.safe_row.pack_forget()
@@ -775,6 +856,7 @@ class CliChatApp:
             )
             return
         if self._is_queue_mode():
+            self._show_chrome_row(False)
             self.provider_label.configure(text="Roles:")
             self.provider_name.set("Codex")
             self.left_list_label.configure(text="Task queue")
@@ -797,7 +879,11 @@ class CliChatApp:
         self._set_approve_enabled(False)
         self.left_list_label.configure(text="Saved chats")
         if self._is_relay_mode():
+            self._show_chrome_row(False)
             self.provider_label.configure(text="Start with:")
+            # Relay stays Codex↔Cursor for now — Chrome GPT not in auto hops
+            if self.provider_name.get() == "Chrome GPT":
+                self.provider_name.set("Codex")
             self.hint.configure(
                 text=f"Relay test: starter answers, then up to {MAX_RELAYS} forwards to the other · Stop aborts"
             )
@@ -807,7 +893,12 @@ class CliChatApp:
             return
         self.provider_label.configure(text="Provider:")
         self.hint.configure(
-            text="Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
+            text=(
+                "Ctrl+Enter · Chrome GPT: pin /c/ + Connect CDP · "
+                "no auto-retry · budget=local request counts only"
+            )
+            if self._is_chrome_gpt()
+            else "Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
         )
         self._on_provider_change()
 
@@ -826,8 +917,28 @@ class CliChatApp:
             self._reload_chat_view()
             return
         name = self.provider_name.get()
-        sid = self.store.get_session_id(name)
-        self.session_var.set(sid or "")
+        self._show_chrome_row(name == "Chrome GPT" and not self._is_queue_mode())
+        if name == "Chrome GPT":
+            pin = self.budget.prefs.chrome_pin or self.chrome_pin_var.get().strip()
+            if pin:
+                self.chrome_pin_var.set(pin)
+            sid = pin or self.store.get_session_id(name) or ""
+            self.session_var.set(sid)
+            self.budget.set_preferred("Chrome GPT")
+            self._refresh_budget_label()
+            self.hint.configure(
+                text=(
+                    "Chrome GPT: paste /c/ id → Connect CDP → Send · "
+                    "pinned chat only · uncertain=no auto-retry · journal Bridge не пишем"
+                )
+            )
+        else:
+            sid = self.store.get_session_id(name)
+            self.session_var.set(sid or "")
+            if not self._is_relay_mode() and not self._is_safe_mode() and not self._is_queue_mode():
+                self.hint.configure(
+                    text="Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
+                )
         self._refresh_model_label()
         self._reload_chat_view()
         self._refresh_chats_list()
@@ -1388,6 +1499,23 @@ class CliChatApp:
     def _send_single(self, prompt: str) -> None:
         name = self.provider_name.get()
         sid = self.session_var.get().strip() or None
+        if name == "Chrome GPT":
+            pin = self.chrome_pin_var.get().strip()
+            if "/c/" in pin:
+                pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
+                self.chrome_pin_var.set(pin)
+            if not pin:
+                messagebox.showerror(
+                    "Chrome GPT",
+                    "Pin a /c/ conversation id and press Connect CDP first.",
+                )
+                return
+            sid = pin
+            self.session_var.set(pin)
+            prov = self.providers["Chrome GPT"]
+            if isinstance(prov, ChromeGptProvider):
+                prov.set_pin(pin, port=self.budget.prefs.chrome_port)
+            self.budget.set_pin(pin)
 
         self.input.delete("1.0", tk.END)
         self._last_user_prompt = prompt
@@ -1554,6 +1682,33 @@ class CliChatApp:
                     self._finish_safe_apply(payload)
                 elif kind == "queue_step_done":
                     self._finish_queue_step(payload)
+                elif kind == "chrome_connected":
+                    cid = str(payload)
+                    self.chrome_pin_var.set(cid)
+                    self.session_var.set(cid)
+                    self.store.set_session_id("Chrome GPT", cid)
+                    self._append_view(
+                        "system",
+                        f"Chrome GPT connected · pin={cid} · Bridge journal not used",
+                        tag="system",
+                        prefix="sys",
+                    )
+                    self.store.append_message(
+                        "Chrome GPT",
+                        ChatMessage(
+                            role="system",
+                            text=f"connected pin={cid}",
+                            provider="Chrome GPT",
+                        ),
+                    )
+                    self._refresh_budget_label()
+                    self.status_var.set(f"Chrome GPT connected · {cid[:16]}…")
+                    self._append_event(
+                        CliEvent("session", "chrome pin bound", cid, provider="Chrome GPT")
+                    )
+                elif kind == "chrome_connect_fail":
+                    self._append_view("error", str(payload), tag="error", prefix="!")
+                    self.status_var.set(f"Chrome connect failed: {payload}")
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line
@@ -1693,8 +1848,15 @@ class CliChatApp:
         if result.session_id:
             self.session_var.set(result.session_id)
             self.store.set_session_id(name, result.session_id)
+            if name == "Chrome GPT":
+                self.chrome_pin_var.set(result.session_id)
+                self.budget.set_pin(result.session_id)
         if getattr(result, "model", None):
             self._refresh_model_label(result.model)
+
+        # Local request accounting only — never invent remaining quotas.
+        self.budget.record_request(name)
+        self._refresh_budget_label()
 
         text = (result.text or "").strip()
         if text:
@@ -1732,7 +1894,8 @@ class CliChatApp:
             self.status_var.set(f"Error: {result.error}")
             self._append_view("error", result.error, tag="error")
             self.store.append_message(
-                name, ChatMessage(role="system", text=f"error: {result.error}", provider=name)
+                name,
+                ChatMessage(role="system", text=f"error: {result.error}", provider=name),
             )
         else:
             self.status_var.set("Ready")
