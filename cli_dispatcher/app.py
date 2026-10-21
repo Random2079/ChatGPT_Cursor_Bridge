@@ -271,11 +271,17 @@ class CliChatApp:
         self.status_var.set("Copied selection")
         return "break"
 
+    def _mode_label(self) -> str:
+        if self._is_relay_mode():
+            return "Relay test"
+        if self._is_safe_mode():
+            return "Safe task"
+        return f"Single/{self.provider_name.get()}"
+
     def _history_export_text(self) -> str:
         key = self._history_key()
-        mode = "Relay test" if self._is_relay_mode() else f"Single/{self.provider_name.get()}"
         path = write_snapshot(
-            mode=mode,
+            mode=self._mode_label(),
             status=self.status_var.get(),
             sessions=self.session_var.get(),
             messages=self.store.get_messages(key),
@@ -297,9 +303,8 @@ class CliChatApp:
             subprocess.run(["xdg-open", str(path)], check=False)
 
     def _save_transcript(self) -> Path:
-        mode = "Relay test" if self._is_relay_mode() else f"Single/{self.provider_name.get()}"
         return write_snapshot(
-            mode=mode,
+            mode=self._mode_label(),
             status=self.status_var.get(),
             sessions=self.session_var.get(),
             messages=self.store.get_messages(self._history_key()),
