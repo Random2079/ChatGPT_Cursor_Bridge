@@ -139,9 +139,10 @@ def test_chrome_gpt_stop_flag(tmp_path: Path) -> None:
     assert r.outcome in ("uncertain", "stopped")
 
 
-def test_resolve_chrome_pin_auto_preferred_pick() -> None:
-    one = [{"conversation_id": "aaa", "title": "A"}]
-    assert resolve_chrome_pin(one) == ("aaa", "auto")
+def test_resolve_chrome_pin_never_auto_personal() -> None:
+    # Single personal/other ○ → must pick (never silent auto)
+    one = [{"conversation_id": "aaa", "title": "Shopping list"}]
+    assert resolve_chrome_pin(one) == (None, "need_pick")
     two = [
         {"conversation_id": "aaa", "title": "Old personal"},
         {"conversation_id": "bbb", "title": "B"},
@@ -156,6 +157,11 @@ def test_resolve_chrome_pin_auto_preferred_pick() -> None:
         {"conversation_id": "old2", "title": "Shopping"},
     ]
     assert resolve_chrome_pin(mixed) == ("tst1", "tagged")
+    # Lone ★/● also auto-tags
+    assert resolve_chrome_pin([{"conversation_id": "t1", "title": "smoke ping"}]) == (
+        "t1",
+        "tagged",
+    )
     label = format_chrome_chat_label(mixed[1], index=2)
     assert "★" in label and "bridge" in label
 
@@ -192,15 +198,48 @@ def test_connect_keeps_chrome_visible_until_setup() -> None:
     assert "Show Bridge Chrome" in src
     assert "def _chrome_show_window" in src
     assert "def _chrome_hide_window" in src
+    assert "chrome_setup_var" in src
+    # Button order in chrome_btns: Show before Connect
+    show_i = src.index('text="Show Bridge Chrome"')
+    connect_i = src.index('text="Connect Chrome GPT"')
+    hide_i = src.index('text="Hide"')
+    assert show_i < connect_i < hide_i
     # Connect worker: visible setup, no background=True
     ready = src[src.index("def _chrome_ready") : src.index("def _chrome_connect_picked")]
     assert "background=False" in ready
     assert "background=True" not in ready
     assert "minimize_bridge_chrome_windows" not in ready
     assert "show_bridge_chrome_windows" in ready
-    # Hide is only on the explicit Hide handler
+    # Hide is only on the explicit Hide handler; blocked without pin
     hide = src[src.index("def _chrome_hide_window") : src.index("def _chrome_ready")]
     assert "minimize_bridge_chrome_windows" in hide
+    assert "Setup is not finished yet" in hide
+
+
+def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
+    """Smoke: setup copy names the real buttons; step line updates."""
+    import tkinter as tk
+
+    from cli_dispatcher.app import CliChatApp
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = CliChatApp.__new__(CliChatApp)
+        app.root = root
+        app.chrome_pin_var = tk.StringVar(value="")
+        app.chrome_setup_var = tk.StringVar(value="")
+        steps = CliChatApp._chrome_setup_steps_text(app)
+        assert "Show Bridge Chrome" in steps
+        assert "Connect Chrome GPT" in steps
+        assert "Send" in steps
+        assert "Hide" in steps
+        CliChatApp._set_chrome_setup(app, 2, "open a /c/ chat")
+        line = app.chrome_setup_var.get()
+        assert "step 2/5" in line
+        assert "open ★/● /c/ chat" in line
+    finally:
+        root.destroy()
 
 
 def test_provider_does_not_import_send_journal() -> None:

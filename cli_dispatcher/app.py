@@ -84,6 +84,7 @@ class CliChatApp:
         self.codex_model_var = tk.StringVar(value=self.model_prefs.get("Codex"))
         self.cursor_model_var = tk.StringVar(value=self.model_prefs.get("Cursor"))
         self.chrome_pin_var = tk.StringVar(value=self.budget.prefs.chrome_pin or "")
+        self.chrome_setup_var = tk.StringVar(value="")
         self.budget_var = tk.StringVar(value=self.budget.summary_line())
         self.escalate_var = tk.BooleanVar(value=self.budget.prefs.allow_auto_escalation)
         self._busy = False
@@ -183,36 +184,46 @@ class CliChatApp:
         ).pack(side=tk.LEFT, padx=(8, 0))
 
         self.chrome_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
+        chrome_btns = ttk.Frame(self.chrome_row)
+        chrome_btns.pack(fill=tk.X)
+        # Order = setup order: open window → connect → optional hide
         ttk.Button(
-            self.chrome_row,
-            text="Connect Chrome GPT",
-            command=self._chrome_ready,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(
-            self.chrome_row,
+            chrome_btns,
             text="Show Bridge Chrome",
             command=self._chrome_show_window,
         ).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(
-            self.chrome_row,
+            chrome_btns,
+            text="Connect Chrome GPT",
+            command=self._chrome_ready,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            chrome_btns,
             text="Hide",
             command=self._chrome_hide_window,
         ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Label(self.chrome_row, text="pin (optional):").pack(side=tk.LEFT)
+        ttk.Label(chrome_btns, text="pin (optional):").pack(side=tk.LEFT)
         self.chrome_pin_entry = ttk.Entry(
-            self.chrome_row, textvariable=self.chrome_pin_var, width=28
+            chrome_btns, textvariable=self.chrome_pin_var, width=28
         )
         self.chrome_pin_entry.pack(side=tk.LEFT, padx=4)
         self._bind_entry_clipboard(self.chrome_pin_entry)
         ttk.Checkbutton(
-            self.chrome_row,
+            chrome_btns,
             text="Allow auto-escalate",
             variable=self.escalate_var,
             command=self._on_escalate_toggle,
         ).pack(side=tk.LEFT, padx=(12, 4))
-        ttk.Label(self.chrome_row, textvariable=self.budget_var, foreground="#444").pack(
+        ttk.Label(chrome_btns, textvariable=self.budget_var, foreground="#444").pack(
             side=tk.LEFT, padx=(8, 0)
         )
+        ttk.Label(
+            self.chrome_row,
+            textvariable=self.chrome_setup_var,
+            foreground="#335577",
+            wraplength=960,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(4, 0))
 
         self.safe_row = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         ttk.Label(self.safe_row, text="Project:").pack(side=tk.LEFT)
@@ -788,6 +799,25 @@ class CliChatApp:
         if show:
             self.chrome_row.pack(fill=tk.X, before=self._body)
 
+    def _chrome_setup_steps_text(self) -> str:
+        return (
+            "Setup: 1) Show Bridge Chrome  →  2) in THAT window New chat "
+            "(title with Bridge/test → ★/●, URL …/c/…)  →  "
+            "3) Connect Chrome GPT  →  4) status Ready → Send  →  5) Hide (optional)"
+        )
+
+    def _set_chrome_setup(self, step: int, detail: str) -> None:
+        """Update the in-app setup line (step numbers match button order)."""
+        names = {
+            1: "Show Bridge Chrome",
+            2: "open ★/● /c/ chat in Bridge Chrome",
+            3: "Connect Chrome GPT",
+            4: "Ready — press Send",
+            5: "Hide (optional)",
+        }
+        label = names.get(step, f"step {step}")
+        self.chrome_setup_var.set(f"Chrome GPT · step {step}/5 · {label} · {detail}")
+
     def _normalize_chrome_pin(self, raw: str) -> str:
         pin = (raw or "").strip()
         if "/c/" in pin:
@@ -795,18 +825,19 @@ class CliChatApp:
         return pin
 
     def _pick_chrome_chat(self, chats: list[dict]) -> str | None:
-        """Modal list when several /c/ tabs are open — symbols separate old vs test."""
+        """Modal list — user must pick; personal ○ is never auto-bound."""
         from cli_dispatcher.providers.chrome_gpt import format_chrome_chat_label
 
         win = tk.Toplevel(self.root)
-        win.title("Pick ChatGPT chat (Bridge Chrome only)")
+        win.title("Pick chat for Connect Chrome GPT")
         win.transient(self.root)
         win.grab_set()
         ttk.Label(
             win,
             text=(
-                "Несколько /c/ во Bridge Chrome. Обычный Chrome сюда не попадает.\n"
-                "★ = bridge/dispatcher · ● = test/smoke · ○ = прочий старый чат"
+                "Choose which Bridge Chrome /c/ tab to use (personal Chrome is not listed).\n"
+                "★ = bridge/dispatcher · ● = test/smoke · ○ = other/personal — prefer ★/●.\n"
+                "Then press Connect Chrome GPT below."
             ),
         ).pack(anchor=tk.W, padx=10, pady=(10, 4))
         lb = tk.Listbox(win, width=88, height=min(12, max(4, len(chats))), font=("Consolas", 10))
@@ -820,13 +851,12 @@ class CliChatApp:
             n += 1
             lb.insert(tk.END, format_chrome_chat_label(c, index=n))
             ids.append(cid)
-        # Prefer selecting first ★/● if present
+        # Prefer selecting first ★/● if present (still requires explicit Connect)
         prefer_idx = 0
-        for i, c in enumerate(chats):
+        for c in chats:
             from cli_dispatcher.providers.chrome_gpt import chrome_chat_kind
 
             if chrome_chat_kind(str(c.get("title") or "")) in ("bridge", "test"):
-                # map to listbox index among ids
                 cid = str(c.get("conversation_id") or "").strip()
                 if cid in ids:
                     prefer_idx = ids.index(cid)
@@ -849,16 +879,17 @@ class CliChatApp:
 
         btns = ttk.Frame(win)
         btns.pack(fill=tk.X, padx=10, pady=8)
-        ttk.Button(btns, text="Connect", command=ok).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Connect Chrome GPT", command=ok).pack(side=tk.LEFT)
         ttk.Button(btns, text="Cancel", command=cancel).pack(side=tk.LEFT, padx=6)
         lb.bind("<Double-Button-1>", lambda _e: ok())
         win.wait_window()
         return picked["id"]
 
     def _chrome_show_window(self) -> None:
-        """Explicit: bring .chrome-bridge window on-screen (manual /c/ setup)."""
+        """Step 1: bring .chrome-bridge on-screen for manual /c/ setup."""
         port = int(self.budget.prefs.chrome_port or 9222)
-        self.status_var.set("Showing Bridge Chrome…")
+        self._set_chrome_setup(1, "opening Bridge Chrome window…")
+        self.status_var.set("Show Bridge Chrome…")
 
         def worker() -> None:
             try:
@@ -877,20 +908,40 @@ class CliChatApp:
                     )
                     if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
                         self._ui_q.put(
-                            ("chrome_connect_fail", f"Chrome start failed: {launch['error']}")
+                            (
+                                "chrome_connect_fail",
+                                f"Show Bridge Chrome failed: {launch['error']}. "
+                                "Check Chrome is installed; personal Chrome is not used.",
+                            )
                         )
                         return
                 out = show_bridge_chrome_windows(
                     port, log=lambda m: self._ui_q.put(("status", m))
                 )
                 if out.get("error") and not out.get("changed"):
-                    self._ui_q.put(("chrome_connect_fail", f"Show failed: {out['error']}"))
+                    self._ui_q.put(
+                        (
+                            "chrome_connect_fail",
+                            f"Show Bridge Chrome failed: {out['error']}. "
+                            "Press Show Bridge Chrome again.",
+                        )
+                    )
                     return
                 self._ui_q.put(
                     (
+                        "chrome_setup",
+                        (
+                            2,
+                            "Bridge Chrome is visible. In THAT window: New chat until URL has /c/, "
+                            "name it Bridge/test (★/●). Then press Connect Chrome GPT. "
+                            "Do not press Hide yet.",
+                        ),
+                    )
+                )
+                self._ui_q.put(
+                    (
                         "status",
-                        "Bridge Chrome visible — open a /c/ chat, then Connect Chrome GPT. "
-                        "Hide only after setup.",
+                        "Step 2: open ★/● /c/ chat in Bridge Chrome → then Connect Chrome GPT",
                     )
                 )
             except Exception as exc:  # noqa: BLE001
@@ -899,9 +950,26 @@ class CliChatApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _chrome_hide_window(self) -> None:
-        """Explicit: minimize .chrome-bridge after user finished /c/ setup."""
+        """Step 5: minimize .chrome-bridge after setup (explicit only)."""
         port = int(self.budget.prefs.chrome_port or 9222)
-        self.status_var.set("Hiding Bridge Chrome…")
+        pin = (self.chrome_pin_var.get() or "").strip()
+        if not pin:
+            messagebox.showinfo(
+                "Hide",
+                "Setup is not finished yet (no pin).\n\n"
+                "1) Show Bridge Chrome\n"
+                "2) Open a ★/● /c/ chat in that window\n"
+                "3) Connect Chrome GPT\n"
+                "4) Wait for Ready, then Send\n"
+                "5) Only then press Hide",
+            )
+            self._set_chrome_setup(
+                2,
+                "Hide blocked until Connect Chrome GPT succeeds — finish setup first",
+            )
+            return
+        self._set_chrome_setup(5, "hiding Bridge Chrome (personal Chrome untouched)…")
+        self.status_var.set("Hide Bridge Chrome…")
 
         def worker() -> None:
             try:
@@ -909,7 +977,11 @@ class CliChatApp:
 
                 if not probe_cdp(port).get("cdp_ok"):
                     self._ui_q.put(
-                        ("chrome_connect_fail", "Bridge Chrome not running — nothing to hide.")
+                        (
+                            "chrome_connect_fail",
+                            "Hide: Bridge Chrome is not running. "
+                            "Press Show Bridge Chrome if you still need the window.",
+                        )
                     )
                     return
                 out = minimize_bridge_chrome_windows(
@@ -918,17 +990,22 @@ class CliChatApp:
                 if out.get("error") and not out.get("changed") and not out.get("minimized"):
                     self._ui_q.put(("chrome_connect_fail", f"Hide failed: {out['error']}"))
                     return
-                self._ui_q.put(("status", "Bridge Chrome hidden (taskbar). Personal Chrome untouched."))
+                self._ui_q.put(
+                    (
+                        "chrome_setup",
+                        (5, "Bridge Chrome hidden. Chrome GPT still connected — Send works."),
+                    )
+                )
+                self._ui_q.put(
+                    ("status", "Hide done · Bridge Chrome on taskbar · personal Chrome untouched")
+                )
             except Exception as exc:  # noqa: BLE001
                 self._ui_q.put(("chrome_connect_fail", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _chrome_ready(self) -> None:
-        """One button: start Bridge Chrome if needed → discover /c/ → pin → connect.
-
-        Keeps Bridge Chrome visible until setup succeeds; Hide is explicit only.
-        """
+        """Step 3: discover /c/ → pin → connect. Keeps window visible until success."""
         if self._busy:
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
@@ -939,7 +1016,8 @@ class CliChatApp:
         if preferred:
             self.chrome_pin_var.set(preferred)
         port = int(self.budget.prefs.chrome_port or prov.port or 9222)
-        self.status_var.set("Chrome GPT: Connect…")
+        self._set_chrome_setup(3, "looking for /c/ tabs in Bridge Chrome…")
+        self.status_var.set("Connect Chrome GPT…")
 
         def worker() -> None:
             try:
@@ -952,8 +1030,17 @@ class CliChatApp:
                 probe = probe_cdp(port)
                 started = False
                 if not probe.get("cdp_ok"):
-                    # Visible until /c/ setup — do not background/minimize here.
-                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (visible setup)…"))
+                    self._ui_q.put(
+                        (
+                            "chrome_setup",
+                            (
+                                1,
+                                "Bridge Chrome was not running — starting it visible. "
+                                "If no /c/ yet, finish step 2 then press Connect Chrome GPT again.",
+                            ),
+                        )
+                    )
+                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (visible)…"))
                     launch = start_bridge_chrome(
                         port=port,
                         log=lambda m: self._ui_q.put(("status", m)),
@@ -961,22 +1048,27 @@ class CliChatApp:
                     )
                     if launch.get("error") and not probe_cdp(port).get("cdp_ok"):
                         self._ui_q.put(
-                            ("chrome_connect_fail", f"Chrome start failed: {launch['error']}")
+                            (
+                                "chrome_connect_fail",
+                                f"Connect Chrome GPT: could not start Bridge Chrome: {launch['error']}. "
+                                "Press Show Bridge Chrome and retry.",
+                            )
                         )
                         return
                     started = bool(launch.get("started"))
                     time.sleep(1.0)
                 else:
-                    # Already up — ensure window is findable for empty-/c/ recovery.
                     show_bridge_chrome_windows(
                         port, log=lambda m: self._ui_q.put(("status", m))
                     )
 
                 chats = prov.list_pinned_targets()
-                # Brief retry if Chrome just started on home without /c/ yet
                 if not chats and started:
                     self._ui_q.put(
-                        ("status", "No /c/ chat yet — waiting a few seconds…")
+                        (
+                            "chrome_setup",
+                            (2, "waiting for a /c/ URL in Bridge Chrome…"),
+                        )
                     )
                     for _ in range(6):
                         time.sleep(1.0)
@@ -991,17 +1083,40 @@ class CliChatApp:
                     )
                     self._ui_q.put(
                         (
+                            "chrome_setup",
+                            (
+                                2,
+                                "no /c/ tab yet — open New chat in Bridge Chrome, then Connect Chrome GPT",
+                            ),
+                        )
+                    )
+                    self._ui_q.put(
+                        (
                             "chrome_connect_fail",
-                            "Chrome up, but no /c/ conversation tab. "
-                            "Bridge Chrome is shown — open (or New chat) a ChatGPT /c/ thread "
-                            "in that window, then press Connect again. "
-                            "Use Show Bridge Chrome if the window is still missing; Hide after setup.",
+                            "Connect Chrome GPT: Bridge Chrome is up, but there is no "
+                            "chatgpt.com/c/… conversation tab yet.\n\n"
+                            "Do this in the Bridge Chrome window (not your personal Chrome):\n"
+                            "  • New chat (or open an existing thread)\n"
+                            "  • wait until the address bar shows /c/…\n"
+                            "  • optional: rename title to include Bridge or test (★/●)\n"
+                            "Then press Connect Chrome GPT again.\n\n"
+                            "Window missing? Press Show Bridge Chrome.\n"
+                            "Do not press Hide until step 4 Ready.",
                         )
                     )
                     return
                 if reason == "need_pick":
                     show_bridge_chrome_windows(
                         port, log=lambda m: self._ui_q.put(("status", m))
+                    )
+                    self._ui_q.put(
+                        (
+                            "chrome_setup",
+                            (
+                                3,
+                                "pick a ★/● test chat (○ personal is not auto-selected)",
+                            ),
+                        )
                     )
                     self._ui_q.put(("chrome_need_pick", chats))
                     return
@@ -1130,8 +1245,8 @@ class CliChatApp:
         self.provider_label.configure(text="Provider:")
         self.hint.configure(
             text=(
-                "Ctrl+Enter · Chrome GPT: pin /c/ + Connect CDP · "
-                "no auto-retry · budget=local request counts only"
+                "Ctrl+Enter=Send · Chrome GPT setup: Show Bridge Chrome → ★/● /c/ → "
+                "Connect Chrome GPT → Ready → Send → Hide"
             )
             if self._is_chrome_gpt()
             else "Ctrl+Enter · live events from CLI JSONL · Open chat resumes session_id"
@@ -1162,10 +1277,14 @@ class CliChatApp:
             self.session_var.set(sid)
             self.budget.set_preferred("Chrome GPT")
             self._refresh_budget_label()
+            if pin:
+                self._set_chrome_setup(4, f"already pinned · pin={pin[:16]}… · Send or Hide")
+            else:
+                self.chrome_setup_var.set(self._chrome_setup_steps_text())
             self.hint.configure(
                 text=(
-                    "Chrome GPT: Connect Chrome GPT (start+find /c/) → Send · "
-                    "несколько вкладок — выбор из списка · journal Bridge не пишем"
+                    "Buttons: Show Bridge Chrome → Connect Chrome GPT → Send → Hide · "
+                    "○ personal chats are never auto-picked · Bridge journal off"
                 )
             )
         else:
@@ -1742,15 +1861,25 @@ class CliChatApp:
             prov = self.providers["Chrome GPT"]
             if isinstance(prov, ChromeGptProvider) and not (pin or prov.pin):
                 messagebox.showinfo(
-                    "Chrome GPT",
-                    "Сначала Connect Chrome GPT (одна кнопка: поднимет Chrome и найдёт /c/ чат).",
+                    "Chrome GPT — finish setup first",
+                    "Send needs a connected /c/ chat.\n\n"
+                    "1) Press Show Bridge Chrome\n"
+                    "2) In THAT window: New chat (title Bridge/test → ★/●), URL must have /c/\n"
+                    "3) Press Connect Chrome GPT\n"
+                    "4) Wait for Ready in the setup line\n"
+                    "5) Then Send (Hide is optional after that)",
                 )
-                self._chrome_ready()
+                self.chrome_setup_var.set(self._chrome_setup_steps_text())
+                self.status_var.set("Chrome GPT: not connected — follow setup steps")
                 return
             if not pin and isinstance(prov, ChromeGptProvider):
                 pin = prov.pin or ""
             if not pin:
-                messagebox.showerror("Chrome GPT", "Connect Chrome GPT first.")
+                messagebox.showerror(
+                    "Chrome GPT",
+                    "No pin yet. Press Connect Chrome GPT after a ★/● /c/ chat is open "
+                    "in Bridge Chrome.",
+                )
                 return
             sid = pin
             self.session_var.set(pin)
@@ -1923,6 +2052,14 @@ class CliChatApp:
                     self._finish_safe_apply(payload)
                 elif kind == "queue_step_done":
                     self._finish_queue_step(payload)
+                elif kind == "chrome_setup":
+                    if isinstance(payload, tuple) and len(payload) == 2:
+                        self._set_chrome_setup(int(payload[0]), str(payload[1]))
+                    elif isinstance(payload, dict):
+                        self._set_chrome_setup(
+                            int(payload.get("step") or 0),
+                            str(payload.get("detail") or ""),
+                        )
                 elif kind == "chrome_connected":
                     info = payload if isinstance(payload, dict) else {"id": str(payload)}
                     cid = str(info.get("id") or "")
@@ -1931,15 +2068,14 @@ class CliChatApp:
                     self.session_var.set(cid)
                     self.store.set_session_id("Chrome GPT", cid)
                     how = {
-                        "auto": "auto (only /c/ tab)",
                         "preferred": "from pin field",
-                        "tagged": "auto (★/● bridge|test title)",
+                        "tagged": "★/● bridge|test title",
                         "pick": "picked from list",
                     }.get(reason, reason or "ok")
-                    extra = " · Chrome started" if info.get("started") else ""
+                    extra = " · Bridge Chrome was started" if info.get("started") else ""
                     msg = (
-                        f"Chrome GPT ready · {how}{extra} · pin={cid[:18]}… "
-                        f"· Bridge journal not used · Send when ready · Hide when done looking"
+                        f"Ready · connected via {how}{extra} · pin={cid[:18]}… · "
+                        f"press Send · Hide is optional (does not disconnect)"
                     )
                     self._append_view("system", msg, tag="system", prefix="sys")
                     self.store.append_message(
@@ -1951,7 +2087,10 @@ class CliChatApp:
                         ),
                     )
                     self._refresh_budget_label()
-                    self.status_var.set(f"Chrome GPT ready · {cid[:16]}…")
+                    self._set_chrome_setup(
+                        4, f"connected · pin={cid[:16]}… · press Send (Hide optional)"
+                    )
+                    self.status_var.set(f"Ready · Chrome GPT · {cid[:16]}… · Send")
                     self._append_event(
                         CliEvent("session", "chrome pin bound", cid, provider="Chrome GPT")
                     )
@@ -1961,10 +2100,15 @@ class CliChatApp:
                     if chosen:
                         self._chrome_connect_picked(chosen)
                     else:
-                        self.status_var.set("Chrome GPT: pick cancelled")
+                        self._set_chrome_setup(
+                            3,
+                            "pick cancelled — select a ★/● chat and press Connect Chrome GPT",
+                        )
+                        self.status_var.set("Connect Chrome GPT: pick cancelled")
                 elif kind == "chrome_connect_fail":
                     self._append_view("error", str(payload), tag="error", prefix="!")
-                    self.status_var.set(f"Chrome connect failed: {payload}")
+                    short = str(payload).split("\n", 1)[0][:120]
+                    self.status_var.set(f"Connect Chrome GPT failed: {short}")
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line

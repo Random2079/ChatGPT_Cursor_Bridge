@@ -343,12 +343,13 @@ def resolve_chrome_pin(
     *,
     preferred: str | None = None,
 ) -> tuple[str | None, str]:
-    """Pick a /c/ id without manual hunting.
+    """Pick a /c/ id without grabbing personal chats.
 
     Returns (conversation_id | None, reason) where reason is:
-    preferred | auto | tagged | need_pick | empty
+    preferred | tagged | need_pick | empty
 
-    If several tabs exist but exactly one title looks like Bridge/test — auto that one.
+    Never auto-picks ○ personal/other titles. Auto only when exactly one ★/●
+    (bridge|test) tab exists, or when ``preferred`` pin matches.
     """
     want = (preferred or "").strip() or None
     usable = [
@@ -357,17 +358,16 @@ def resolve_chrome_pin(
         if str(c.get("conversation_id") or "").strip()
     ]
     ids = [str(c.get("conversation_id")).strip() for c in usable]
+    if not ids:
+        return None, "empty"
     if want and want in ids:
         return want, "preferred"
-    if len(ids) == 1:
-        return ids[0], "auto"
-    if len(ids) > 1:
-        tagged = [
-            c
-            for c in usable
-            if chrome_chat_kind(str(c.get("title") or "")) in ("bridge", "test")
-        ]
-        if len(tagged) == 1:
-            return str(tagged[0]["conversation_id"]).strip(), "tagged"
-        return None, "need_pick"
-    return None, "empty"
+    tagged = [
+        c
+        for c in usable
+        if chrome_chat_kind(str(c.get("title") or "")) in ("bridge", "test")
+    ]
+    if len(tagged) == 1:
+        return str(tagged[0]["conversation_id"]).strip(), "tagged"
+    # 0 or 2+ tagged, or only personal ○ tabs → user must pick explicitly
+    return None, "need_pick"
