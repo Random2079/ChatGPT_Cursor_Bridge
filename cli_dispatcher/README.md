@@ -4,14 +4,24 @@
 
 ## Запуск
 
-```bat
-C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\cli_dispatcher\run.bat
+Без консоли (как Bridge) — ярлык на `pythonw` + `launch_gui.py`:
+
+```
+Target:  C:\Users\Home\AppData\Local\Programs\Python\Python312\pythonw.exe
+Args:    "C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\launch_gui.py"
+Start in: C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher
 ```
 
-или из корня worktree:
+Создать ярлык на рабочий стол:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install_cli_dispatcher_shortcut.ps1
+```
+
+Или bat (с окном консоли на ошибках):
 
 ```bat
-python -m cli_dispatcher
+C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\ai-cli-chat-dispatcher\cli_dispatcher\run.bat
 ```
 
 Данные сессий: `%USERPROFILE%\.cli_chat_dispatcher\sessions.json`  
