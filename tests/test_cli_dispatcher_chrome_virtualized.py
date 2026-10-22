@@ -82,6 +82,7 @@ def test_gui_connect_send_virtual_ack_reply_history_reopen(gui,node_adapter,monk
     gui._chrome_connect_selected()
     _pump(gui,lambda:not getattr(gui,'_chrome_connecting',False))
     gui._open_connected_chrome_chat()
+    _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
     gui.input.insert('1.0','OFFLINE full GUI flow')
     gui.send_btn.invoke()
     _pump(gui,lambda:not gui._busy)

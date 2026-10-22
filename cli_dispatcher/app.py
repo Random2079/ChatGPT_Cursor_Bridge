@@ -82,7 +82,7 @@ class CliChatApp:
         self.mode_var = tk.StringVar(value="Queue")
         self.provider_name = tk.StringVar(value="Codex")
         self.session_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="Ready")
+        self.status_var = tk.StringVar(value="Запросов нет")
         self.model_var = tk.StringVar(value=f"Model: {UNKNOWN}")
         self.codex_model_var = tk.StringVar(value=self.model_prefs.get("Codex"))
         self.cursor_model_var = tk.StringVar(value=self.model_prefs.get("Cursor"))
@@ -91,6 +91,10 @@ class CliChatApp:
         self.budget_var = tk.StringVar(value=self.budget.summary_line())
         self.escalate_var = tk.BooleanVar(value=self.budget.prefs.allow_auto_escalation)
         self._busy = False
+        self._chrome_verified_pin = None
+        self._chrome_state = "unchecked"
+        self._chrome_detail = "Подключение не проверено"
+        self._last_chat_provider = self.store._data.get("last_chat_provider", "Codex")
         self._single_token = None
         self._single_finished = threading.Event()
         self._single_finished.set()
@@ -132,7 +136,7 @@ class CliChatApp:
         return self._ux._last_tab
 
     def _on_shell_tab_changed(self) -> None:
-        if self._busy:
+        if self._busy or getattr(self, "_chrome_connecting", False):
             dispatcher_ux.select_tab(self._ux, self._ux._last_tab)
             return
         tab = self._shell_tab_key()
@@ -179,6 +183,8 @@ class CliChatApp:
         kind = dispatcher_ux.normalize_task_kind(self._ux.task_kind_var.get())
         mode = dispatcher_ux.mode_for_tab(tab, kind)
         if self.mode_var.get() != mode:
+            if mode == "Single":
+                self.provider_name.set(self._last_chat_provider if self._last_chat_provider in self.providers else "Codex")
             self.mode_var.set(mode)
         self._on_mode_change()
 
@@ -387,7 +393,7 @@ class CliChatApp:
         self.status_var.set("Диагностика скопирована. Перед пересылкой проверьте содержимое: события могут содержать текст задачи.")
 
     def _manage_local_chat(self, action: str) -> None:
-        if self._busy or self._is_queue_mode():
+        if self._busy or getattr(self, "_chrome_connecting", False) or self._is_queue_mode():
             self.status_var.set("Управление доступно для локальной истории чатов после завершения запроса.")
             return
         selected = self.chats_list.curselection()
@@ -405,7 +411,7 @@ class CliChatApp:
         self._refresh_chats_list()
 
     def _chrome_result_checked(self) -> None:
-        if self._busy or not self._single_finished.is_set():
+        if self._busy or getattr(self, "_chrome_connecting", False) or not self._single_finished.is_set():
             self.status_var.set("Операция ещё завершается. Разблокировка пока недоступна.")
             return
         cid = self.store.get_session_id("Chrome GPT")
@@ -413,6 +419,7 @@ class CliChatApp:
                 "Это разрешит НОВЫЕ сообщения, но не повтор спорного текста. Доставка не будет объявлена подтверждённой.", parent=self.root):
             self.store.chrome_checked(cid)
             self.status_var.set("Проверка отмечена. Ничего не отправлено; повтор спорного текста запрещён.")
+            self._sync_chrome_ui()
 
     def _refresh_queue_list(self) -> None:
         self.chats_list.delete(0, tk.END)
@@ -491,7 +498,7 @@ class CliChatApp:
         return self._show_text_window("Проверьте полный патч и команды", text, confirm=True)
 
     def _open_selected_chat(self) -> None:
-        if self._busy:
+        if self._busy or getattr(self, "_chrome_connecting", False):
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
         if self._is_queue_mode():
@@ -525,7 +532,10 @@ class CliChatApp:
                 provider=meta.provider or meta.key,
             )
         )
-        self.status_var.set(f"Opened: {meta.title}")
+        if meta.key == "Chrome GPT" and meta.session_id:
+            self._chrome_connect_picked(meta.session_id, restore=True)
+        else:
+            self.status_var.set(f"Открыта локальная история: {meta.title}")
 
     def _clear_events(self) -> None:
         self.events.configure(state=tk.NORMAL)
@@ -790,6 +800,101 @@ class CliChatApp:
         """Chrome controls live on the Agents tab; keep no-op for compatibility."""
         _ = show
 
+    def _sync_chrome_ui(self) -> None:
+        """One source of connection truth; saved IDs are not proof of connection."""
+        if not hasattr(self, "chrome_connection_var"):
+            return
+        cid = self.store.get_session_id("Chrome GPT") or ""
+        meta = self.store._find_chat(self.store.get_active_chat_id("Chrome GPT")) or {}
+        is_chrome = self.mode_var.get() == "Single" and self.provider_name.get() == "Chrome GPT"
+        checking = getattr(self, "_chrome_connecting", False)
+        verified = bool(cid and self._chrome_verified_pin == cid and self._chrome_state == "ready")
+        needs_check = self._chrome_needs_ready_check()
+        op = self.store._data.get("chrome_operations", {}).get(cid, {})
+        blocked = op.get("state") in ("pending", "uncertain")
+        title = meta.get("title") or "Без названия"
+        # This label names the selected browser conversation, not a local row ID.
+        chrome_label = f"Chrome GPT · {title} · /c/{cid}" if cid else "Chrome GPT · чат не выбран"
+        self.chrome_selected_var.set(chrome_label)
+        if self.mode_var.get() == "Single":
+            key = self.provider_name.get()
+            active = self.store._find_chat(self.store.get_active_chat_id(key)) or {}
+            self.selected_chat_var.set(chrome_label if is_chrome else f"{key} · {active.get('title') or 'Новый чат'}")
+        detail = self._chrome_detail
+        if blocked:
+            detail = "SEND_UNCERTAIN: результат прежней отправки не определён. Отправка заблокирована; проверьте браузер."
+        elif not verified and not checking and self._chrome_state != "error":
+            detail = "Сохранённый чат выбран; подключение не проверено" if cid else "Браузер и чат не подключены"
+        self.chrome_connection_var.set("Chrome GPT: " + detail)
+        if not self._busy and self.mode_var.get() == "Single":
+            self.current_task_var.set("Сейчас: " + self.selected_chat_var.get())
+            self.agent_activity_var.set("Chrome GPT: " + detail if is_chrome else "Агент не выполняет запрос; сессия продолжится при отправке сообщения.")
+        self.chrome_connect_btn.configure(
+            text="Проверяем подключение…" if checking else
+                 "Проверить готовность чата" if verified and needs_check else
+                 "Открыть выбранный чат" if verified else
+                 "Открыть выбранную вкладку" if getattr(self, "_chrome_picking", False) else "Подключить ChatGPT",
+            state=tk.DISABLED if checking or self._busy or
+                (getattr(self, "_chrome_picking", False) and not self._ux.chrome_chat_list.curselection()) else tk.NORMAL)
+        if not hasattr(self, "send_btn"):
+            return  # During UI construction.
+        if is_chrome:
+            self.chrome_chat_status.pack_forget()  # The shared header already shows connection and selected chat.
+            self.change_chrome_btn.pack(side=tk.LEFT, padx=8)
+            self.new_chat_btn.pack_forget()
+            self.send_btn.configure(text="Отправка заблокирована" if blocked else
+                                    "Проверяем подключение…" if checking else
+                                    "Проверить готовность чата" if verified and needs_check else
+                                    "Отправить сообщение" if verified else "Подключить ChatGPT",
+                                    state=tk.DISABLED if self._busy or checking or blocked else tk.NORMAL)
+            self.hint.configure(text="Ответ появится справа; слева только локальная история выбранного провайдера.")
+        else:
+            self.chrome_chat_status.pack_forget()
+            self.change_chrome_btn.pack_forget()
+            if self.mode_var.get() == "Single":
+                self.new_chat_btn.pack(side=tk.LEFT)
+        if self.mode_var.get() == "Single":
+            self.resume_btn.pack_forget()  # Send already continues the saved session.
+        elif not self.resume_btn.winfo_manager():
+            self.resume_btn.pack(side=tk.LEFT, padx=8)
+        self.provider_box.configure(state=tk.DISABLED if self._busy or checking else "readonly")
+        self.chats_list.configure(state=tk.DISABLED if self._busy or checking else tk.NORMAL)
+        self.open_selected_btn.configure(state=tk.DISABLED if self._busy or checking else tk.NORMAL)
+        if not getattr(self, "_chrome_layout_pending", False):
+            self._chrome_layout_pending = True
+            self.root.after_idle(self._refresh_chrome_layout)
+
+    def _chrome_needs_ready_check(self) -> bool:
+        info = self.providers["Chrome GPT"].connection_info
+        return bool(info.get("streaming") or info.get("draft"))
+
+    def _refresh_chrome_layout(self) -> None:
+        self._chrome_layout_pending = False
+        self._layout_shell_page(self._shell_tab_key())
+
+    def _chrome_main_action(self) -> None:
+        if self._busy or getattr(self, "_chrome_connecting", False):
+            return
+        if getattr(self, "_chrome_picking", False):
+            self._chrome_connect_selected()
+            return
+        cid = self.store.get_session_id("Chrome GPT")
+        if cid:
+            self._open_connected_chrome_chat()
+        else:
+            self._chrome_choose_chat()
+
+    def _chrome_choose_chat(self) -> None:
+        if self._busy or getattr(self, "_chrome_connecting", False):
+            return
+        dispatcher_ux.select_tab(self._ux, dispatcher_ux.TAB_AGENTS)
+        self._ux._last_tab = dispatcher_ux.TAB_AGENTS
+        self._layout_shell_page(dispatcher_ux.TAB_AGENTS)
+        self._chrome_picking = True
+        self.chrome_picker.pack(fill=tk.X, pady=4)
+        self.chrome_seed_row.pack_forget()
+        self._chrome_refresh_chat_list()
+
     def _chrome_setup_steps_text(self) -> str:
         return dispatcher_ux.chrome_setup_steps_text()
 
@@ -820,22 +925,21 @@ class CliChatApp:
         if not isinstance(prov, ChromeGptProvider):
             return
         port = int(self.budget.prefs.chrome_port or prov.port or 9222)
-        self._set_chrome_setup(3, "поиск вкладок /c/…")
+        self._chrome_connecting = True
+        self._chrome_state = "checking"
+        self._chrome_detail = "Ищем открытые вкладки…"
+        self._sync_chrome_ui()
+        self._set_chrome_setup(3, "Поиск вкладок Chrome…")
         self.status_var.set(f"{dispatcher_ux.CHROME_BTN_REFRESH}…")
 
         def worker() -> None:
             try:
-                from bridge.cdp.launch import probe_cdp, show_bridge_chrome_windows
+                from bridge.cdp.launch import probe_cdp, start_bridge_chrome
 
                 if not probe_cdp(port).get("cdp_ok"):
-                    self._ui_q.put(
-                        (
-                            "chrome_connect_fail",
-                            "Bridge Chrome не запущен. Сначала «Показать браузер».",
-                        )
-                    )
-                    return
-                show_bridge_chrome_windows(port, log=lambda m: self._ui_q.put(("status", m)))
+                    start_bridge_chrome(port=port, background=False)
+                    if not probe_cdp(port).get("cdp_ok"):
+                        raise RuntimeError("Chrome недоступен. Проверьте запуск браузера и вход в ChatGPT.")
                 chats = prov.list_pinned_targets()
                 self._ui_q.put(("chrome_chat_list", chats))
             except Exception as exc:  # noqa: BLE001
@@ -861,15 +965,16 @@ class CliChatApp:
 
     def _open_connected_chrome_chat(self) -> None:
         if self._busy or getattr(self, "_chrome_connecting", False):
-            self.status_var.set("Дождитесь завершения текущей операции.")
             return
-        if not self.store.get_session_id("Chrome GPT"):
-            self.status_var.set("Сначала выберите и подключите чат браузера.")
+        cid = self.store.get_session_id("Chrome GPT")
+        if not cid:
+            self._chrome_choose_chat()
             return
         self.provider_name.set("Chrome GPT")
         self.mode_var.set("Single")
         self._sync_shell_from_mode("Single", select_tab=True)
         self._on_mode_change()
+        self._chrome_connect_picked(cid, restore=True)
 
     def _normalize_chrome_pin(self, raw: str) -> str:
         pin = (raw or "").strip()
@@ -1060,6 +1165,13 @@ class CliChatApp:
             self.status_var.set("Подождите, текущая операция ещё выполняется.")
             return
         self._chrome_connecting = True
+        self._chrome_picking = False
+        self.chrome_picker.pack_forget()
+        self.chrome_seed_row.pack(fill=tk.X, pady=4)
+        self._chrome_state = "checking"
+        self._chrome_verified_pin = None
+        self._chrome_detail = "Подготовка нового чата; сообщения не отправляются"
+        self._sync_chrome_ui()
         self._chrome_setup_cancel = threading.Event()
         cancel = self._chrome_setup_cancel
         port = int(self.budget.prefs.chrome_port or 9222)
@@ -1082,7 +1194,7 @@ class CliChatApp:
                 deadline = time.monotonic() + 600
                 while not cancel.wait(2):
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Ожидание приостановлено. Нажмите «Подключить ChatGPT», чтобы продолжить. Уже отправленный текст повторять не нужно.")
+                        raise RuntimeError("Ожидание приостановлено. Выберите «Создать новый чат Chrome…», чтобы продолжить подготовку. Уже отправленный текст повторять не нужно.")
                     cid = setup.check()
                     if cid:
                         if cancel.is_set():
@@ -1104,28 +1216,73 @@ class CliChatApp:
             cancel.set()
             self._chrome_setup_cancel = None
             self._chrome_connecting = False
-            self.chrome_setup_var.set("Подключение приостановлено. Нажмите «Подключить ChatGPT», чтобы продолжить без повторной отправки.")
+            self._chrome_state = "unchecked"
+            self._sync_chrome_ui()
+            self.chrome_setup_var.set("Подготовка приостановлена. «Выбрать чат Chrome…» → «Создать новый чат Chrome…» продолжит её без повторной отправки.")
 
-    def _chrome_connect_picked(self, pin: str) -> None:
+    def _chrome_connect_picked(self, pin: str, *, restore: bool = False) -> None:
         if self._busy or getattr(self, "_chrome_connecting", False):
             return
-        self._chrome_connecting = True
         prov = self.providers.get("Chrome GPT")
         if not isinstance(prov, ChromeGptProvider):
             return
         pin = self._normalize_chrome_pin(pin)
-        self.chrome_pin_var.set(pin)
-        self.status_var.set("Chrome GPT: connecting…")
-
+        # Local selection changes only when connection succeeds; failure keeps history intact.
+        self._chrome_connecting = True
+        self._chrome_state = "checking"
+        self._chrome_verified_pin = None
+        self._chrome_detail = "Проверяем выбранный разговор…"
+        self.status_var.set("Chrome GPT: проверяем подключение…")
+        self._sync_chrome_ui()
         def worker() -> None:
             try:
-                cid = prov.connect(pin=pin)
-                self.budget.set_pin(cid, port=prov.port)
-                self._ui_q.put(("chrome_connected", {"id": cid, "reason": "pick"}))
-            except Exception as exc:  # noqa: BLE001
+                if restore:
+                    from bridge.cdp.launch import probe_cdp, start_bridge_chrome
+                    if not probe_cdp(prov.port).get("cdp_ok"):
+                        start_bridge_chrome(port=prov.port, background=False)
+                    cid = prov.restore(pin)
+                else:
+                    cid = prov.connect(pin=pin)
+                self._ui_q.put(("chrome_connected", {"id": cid, "reason": "restore" if restore else "pick"}))
+            except Exception as exc:
                 self._ui_q.put(("chrome_connect_fail", str(exc)))
-
         threading.Thread(target=worker, daemon=True).start()
+
+    def _chrome_connection_ready(self, cid: str) -> None:
+        try:
+            self._apply_chrome_connection(cid)
+        except Exception as exc:
+            self._chrome_connecting = False
+            self._chrome_verified_pin = None
+            self._chrome_state = "error"
+            self._chrome_detail = f"Не удалось сохранить подключение: {type(exc).__name__}: {exc}"
+            self.status_var.set(self._chrome_detail)
+        finally:
+            self._sync_chrome_ui()
+
+    def _apply_chrome_connection(self, cid: str) -> None:
+        self._chrome_connecting = False
+        self._chrome_picking = False
+        self._chrome_state = "ready"
+        self._chrome_verified_pin = cid
+        self.store.open_chrome_conversation(cid)
+        self.budget.set_pin(cid)
+        self.chrome_pin_var.set(cid)
+        info = self.providers["Chrome GPT"].connection_info
+        meta = self.store._find_chat(self.store.get_active_chat_id("Chrome GPT")) or {}
+        if info.get("title") and meta.get("title") in ("Chrome GPT", "Chrome GPT chat"):
+            self.store.rename_chat(meta["id"], info["title"])
+        flags = " · в браузере есть черновик" if info.get("draft") else " · ChatGPT генерирует ответ" if info.get("streaming") else ""
+        self._chrome_detail = "Проверено " + time.strftime("%H:%M:%S") + flags + ". Перед отправкой проверим снова."
+        self.chrome_picker.pack_forget()
+        self.chrome_seed_row.pack_forget()
+        self.provider_name.set("Chrome GPT")
+        self.mode_var.set("Single")
+        self._sync_shell_from_mode("Single", select_tab=True)
+        self._on_mode_change()
+        self.chrome_setup_var.set("Выбранный разговор открыт во вкладке «Чаты». Введите сообщение и нажмите «Отправить сообщение».")
+        self.status_var.set("Выбранный Chrome-чат проверен. Сообщения при подключении не отправлялись.")
+        self._sync_chrome_ui()
 
     def _history_key(self) -> str:
         if self._is_relay_mode():
@@ -1260,6 +1417,10 @@ class CliChatApp:
             self._reload_chat_view()
             return
         name = self.provider_name.get()
+        if self.mode_var.get() == "Single":
+            self._last_chat_provider = name
+            self.store._data["last_chat_provider"] = name
+            self.store.save()
         if name == "Chrome GPT":
             pin = self.store.get_session_id(name) or ""
             self.chrome_pin_var.set(pin)
@@ -1268,7 +1429,7 @@ class CliChatApp:
             self.budget.set_preferred("Chrome GPT")
             self._refresh_budget_label()
             if pin:
-                self._set_chrome_setup(4, "Чат выбран. Можно отправить сообщение; состояние браузера проверяется перед отправкой.")
+                self._set_chrome_setup(4, "Сохранённый разговор выбран. Подключение проверяется отдельно; сообщения автоматически не отправляются.")
             else:
                 self.chrome_setup_var.set(self._chrome_setup_steps_text())
             self.hint.configure(
@@ -1287,6 +1448,7 @@ class CliChatApp:
         self._refresh_model_label()
         self._reload_chat_view()
         self._refresh_chats_list()
+        self._sync_chrome_ui()
 
     def _load_history(self) -> None:
         self._on_mode_change()
@@ -1344,7 +1506,7 @@ class CliChatApp:
         self.chat.see(tk.END)
 
     def _new_chat(self) -> None:
-        if self._busy:
+        if self._busy or getattr(self, "_chrome_connecting", False):
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
         if self._is_relay_mode():
@@ -1389,6 +1551,9 @@ class CliChatApp:
             self.status_var.set(f"Queue: cleared {n} finished · unpaused")
             return
         name = self.provider_name.get()
+        if name == "Chrome GPT":
+            self._chrome_choose_chat()
+            return
         if not messagebox.askyesno(
             "New chat",
             f"Start a new {name} chat? Previous chats stay in the list (resume via Open).",
@@ -1417,12 +1582,16 @@ class CliChatApp:
             self._set_approve_enabled(self._safe_plan.can_approve)
         elif self._is_queue_mode():
             self._restore_queue_approve_gate()
+        self._sync_chrome_ui()
 
     def _send(self) -> None:
         if getattr(self, "_chrome_connecting", False):
             self.status_var.set("Дождитесь завершения подключения Chrome.")
             return
         if self._busy and not self._is_queue_mode():
+            return
+        if self._is_chrome_gpt() and (self._chrome_needs_ready_check() or not (self._chrome_state == "ready" and self._chrome_verified_pin == self.session_var.get())):
+            self._chrome_main_action()
             return
         prompt = self.input.get("1.0", tk.END).strip()
         if not prompt:
@@ -1877,7 +2046,8 @@ class CliChatApp:
         sid = self.session_var.get().strip() or None
         if name == "Chrome GPT":
             pin = self.store.get_session_id(name) or ""
-            if getattr(self, "_chrome_connecting", False) or not pin:
+            if (getattr(self, "_chrome_connecting", False) or not pin or self._chrome_state != "ready"
+                    or self._chrome_verified_pin != pin or self._chrome_needs_ready_check()):
                 self.status_var.set("Сначала подключите выбранный чат во вкладке «Агенты и подключения».")
                 return
             if sid != pin or self.chrome_pin_var.get().strip() != pin:
@@ -2131,62 +2301,27 @@ class CliChatApp:
                     elif kind == "chrome_first_error":
                         self._chrome_setup_cancel = None
                         self._chrome_connecting = False
+                        self._chrome_state = "error"
+                        self._chrome_detail = "Подготовка не завершена: " + value
+                        self._sync_chrome_ui()
                         self.chrome_setup_var.set(value)
                         self.status_var.set("Подключение пока не завершено. Подсказка — рядом с кнопкой.")
                     else:
                         self._chrome_setup_cancel = None
                         self._chrome_connecting = False
-                        self.store.open_chrome_conversation(value)
-                        self.budget.set_pin(value)
-                        self.chrome_pin_var.set(value)
-                        self.chrome_setup_var.set("Готово ✅ ChatGPT подключён. Можно написать сообщение.")
-                        self._open_connected_chrome_chat()
-                        self.status_var.set("ChatGPT подключён ✅")
+                        self._chrome_connection_ready(value)
                 elif kind == "chrome_connected":
-                    info = payload if isinstance(payload, dict) else {"id": str(payload)}
-                    cid = str(info.get("id") or "")
-                    reason = str(info.get("reason") or "")
-                    self.chrome_pin_var.set(cid)
-                    if self.mode_var.get() == "Single" and self.provider_name.get() == "Chrome GPT":
-                        self.session_var.set(cid)
-                    self._chrome_connecting = False
-                    self.store.open_chrome_conversation(cid)
-                    how = {
-                        "preferred": "from pin field",
-                        "tagged": "★/● bridge|test title",
-                        "pick": "picked from list",
-                    }.get(reason, reason or "ok")
-                    extra = " · Bridge Chrome was started" if info.get("started") else ""
-                    msg = (
-                        f"Ready · connected via {how}{extra} · pin={cid[:18]}… · "
-                        f"во вкладке «Чаты» выберите Chrome GPT и «Отправить сообщение». «Скрыть» — по желанию"
-                    )
-                    self._append_view("system", msg, tag="system", prefix="sys")
-                    self.store.append_message(
-                        "Chrome GPT",
-                        ChatMessage(
-                            role="system",
-                            text=f"connected pin={cid} · {how}",
-                            provider="Chrome GPT",
-                        ),
-                    )
-                    self._refresh_budget_label()
-                    self._set_chrome_setup(
-                        4, f"connected · pin={cid[:16]}… · press Send (Hide optional)"
-                    )
-                    self.status_var.set(f"Chrome GPT подключён · {cid[:16]}… · перейдите в «Чаты»")
-                    self._append_event(
-                        CliEvent("session", "chrome pin bound", cid, provider="Chrome GPT")
-                    )
+                    self._chrome_connection_ready(str(payload["id"]))
                 elif kind == "chrome_chat_list":
+                    self._chrome_connecting = False
+                    self._chrome_state = "unchecked"
                     chats = payload if isinstance(payload, list) else []
                     self._populate_chrome_chat_list(chats)
                     n = len(self._ux.chrome_chat_ids)
-                    self._set_chrome_setup(
-                        3,
-                        f"найдено {n} · выберите /c/ и «{dispatcher_ux.CHROME_BTN_CONNECT}»",
-                    )
-                    self.status_var.set(f"Чаты /c/: {n}")
+                    self.chrome_setup_var.set(f"Найдено вкладок: {n}. Выберите строку и нажмите «Открыть выбранную вкладку»." if n else
+                        "Открытых разговоров нет. Откройте нужный разговор в Chrome и обновите список или создайте новый чат.")
+                    self.status_var.set("Открытые вкладки Chrome загружены. Разговор ещё не подключён.")
+                    self._sync_chrome_ui()
                 elif kind == "chrome_need_pick":
                     chats = payload if isinstance(payload, list) else []
                     self._populate_chrome_chat_list(chats)
@@ -2201,9 +2336,14 @@ class CliChatApp:
                         self.status_var.set("Connect Chrome GPT: pick cancelled")
                 elif kind == "chrome_connect_fail":
                     self._chrome_connecting = False
+                    self._chrome_verified_pin = None
+                    self._chrome_state = "error"
+                    self._chrome_detail = "Не подключён: " + str(payload)
+                    self.chrome_setup_var.set("Подключение не подтверждено. Проверьте Chrome, затем выберите нужный разговор. История сохранена.")
+                    self._sync_chrome_ui()
                     self._append_view("error", str(payload), tag="error", prefix="!")
                     short = str(payload).split("\n", 1)[0][:120]
-                    self.status_var.set(f"Connect Chrome GPT failed: {short}")
+                    self.status_var.set(f"Chrome GPT не подключён: {short}")
                 elif kind == "relay_turn_start":
                     index, provider, is_relay = payload
                     # close previous stream line
@@ -2507,10 +2647,12 @@ def main() -> None:
         root.call("tk", "scaling", 1.25)
     except tk.TclError:
         pass
-    # Taskbar pin: custom ico + AUMID so Windows does not collapse to bare Python.
+    # Taskbar cosmetics must never cause a second App to be constructed.
+    taskbar_apply = None
     try:
         from cli_dispatcher.win_taskbar import apply_to_tk_root, icon_path
 
+        taskbar_apply = apply_to_tk_root
         ico = icon_path()
         if ico is not None:
             try:
@@ -2520,11 +2662,15 @@ def main() -> None:
                     root.iconbitmap(str(ico))
                 except tk.TclError:
                     pass
-        CliChatApp(root)
-        root.update_idletasks()
-        apply_to_tk_root(root)
     except Exception:  # noqa: BLE001
-        CliChatApp(root)
+        pass
+    CliChatApp(root)
+    root.update_idletasks()
+    if taskbar_apply is not None:
+        try:
+            taskbar_apply(root)
+        except Exception:  # noqa: BLE001
+            pass  # Optional icon/AUMID failure leaves the single app usable.
     root.mainloop()
 
 

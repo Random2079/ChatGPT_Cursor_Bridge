@@ -111,7 +111,9 @@ def test_set_busy_disables_notebook(tmp_path: Path, monkeypatch) -> None:
         app._set_busy(True)
         tabs = app._ux.notebook.tabs()
         assert tabs
-        assert str(app._ux.notebook.tab(tabs[0], "state")) == "disabled"
+        assert app._ux.notebook.select() == tabs[0]
+        assert str(app._ux.notebook.tab(tabs[0], "state")) == "normal"
+        assert all(str(app._ux.notebook.tab(t, "state")) == "disabled" for t in tabs[1:])
         app._set_busy(False)
         assert str(app._ux.notebook.tab(tabs[0], "state")) == "normal"
         assert str(app.stop_btn.cget("state")) == "disabled"

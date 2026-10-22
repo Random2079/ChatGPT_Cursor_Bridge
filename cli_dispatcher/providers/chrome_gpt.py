@@ -41,6 +41,7 @@ class ChromeGptProvider:
         self._adapter = adapter  # injected for offline tests
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.connection_info: dict = {}
         self.last_model: str | None = "chatgpt-web"  # free web UI — not a paid CLI id
 
     def configured_model(self) -> str | None:
@@ -51,6 +52,7 @@ class ChromeGptProvider:
         if wanted == self.pin and (port is None or int(port) == self.port):
             return
         self.pin = wanted
+        self.connection_info = {}
         if port is not None:
             self.port = int(port)
         # Drop live adapter so next send rebinds to new pin
@@ -104,6 +106,15 @@ class ChromeGptProvider:
                 f"Open that chat in Bridge Chrome. Seen: {titles or 'none'}"
             )
         adapter = DispatcherChatGPTAdapter(match, require_conversation=True)
+        try:
+            state = adapter._page_state()  # Read-only proof of pin, loaded composer and login.
+            if not state.get("hasComposer"):
+                raise RuntimeError("Чат открыт, но поле сообщения недоступно. Проверьте вход и загрузку страницы в Chrome.")
+        except Exception:
+            adapter.close()
+            raise
+        self.connection_info = {"id": want, "title": state.get("title") or want,
+                                "streaming": bool(state.get("streaming")), "draft": bool(state.get("draft"))}
         with self._lock:
             old = self._adapter
             self._adapter = adapter
@@ -114,6 +125,27 @@ class ChromeGptProvider:
             except Exception:  # noqa: BLE001
                 pass
         return want
+
+    def restore(self, pin: str) -> str:
+        """Explicitly restore exactly one saved conversation; never submit a turn."""
+        from cli_dispatcher.chrome_setup import create_tab
+        if not pin or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in pin):
+            raise ValueError("Некорректный conversation ID")
+        targets = self.list_pinned_targets()  # Failure is not an empty list: never open on error.
+        if any(t.get("conversation_id") == pin for t in targets):
+            return self.connect(pin=pin)
+        create_tab(self.port, "https://chatgpt.com/c/" + pin)
+        # Create exactly once; only read/verify operations repeat while DOM loads.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if any(t.get("conversation_id") == pin for t in self.list_pinned_targets()):
+                try:
+                    return self.connect(pin=pin)
+                except RuntimeError as exc:
+                    if "поле сообщения недоступно" not in str(exc):
+                        raise
+            time.sleep(.2)
+        raise RuntimeError("Не удалось проверить загруженный чат за 10 секунд. Проверьте вкладку и вход в Chrome; сообщения не отправлялись.")
 
     def ensure_adapter(self) -> object:
         with self._lock:

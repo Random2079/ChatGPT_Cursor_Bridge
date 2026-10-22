@@ -109,3 +109,58 @@ def test_archived_browser_conversation_is_reused_without_erasing_history(tmp_pat
     assert store.open_chrome_conversation('a') == cid
     assert store.list_chats(key='Chrome GPT')[0].title == 'friendly title'
     assert store.get_messages('Chrome GPT')[0].text == 'keep'
+
+
+def test_restore_missing_tab_creates_exact_url_once_without_any_send(monkeypatch):
+    import cli_dispatcher.chrome_setup as setup
+    provider = ChromeGptProvider()
+    opened = []
+    reads = iter([[], [], [{'conversation_id': 'saved-id'}]])
+    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: next(reads))
+    monkeypatch.setattr(setup, 'create_tab', lambda port, url: opened.append((port, url)))
+    connected = []
+    monkeypatch.setattr(provider, 'connect', lambda *, pin: (connected.append(pin) or pin))
+    assert provider.restore('saved-id') == 'saved-id'
+    assert opened == [(9222, 'https://chatgpt.com/c/saved-id')]
+    assert connected == ['saved-id']
+
+
+def test_restore_existing_tab_never_creates_another(monkeypatch):
+    import cli_dispatcher.chrome_setup as setup
+    provider = ChromeGptProvider()
+    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: [{'conversation_id': 'saved-id'}])
+    monkeypatch.setattr(setup, 'create_tab', lambda *a: (_ for _ in ()).throw(AssertionError('duplicate tab')))
+    monkeypatch.setattr(provider, 'connect', lambda *, pin: pin)
+    assert provider.restore('saved-id') == 'saved-id'
+
+
+def test_restore_discovery_error_does_not_open_or_submit(monkeypatch):
+    import cli_dispatcher.chrome_setup as setup
+    import pytest
+    provider = ChromeGptProvider()
+    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: (_ for _ in ()).throw(OSError('CDP offline')))
+    monkeypatch.setattr(setup, 'create_tab', lambda *a: (_ for _ in ()).throw(AssertionError('must not create')))
+    with pytest.raises(OSError, match='CDP offline'):
+        provider.restore('saved-id')
+
+
+def test_connect_verifies_composer_and_pin_before_claiming_ready(monkeypatch):
+    import bridge.cdp.discover as discovery
+    import cli_dispatcher.providers.chrome_adapter as adapter
+    from types import SimpleNamespace
+    import pytest
+    target = SimpleNamespace(url='https://chatgpt.com/c/saved-id', title='Chosen')
+    monkeypatch.setattr(discovery, 'list_chatgpt_chats', lambda port: [target])
+    closed = []
+    class Fake:
+        def __init__(self, *a, **k): pass
+        def _page_state(self): return {'hasComposer': False}
+        def close(self): closed.append(True)
+    monkeypatch.setattr(adapter, 'DispatcherChatGPTAdapter', Fake)
+    provider = ChromeGptProvider()
+    with pytest.raises(RuntimeError, match='поле сообщения недоступно'):
+        provider.connect(pin='saved-id')
+    assert closed and provider._adapter is None and not provider.connection_info
+    monkeypatch.setattr(Fake, '_page_state', lambda self: {'hasComposer': True, 'title': 'Chosen', 'draft': 'keep', 'streaming': False})
+    assert provider.connect(pin='saved-id') == 'saved-id'
+    assert provider.connection_info == {'id': 'saved-id', 'title': 'Chosen', 'draft': True, 'streaming': False}
