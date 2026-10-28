@@ -598,7 +598,11 @@ def test_native_main_connect_discovers_then_opens_selected_tab_without_send(gui,
     assert 'Проверено' in gui.chrome_connection_var.get()
     assert 'Подключено' in gui.chrome_progress_var.get()
     assert not gui.resume_btn.winfo_manager()
-    assert not gui.store.get_messages('Chrome GPT')
+    # Connect may leave a system readiness line in local history — never a user turn/send.
+    msgs = gui.store.get_messages('Chrome GPT')
+    assert all(m.role == 'system' for m in msgs)
+    assert not any(m.role == 'user' for m in msgs)
+    assert 'Подключено' in gui.chat.get('1.0', 'end')
     assert not gui.store._data.get('chrome_operations')
 
 
@@ -670,6 +674,29 @@ def test_native_connect_fail_restores_controls_with_stage(gui, monkeypatch):
     assert gui.send_btn.cget('text') == 'Подключиться'
     assert str(gui.send_btn.cget('state')) == 'normal'
     assert str(gui.provider_box.cget('state')) == 'readonly'
+
+
+def test_native_discovery_fail_unlocks_connect_button(gui, monkeypatch):
+    """Stage-1 CDP failure must not leave primary stuck as disabled «Подключить выбранный»."""
+    from cli_dispatcher.ux import select_tab
+
+    select_tab(gui._ux, 'chats')
+    gui.root.update()
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    monkeypatch.setattr(
+        gui.providers['Chrome GPT'],
+        'list_pinned_targets',
+        lambda: (_ for _ in ()).throw(RuntimeError('Chrome недоступен')),
+    )
+    gui.send_btn.invoke()  # «Подключиться» → discovery worker
+    _pump(gui, lambda: gui._chrome_state == 'error')
+    assert not gui._chrome_picking
+    assert not gui._chrome_connecting
+    assert 'поиск вкладок' in gui.chrome_connection_var.get().lower()
+    assert gui.send_btn.cget('text') == 'Подключиться'
+    assert str(gui.send_btn.cget('state')) == 'normal'
+    assert 'Не подключён' in gui.chat.get('1.0', 'end')
 
 
 def test_native_cancel_ignores_late_connect_result(gui, monkeypatch):

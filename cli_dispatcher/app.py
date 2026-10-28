@@ -1136,67 +1136,6 @@ class CliChatApp:
             pin = pin.split("/c/", 1)[1].split("?", 1)[0].split("/", 1)[0].strip()
         return pin
 
-    def _pick_chrome_chat(self, chats: list[dict]) -> str | None:
-        """Modal list — user must pick; personal ○ is never auto-bound."""
-        from cli_dispatcher.providers.chrome_gpt import format_chrome_chat_label
-
-        win = tk.Toplevel(self.root)
-        win.title("Pick chat for Connect Chrome GPT")
-        win.transient(self.root)
-        win.grab_set()
-        ttk.Label(
-            win,
-            text=(
-                "Choose which Bridge Chrome /c/ tab to use (personal Chrome is not listed).\n"
-                "★ = bridge/dispatcher · ● = test/smoke · ○ = other/personal — prefer ★/●.\n"
-                "Then press Connect Chrome GPT below."
-            ),
-        ).pack(anchor=tk.W, padx=10, pady=(10, 4))
-        lb = tk.Listbox(win, width=88, height=min(12, max(4, len(chats))), font=("Consolas", 10))
-        lb.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
-        ids: list[str] = []
-        n = 0
-        for c in chats:
-            cid = str(c.get("conversation_id") or "").strip()
-            if not cid:
-                continue
-            n += 1
-            lb.insert(tk.END, format_chrome_chat_label(c, index=n))
-            ids.append(cid)
-        # Prefer selecting first ★/● if present (still requires explicit Connect)
-        prefer_idx = 0
-        for c in chats:
-            from cli_dispatcher.providers.chrome_gpt import chrome_chat_kind
-
-            if chrome_chat_kind(str(c.get("title") or "")) in ("bridge", "test"):
-                cid = str(c.get("conversation_id") or "").strip()
-                if cid in ids:
-                    prefer_idx = ids.index(cid)
-                    break
-        if ids:
-            lb.selection_set(prefer_idx)
-            lb.see(prefer_idx)
-        picked: dict[str, str | None] = {"id": None}
-
-        def ok() -> None:
-            sel = lb.curselection()
-            if not sel:
-                return
-            picked["id"] = ids[int(sel[0])]
-            win.destroy()
-
-        def cancel() -> None:
-            picked["id"] = None
-            win.destroy()
-
-        btns = ttk.Frame(win)
-        btns.pack(fill=tk.X, padx=10, pady=8)
-        ttk.Button(btns, text="Connect Chrome GPT", command=ok).pack(side=tk.LEFT)
-        ttk.Button(btns, text="Cancel", command=cancel).pack(side=tk.LEFT, padx=6)
-        lb.bind("<Double-Button-1>", lambda _e: ok())
-        win.wait_window()
-        return picked["id"]
-
     def _chrome_show_window(self) -> None:
         """Step 1: bring .chrome-bridge on-screen for manual /c/ setup."""
         port = int(self.budget.prefs.chrome_port or 9222)
@@ -1476,6 +1415,15 @@ class CliChatApp:
         self._set_chrome_setup(
             4,
             "Разговор открыт во вкладке «Чаты». Введите сообщение и нажмите «Отправить».",
+        )
+        ready_line = (
+            f"Подключено ✅ · /c/{cid[:18]}… · {self._chrome_detail} "
+            f"Сообщений при подключении не было. Дальше: «Отправить»."
+        )
+        self._append_view("system", ready_line, tag="system", prefix="sys")
+        self.store.append_message(
+            "Chrome GPT",
+            ChatMessage(role="system", text=ready_line, provider="Chrome GPT"),
         )
         self.status_var.set("Выбранный Chrome-чат проверен. Сообщения при подключении не отправлялись.")
         self._sync_chrome_ui()
@@ -2653,21 +2601,30 @@ class CliChatApp:
                     self.status_var.set("Открытые вкладки Chrome загружены. Разговор ещё не подключён.")
                     self._sync_chrome_ui()
                 elif kind == "chrome_need_pick":
+                    # Same inline picker as the main path — no separate English modal.
                     chats = payload if isinstance(payload, list) else []
-                    self._populate_chrome_chat_list(chats)
-                    chosen = self._pick_chrome_chat(chats)
-                    if chosen:
-                        self._chrome_connect_picked(chosen)
-                    else:
-                        self._chrome_wait_user = True
-                        self._chrome_picking = True
-                        self._chrome_flow_step = 2
-                        self._set_chrome_setup(
-                            2,
-                            "Выбор отменён — укажите разговор в списке и нажмите «Подключить выбранный чат».",
-                        )
-                        self.status_var.set("Подключение: выбор чата отменён")
-                        self._sync_chrome_ui()
+                    self._chrome_connecting = False
+                    self._chrome_wait_user = True
+                    self._chrome_picking = True
+                    self._chrome_state = "unchecked"
+                    self._chrome_flow_step = 2
+                    self._populate_chrome_chat_list(chats if isinstance(chats, list) else [])
+                    self._chrome_detail = (
+                        f"Найдено вкладок: {len(self._ux.chrome_chat_ids)}. Выберите строку и нажмите "
+                        f"«{dispatcher_ux.CHROME_BTN_CONNECT_SELECTED}». Личный чат сам не выбирается."
+                        if self._ux.chrome_chat_ids
+                        else "Открытых разговоров нет. Обновите список или создайте новый чат в «Настройках»."
+                    )
+                    self._set_chrome_setup(2, self._chrome_detail)
+                    after = (
+                        self.chrome_progress_label
+                        if hasattr(self, "chrome_progress_label")
+                        else self.chrome_chat_status
+                    )
+                    if not self.chrome_picker.winfo_manager():
+                        self.chrome_picker.pack(fill=tk.X, pady=4, after=after)
+                    self.status_var.set("Выберите вкладку Chrome в списке.")
+                    self._sync_chrome_ui()
                 elif kind == "chrome_connect_fail":
                     data = payload if isinstance(payload, dict) else {"error": str(payload), "stage": 3}
                     if not self._chrome_op_is_current(data.get("op", getattr(self, "_chrome_op_id", 0))):
@@ -2680,6 +2637,9 @@ class CliChatApp:
                         3: "проверка подключения",
                     }.get(stage, "подключение")
                     self._chrome_connecting = False
+                    # Clear pick-wait so primary is «Подключиться» again (not a disabled
+                    # «Подключить выбранный чат» with an empty list after discovery failure).
+                    self._chrome_picking = False
                     self._chrome_wait_user = False
                     self._chrome_verified_pin = None
                     self._chrome_state = "error"
@@ -2689,8 +2649,10 @@ class CliChatApp:
                         "История сохранена. Дальше: исправьте причину и снова нажмите «Подключиться»."
                     )
                     self._set_chrome_setup(stage, self._chrome_detail)
+                    if hasattr(self, "chrome_picker") and not getattr(self._ux, "chrome_chat_ids", None):
+                        self.chrome_picker.pack_forget()
                     self._sync_chrome_ui()
-                    self._append_view("error", err, tag="error", prefix="!")
+                    self._append_view("error", self._chrome_detail, tag="error", prefix="!")
                     short = err.split("\n", 1)[0][:120]
                     self.status_var.set(f"Chrome GPT не подключён ({stage_name}): {short}")
                 elif kind == "relay_turn_start":
