@@ -1,6 +1,6 @@
 > **Актуальный продукт в этой ветке — CLI Chat Dispatcher.**
-> Начать с [MAP.md](MAP.md), [CLI README](cli_dispatcher/README.md) и [передачи контекста](HANDOFF_CURRENT.md).
-> Ниже сохранено прежнее описание CDP Bridge как справка; не запускать его вместо Dispatcher.
+> Начать с [MAP.md](MAP.md) (канон очереди), затем [docs/TZ.md](docs/TZ.md) / [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md), [CLI README](cli_dispatcher/README.md), [передача](HANDOFF_CURRENT.md).
+> Цель `project_loop` (GPT Chrome ↔ Cursor Auto) — в TZ/MAP; engine/UI цикла по стадиям. Ниже — справка старого CDP Bridge; не запускать его вместо Dispatcher.
 
 # ChatGPT ↔ Cursor Bridge (MVP)
 

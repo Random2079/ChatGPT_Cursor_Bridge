@@ -109,6 +109,10 @@ Dispatcher использует свой `providers/chrome_adapter.py`, насл
 
 Изменение подтверждено read-only DOM и сквозными офлайн-регрессиями с настоящими Tk-обработчиками и исполняемым JS. Реальный Connect→Send→Reply после исправления пока не подтверждён. Старую uncertain нельзя разрешать автоматически; live-прогон — только с отдельным разрешением, в отдельном тестовом разговоре, без повтора прежнего сообщения.
 
+## Project loop (цель; реализация по стадиям)
+
+Согласованный цикл «один GPT в Chrome руководит → Cursor Auto правит проект → мост возвращает context/tests/diff» описан в [docs/TZ.md](../docs/TZ.md). Очередь стадий — только [MAP](../MAP.md). Legacy **Очередь** / Safe-task выше остаются рабочим путём, пока stage1/2 не закрыты. Live Send — отдельное разрешение.
+
 ## Передача работы другому агенту
 
-Сначала [MAP](../MAP.md), затем [HANDOFF_CURRENT](../HANDOFF_CURRENT.md). MAP — канон, handoff — переносимый снимок. Обычному GPT в Chrome файл нужно прикрепить. Без push/merge и без удаления локальных сессий.
+Сначала [MAP](../MAP.md), затем [docs/PROMPT_FOR_AGENT](../docs/PROMPT_FOR_AGENT.md) / [TZ](../docs/TZ.md), затем [HANDOFF_CURRENT](../HANDOFF_CURRENT.md). MAP — канон, handoff — снимок. Обычному GPT в Chrome файл нужно прикрепить. Без push/merge и без удаления локальных сессий.

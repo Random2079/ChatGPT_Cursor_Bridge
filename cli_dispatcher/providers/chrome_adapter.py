@@ -59,8 +59,24 @@ def reply_js(pin, turn_id, text):
 
 class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
     def _evaluate_send_phase(self, expression, *, phase, cancel=None, timeout=2.0):
-        result = super()._evaluate_send_phase(dispatcher_phase(expression, phase),
-                    phase=phase, cancel=cancel, timeout=timeout)
+        # Late ACK polls used to pass ~1ms CDP budgets → empty TimeoutError →
+        # "CDP result lost; refuse retry ()" even after a successful click.
+        budget = max(0.35, min(2.0, float(timeout or 2.0)))
+        try:
+            result = super()._evaluate_send_phase(
+                dispatcher_phase(expression, phase),
+                phase=phase,
+                cancel=cancel,
+                timeout=budget,
+            )
+        except AdapterSendUncertain as exc:
+            msg = str(exc)
+            if "refuse retry ()" in msg or msg.rstrip().endswith("()"):
+                raise AdapterSendUncertain(
+                    f"ChatGPT phase={phase}: CDP evaluate timed out or dropped "
+                    f"(budget={budget:.2f}s); refuse retry — check the browser, do not resend"
+                ) from exc
+            raise
         if phase == 'baseline':
             self._dispatcher_ack = None
         if phase == 'ack' and result.get('confirmed'):

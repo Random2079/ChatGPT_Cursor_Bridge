@@ -59,6 +59,23 @@ def test_lost_click_is_not_retried(node_adapter):
     r=ChromeGptProvider(pin='PINNED-ID-111',adapter=ad).send('offline-new',session_id='PINNED-ID-111')
     assert r.outcome=='uncertain' and cdp.stats()['clicks']==1
 
+
+def test_dispatcher_ack_floors_tiny_cdp_budget(node_adapter, monkeypatch):
+    """Near-deadline ACK must not call parent CDP evaluate with a 1ms budget."""
+    from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+
+    ad, _cdp = prepare(node_adapter, 0)
+    seen = []
+
+    def fake_super(self, expression, *, phase, cancel=None, timeout=2.0):
+        seen.append(timeout)
+        return {"ok": True, "confirmed": True, "turnId": "node:x"}
+
+    monkeypatch.setattr(ChatGPTCdpAdapter, "_evaluate_send_phase", fake_super)
+    ad._evaluate_send_phase("ACK_TEMPLATE_PLACEHOLDER", phase="baseline", timeout=0.001)
+    assert seen == [0.35]
+    assert ad._dispatcher_ack is None
+
 # Bind the production provider method before the native fixture prohibits external calls.
 _REAL_SEND = ChromeGptProvider.send
 from test_cli_dispatcher_ux_native import gui, desktop_root, _pump

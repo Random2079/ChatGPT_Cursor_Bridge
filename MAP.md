@@ -1,37 +1,46 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-28 (после `f047aa5` + GUI button-canon / GPT→Cursor playbook). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-28 (stage0: ACK floor verify + docs/TZ bootstrap под `project_loop`). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
-- Папка: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher`.
-- Запуск: `python launch_gui.py` или Desktop **CLI Chat Dispatcher.lnk**. Открытую старую версию закрыть штатно и открыть снова.
-- Руководство: [CLI README](cli_dispatcher/README.md) (в т.ч. сценарий GPT → Cursor → отчёт). [Передача контекста](HANDOFF_CURRENT.md) — снимок, не второй план.
-- Старый CDP Bridge ниже — **архив справки, не текущий проект и не рабочая очередь**. Старую ветку не удалять/не мержить.
+- Папка: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · ветка `ai/cli-chat-dispatcher`.
+- Запуск: `python launch_gui.py` или Desktop **CLI Chat Dispatcher.lnk**.
+- Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · промпт [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md).
+- GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [HANDOFF_CURRENT.md](HANDOFF_CURRENT.md) — не второй план.
+- Старый CDP Bridge ниже — **архив справки, не рабочая очередь**.
 
-## ✅ Что действительно есть
+## 🎯 Цель
 
-- Минимальный UI: Чат / Задачи / Настройки. Сохранённые local chats открываются offline без запуска Chrome (commit `ab3a76a`).
-- ChatGPT connection flow: подготовка/поиск → явный выбор → проверка → подключено. Видны Сейчас/Далее; primary **Подключиться** / **Подключить выбранный чат** / **Отправить**; system «Подключено ✅» в чате.
-- Канон имён кнопок в статусах/Show/Hide совпадает с `ux.py` (устаревшие «Подключить ChatGPT» / EN Hide убраны). «Скрыть» только после verified ready.
-- Playbook GPT→Cursor→отчёт описан в README через существующую **Очередь**/Safe task (без новой архитектуры).
-- Pending/uncertain не сбрасываются автоматически; старую `проверка-2` не трогаем. Live Send этой сессией не выполнялся.
+Один GPT в Chrome руководит; Cursor Auto реально правит выбранный проект (edit/default agent, model auto); мост собирает context/tests/diff и возвращает GPT. Без копирования руками, без платного API / force / yolo / push / merge. Один consent ≤60 мин / ≤6 executor. Live Chrome sends — только с отдельного подтверждения.
 
-## 🎯 Цель и фактический предел
+## ✅ Что есть сейчас
 
-GPT — координатор, несколько Cursor исполнителей. Встроенная task queue пока последовательная. Настоящий параллельный execution в продукте ещё НЕ реализован. Отдельный Cursor CLI launcher работает независимо; обычные задачи по просьбе Яна передаются `--model auto`, платные API не использовать.
+- Legacy: Чат / Задачи (Queue + Safe-task) / Настройки; Chrome connect flow; ACK virtualized + floor **0.35s** в `chrome_adapter` (проверено: 14 passed, 1 native skipped).
+- Docs IDEA-020: `docs/TZ.md` + parts 01–03 под `project_loop` (engine/UI цикла ещё нет).
+- Pending/uncertain не auto-clear; `проверка-2` не трогать. Live Send этой сессией не гонять без отдельного «да».
 
-## ⬜ Следующий шаг
+## 🟡 Очередь
 
-1. Штатно перезапустить ярлык → **Чат** → ChatGPT → **Подключиться** → вкладка → **Подключено ✅** (без Send).
-2. При разрешении: одна Queue-задача (проект + цель) → Approve → открыть отчёт; или один разрешённый Chrome Send.
-3. Параллельный execution — отдельно; архитектуру сейчас не переписывать.
+| Stage | Суть | Статус |
+|-------|------|--------|
+| **0** | ACK floor verify + TZ/docs/MAP | ✅ проверено координатором, закрыто этим коммитом |
+| **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ⬜ |
+| **2** | UI «Проектная задача» + offline acceptance | ⬜ |
+| **Live** | Новые live Chrome sends | ⬜ отдельное разрешение |
 
-## 🔒 Сохранность
+## ⬜ План следующего куска (после коммита stage0)
 
-- Чужой WIP `cli_dispatcher/model_prefs.py` не менять и не коммитить. Историю `%USERPROFILE%/.cli_chat_dispatcher` не удалять/не чистить.
-- Не коммитить runtime, ключи, данные, `_tmp_run_ux_tests.ps1`; stage только свои явные файлы. Без push/merge/публикаций.
-- Полная межпроектная передача: `C:/Dev/DS/ChatGPT_Cursor_Bridge/HANDOFF_2026-10-28.md`. Для GPT в Chrome её нужно прикрепить, локальный путь сам по себе недоступен.
+1. **Stage1** по [TZ](docs/TZ.md) + [part 01](docs/parts/01-context-and-executor.md) / [02](docs/parts/02-project-loop.md): protocol + executor + persist; без UI цикла и без live.
+2. **Stage2** — [part 03](docs/parts/03-ui-and-acceptance.md).
+3. Legacy Queue playbook остаётся запасным путём до готовности `project_loop`.
+
+## 🔒 Сохранность / запреты
+
+- Чужой WIP `cli_dispatcher/model_prefs.py` — не менять / не коммитить. `_tmp_run_ux_tests.ps1` не трогать.
+- Не удалять/чистить `%USERPROFILE%/.cli_chat_dispatcher`. Не писать shared real sessions из тестов.
+- Нет push/merge/публикаций; нет force/yolo/платных API; нет `--sandbox enabled` на Windows для цикла.
+- Не коммитить runtime, ключи, `.env`, dumps. Полный handoff: `C:/Dev/DS/ChatGPT_Cursor_Bridge/HANDOFF_2026-10-28.md`.
 
 ---
 
