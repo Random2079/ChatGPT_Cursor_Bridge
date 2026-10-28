@@ -224,8 +224,8 @@ def test_chrome_gpt_gui_labels_match_setup_copy() -> None:
         app.chrome_pin_var = tk.StringVar(value="")
         app.chrome_setup_var = tk.StringVar(value="")
         steps = CliChatApp._chrome_setup_steps_text(app)
-        assert "Подключить ChatGPT" in steps
-        assert "не отправляет сообщения" in steps
+        assert dispatcher_ux.CHROME_BTN_CONNECT in steps
+        assert "не отправляются" in steps
     finally:
         root.destroy()
 

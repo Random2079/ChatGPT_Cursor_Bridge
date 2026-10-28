@@ -66,12 +66,12 @@ def gui(tmp_path, monkeypatch, desktop_root):
     gc.collect()
 
 
-def test_native_starts_on_tasks_with_real_tab_ids(gui):
-    assert gui.mode_var.get() == "Queue"
-    assert gui.send_btn.cget("text") == "Добавить задачу"
-    assert len(gui._ux.notebook.tabs()) == 4
+def test_native_starts_on_chat_with_real_tab_ids(gui):
+    assert gui.mode_var.get() == "Single"
+    assert gui.send_btn.cget("text") == "Отправить"
+    assert len(gui._ux.notebook.tabs()) == 3
     assert all(gui._ux.tab_ids.values())
-    assert gui._shell_tab_key() == "tasks"
+    assert gui._shell_tab_key() == "chats"
 
 
 def test_native_tabs_select_chats_and_restore_queue(gui):
@@ -79,7 +79,7 @@ def test_native_tabs_select_chats_and_restore_queue(gui):
     select_tab(gui._ux, "chats")
     gui.root.update()
     assert gui.mode_var.get() == "Single"
-    assert gui.send_btn.cget("text") == "Отправить сообщение"
+    assert gui.send_btn.cget("text") == "Отправить"
     select_tab(gui._ux, "tasks")
     gui.root.update()
     assert gui.mode_var.get() == "Queue"
@@ -91,7 +91,7 @@ def test_native_busy_does_not_allow_mode_change(gui):
     # Even a queued tab callback must not route the in-flight completion elsewhere.
     gui._ux.notebook.event_generate("<<NotebookTabChanged>>")
     gui.root.update()
-    assert gui.mode_var.get() == "Queue"
+    assert gui.mode_var.get() == "Single"
     assert str(gui.stop_btn.cget("state")) == "normal"
     gui._set_busy(False)
     select_tab(gui._ux, "chats")
@@ -100,6 +100,9 @@ def test_native_busy_does_not_allow_mode_change(gui):
 
 
 def test_native_queue_accepts_second_task_while_first_busy(gui, tmp_path, monkeypatch):
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
     monkeypatch.setattr(gui, "_queue_kick_next", lambda: None)
     gui.project_var.set(str(tmp_path))
     gui.input.insert("1.0", "first task")
@@ -152,6 +155,9 @@ def test_native_queue_plan_approve_apply_report(gui, tmp_path, monkeypatch):
     import subprocess
     import cli_dispatcher.app as mod
     from cli_dispatcher.providers.base import TurnResult
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
     repo = tmp_path / "repo"
     repo.mkdir()
     for args in (["init"], ["config", "user.email", "offline@example.invalid"],
@@ -219,6 +225,8 @@ def test_native_uncertain_error_visible_and_resume_does_not_resend(gui, monkeypa
 
 def test_native_drafts_stay_with_their_chat(gui):
     from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
     gui.input.insert("1.0", "Draft for tasks")
     select_tab(gui._ux, "chats")
     gui.root.update()
@@ -233,6 +241,9 @@ def test_native_drafts_stay_with_their_chat(gui):
 
 
 def test_native_empty_project_preserves_prompt_without_running(gui, monkeypatch):
+    from cli_dispatcher.ux import select_tab
+    select_tab(gui._ux, "tasks")
+    gui.root.update()
     called = []
     monkeypatch.setattr(gui, "_queue_kick_next", lambda: called.append(True))
     gui.project_var.set("")
@@ -299,6 +310,75 @@ def test_native_chrome_connect_open_send_reply_and_reopen(gui, monkeypatch):
     assert 'локальная история' in gui.status_var.get().lower()
 
 
+def test_native_open_local_history_paths_share_handler_and_stay_offline(gui, monkeypatch):
+    from cli_dispatcher.session_store import ChatMessage
+
+    chrome_connect = []
+    monkeypatch.setattr(gui, '_chrome_connect_picked', lambda *a, **k: chrome_connect.append((a, k)))
+    # Button and list activation share _on_left_list_activate (wired in ux.py).
+    assert gui.chats_list.bind('<Double-Button-1>')
+    assert gui.chats_list.bind('<Return>')
+
+    gui.store.append_message(
+        'Chrome GPT',
+        ChatMessage(role='user', text='local chrome marker', provider='Chrome GPT'),
+    )
+    gui.store.set_session_id('Chrome GPT', 'offline-chrome-pin')
+    chrome_meta = gui.store.list_chats(key='Chrome GPT')[0]
+    chrome_id = chrome_meta.id
+
+    gui.provider_name.set('Codex')
+    gui._on_provider_change()
+    gui._chat_id_by_list_index = [chrome_id]
+    gui.chats_list.delete(0, 'end')
+    gui.chats_list.insert('end', chrome_meta.title)
+    gui.chats_list.selection_set(0)
+    gui._on_left_list_activate()
+    assert chrome_connect == []
+    assert not getattr(gui, '_chrome_connecting', False)
+    assert gui.provider_name.get() == 'Chrome GPT'
+    assert gui.session_var.get() == 'offline-chrome-pin'
+    assert gui.store.get_active_chat_id('Chrome GPT') == chrome_id
+    assert 'local chrome marker' in gui.chat.get('1.0', 'end')
+    assert not (gui._chrome_state == 'ready' and gui._chrome_verified_pin == 'offline-chrome-pin')
+    assert 'Подключить' in gui.status_var.get()
+
+    gui.store.append_message(
+        'Codex',
+        ChatMessage(role='user', text='cli local marker', provider='Codex'),
+    )
+    gui.store.set_session_id('Codex', 'cli-sess-keep')
+    first = gui.store.get_active_chat_id('Codex')
+    gui.store.start_new_chat('Codex')
+    gui.store.append_message(
+        'Codex',
+        ChatMessage(role='user', text='other chat', provider='Codex'),
+    )
+    assert gui.store.get_active_chat_id('Codex') != first
+    gui._chat_id_by_list_index = [first]
+    gui.chats_list.delete(0, 'end')
+    gui.chats_list.insert('end', 'Codex kept')
+    gui.chats_list.selection_set(0)
+    gui.open_selected_btn.invoke()
+    assert gui.store.get_session_id('Codex') == 'cli-sess-keep'
+    assert gui.store.get_active_chat_id('Codex') == first
+    assert gui.session_var.get() == 'cli-sess-keep'
+    assert 'cli local marker' in gui.chat.get('1.0', 'end')
+
+    chats_before = {c.id for c in gui.store.list_chats(include_archived=True)}
+    gui._chat_id_by_list_index = ['missing-local-id']
+    gui.chats_list.delete(0, 'end')
+    gui.chats_list.insert('end', 'ghost')
+    gui.chats_list.selection_set(0)
+    gui._open_selected_chat()
+    assert 'не найдена' in gui.status_var.get().lower()
+    assert {c.id for c in gui.store.list_chats(include_archived=True)} == chats_before
+    assert gui.store.path.is_file()
+    assert chrome_id in chats_before
+    gui.store.open_chat(chrome_id)
+    assert any(m.text == 'local chrome marker' for m in gui.store.get_messages('Chrome GPT'))
+
+
 def test_native_technical_fields_and_models_are_readonly(gui):
     for widget in (gui.session_entry, gui.chrome_pin_entry, gui.codex_model_box, gui.cursor_model_box):
         assert str(widget.cget('state')) == 'readonly'
@@ -348,9 +428,9 @@ def test_native_cancel_ignores_late_setup_result(gui):
 
 def test_native_setup_copy_contains_no_technical_address(gui):
     text=gui.chrome_setup_var.get()
-    assert 'Подключить ChatGPT' in text
+    assert 'Подключиться' in text
     assert '/c/' not in text and 'profile' not in text
-    assert str(gui.chrome_connect_btn.cget('text')) == 'Подключить ChatGPT'
+    assert str(gui.chrome_connect_btn.cget('text')) == 'Подключиться'
 
 
 def test_native_chrome_worker_exception_finishes_and_blocks_retry(gui, monkeypatch):
@@ -488,31 +568,165 @@ def test_native_main_connect_discovers_then_opens_selected_tab_without_send(gui,
     gui.root.deiconify()
     gui.root.update()
     from cli_dispatcher.ux import select_tab
+    from cli_dispatcher import ux as dispatcher_ux
     provider = gui.providers['Chrome GPT']
     monkeypatch.setattr(provider, 'list_pinned_targets', lambda: [
         {'conversation_id': 'explicit-tab', 'title': 'Test conversation', 'target_id': 'target', 'url': 'https://chatgpt.com/c/explicit-tab'}])
     select_tab(gui._ux, 'chats'); gui.root.update()
     gui.provider_name.set('Chrome GPT'); gui._on_provider_change()
     gui.input.insert('1.0', 'draft must survive connection')
-    assert gui.send_btn.cget('text') == 'Подключить ChatGPT'
+    assert gui.send_btn.cget('text') == 'Подключиться'
+    assert 'Сейчас:' in gui.chrome_progress_var.get()
+    assert 'Далее:' in gui.chrome_progress_var.get()
     gui.send_btn.invoke()  # Connect must work even with NO prompt; never sends it.
     _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
-    assert gui._shell_tab_key() == 'agents'
+    assert gui._shell_tab_key() == 'chats'
     assert gui._ux.chrome_chat_ids == ['explicit-tab']
     assert not gui.store.get_session_id('Chrome GPT')
+    assert 'ждём вас' in gui.chrome_progress_var.get().lower()
+    assert dispatcher_ux.CHROME_BTN_CONNECT_SELECTED in gui.chrome_connection_var.get()
     gui._ux.chrome_chat_list.selection_set(0)
     gui._ux.chrome_chat_list.event_generate('<<ListboxSelect>>')
     gui.root.update()
+    assert gui.send_btn.cget('text') == dispatcher_ux.CHROME_BTN_CONNECT_SELECTED
     gui.chrome_connect_btn.invoke()
     _pump(gui, lambda: gui._chrome_verified_pin == 'explicit-tab')
     assert gui._shell_tab_key() == 'chats'
     assert gui.session_var.get() == gui.chrome_pin_var.get() == 'explicit-tab'
-    assert gui.send_btn.cget('text') == 'Отправить сообщение'
+    assert gui.send_btn.cget('text') == 'Отправить'
     assert '/c/explicit-tab' in gui.selected_chat_var.get()
     assert 'Проверено' in gui.chrome_connection_var.get()
+    assert 'Подключено' in gui.chrome_progress_var.get()
     assert not gui.resume_btn.winfo_manager()
     assert not gui.store.get_messages('Chrome GPT')
     assert not gui.store._data.get('chrome_operations')
+
+
+def test_native_slow_connect_ignores_double_click_and_provider_change(gui, monkeypatch):
+    import threading
+    from cli_dispatcher import ux as dispatcher_ux
+    from cli_dispatcher.ux import select_tab
+
+    gate = threading.Event()
+    calls = []
+
+    def slow_connect(*, pin):
+        calls.append(pin)
+        gate.wait(4)
+        return pin
+
+    select_tab(gui._ux, 'chats')
+    gui.root.update()
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    gui._ux.chrome_chat_ids[:] = ['only-once']
+    gui._ux.chrome_chat_list.insert('end', 'Only once')
+    gui._ux.chrome_chat_list.selection_set(0)
+    gui._chrome_picking = True
+    gui._chrome_wait_user = True
+    gui._chrome_flow_step = 2
+    gui._sync_chrome_ui()
+    monkeypatch.setattr(gui.providers['Chrome GPT'], 'connect', slow_connect)
+    try:
+        gui.send_btn.invoke()
+        gui.send_btn.invoke()
+        gui._chrome_connect_selected()
+        gui.provider_name.set('Codex')
+        gui._on_provider_change()
+        assert gui.provider_name.get() == 'Chrome GPT'
+        assert str(gui.provider_box.cget('state')) == 'disabled'
+        assert 'выполняется' in gui.chrome_progress_var.get().lower()
+        assert len(calls) == 1
+        gate.set()
+        _pump(gui, lambda: gui._chrome_verified_pin == 'only-once')
+        assert calls == ['only-once']
+        assert gui.send_btn.cget('text') == 'Отправить'
+        assert gui.session_var.get() == 'only-once'
+    finally:
+        gate.set()
+
+
+def test_native_connect_fail_restores_controls_with_stage(gui, monkeypatch):
+    from cli_dispatcher.ux import select_tab
+
+    select_tab(gui._ux, 'chats')
+    gui.root.update()
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    monkeypatch.setattr(
+        gui.providers['Chrome GPT'],
+        'connect',
+        lambda **kw: (_ for _ in ()).throw(RuntimeError('cdp target missing')),
+    )
+    gui._ux.chrome_chat_ids[:] = ['broken']
+    gui._ux.chrome_chat_list.insert('end', 'Broken')
+    gui._ux.chrome_chat_list.selection_set(0)
+    gui._chrome_picking = True
+    gui._chrome_connect_selected()
+    _pump(gui, lambda: gui._chrome_state == 'error')
+    assert 'проверка подключения' in gui.chrome_connection_var.get().lower()
+    assert 'cdp target missing' in gui.chrome_connection_var.get()
+    assert 'Подключиться' in gui.chrome_connection_var.get()
+    assert gui.send_btn.cget('text') == 'Подключиться'
+    assert str(gui.send_btn.cget('state')) == 'normal'
+    assert str(gui.provider_box.cget('state')) == 'readonly'
+
+
+def test_native_cancel_ignores_late_connect_result(gui, monkeypatch):
+    import threading
+
+    gate = threading.Event()
+
+    def slow_connect(*, pin):
+        gate.wait(4)
+        return 'late-other-chat'
+
+    monkeypatch.setattr(gui.providers['Chrome GPT'], 'connect', slow_connect)
+    gui._chrome_connect_picked('wanted')
+    op = gui._chrome_op_id
+    gui.stop_btn.invoke()
+    assert not gui._chrome_connecting
+    assert gui._chrome_op_id != op
+    gate.set()
+    _pump(gui, lambda: True)
+    gui._drain_ui()
+    assert gui.store.get_session_id('Chrome GPT') in (None, '')
+    assert gui._chrome_verified_pin is None
+
+
+def test_native_first_run_seed_wait_visible_on_chats(gui, monkeypatch):
+    import cli_dispatcher.chrome_setup as setup_mod
+    import bridge.cdp.launch as launch
+    import threading
+
+    ready = threading.Event()
+
+    class Setup:
+        def __init__(self, **kw):
+            pass
+
+        def prepare(self):
+            return 'unique-seed-text'
+
+        def check(self):
+            ready.wait(4)
+            return None
+
+    monkeypatch.setattr(setup_mod, 'ChromeSetup', Setup)
+    monkeypatch.setattr(launch, 'probe_cdp', lambda port: {'cdp_ok': True})
+    monkeypatch.setattr(launch, 'show_bridge_chrome_windows', lambda port: None)
+    gui._chrome_first_run()
+    _pump(gui, lambda: bool(gui.chrome_seed_var.get()))
+    assert gui._shell_tab_key() == 'chats'
+    assert gui.chrome_seed_row.winfo_manager()
+    assert gui.chrome_seed_var.get() == 'unique-seed-text'
+    assert 'ждём вас' in gui.chrome_progress_var.get().lower()
+    assert 'ОДИН РАЗ' in gui.chrome_connection_var.get()
+    assert 'Шаг 2/4' in gui.chrome_setup_var.get()
+    gui._cancel_chrome_setup()
+    ready.set()
+    _pump(gui, lambda: not gui._chrome_connecting)
+    assert not gui.chrome_seed_row.winfo_manager()
 
 
 def test_native_restart_restores_exact_history_not_global_pin_and_preserves_uncertain(gui, monkeypatch):
@@ -546,7 +760,7 @@ def test_native_restart_restores_exact_history_not_global_pin_and_preserves_unce
         assert 'history B' not in restarted.chat.get('1.0', 'end')
         assert restarted._chrome_verified_pin is None
         assert 'не проверено' in restarted.chrome_connection_var.get()
-        assert restarted.send_btn.cget('text') == 'Подключить ChatGPT'
+        assert restarted.send_btn.cget('text') == 'Подключиться'
         restarted.send_btn.invoke()
         _pump(restarted, lambda: not getattr(restarted, '_chrome_connecting', False))
         assert calls == ['saved-a']
@@ -554,7 +768,7 @@ def test_native_restart_restores_exact_history_not_global_pin_and_preserves_unce
         assert restarted.session_var.get() == restarted.chrome_pin_var.get() == 'saved-a'
         assert restarted._chrome_verified_pin == 'saved-a'
         assert restarted.store._data['chrome_operations'] == uncertain
-        assert restarted.send_btn.cget('text') == 'Отправить сообщение'
+        assert restarted.send_btn.cget('text') == 'Отправить'
     finally:
         for callback in window.tk.call('after', 'info'):
             command = window.tk.call('after', 'info', callback)[0]
@@ -573,7 +787,7 @@ def test_native_failed_restore_keeps_history_and_draft_without_send_operation(gu
     gui._open_connected_chrome_chat()
     _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
     assert 'Не подключён' in gui.chrome_connection_var.get()
-    assert gui.send_btn.cget('text') == 'Подключить ChatGPT'
+    assert gui.send_btn.cget('text') == 'Подключиться'
     assert 'keep history' in gui.chat.get('1.0', 'end')
     assert not gui.store._data.get('chrome_operations')
     assert gui.store.get_session_id('Chrome GPT') == 'saved-failure'
@@ -624,7 +838,7 @@ def test_native_busy_browser_or_draft_requires_readiness_check_without_submit(gu
     gui._open_connected_chrome_chat()
     _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
     gui.input.insert('1.0', 'preserve this draft')
-    assert gui.send_btn.cget('text') == 'Проверить готовность чата'
+    assert gui.send_btn.cget('text') == 'Проверить готовность'
     gui.send_btn.invoke()
     _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
     assert not gui.store._data.get('chrome_operations')
@@ -655,80 +869,11 @@ def test_native_launch_builds_app_once_when_optional_taskbar_fails(gui, monkeypa
     try:
         mod.main()
         assert len(built) == 1
-        assert len(built[0]._ux.notebook.tabs()) == 4
-        assert built[0].send_btn.cget('text') == 'Добавить задачу'
+        assert len(built[0]._ux.notebook.tabs()) == 3
+        assert built[0].send_btn.cget('text') == 'Отправить'
     finally:
         for callback in window.tk.call('after', 'info'):
             command = window.tk.call('after', 'info', callback)[0]
             if command in (window._tclCommands or []):
                 window.after_cancel(callback)
         window.destroy()
-
-
-def test_native_open_local_history_paths_share_handler_and_stay_offline(gui, monkeypatch):
-    from cli_dispatcher.session_store import ChatMessage
-
-    chrome_connect = []
-    monkeypatch.setattr(gui, '_chrome_connect_picked', lambda *a, **k: chrome_connect.append((a, k)))
-    # Button and list activation share _on_left_list_activate (wired in ux.py).
-    assert gui.chats_list.bind('<Double-Button-1>')
-    assert gui.chats_list.bind('<Return>')
-
-    gui.store.append_message(
-        'Chrome GPT',
-        ChatMessage(role='user', text='local chrome marker', provider='Chrome GPT'),
-    )
-    gui.store.set_session_id('Chrome GPT', 'offline-chrome-pin')
-    chrome_meta = gui.store.list_chats(key='Chrome GPT')[0]
-    chrome_id = chrome_meta.id
-
-    gui.provider_name.set('Codex')
-    gui._on_provider_change()
-    gui._chat_id_by_list_index = [chrome_id]
-    gui.chats_list.delete(0, 'end')
-    gui.chats_list.insert('end', chrome_meta.title)
-    gui.chats_list.selection_set(0)
-    gui._on_left_list_activate()
-    assert chrome_connect == []
-    assert not getattr(gui, '_chrome_connecting', False)
-    assert gui.provider_name.get() == 'Chrome GPT'
-    assert gui.session_var.get() == 'offline-chrome-pin'
-    assert gui.store.get_active_chat_id('Chrome GPT') == chrome_id
-    assert 'local chrome marker' in gui.chat.get('1.0', 'end')
-    assert not (gui._chrome_state == 'ready' and gui._chrome_verified_pin == 'offline-chrome-pin')
-    assert 'Подключить' in gui.status_var.get()
-
-    gui.store.append_message(
-        'Codex',
-        ChatMessage(role='user', text='cli local marker', provider='Codex'),
-    )
-    gui.store.set_session_id('Codex', 'cli-sess-keep')
-    first = gui.store.get_active_chat_id('Codex')
-    gui.store.start_new_chat('Codex')
-    gui.store.append_message(
-        'Codex',
-        ChatMessage(role='user', text='other chat', provider='Codex'),
-    )
-    assert gui.store.get_active_chat_id('Codex') != first
-    gui._chat_id_by_list_index = [first]
-    gui.chats_list.delete(0, 'end')
-    gui.chats_list.insert('end', 'Codex kept')
-    gui.chats_list.selection_set(0)
-    gui.open_selected_btn.invoke()
-    assert gui.store.get_session_id('Codex') == 'cli-sess-keep'
-    assert gui.store.get_active_chat_id('Codex') == first
-    assert gui.session_var.get() == 'cli-sess-keep'
-    assert 'cli local marker' in gui.chat.get('1.0', 'end')
-
-    chats_before = {c.id for c in gui.store.list_chats(include_archived=True)}
-    gui._chat_id_by_list_index = ['missing-local-id']
-    gui.chats_list.delete(0, 'end')
-    gui.chats_list.insert('end', 'ghost')
-    gui.chats_list.selection_set(0)
-    gui._open_selected_chat()
-    assert 'не найдена' in gui.status_var.get().lower()
-    assert {c.id for c in gui.store.list_chats(include_archived=True)} == chats_before
-    assert gui.store.path.is_file()
-    assert chrome_id in chats_before
-    gui.store.open_chat(chrome_id)
-    assert any(m.text == 'local chrome marker' for m in gui.store.get_messages('Chrome GPT'))

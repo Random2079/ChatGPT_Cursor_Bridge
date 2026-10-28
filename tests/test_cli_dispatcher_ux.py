@@ -28,9 +28,9 @@ def _tk_root():
 
 def test_tab_mode_mapping() -> None:
     assert dispatcher_ux.tab_for_mode("Queue") == (dispatcher_ux.TAB_TASKS, "Queue")
-    assert dispatcher_ux.tab_for_mode("Safe task")[0] == dispatcher_ux.TAB_TASKS
+    assert dispatcher_ux.tab_for_mode("Safe task")[0] == dispatcher_ux.TAB_SETTINGS
     assert dispatcher_ux.tab_for_mode("Single")[0] == dispatcher_ux.TAB_CHATS
-    assert dispatcher_ux.tab_for_mode("Relay test")[0] == dispatcher_ux.TAB_DIAG
+    assert dispatcher_ux.tab_for_mode("Relay test")[0] == dispatcher_ux.TAB_SETTINGS
     assert dispatcher_ux.mode_for_tab(dispatcher_ux.TAB_CHATS, "Очередь") == "Single"
     assert dispatcher_ux.normalize_task_kind("Одна задача") == "Safe task"
 
@@ -42,11 +42,14 @@ def test_primary_labels_cover_modes() -> None:
 
 def test_chrome_button_order_in_source() -> None:
     src = Path(dispatcher_ux.__file__).read_text(encoding="utf-8")
-    show_i = src.index(dispatcher_ux.CHROME_BTN_SHOW)
-    refresh_i = src.index(dispatcher_ux.CHROME_BTN_REFRESH)
-    connect_i = src.index(dispatcher_ux.CHROME_BTN_CONNECT)
-    hide_i = src.index(dispatcher_ux.CHROME_BTN_HIDE)
-    assert show_i < refresh_i < connect_i < hide_i
+    show_i = src.index(f'CHROME_BTN_SHOW = "{dispatcher_ux.CHROME_BTN_SHOW}"')
+    refresh_i = src.index(f'CHROME_BTN_REFRESH = "{dispatcher_ux.CHROME_BTN_REFRESH}"')
+    connect_i = src.index(f'CHROME_BTN_CONNECT = "{dispatcher_ux.CHROME_BTN_CONNECT}"')
+    selected_i = src.index(
+        f'CHROME_BTN_CONNECT_SELECTED = "{dispatcher_ux.CHROME_BTN_CONNECT_SELECTED}"'
+    )
+    hide_i = src.index(f'CHROME_BTN_HIDE = "{dispatcher_ux.CHROME_BTN_HIDE}"')
+    assert show_i < refresh_i < connect_i < selected_i < hide_i
 
 
 def test_connect_worker_stays_visible_no_background(tmp_path: Path) -> None:
@@ -82,7 +85,7 @@ def test_gui_busy_blocks_tab_switch(tmp_path: Path, monkeypatch) -> None:
 
 
 @pytest.mark.skipif(os.environ.get("DISPATCHER_NATIVE_TESTS") != "1", reason="native Tk opt-in")
-def test_default_mode_queue_and_primary_button(tmp_path: Path, monkeypatch) -> None:
+def test_default_mode_chat_and_primary_button(tmp_path: Path, monkeypatch) -> None:
     from cli_dispatcher.app import CliChatApp
 
     monkeypatch.setattr(
@@ -91,9 +94,10 @@ def test_default_mode_queue_and_primary_button(tmp_path: Path, monkeypatch) -> N
     root = _tk_root()
     try:
         app = CliChatApp(root)
-        assert app.mode_var.get() == "Queue"
-        assert app.send_btn.cget("text") == dispatcher_ux.PRIMARY_LABEL["Queue"]
-        assert app._shell_tab_key() == dispatcher_ux.TAB_TASKS
+        assert app.mode_var.get() == "Single"
+        assert app.send_btn.cget("text") == dispatcher_ux.PRIMARY_LABEL["Single"]
+        assert app._shell_tab_key() == dispatcher_ux.TAB_CHATS
+        assert len(app._ux.notebook.tabs()) == 3
     finally:
         root.destroy()
 
@@ -121,6 +125,8 @@ def test_set_busy_disables_notebook(tmp_path: Path, monkeypatch) -> None:
         root.destroy()
 
 
+
+
 @pytest.mark.skipif(os.environ.get("DISPATCHER_NATIVE_TESTS") != "1", reason="native Tk opt-in")
 def test_chrome_setup_copy_uses_button_constants() -> None:
     import tkinter as tk
@@ -134,10 +140,13 @@ def test_chrome_setup_copy_uses_button_constants() -> None:
         app.root = root
         app.chrome_setup_var = tk.StringVar(value="")
         steps = CliChatApp._chrome_setup_steps_text(app)
-        assert "Подключить ChatGPT" in steps
-        assert "не отправляет сообщения" in steps
+        assert dispatcher_ux.CHROME_BTN_CONNECT in steps
+        assert "не отправляются" in steps
         CliChatApp._set_chrome_setup(app, 2, "тест")
         line = app.chrome_setup_var.get()
-        assert line == "тест"
+        assert "Шаг 2/4" in line
+        assert "тест" in line
+        assert "Сейчас:" in dispatcher_ux.chrome_flow_progress(2, waiting_user=True)
+        assert "Далее:" in dispatcher_ux.chrome_flow_progress(2, waiting_user=True)
     finally:
         root.destroy()

@@ -36,19 +36,42 @@ PAD_L = 16
 # --- Chrome button labels (canonical; tests import these) ---
 CHROME_BTN_SHOW = "Показать браузер"
 CHROME_BTN_REFRESH = "Обновить список чатов"
-CHROME_BTN_CONNECT = "Подключить выбранный чат"
+CHROME_BTN_CONNECT = "Подключиться"
+CHROME_BTN_CONNECT_SELECTED = "Подключить выбранный чат"
 CHROME_BTN_HIDE = "Скрыть"
+
+# Sequential ChatGPT connect flow shown on the Chats tab (no fake %).
+CHROME_FLOW_STEPS = (
+    (1, "Подготовка браузера / поиск вкладок"),
+    (2, "Выбор конкретного разговора"),
+    (3, "Проверка подключения"),
+    (4, "Подключено — можно отправлять"),
+)
 
 TAB_TASKS = "tasks"
 TAB_CHATS = "chats"
-TAB_AGENTS = "agents"
-TAB_DIAG = "diag"
+TAB_SETTINGS = "settings"
+# Legacy keys used in handlers/tests — map to settings notebook page.
+TAB_AGENTS = TAB_SETTINGS
+TAB_DIAG = TAB_SETTINGS
 
 TAB_TITLES = {
+    TAB_CHATS: "Чат",
     TAB_TASKS: "Задачи",
-    TAB_CHATS: "Чаты",
-    TAB_AGENTS: "Агенты и подключения",
-    TAB_DIAG: "Диагностика",
+    TAB_SETTINGS: "Настройки",
+}
+
+AGENT_DISPLAY_TO_KEY = {
+    "ChatGPT (браузер)": "Chrome GPT",
+    "Cursor": "Cursor",
+    "Codex": "Codex",
+}
+AGENT_KEY_TO_DISPLAY = {v: k for k, v in AGENT_DISPLAY_TO_KEY.items()}
+AGENT_CHOICES_DISPLAY = tuple(AGENT_DISPLAY_TO_KEY.keys())
+
+SCENARIO_HINT = {
+    TAB_CHATS: "Сообщение одному агенту: ответ справа, локальная история слева.",
+    TAB_TASKS: "Очередь проекта: Codex планирует и проверяет, Cursor — замечания; патч только после подтверждения.",
 }
 
 TASK_KIND_QUEUE = "Queue"
@@ -63,7 +86,7 @@ TASK_KIND_FROM_DISPLAY = {v: k for k, v in TASK_KIND_DISPLAY.items()}
 PRIMARY_LABEL = {
     "Queue": "Добавить задачу",
     "Safe task": "Подготовить план",
-    "Single": "Отправить сообщение",
+    "Single": "Отправить",
     "Relay test": "Запустить проверку",
 }
 
@@ -323,12 +346,10 @@ def normalize_task_kind(display_or_mode: str) -> str:
 def mode_for_tab(tab: str, task_kind: str) -> str:
     kind = normalize_task_kind(task_kind)
     if tab == TAB_TASKS:
-        return kind
+        return TASK_KIND_QUEUE
     if tab == TAB_CHATS:
         return "Single"
-    if tab == TAB_DIAG:
-        return "Relay test"
-    return task_kind  # agents: keep current mode via callback
+    return kind  # settings: keep or switch via extra controls
 
 
 def tab_for_mode(mode: str) -> tuple[str, str]:
@@ -336,27 +357,65 @@ def tab_for_mode(mode: str) -> tuple[str, str]:
     if mode == "Queue":
         return TAB_TASKS, TASK_KIND_QUEUE
     if mode == "Safe task":
-        return TAB_TASKS, TASK_KIND_SAFE
+        return TAB_SETTINGS, TASK_KIND_SAFE
     if mode == "Relay test":
-        return TAB_DIAG, TASK_KIND_QUEUE
+        return TAB_SETTINGS, TASK_KIND_QUEUE
     return TAB_CHATS, TASK_KIND_QUEUE
+
+
+def sync_agent_display_from_key(app: CliChatApp) -> None:
+    if not hasattr(app, "agent_display_var"):
+        return
+    app.agent_display_var.set(
+        AGENT_KEY_TO_DISPLAY.get(app.provider_name.get(), AGENT_CHOICES_DISPLAY[2])
+    )
 
 
 def empty_state_text(mode: str) -> str:
     if mode == "Queue":
-        return "Очередь: укажите проект, опишите задачу, нажмите «Добавить задачу»."
+        return "Укажите проект, опишите задачу внизу и нажмите «Добавить задачу»."
     if mode == "Safe task":
-        return (
-            "Одна задача: цель → «Подготовить план» → подтвердить или отклонить патч."
-        )
+        return "В «Настройках» выберите «Одна задача», задайте проект и нажмите «Подготовить план»."
     if mode == "Relay test":
-        return "Диагностика: короткий обмен Codex ↔ Cursor (до 2 пересылок)."
-    return "Отдельный чат с Codex, Cursor или Chrome GPT (вкладка «Агенты и подключения»)."
+        return "В «Настройках» — Relay test: короткий обмен Codex ↔ Cursor (до 2 пересылок)."
+    return "Выберите агента, при необходимости нажмите «Подключиться», затем отправьте сообщение."
 
 
 def chrome_setup_steps_text() -> str:
-    return ("Нажмите «Подключить ChatGPT»: восстановим выбранный разговор или покажем вкладки Chrome. "
-            "Новый разговор создаётся отдельно. Диспетчер не отправляет сообщения при подключении.")
+    return (
+        "Последовательность: «Подключиться» → выбор вкладки → проверка → «Отправить». "
+        "Сохранённый чат открывается без смены разговора. Новый чат — в «Настройках». "
+        "Сообщения при подключении не отправляются."
+    )
+
+
+def chrome_flow_progress(step: int, *, waiting_user: bool = False, busy: bool = False) -> str:
+    """Visible current + next step for the Chats primary path."""
+    names = {n: label for n, label in CHROME_FLOW_STEPS}
+    step = max(1, min(int(step or 1), 4))
+    current = names[step]
+    nxt = names.get(step + 1, "")
+    if busy:
+        phase = f"Сейчас: {current} (выполняется)"
+    elif waiting_user:
+        phase = f"Сейчас: {current} (ждём вас)"
+    else:
+        phase = f"Сейчас: {current}"
+    return f"{phase} · Далее: {nxt}" if nxt else phase
+
+
+def on_agent_display_selected(app: CliChatApp) -> None:
+    if (
+        getattr(app, "_busy", False)
+        or getattr(app, "_chrome_connecting", False)
+        or getattr(app, "_chrome_picking", False)
+    ):
+        sync_agent_display_from_key(app)
+        return
+    key = AGENT_DISPLAY_TO_KEY.get(app.agent_display_var.get())
+    if key and key != app.provider_name.get():
+        app.provider_name.set(key)
+        app._on_provider_change()
 
 
 def build_dispatcher_ui(app: CliChatApp) -> UxShell:
@@ -368,62 +427,31 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     header = ttk.Frame(root, padding=(PAD_S, PAD_S, PAD_S, 0))
     header.pack(fill=tk.X)
-    app.copy_diagnostics_btn = ttk.Button(header, text="Скопировать диагностику", command=app._copy_diagnostics)
-    app.copy_diagnostics_btn.pack(side=tk.RIGHT)
     ttk.Label(header, text="CLI Chat Dispatcher", style="Header.TLabel").pack(anchor=tk.W)
-
     status_row = ttk.Frame(header)
     status_row.pack(fill=tk.X, pady=(PAD_S, 0))
     status_row.columnconfigure(1, weight=1)
-    app.current_task_var = tk.StringVar(
-        master=root,
-        value="Сейчас: задач нет. Выберите проект и опишите задачу.",
+    ttk.Label(status_row, text="Статус:", style="Muted.TLabel", width=10).grid(
+        row=0, column=0, sticky=tk.W
     )
-    app.agent_activity_var = tk.StringVar(
-        master=root, value="Агенты не запускались; подключения не проверялись."
+    ttk.Label(status_row, textvariable=app.status_var, wraplength=860).grid(
+        row=0, column=1, sticky=tk.W
     )
-    ttk.Label(
-        status_row,
-        text="Контекст:",
-        style="Muted.TLabel",
-        width=14,
-    ).grid(row=0, column=0, sticky=tk.NW)
-    ttk.Label(
-        status_row,
-        textvariable=app.current_task_var,
-        wraplength=820,
-    ).grid(row=0, column=1, sticky=tk.W)
-    ttk.Label(status_row, text="Активность:", style="Muted.TLabel").grid(
-        row=1, column=0, sticky=tk.NW, pady=(2, 0)
-    )
-    ttk.Label(
-        status_row,
-        textvariable=app.agent_activity_var,
-        wraplength=820,
-        style="Muted.TLabel",
-    ).grid(row=1, column=1, sticky=tk.W, pady=(2, 0))
-    ttk.Label(status_row, text="Действие:", style="Muted.TLabel").grid(
-        row=2, column=0, sticky=tk.NW, pady=(2, 0)
-    )
-    ttk.Label(
-        status_row,
-        textvariable=app.status_var,
-        wraplength=820,
-    ).grid(row=2, column=1, sticky=tk.W, pady=(2, 0))
+    # Hidden from main UI; diagnostics copy still includes these fields.
+    app.current_task_var = tk.StringVar(master=root, value="")
+    app.agent_activity_var = tk.StringVar(master=root, value="")
 
     notebook = ttk.Notebook(root)
     notebook.pack(fill=tk.X, padx=PAD_S, pady=(PAD_S, 0))
 
     tab_tasks = ttk.Frame(notebook, padding=PAD_S)
     tab_chats = ttk.Frame(notebook, padding=PAD_S)
-    tab_agents = ttk.Frame(notebook, padding=PAD_S)
-    tab_diag = ttk.Frame(notebook, padding=PAD_S)
+    tab_settings = ttk.Frame(notebook, padding=PAD_S)
 
     pages = {
-        TAB_TASKS: tab_tasks,
         TAB_CHATS: tab_chats,
-        TAB_AGENTS: tab_agents,
-        TAB_DIAG: tab_diag,
+        TAB_TASKS: tab_tasks,
+        TAB_SETTINGS: tab_settings,
     }
     for key, page in pages.items():
         notebook.add(page, text=TAB_TITLES[key])
@@ -431,20 +459,19 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     task_kind_var = tk.StringVar(value=TASK_KIND_DISPLAY[TASK_KIND_QUEUE])
 
-    # --- Tasks tab (grid) ---
-    tasks_panel = ttk.LabelFrame(tab_tasks, text="Режим задач", padding=PAD_S)
+    app.scenario_hint_var = tk.StringVar(value=SCENARIO_HINT[TAB_CHATS])
+
+    # --- Tasks tab ---
+    tasks_panel = ttk.Frame(tab_tasks)
     tasks_panel.pack(fill=tk.X)
     tasks_panel.columnconfigure(1, weight=1)
-    ttk.Label(tasks_panel, text="Тип:").grid(row=0, column=0, sticky=tk.W, pady=2)
-    task_kind_box = ttk.Combobox(
+    ttk.Label(
         tasks_panel,
-        textvariable=task_kind_var,
-        values=tuple(TASK_KIND_DISPLAY.values()),
-        state="readonly",
-        width=18,
-    )
-    task_kind_box.grid(row=0, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
-    app._task_kind_box = task_kind_box
+        textvariable=app.scenario_hint_var,
+        wraplength=880,
+        justify=tk.LEFT,
+        style="Muted.TLabel",
+    ).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
 
     app.queue_roles_label = ttk.Label(
         tasks_panel,
@@ -453,7 +480,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         justify=tk.LEFT,
         style="Muted.TLabel",
     )
-    app.queue_roles_label.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(PAD_S, 0))
+    app.queue_roles_label.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
 
     app.safe_row = ttk.Frame(tab_tasks, padding=(0, PAD_S, 0, 0))
     app.safe_row.columnconfigure(1, weight=1)
@@ -467,18 +494,159 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         style="Secondary.TButton",
         command=app._browse_project,
     ).grid(row=0, column=2, padx=2, pady=2)
-    ttk.Label(app.safe_row, text="Тесты:").grid(row=1, column=0, sticky=tk.W, pady=2)
-    app.test_entry = ttk.Entry(app.safe_row, textvariable=app.test_cmd_var, width=32)
+    details_host = ttk.Frame(app.safe_row)
+    details_host.grid(row=1, column=0, columnspan=4, sticky=tk.EW)
+    task_options, _task_options_open = _collapsible_section(
+        details_host, "Параметры проверки", open_default=False
+    )
+    ttk.Label(task_options, text="Тесты:").grid(row=1, column=0, sticky=tk.W, pady=2)
+    app.test_entry = ttk.Entry(task_options, textvariable=app.test_cmd_var, width=32)
     app.test_entry.grid(row=1, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
     app._bind_entry_clipboard(app.test_entry)
-    ttk.Label(app.safe_row, text="Макс. шагов:").grid(row=1, column=2, sticky=tk.W, padx=(PAD_S, 0))
-    app.steps_entry = ttk.Entry(app.safe_row, textvariable=app.max_steps_var, width=5)
+    ttk.Label(task_options, text="Макс. шагов:").grid(row=1, column=2, sticky=tk.W, padx=(PAD_S, 0))
+    app.steps_entry = ttk.Entry(task_options, textvariable=app.max_steps_var, width=5)
     app.steps_entry.grid(row=1, column=3, sticky=tk.W, padx=4, pady=2)
-    app.queue_step_cap_label = ttk.Label(app.safe_row, text="5 (очередь)")
+    app.queue_step_cap_label = ttk.Label(task_options, text="5 (очередь)")
     app.queue_step_cap_label.grid(row=1, column=3, sticky=tk.W, padx=4)
     app._bind_entry_clipboard(app.steps_entry)
-    app.safe_agent_row = ttk.Frame(tab_tasks)
-    ttk.Label(app.safe_agent_row, text="Агент плана:").pack(side=tk.LEFT)
+    app.safe_row.pack(fill=tk.X)
+
+    # --- Chats tab ---
+    chats_panel = ttk.Frame(tab_chats)
+    chats_panel.columnconfigure(1, weight=1)
+    chats_panel.pack(fill=tk.X)
+    ttk.Label(
+        chats_panel,
+        textvariable=app.scenario_hint_var,
+        wraplength=880,
+        style="Muted.TLabel",
+        justify=tk.LEFT,
+    ).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
+    app.provider_label = ttk.Label(chats_panel, text="Агент:")
+    app.provider_label.grid(row=1, column=0, sticky=tk.W, pady=2)
+    app.agent_display_var = tk.StringVar(
+        value=AGENT_KEY_TO_DISPLAY.get(app.provider_name.get(), AGENT_CHOICES_DISPLAY[2])
+    )
+    app.provider_box = ttk.Combobox(
+        chats_panel,
+        textvariable=app.agent_display_var,
+        values=AGENT_CHOICES_DISPLAY,
+        state="readonly",
+        width=22,
+    )
+    app.provider_box.grid(row=1, column=1, sticky=tk.W, padx=(PAD_S, PAD_M), pady=2)
+    app.provider_box.bind("<<ComboboxSelected>>", lambda _e: on_agent_display_selected(app))
+    app.cli_status_var = tk.StringVar(master=root, value="")
+    ttk.Label(
+        chats_panel,
+        textvariable=app.cli_status_var,
+        style="Muted.TLabel",
+        wraplength=640,
+    ).grid(row=2, column=0, columnspan=3, sticky=tk.W)
+
+    app.selected_chat_var = tk.StringVar(master=root, value="Чат не выбран")
+    app.chrome_selected_var = tk.StringVar(master=root, value="ChatGPT · чат не выбран")
+    app.chrome_connection_var = tk.StringVar(master=root, value="Не подключено")
+    app.chrome_progress_var = tk.StringVar(
+        master=root, value=chrome_flow_progress(1, waiting_user=True)
+    )
+    app.chrome_chat_status = ttk.Label(
+        tab_chats, textvariable=app.chrome_connection_var, wraplength=900, style="Muted.TLabel"
+    )
+    app.chrome_chat_status.pack(anchor=tk.W, pady=(PAD_S, 0))
+    app.chrome_progress_label = ttk.Label(
+        tab_chats, textvariable=app.chrome_progress_var, wraplength=900, style="Muted.TLabel"
+    )
+    app.chrome_progress_label.pack(anchor=tk.W, pady=(2, 0))
+
+    app.chrome_picker = ttk.Frame(tab_chats)
+    ttk.Label(app.chrome_picker, text="Открытые вкладки Chrome:").pack(anchor=tk.W)
+    chrome_chat_list = tk.Listbox(
+        app.chrome_picker,
+        height=4,
+        exportselection=False,
+        font=THEME_FONT_MONO,
+        bg=THEME_PANEL,
+        fg=THEME_FG,
+        selectbackground=THEME_ACCENT,
+        selectforeground="#ffffff",
+    )
+    chrome_chat_list.pack(fill=tk.X, pady=4)
+    chrome_chat_list.bind("<<ListboxSelect>>", lambda _e: app._sync_chrome_ui())
+    chrome_chat_list.bind("<Double-Button-1>", lambda _e: app._chrome_connect_selected())
+    chrome_chat_ids: list[str] = []
+    picker_tools = ttk.Frame(app.chrome_picker)
+    picker_tools.pack(fill=tk.X)
+    ttk.Button(
+        picker_tools, text=CHROME_BTN_REFRESH, command=app._chrome_refresh_chat_list
+    ).pack(side=tk.LEFT)
+
+    chat_toolbar = ttk.Frame(tab_chats)
+    chat_toolbar.pack(fill=tk.X, pady=(PAD_S, 0))
+    manage_row, _manage_open = _collapsible_section(
+        tab_chats, "История и логи (локально)", open_default=False
+    )
+    app.new_chat_btn = ttk.Button(chat_toolbar, text="Новый чат", command=app._new_chat)
+    app.new_chat_btn.pack(side=tk.LEFT)
+    app.change_chrome_btn = ttk.Button(
+        chat_toolbar, text="Сменить чат ChatGPT…", command=app._chrome_choose_chat
+    )
+    for label, action in (("Переименовать", "rename"), ("В архив", "archive"), ("Вернуть", "restore")):
+        ttk.Button(
+            manage_row, text=label, command=lambda a=action: app._manage_local_chat(a)
+        ).pack(side=tk.LEFT, padx=4)
+    ttk.Checkbutton(
+        manage_row,
+        text="Показать архив",
+        variable=app.show_archived_var,
+        command=app._refresh_chats_list,
+    ).pack(side=tk.LEFT, padx=4)
+    ttk.Button(manage_row, text="Копировать лог", command=app._copy_log).pack(side=tk.LEFT, padx=4)
+    ttk.Button(manage_row, text="Папка логов", command=app._open_logs_folder).pack(side=tk.LEFT, padx=4)
+
+    # --- Settings tab ---
+    settings_outer = ttk.Frame(tab_settings)
+    settings_outer.pack(fill=tk.BOTH, expand=True)
+
+    extra_modes, _em_open = _collapsible_section(
+        settings_outer, "Дополнительные режимы (Relay test, одна задача)", open_default=False
+    )
+    extra_modes.columnconfigure(1, weight=1)
+    ttk.Label(extra_modes, text="Тип задачи:").grid(row=0, column=0, sticky=tk.W, pady=2)
+    task_kind_box = ttk.Combobox(
+        extra_modes,
+        textvariable=task_kind_var,
+        values=tuple(TASK_KIND_DISPLAY.values()),
+        state="readonly",
+        width=18,
+    )
+    task_kind_box.grid(row=0, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
+    app._task_kind_box = task_kind_box
+    ttk.Label(
+        extra_modes,
+        text="Relay test — короткий обмен Codex ↔ Cursor без Chrome.",
+        wraplength=720,
+        style="Muted.TLabel",
+        justify=tk.LEFT,
+    ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(PAD_S, 0))
+
+    diag_panel = ttk.Frame(extra_modes)
+    diag_panel.grid(row=2, column=0, columnspan=2, sticky=tk.EW, pady=(PAD_S, 0))
+    ttk.Label(diag_panel, text="Relay — старт с:").pack(side=tk.LEFT)
+    app.relay_starter_box = ttk.Combobox(
+        diag_panel,
+        values=("Codex", "Cursor"),
+        state="readonly",
+        width=14,
+    )
+    app.relay_starter_box.pack(side=tk.LEFT, padx=PAD_S)
+    app.relay_starter_box.set("Codex")
+    app.relay_starter_box.bind("<<ComboboxSelected>>", lambda _e: app._on_relay_starter_change())
+
+    safe_agent_host = ttk.Frame(extra_modes)
+    safe_agent_host.grid(row=3, column=0, columnspan=2, sticky=tk.EW)
+    app.safe_agent_row = ttk.Frame(safe_agent_host)
+    ttk.Label(app.safe_agent_row, text="Агент плана (одна задача):").pack(side=tk.LEFT)
     app.safe_agent_box = ttk.Combobox(
         app.safe_agent_row,
         textvariable=app.provider_name,
@@ -488,28 +656,14 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     )
     app.safe_agent_box.pack(side=tk.LEFT, padx=PAD_S)
     app.safe_agent_box.bind("<<ComboboxSelected>>", lambda _e: app._on_provider_change())
-    app.safe_row.pack(fill=tk.X)
+    app.safe_agent_row.pack(fill=tk.X, pady=(PAD_S, 0))
 
-    # --- Chats tab ---
-    chats_panel = ttk.Frame(tab_chats)
-    chats_panel.columnconfigure(1, weight=1)
-    chats_panel.pack(fill=tk.X)
-    app.provider_label = ttk.Label(chats_panel, text="Провайдер:")
-    app.provider_label.grid(row=0, column=0, sticky=tk.W, pady=2)
-    app.provider_box = ttk.Combobox(
-        chats_panel,
-        textvariable=app.provider_name,
-        values=list(app.providers.keys()),
-        state="readonly",
-        width=16,
+    tech_body, _tech_open = _collapsible_section(
+        settings_outer, "Техническое (сессии, модели, учёт)", open_default=False
     )
-    app.provider_box.grid(row=0, column=1, sticky=tk.W, padx=(PAD_S, PAD_M), pady=2)
-    app.provider_box.bind("<<ComboboxSelected>>", lambda _e: app._on_provider_change())
-
-    chats_details, _ch_open = _collapsible_section(
-        tab_chats, "Расширенные сведения (сессия и модель)", open_default=False
-    )
+    chats_details = ttk.Frame(tech_body)
     chats_details.columnconfigure(1, weight=1)
+    chats_details.pack(fill=tk.X)
     app.session_entry = _readonly_entry_row(
         chats_details,
         0,
@@ -524,31 +678,15 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     ttk.Label(chats_details, textvariable=app.model_var, wraplength=640).grid(
         row=1, column=1, sticky=tk.W, pady=2
     )
+    app.copy_diagnostics_btn = ttk.Button(
+        tech_body,
+        text="Скопировать диагностику",
+        style="Secondary.TButton",
+        command=app._copy_diagnostics,
+    )
+    app.copy_diagnostics_btn.pack(anchor=tk.W, pady=(PAD_S, 0))
 
-    chat_toolbar = ttk.Frame(tab_chats)
-    chat_toolbar.pack(fill=tk.X, pady=(PAD_S, 0))
-    manage_row, _manage_open = _collapsible_section(tab_chats, "Управление локальной историей и логи")
-    ttk.Label(manage_row, text="Только локальная история:").pack(side=tk.LEFT)
-    for label, action in (("Переименовать", "rename"), ("В архив", "archive"), ("Вернуть", "restore")):
-        ttk.Button(manage_row, text=label, command=lambda a=action: app._manage_local_chat(a)).pack(side=tk.LEFT, padx=4)
-    ttk.Checkbutton(manage_row, text="Показать архив", variable=app.show_archived_var, command=app._refresh_chats_list).pack(side=tk.LEFT)
-
-    app.new_chat_btn = ttk.Button(chat_toolbar, text="Новый чат", command=app._new_chat)
-    app.new_chat_btn.pack(side=tk.LEFT)
-    app.change_chrome_btn = ttk.Button(chat_toolbar, text="Выбрать чат Chrome…", command=app._chrome_choose_chat)
-    ttk.Button(manage_row, text="Копировать лог", command=app._copy_log).pack(side=tk.LEFT, padx=4)
-    ttk.Button(manage_row, text="Папка логов", command=app._open_logs_folder).pack(side=tk.LEFT, padx=4)
-    app.selected_chat_var = tk.StringVar(master=root, value="Чат не выбран")
-    # Selected chat and connection are always visible in the shared header.
-    app.chrome_selected_var = tk.StringVar(master=root, value="Chrome GPT · чат не выбран")
-    app.chrome_connection_var = tk.StringVar(master=root, value="Chrome GPT: подключение не проверено")
-    app.chrome_chat_status = ttk.Label(tab_chats, textvariable=app.chrome_connection_var, wraplength=900)
-
-    # --- Agents tab ---
-    agents_outer = ttk.Frame(tab_agents)
-    agents_outer.pack(fill=tk.BOTH, expand=True)
-
-    models_frame = ttk.LabelFrame(agents_outer, text="Модели CLI", padding=PAD_S)
+    models_frame = ttk.LabelFrame(tech_body, text="Модели CLI", padding=PAD_S)
     models_frame.columnconfigure(1, weight=1)
     models_frame.pack(fill=tk.X, pady=(0, PAD_S))
     ttk.Label(models_frame, text="Codex:").grid(row=0, column=0, sticky=tk.W, pady=2)
@@ -604,49 +742,74 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
             justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(PAD_S, 0))
 
-    app.chrome_row = ttk.LabelFrame(
-        agents_outer, text="ChatGPT в браузере", padding=PAD_S
-    )
-    app.chrome_row.pack(fill=tk.X, pady=(0, PAD_S), before=models_frame)
-    app.chrome_connect_btn = ttk.Button(app.chrome_row, text="Подключить ChatGPT",
-        style="Primary.TButton", command=app._chrome_main_action)
-    app.chrome_connect_btn.pack(anchor=tk.W)
-    ttk.Label(app.chrome_row, textvariable=app.chrome_connection_var, wraplength=900).pack(anchor=tk.W, pady=4)
-    ttk.Label(app.chrome_row, textvariable=app.chrome_selected_var, wraplength=900).pack(anchor=tk.W)
     app.chrome_setup_var.set(chrome_setup_steps_text())
-    ttk.Label(app.chrome_row, textvariable=app.chrome_setup_var, wraplength=900,
-              justify=tk.LEFT).pack(anchor=tk.W, pady=4)
-    app.chrome_picker = ttk.Frame(app.chrome_row)
-    ttk.Label(app.chrome_picker, text="Открытые вкладки Chrome (не локальная история):").pack(anchor=tk.W)
-    chrome_chat_list = tk.Listbox(app.chrome_picker, height=4, exportselection=False,
-        font=THEME_FONT_MONO, bg=THEME_PANEL, fg=THEME_FG,
-        selectbackground=THEME_ACCENT, selectforeground="#ffffff")
-    chrome_chat_list.pack(fill=tk.X, pady=4)
-    chrome_chat_list.bind("<<ListboxSelect>>", lambda _e: app._sync_chrome_ui())
-    chrome_chat_list.bind("<Double-Button-1>", lambda _e: app._chrome_connect_selected())
-    chrome_chat_ids: list[str] = []
-    picker_tools = ttk.Frame(app.chrome_picker)
-    picker_tools.pack(fill=tk.X)
-    ttk.Button(picker_tools, text=CHROME_BTN_REFRESH, command=app._chrome_refresh_chat_list).pack(side=tk.LEFT)
-    ttk.Button(picker_tools, text="Создать новый чат Chrome…", command=app._chrome_first_run).pack(side=tk.LEFT, padx=8)
     app.chrome_seed_var = tk.StringVar(master=root, value="")
-    app.chrome_seed_row = ttk.Frame(app.chrome_row)
-    ttk.Entry(app.chrome_seed_row, textvariable=app.chrome_seed_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True)
-    ttk.Button(app.chrome_seed_row, text="Копировать текст", command=lambda: copy_stringvar_to_clipboard(root, app.chrome_seed_var)).pack(side=tk.LEFT, padx=8)
-    ttk.Button(app.chrome_seed_row, text="Приостановить подключение", command=app._cancel_chrome_setup).pack(side=tk.LEFT)
-    chrome_advanced, _advanced_open = _collapsible_section(app.chrome_row, "Технические действия и проверка неопределённой отправки")
-    app.chrome_pin_entry = _readonly_entry_row(chrome_advanced, 0, "Conversation ID:", app.chrome_pin_var, root, width=36)
-    tools = ttk.Frame(chrome_advanced)
-    tools.grid(row=1, column=0, columnspan=3, sticky=tk.W)
+    # Seed wait belongs on Chats (visible sequence), not only in technical settings.
+    app.chrome_seed_row = ttk.Frame(tab_chats)
+    ttk.Label(
+        app.chrome_seed_row,
+        text="Текст для одного ручного сообщения в новом пустом чате Chrome:",
+        style="Muted.TLabel",
+    ).pack(anchor=tk.W)
+    seed_tools = ttk.Frame(app.chrome_seed_row)
+    seed_tools.pack(fill=tk.X, pady=(4, 0))
+    ttk.Entry(seed_tools, textvariable=app.chrome_seed_var, state="readonly").pack(
+        side=tk.LEFT, fill=tk.X, expand=True
+    )
+    ttk.Button(
+        seed_tools,
+        text="Копировать текст",
+        command=lambda: copy_stringvar_to_clipboard(root, app.chrome_seed_var),
+    ).pack(side=tk.LEFT, padx=8)
+    ttk.Button(
+        seed_tools,
+        text="Приостановить подключение",
+        command=app._cancel_chrome_setup,
+    ).pack(side=tk.LEFT)
+    chrome_advanced, _advanced_open = _collapsible_section(
+        tech_body, "ChatGPT: технические действия и неопределённая отправка", open_default=False
+    )
+    app.chrome_row = chrome_advanced
+    app.chrome_connect_btn = ttk.Button(
+        chrome_advanced,
+        text=CHROME_BTN_CONNECT,
+        style="Secondary.TButton",
+        command=app._chrome_main_action,
+    )
+    app.chrome_connect_btn.pack(anchor=tk.W, pady=(0, PAD_S))
+    ttk.Button(
+        chrome_advanced,
+        text="Создать новый чат Chrome…",
+        command=app._chrome_first_run,
+    ).pack(anchor=tk.W, pady=2)
+    ttk.Label(
+        chrome_advanced,
+        textvariable=app.chrome_setup_var,
+        wraplength=900,
+        justify=tk.LEFT,
+        style="Muted.TLabel",
+    ).pack(anchor=tk.W, pady=4)
+    pin_fields = ttk.Frame(chrome_advanced)
+    pin_fields.pack(fill=tk.X)
+    app.chrome_pin_entry = _readonly_entry_row(
+        pin_fields, 1, "Conversation ID:", app.chrome_pin_var, root, width=36
+    )
+    tools = ttk.Frame(pin_fields)
+    tools.grid(row=2, column=0, columnspan=3, sticky=tk.W)
     ttk.Button(tools, text=CHROME_BTN_SHOW, command=app._chrome_show_window).pack(side=tk.LEFT)
     ttk.Button(tools, text=CHROME_BTN_HIDE, command=app._chrome_hide_window).pack(side=tk.LEFT, padx=8)
-    ttk.Button(tools, text="Я проверил результат отправки в браузере", command=app._chrome_result_checked).pack(side=tk.LEFT)
-
-    budget_frame = ttk.LabelFrame(agents_outer, text="Учёт запросов", padding=PAD_S)
-    budget_frame.pack(fill=tk.X)
-    ttk.Label(budget_frame, textvariable=app.budget_var, style="Muted.TLabel").pack(
-        anchor=tk.W
+    ttk.Button(tools, text=CHROME_BTN_REFRESH, command=app._chrome_refresh_chat_list).pack(
+        side=tk.LEFT, padx=8
     )
+    ttk.Button(
+        tools,
+        text="Я проверил результат отправки в браузере",
+        command=app._chrome_result_checked,
+    ).pack(side=tk.LEFT, padx=8)
+
+    budget_frame = ttk.LabelFrame(tech_body, text="Учёт запросов", padding=PAD_S)
+    budget_frame.pack(fill=tk.X, pady=(PAD_S, 0))
+    ttk.Label(budget_frame, textvariable=app.budget_var, style="Muted.TLabel").pack(anchor=tk.W)
     budget_details, _bd_open = _collapsible_section(
         budget_frame, "Подробнее о счётчиках", open_default=False
     )
@@ -657,29 +820,6 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         style="Muted.TLabel",
         justify=tk.LEFT,
     ).pack(anchor=tk.W)
-
-    # --- Diagnostics tab ---
-    diag_panel = ttk.Frame(tab_diag)
-    diag_panel.pack(fill=tk.X)
-    diag_panel.columnconfigure(1, weight=1)
-    ttk.Label(diag_panel, text="Старт с:").grid(row=0, column=0, sticky=tk.W, pady=2)
-    app.relay_starter_box = ttk.Combobox(
-        diag_panel,
-        values=("Codex", "Cursor"),
-        state="readonly",
-        width=14,
-    )
-    app.relay_starter_box.grid(row=0, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
-    app.relay_starter_box.set("Codex")
-    app.relay_starter_box.bind(
-        "<<ComboboxSelected>>", lambda _e: app._on_relay_starter_change()
-    )
-    ttk.Label(
-        diag_panel,
-        text="Короткий обмен Codex ↔ Cursor в sandbox, без Chrome GPT.",
-        wraplength=880,
-        style="Muted.TLabel",
-    ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(PAD_S, 0))
 
     # --- Shared body ---
     body = ttk.Panedwindow(root, orient=tk.HORIZONTAL)
@@ -696,7 +836,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         style="Secondary.TButton",
         command=app._on_left_list_activate,
     )
-    open_selected_btn.pack(side=tk.BOTTOM, fill=tk.X, pady=4)
+    # Open a history entry by double-click or Enter; no extra main button.
     app.chats_list = tk.Listbox(
         left,
         exportselection=False,
@@ -711,6 +851,8 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         highlightbackground=THEME_BORDER,
     )
     app.chats_list.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+    app.chats_list.bind("<Double-Button-1>", lambda _e: app._on_left_list_activate())
+    app.chats_list.bind("<Return>", lambda _e: app._on_left_list_activate())
 
     right = ttk.Panedwindow(body, orient=tk.VERTICAL)
     body.add(right, weight=4)
@@ -740,6 +882,8 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app._bind_chat_clipboard(app.chat)
 
     ev_frame = ttk.Frame(right, padding=(0, 4, 0, 0))
+    app.ev_frame = ev_frame
+    app._right_pane = right
     right.add(ev_frame, weight=1)
     ttk.Label(ev_frame, text="События агентов", style="Muted.TLabel").pack(anchor=tk.W)
     app.events = scrolledtext.ScrolledText(
@@ -807,7 +951,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         command=app._stop,
         state=tk.DISABLED,
     )
-    app.stop_btn.pack(side=tk.LEFT, padx=PAD_S)
+    # Stop appears while an operation is running.
 
     approve_frame = ttk.LabelFrame(btns, text="Запрос на изменения", padding=(PAD_S, 2))
     app._approval_frame = approve_frame
@@ -836,9 +980,9 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         command=app._manual_resume,
         state=tk.DISABLED,
     )
-    app.resume_btn.pack(side=tk.LEFT, padx=PAD_S)
+    # Continue appears only after a queue pause.
     ttk.Button(
-        btns,
+        manage_row,
         text="Папка отчётов",
         style="Secondary.TButton",
         command=app._open_logs_folder,
@@ -859,7 +1003,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app.hint.pack(in_=help_body, anchor=tk.W)
 
     app._shell_pages = pages
-    app._selected_page = TAB_TASKS
+    app._selected_page = TAB_CHATS
     shell = UxShell(
         notebook=notebook,
         tab_ids=tab_ids,
@@ -867,11 +1011,19 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         empty_state_var=empty_state_var,
         chrome_chat_list=chrome_chat_list,
         chrome_chat_ids=chrome_chat_ids,
-        _last_tab=TAB_TASKS,
+        _last_tab=TAB_CHATS,
     )
     app._ux = shell
 
     def on_task_kind(_e=None) -> None:
+        kind = normalize_task_kind(task_kind_var.get())
+        if kind == TASK_KIND_SAFE:
+            app.mode_var.set("Safe task")
+            select_tab(shell, TAB_TASKS)
+        else:
+            app.mode_var.set("Queue")
+            select_tab(shell, TAB_TASKS)
+        app._on_mode_change()
         app._apply_mode_from_shell()
 
     task_kind_box.bind("<<ComboboxSelected>>", on_task_kind)
@@ -887,10 +1039,11 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 def sync_primary_button(app: CliChatApp) -> None:
     mode = app.mode_var.get()
     app.send_btn.configure(text=PRIMARY_LABEL.get(mode, "Отправить"))
-    if hasattr(app, "chrome_connection_var"):
-        app._sync_chrome_ui()
     if hasattr(app, "_ux"):
         app._ux.empty_state_var.set(empty_state_text(mode))
+    # Chrome sync may replace empty_state with current/next connect step near primary.
+    if hasattr(app, "chrome_connection_var"):
+        app._sync_chrome_ui()
 
 
 def set_notebook_busy(shell: UxShell, busy: bool) -> None:

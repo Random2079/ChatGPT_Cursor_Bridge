@@ -1,3 +1,7 @@
+> **Актуальный продукт в этой ветке — CLI Chat Dispatcher.**
+> Начать с [MAP.md](MAP.md), [CLI README](cli_dispatcher/README.md) и [передачи контекста](HANDOFF_CURRENT.md).
+> Ниже сохранено прежнее описание CDP Bridge как справка; не запускать его вместо Dispatcher.
+
 # ChatGPT ↔ Cursor Bridge (MVP)
 
 Локальный Windows-мост между чатом **ChatGPT (браузер)** и **Cursor**: без OpenAI API и без внутренних API Cursor. Обмен через Copy / Paste / Enter и маркеры в тексте ответа.
