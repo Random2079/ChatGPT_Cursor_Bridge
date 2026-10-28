@@ -498,6 +498,7 @@ class CliChatApp:
         return self._show_text_window("Проверьте полный патч и команды", text, confirm=True)
 
     def _open_selected_chat(self) -> None:
+        """Show selected local history only — never auto-connect or start Chrome."""
         if self._busy or getattr(self, "_chrome_connecting", False):
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
@@ -506,14 +507,20 @@ class CliChatApp:
             return
         sel = self.chats_list.curselection()
         if not sel:
+            self.status_var.set("Выберите чат в локальной истории и нажмите «Открыть выбранное».")
             messagebox.showinfo("Chats", "Select a chat in the list.")
             return
         idx = int(sel[0])
         if idx < 0 or idx >= len(self._chat_id_by_list_index):
+            self.status_var.set("Выбранная строка не соответствует локальной записи. Список не менялся.")
             return
         chat_id = self._chat_id_by_list_index[idx]
         meta = self.store.open_chat(chat_id)
         if meta is None:
+            self.status_var.set(
+                "Локальная запись не найдена. История на диске не удалялась; обновите список."
+            )
+            self._refresh_chats_list()
             return
         # Align mode/provider with opened chat when possible
         if meta.mode in ("Single", "Relay test", "Safe task", "Queue"):
@@ -532,10 +539,16 @@ class CliChatApp:
                 provider=meta.provider or meta.key,
             )
         )
-        if meta.key == "Chrome GPT" and meta.session_id:
-            self._chrome_connect_picked(meta.session_id, restore=True)
+        count = meta.message_count
+        if count == 0:
+            detail = f"Локальная история пуста: {meta.title}"
         else:
-            self.status_var.set(f"Открыта локальная история: {meta.title}")
+            detail = f"Открыта локальная история: {meta.title} · сообщений: {count}"
+        if meta.key == "Chrome GPT":
+            detail += (
+                " · просмотр offline; для отправки нажмите «Подключить ChatGPT»"
+            )
+        self.status_var.set(detail)
 
     def _clear_events(self) -> None:
         self.events.configure(state=tk.NORMAL)
