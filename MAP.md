@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-29 (stage0: ACK floor verify + docs/TZ bootstrap под `project_loop`). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-29 (CDP timeout/cancel consistency: real evaluate timeout, pending cancel, insert budget ≤8s, ACK floor 0.35s). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
@@ -27,7 +27,8 @@
 | **0** | ACK floor verify + TZ/docs/MAP | ✅ `170fafd`: 14 passed / 1 native skipped |
 | **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ `00e2809`: 36 offline tests; защищённый WIP неизменён |
 | **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
-| **Live** | Новые live Chrome sends | 🟡 разрешённая попытка остановлена на insert; цикл НЕ пройден |
+| **Live** | Новые live Chrome sends | 🟡 попытка `79fa370d` остановлена на insert (budget=2s / ~70k); цикл НЕ пройден |
+| **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | 🟡 offline-правка после `79fa370d`; live не перепроверялся |
 
 ## Проверка перед live — 2026-10-29
 
@@ -44,12 +45,12 @@
 - Следующее: пользователь проверяет, появился ли текст/черновик задачи в выбранном тестовом чате; затем диагностика CDP/insert без повторения старого payload. Не трогать обычные чаты.
 - Runtime-отчёт: `C:/Dev/DS/ChatGPT_Cursor_Bridge/work/dispatcher-live-acceptance/result.json`. Полный автоматический прогон UI при этой попытке не проверялся: использован существующий ProjectLoopRunner напрямую.
 
-## ⬜ Следующий шаг — проверка новой uncertain-операции
+## ⬜ Следующий шаг
 
-1. Закрыть Dispatcher штатно и открыть существующий ярлык, чтобы загрузить код. Авторизации Cursor CLI/version проверены read-only.
-2. Пользователь выбирает отдельный тестовый чат и маленькую задачу; preview+разрешение обязательны. Пока нет разрешения — не Send/не browser automation.
-3. Подтвердить живой полный GPT Chrome→Cursor edit→host check→GPT acceptance. Офлайн-проверки не выдавать за этот live результат.
-4. React и параллельные исполнители — позже. Обычный личный Chrome-чат пользователя не трогать.
+1. Offline CDP timeout/cancel слой закрыть коммитом (без live Send, без повтора `79fa370d`).
+2. Пользователь вручную смотрит uncertain insert в тестовом чате; digest не повторять.
+3. Только после явного «да»: маленькая live-задача в отдельном чате (не 70k pack). Офлайн ≠ live.
+4. React / параллельные исполнители — позже. Личный Chrome-чат не трогать.
 
 ## 🔒 Сохранность / запреты
 

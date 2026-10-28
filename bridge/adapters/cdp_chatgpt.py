@@ -232,16 +232,25 @@ class ChatGPTCdpAdapter(AgentAdapter):
         if cancel and cancel():
             raise AdapterSendUncertain("ChatGPT send cancelled — outcome unknown; refuse retry")
 
+    def _phase_cdp_budget(self, phase: str, timeout: float) -> float:
+        """Per-phase CDP evaluate ceiling. Insert may use up to 8s; others stay ≤2s."""
+        cap = 8.0 if phase == "insert" else 2.0
+        return max(0.001, min(cap, float(timeout or 2.0)))
+
     def _evaluate_send_phase(
         self, expression: str, *, phase: str, cancel: Callable[[], bool] | None,
         timeout: float = 2.0,
     ) -> dict:
         self._raise_if_cancelled(cancel)
+        budget = self._phase_cdp_budget(phase, timeout)
         try:
-            result = self._cdp.evaluate(expression, await_promise=False, timeout=max(.001, min(2.0, timeout)))
+            result = self._cdp.evaluate(expression, await_promise=False, timeout=budget)
         except Exception as exc:
+            # Empty TimeoutError / ConnectionError used to render as "refuse retry ()".
+            detail = str(exc).strip() or type(exc).__name__
             raise AdapterSendUncertain(
-                f"ChatGPT phase={phase}: CDP result lost; refuse retry ({exc})"
+                f"ChatGPT phase={phase}: CDP result lost "
+                f"(budget={budget:.2f}s); refuse retry ({detail})"
             ) from exc
         self._raise_if_cancelled(cancel)
         if not isinstance(result, dict):

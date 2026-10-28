@@ -57,20 +57,38 @@ def reply_js(pin, turn_id, text):
     })()''')
 
 
+# ACK near-deadline polls must never drop below this CDP floor.
+_ACK_CDP_FLOOR = 0.35
+_DEFAULT_PHASE_CAP = 2.0
+# Insert of large coordinator packs (tens of KB) needs a separate capped budget —
+# not a blind raise of ack/probe/click timeouts.
+_INSERT_PHASE_CAP = 8.0
+_INSERT_CHARS_PER_EXTRA_SEC = 20_000
+
+
+def dispatcher_phase_budget(phase: str, timeout: float, expression: str = "") -> float:
+    """Dispatcher CDP budgets: ACK floor 0.35s; insert sized ≤8s; other phases ≤2s."""
+    if phase == "insert":
+        # Whole extra seconds per 20k chars — avoids float noise on tiny inserts.
+        extra = len(expression) // _INSERT_CHARS_PER_EXTRA_SEC
+        return float(max(2, min(int(_INSERT_PHASE_CAP), 2 + extra)))
+    return max(_ACK_CDP_FLOOR, min(_DEFAULT_PHASE_CAP, float(timeout or 2.0)))
+
+
 class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
     def _evaluate_send_phase(self, expression, *, phase, cancel=None, timeout=2.0):
-        # Late ACK polls used to pass ~1ms CDP budgets → empty TimeoutError →
-        # "CDP result lost; refuse retry ()" even after a successful click.
-        budget = max(0.35, min(2.0, float(timeout or 2.0)))
+        expression = dispatcher_phase(expression, phase)
+        budget = dispatcher_phase_budget(phase, timeout, expression)
         try:
             result = super()._evaluate_send_phase(
-                dispatcher_phase(expression, phase),
+                expression,
                 phase=phase,
                 cancel=cancel,
                 timeout=budget,
             )
         except AdapterSendUncertain as exc:
             msg = str(exc)
+            # Normalize empty/opaque losses (incl. bare TimeoutError) with phase+budget.
             if "refuse retry ()" in msg or msg.rstrip().endswith("()"):
                 raise AdapterSendUncertain(
                     f"ChatGPT phase={phase}: CDP evaluate timed out or dropped "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import threading
 import urllib.request
@@ -37,11 +38,18 @@ class _AsyncCdp:
 
         async def reader() -> None:
             assert self.ws is not None
-            async for raw in self.ws:
-                msg = json.loads(raw)
-                mid = msg.get("id")
-                if mid in self._pending:
-                    self._pending[mid].set_result(msg)
+            try:
+                async for raw in self.ws:
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    fut = self._pending.get(mid) if mid is not None else None
+                    if fut is not None and not fut.done():
+                        fut.set_result(msg)
+            finally:
+                # Connection drop / reader exit: fail waiters so callers do not hang.
+                for mid, fut in list(self._pending.items()):
+                    if not fut.done():
+                        fut.set_exception(ConnectionError("CDP connection closed"))
 
         self._reader = asyncio.create_task(reader())
         if self.enable_runtime:
@@ -50,6 +58,11 @@ class _AsyncCdp:
     async def close(self) -> None:
         if self._reader:
             self._reader.cancel()
+            try:
+                await self._reader
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._reader = None
         if self.ws:
             await self.ws.close()
 
@@ -67,9 +80,16 @@ class _AsyncCdp:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         self._pending[msg_id] = fut
-        await self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
         try:
-            resp = await asyncio.wait_for(fut, timeout=timeout)
+            await self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+            try:
+                resp = await asyncio.wait_for(fut, timeout=timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                # Abandon late CDP replies so a timed-out/cancelled call cannot
+                # complete later and look like a successful phase.
+                if not fut.done():
+                    fut.cancel()
+                raise
         finally:
             self._pending.pop(msg_id, None)
         if "error" in resp:
@@ -80,7 +100,9 @@ class _AsyncCdp:
             )
         return resp.get("result") or {}
 
-    async def evaluate(self, expression: str, await_promise: bool = True) -> Any:
+    async def evaluate(
+        self, expression: str, await_promise: bool = True, timeout: float = 20.0
+    ) -> Any:
         result = await self.call(
             "Runtime.evaluate",
             {
@@ -88,6 +110,7 @@ class _AsyncCdp:
                 "returnByValue": True,
                 "awaitPromise": await_promise,
             },
+            timeout=timeout,
             await_promise=await_promise,
         )
         if result.get("exceptionDetails"):
@@ -132,36 +155,51 @@ class SyncCdp:
         if self._closed:
             raise RuntimeError("CDP session closed")
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            # Cancel the in-flight CDP wait so a late reply cannot finish after
+            # the caller already treated the phase as timed out / uncertain.
+            fut.cancel()
+            raise TimeoutError(f"CDP call timed out after {timeout:.2f}s") from None
+        except concurrent.futures.CancelledError as exc:
+            raise RuntimeError("CDP call cancelled") from exc
 
     def call(self, method: str, params: dict | None = None, timeout: float = 20.0) -> dict:
         assert self._cdp is not None
-        return self._submit(self._cdp.call(method, params, timeout=timeout), timeout=timeout + 5)
+        # Inner asyncio timeout fires first; submit margin covers thread handoff.
+        return self._submit(self._cdp.call(method, params, timeout=timeout), timeout=timeout + 1.0)
 
     def evaluate(self, expression: str, await_promise: bool = True, timeout: float = 30.0) -> Any:
         if self._closed:
             raise RuntimeError("CDP session closed")
         assert self._cdp is not None
-        return self._submit(self._cdp.evaluate(expression, await_promise), timeout=timeout)
+        # Pass the real timeout into Runtime.evaluate (previously only the
+        # thread wait used it while the CDP wait stayed at 20s default).
+        return self._submit(
+            self._cdp.evaluate(expression, await_promise, timeout=timeout),
+            timeout=timeout + 1.0,
+        )
 
     def click_aria_label(self, label: str, timeout: float = 20.0) -> bool:
         """Click element by aria-label via CDP mouse events (no OS mouse)."""
 
         async def _click() -> bool:
             assert self._cdp is not None
-            await self._cdp.call("DOM.enable")
-            doc = await self._cdp.call("DOM.getDocument", {"depth": 1})
+            await self._cdp.call("DOM.enable", timeout=timeout)
+            doc = await self._cdp.call("DOM.getDocument", {"depth": 1}, timeout=timeout)
             root_id = doc["root"]["nodeId"]
             # Escape quotes in label
             safe = label.replace("\\", "\\\\").replace('"', '\\"')
             q = await self._cdp.call(
                 "DOM.querySelector",
                 {"nodeId": root_id, "selector": f'button[aria-label="{safe}"]'},
+                timeout=timeout,
             )
             node_id = q.get("nodeId") or 0
             if not node_id:
                 return False
-            box = await self._cdp.call("DOM.getBoxModel", {"nodeId": node_id})
+            box = await self._cdp.call("DOM.getBoxModel", {"nodeId": node_id}, timeout=timeout)
             content = (box.get("model") or {}).get("content") or []
             if len(content) < 8:
                 return False
@@ -179,10 +217,11 @@ class SyncCdp:
                         "button": btn,
                         "clickCount": 1,
                     },
+                    timeout=timeout,
                 )
             return True
 
-        return bool(self._submit(_click(), timeout=timeout))
+        return bool(self._submit(_click(), timeout=timeout + 1.0))
 
     def close(self) -> None:
         if self._closed:
