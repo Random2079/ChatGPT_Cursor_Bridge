@@ -79,6 +79,35 @@ class CursorCliProvider:
             else:
                 proc.terminate()
 
+    def execute(
+        self,
+        prompt: str,
+        *,
+        session_id: str | None = None,
+        on_delta: OnDelta | None = None,
+        on_status: OnStatus | None = None,
+        on_event: OnEvent | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        workspace: Path | None = None,
+        idle_timeout: float | None = None,
+        model: str | None = "auto",
+    ) -> TurnResult:
+        """Real edit/default agent: omit ``--mode``, model auto, never force/yolo."""
+        return self.send(
+            prompt,
+            session_id=session_id,
+            on_delta=on_delta,
+            on_status=on_status,
+            on_event=on_event,
+            should_stop=should_stop,
+            workspace=workspace,
+            mode="execute",
+            force=False,
+            idle_timeout=idle_timeout,
+            model=(model or "auto").strip() or "auto",
+            auto_review=True,
+        )
+
     def send(
         self,
         prompt: str,
@@ -93,6 +122,7 @@ class CursorCliProvider:
         force: bool = True,
         idle_timeout: float | None = None,
         model: str | None = None,
+        auto_review: bool = False,
     ) -> TurnResult:
         base = find_agent_cmd()
         if base is None:
@@ -104,32 +134,53 @@ class CursorCliProvider:
         cwd = workspace or self.workspace
         cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
+        mode_key = (mode or "ask").strip().lower()
+        is_execute = mode_key in ("execute", "agent", "edit")
+        # Execute/edit never uses --force / yolo; ask/plan keep caller force flag.
+        use_force = bool(force) and not is_execute
         pass_model = (model or "").strip() or self.model_override
+        if is_execute and not pass_model:
+            pass_model = "auto"
         reported: str | None = pass_model or read_cursor_env_model()
         self.last_model = reported
         idle = self.idle_timeout if idle_timeout is None else idle_timeout
 
         if on_event:
-            on_event(CliEvent("stage", f"CLI started · mode={mode}", provider=self.name))
+            on_event(
+                CliEvent(
+                    "stage",
+                    f"CLI started · mode={'default-agent' if is_execute else mode_key}",
+                    provider=self.name,
+                )
+            )
             on_event(CliEvent("status", "model", reported or UNKNOWN, provider=self.name))
 
-        use_mode = mode if mode in ("ask", "plan") else "ask"
         cmd = [
             *base,
             "-p",
             "--trust",
-            "--mode",
-            use_mode,
             "--output-format",
             "stream-json",
             "--workspace",
             str(cwd),
         ]
-        # Safe task passes force=False — never yolo / auto-approve tools.
-        if force:
-            cmd.insert(len(base) + 1, "--force")
+        # Default CLI agent/edit = omit --mode (do not invent --mode agent).
+        if not is_execute:
+            use_mode = mode_key if mode_key in ("ask", "plan") else "ask"
+            # Insert after --trust so flags stay contiguous before prompt.
+            trust_i = cmd.index("--trust")
+            cmd[trust_i + 1 : trust_i + 1] = ["--mode", use_mode]
         else:
+            use_mode = "default-agent"
+
+        # Safe task / execute: never yolo. Sandbox flag only where platform supports it.
+        # Windows Cursor CLI rejects ``--sandbox enabled`` — omit there (ask/plan fix).
+        if use_force:
+            cmd.insert(len(base) + 1, "--force")
+        elif os.name != "nt":
             cmd.extend(["--sandbox", "enabled"])
+        if auto_review or is_execute:
+            cmd.append("--auto-review")
         if pass_model:
             cmd.extend(["--model", pass_model])
         if session_id:
@@ -139,7 +190,8 @@ class CursorCliProvider:
         if on_status:
             on_status(
                 f"Cursor agent → {use_mode}"
-                f"{' force' if force else ' no-force'}"
+                f"{' force' if use_force else ' no-force'}"
+                f"{' auto-review' if (auto_review or is_execute) else ''}"
                 f" · {'resume ' + session_id if session_id else 'new chat'}"
             )
 

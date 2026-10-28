@@ -166,6 +166,8 @@ def test_cursor_parses_stream_json(tmp_path: Path) -> None:
 
 
 def test_cursor_safe_plan_no_force(tmp_path: Path) -> None:
+    import os
+
     provider = CursorCliProvider(tmp_path)
     with (
         patch(
@@ -179,7 +181,11 @@ def test_cursor_safe_plan_no_force(tmp_path: Path) -> None:
     cmd = popen.call_args[0][0]
     assert "--mode" in cmd and "plan" in cmd
     assert "--force" not in cmd
-    assert "--sandbox" in cmd and "enabled" in cmd
+    # Windows Cursor CLI rejects --sandbox enabled; only non-Windows keep it.
+    if os.name == "nt":
+        assert "--sandbox" not in cmd
+    else:
+        assert "--sandbox" in cmd and "enabled" in cmd
 
 
 def test_cursor_resume_flag(tmp_path: Path) -> None:

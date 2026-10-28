@@ -25,7 +25,7 @@
 | Stage | Суть | Статус |
 |-------|------|--------|
 | **0** | ACK floor verify + TZ/docs/MAP | ✅ проверено координатором, закрыто этим коммитом |
-| **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ⬜ |
+| **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ 36 offline tests; защищённый WIP неизменён |
 | **2** | UI «Проектная задача» + offline acceptance | ⬜ |
 | **Live** | Новые live Chrome sends | ⬜ отдельное разрешение |
 
@@ -66,9 +66,9 @@
 
 ## Песочница (автономные правки)
 
-См. `SANDBOX.md`. Worktree: ветка `ai/task-XXX` → `C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\…`.  
-Скрипты: `tools/sandbox_status.ps1`, `tools/sandbox_new.ps1`.  
-Запрещено автоматически: merge / push / reset / delete branch; секреты и `.env` не трогать.  
+См. `SANDBOX.md`. Worktree: ветка `ai/task-XXX` → `C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\…`.
+Скрипты: `tools/sandbox_status.ps1`, `tools/sandbox_new.ps1`.
+Запрещено автоматически: merge / push / reset / delete branch; секреты и `.env` не трогать.
 Роли: GPT-6 координатор, Cursor Auto исполнитель, Astra только по запросу.
 
 ## Цепочка
@@ -184,11 +184,11 @@ app.py / tools/run_live_test.py
 
 ## CLI Chat Dispatcher (отдельный продукт, не CDP Bridge)
 
-📍 Песочница `ai/cli-chat-dispatcher` · канон: `cli_dispatcher/README.md`  
-🎯 Modes: Single · Relay · Safe task · Queue  
-✅ Providers: Codex CLI · Cursor CLI · **Chrome GPT** (CDP reuse adapter, **no** Bridge journal)  
-✅ Budget foundation: `budget.json` request counts + escalate=OFF · pin `/c/`  
-⬜ Live Chrome GPT — только по разрешению · Queue ещё без Chrome GPT hops  
+📍 Песочница `ai/cli-chat-dispatcher` · канон: `cli_dispatcher/README.md`
+🎯 Modes: Single · Relay · Safe task · Queue
+✅ Providers: Codex CLI · Cursor CLI · **Chrome GPT** (CDP reuse adapter, **no** Bridge journal)
+✅ Budget foundation: `budget.json` request counts + escalate=OFF · pin `/c/`
+⬜ Live Chrome GPT — только по разрешению · Queue ещё без Chrome GPT hops
 🚫 Нет parallel / yolo / auto-retry / merge-push / правок `send_journal`
 
 ## UX Dispatcher — 2026-10-21
