@@ -190,23 +190,24 @@ def test_start_bridge_chrome_helper_mocked(monkeypatch) -> None:
     assert calls and calls[0].get("port") == 9222
 
 
-def test_connect_keeps_chrome_visible_until_setup() -> None:
-    """Connect must not auto-minimize; Show/Hide are explicit buttons."""
-    from cli_dispatcher import ux as dispatcher_ux
-
-    src = Path(dispatcher_ux.__file__).read_text(encoding="utf-8")
-    assert dispatcher_ux.CHROME_BTN_SHOW in src
-    assert dispatcher_ux.CHROME_BTN_REFRESH in src
-    assert dispatcher_ux.CHROME_BTN_CONNECT in src
+def test_connect_keeps_chrome_visible_until_setup(monkeypatch) -> None:
+    """Unverified/mismatched conversations never invoke real window minimization."""
+    from types import SimpleNamespace
     from cli_dispatcher import app as app_mod
-
-    app_src = Path(app_mod.__file__).read_text(encoding="utf-8")
-    assert "def _chrome_show_window" in app_src
-    assert "def _chrome_hide_window" in app_src
-    assert "chrome_setup_var" in app_src
-    hide = app_src[app_src.index("def _chrome_hide_window") : app_src.index("def _chrome_ready")]
-    assert "minimize_bridge_chrome_windows" in hide
-    assert "Подключение ещё не завершено" in hide
+    import bridge.cdp.launch as launch
+    calls = []
+    notices = []
+    monkeypatch.setattr(launch, 'minimize_bridge_chrome_windows', lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(app_mod.messagebox, 'showinfo', lambda *a, **k: notices.append(a))
+    for pin, state, verified in [('', 'unchecked', None), ('chosen', 'unchecked', None), ('chosen', 'ready', 'other')]:
+        app = app_mod.CliChatApp.__new__(app_mod.CliChatApp)
+        app.budget = SimpleNamespace(prefs=SimpleNamespace(chrome_port=9222))
+        app.chrome_pin_var = SimpleNamespace(get=lambda pin=pin: pin)
+        app._chrome_state = state
+        app._chrome_verified_pin = verified
+        app._set_chrome_setup = lambda *a: None
+        app._chrome_hide_window()
+    assert not calls and len(notices) == 3
 
 
 def test_chrome_gpt_gui_labels_match_setup_copy() -> None:

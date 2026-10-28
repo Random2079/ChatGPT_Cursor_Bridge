@@ -628,3 +628,23 @@ def test_terminal_record_retains_operation_history_and_reports(repo, tmp_path):
     assert saved.cursor_session_id=='cur-1'
     reports=store.read_artifact(rec.id)['reports']
     assert {'Cursor','Checks','Changes'} <= {r['kind'] for r in reports}
+
+
+@pytest.mark.skipif(os.name!='nt',reason='Windows official runtime discovery')
+def test_execute_resolves_node_directly_instead_of_expanding_prompt_in_cmd(tmp_path, monkeypatch):
+    from cli_dispatcher.providers.cursor_cli import find_agent_cmd
+    install=tmp_path/'agent-install';version=install/'versions'/'2026.10.22-example';version.mkdir(parents=True)
+    wrapper=install/'agent.cmd';wrapper.write_text('@echo off')
+    (version/'node.exe').write_bytes(b'fixture')
+    (version/'index.js').write_text('// fixture')
+    backup=version.with_name(version.name+'.previous');backup.mkdir()
+    (backup/'node.exe').write_bytes(b'backup');(backup/'index.js').write_text('// backup')
+    monkeypatch.setenv('CURSOR_AGENT_PATH',str(wrapper))
+    assert find_agent_cmd()==[str(version/'node.exe'),str(version/'index.js')]
+    captured=[]
+    def spawn(cmd,**kw):
+        captured.append(cmd);proc=MagicMock();proc.stdout=iter([]);proc.stderr.read.return_value='';proc.wait.return_value=0;proc.poll.return_value=0;return proc
+    monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.subprocess.Popen',spawn)
+    prompt='edit a quote \" and an ampersand & safely'
+    CursorCliProvider(tmp_path).execute(prompt,session_id=None)
+    assert captured[0][-1]==prompt and captured[0][0]==str(version/'node.exe')

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -19,15 +20,32 @@ from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, ite
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _direct_windows_runtime(entry: str) -> list[str] | None:
+    """Use the installed official Node entry directly, not CMD argument expansion."""
+    if os.name != "nt":
+        return None
+    parent = Path(entry).parent
+    candidates = [parent]
+    versions = parent / "versions"
+    if versions.is_dir():
+        candidates.extend(sorted((p for p in versions.iterdir() if p.is_dir() and re.fullmatch(r'\d{4}\.\d{2}\.\d{2}-[A-Za-z0-9]+', p.name)),
+                                 key=lambda p: p.name, reverse=True))
+    for folder in candidates:
+        node, main = folder / "node.exe", folder / "index.js"
+        if node.is_file() and main.is_file():
+            return [str(node), str(main)]
+    return None
+
+
 def find_agent_cmd() -> list[str] | None:
     env = os.environ.get("CURSOR_AGENT_PATH")
     if env and Path(env).is_file():
-        return [env] if env.lower().endswith(".exe") else ["cmd.exe", "/c", env]
+        return [env] if env.lower().endswith(".exe") else (_direct_windows_runtime(env) or ["cmd.exe", "/c", env])
 
     which = shutil.which("agent") or shutil.which("cursor-agent")
     if which:
         if which.lower().endswith(".cmd") or which.lower().endswith(".bat"):
-            return ["cmd.exe", "/c", which]
+            return _direct_windows_runtime(which) or ["cmd.exe", "/c", which]
         return [which]
 
     local = Path(os.environ.get("LOCALAPPDATA", ""))
@@ -36,7 +54,7 @@ def find_agent_cmd() -> list[str] | None:
         local / "Programs" / "cursor" / "resources" / "app" / "bin" / "cursor-agent.cmd",
     ):
         if rel.is_file():
-            return ["cmd.exe", "/c", str(rel)]
+            return _direct_windows_runtime(str(rel)) or ["cmd.exe", "/c", str(rel)]
     return None
 
 
@@ -138,6 +156,8 @@ class CursorCliProvider:
         is_execute = mode_key in ("execute", "agent", "edit")
         # Execute/edit never uses --force / yolo; ask/plan keep caller force flag.
         use_force = bool(force) and not is_execute
+        if is_execute and os.name == "nt" and Path(base[0]).name.lower() in ("cmd.exe", "powershell.exe", "pwsh.exe"):
+            return TurnResult(text="", error="Direct Cursor runtime required for safe edit-mode arguments", outcome="error")
         pass_model = (model or "").strip() or self.model_override
         if is_execute and not pass_model:
             pass_model = "auto"

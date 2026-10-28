@@ -39,6 +39,10 @@ from cli_dispatcher.model_prefs import (
     list_codex_model_choices,
     list_cursor_model_choices,
 )
+from cli_dispatcher.project_ui import ProjectTaskController
+from cli_dispatcher.project_context import prepare_project
+from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_test_cmd
+from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.queue_runner import QueueRunner, QueueStepResult
 from cli_dispatcher.session_store import ChatMessage, SessionStore
 from cli_dispatcher.task_queue import QUEUE_HISTORY_KEY, TaskQueueStore
@@ -60,6 +64,8 @@ class CliChatApp:
         self.store = SessionStore()
         self._single_context = dict(self.store._data.get("last_single_operation") or {})
         self.queue_store = TaskQueueStore()
+        # Inherit SessionStore data dir (tests may patch store.path, not only HOME).
+        self.project_store = ProjectLoopStore(self.store.path.parent / "project_tasks.json")
         self.model_prefs = ModelPrefs()
         self.budget = BudgetStore()
         self.workspace = _default_workspace()
@@ -114,6 +120,12 @@ class CliChatApp:
         self._safe_plan: PlanResult | None = None
         self._queue_runner: QueueRunner | None = None
         self._queue_task_ids: list[str] = []
+        self._project_task_ids: list[str] = []
+        self._project_runner: ProjectLoopRunner | None = None
+        self._project_loop_active = False
+        self._project_preparing = False
+        self._project_gen = 0
+        self._project_started_mono: float | None = None
         self._resume_ready = False
         self._last_user_prompt: str | None = None
         self.project_var = tk.StringVar(value="")
@@ -122,11 +134,28 @@ class CliChatApp:
         self.show_archived_var = tk.BooleanVar(value=False)
         self._chat_id_by_list_index: list[str] = []
 
+        self._project_ui = ProjectTaskController(self)
         self._build()
         self._refresh_budget_label()
         notes = self.queue_store.recover_after_restart()
+        # recover() already ran inside ProjectLoopStore.__init__; surface needs_user only.
+        recovered_project = [
+            t
+            for t in self.project_store.list()
+            if t.state == "needs_user"
+            and "recovered" in ((t.reason or "") + (t.error or "")).lower()
+        ]
         self._load_history()
-        if notes:
+        if recovered_project:
+            self.status_var.set(
+                f"Проектная задача после перезапуска: needs_user · {len(recovered_project)} "
+                "(автопродолжение запрещено)"
+            )
+            if hasattr(self, "project_status_var"):
+                self.project_status_var.set(
+                    "После перезапуска активный цикл помечен needs_user — без автозапуска."
+                )
+        elif notes:
             self.status_var.set("Queue recovered · " + "; ".join(notes[:2]))
         self.root.after(80, self._drain_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -143,7 +172,12 @@ class CliChatApp:
         return self._ux._last_tab
 
     def _on_shell_tab_changed(self) -> None:
-        if self._busy or getattr(self, "_chrome_connecting", False):
+        if (
+            self._busy
+            or getattr(self, "_chrome_connecting", False)
+            or getattr(self, "_project_loop_active", False)
+            or getattr(self, "_project_preparing", False)
+        ):
             dispatcher_ux.select_tab(self._ux, self._ux._last_tab)
             return
         tab = self._shell_tab_key()
@@ -189,7 +223,7 @@ class CliChatApp:
         self._on_mode_change()
 
     def _apply_mode_from_shell(self) -> None:
-        if self._busy:
+        if self._busy or getattr(self, "_project_loop_active", False) or getattr(self, "_project_preparing", False):
             return
         tab = self._shell_tab_key()
         if tab == dispatcher_ux.TAB_SETTINGS and self.mode_var.get() not in (
@@ -223,10 +257,26 @@ class CliChatApp:
             if mode == "Queue":
                 self.steps_entry.grid_remove()
                 self.queue_step_cap_label.grid()
+            elif mode == "Project task":
+                self.queue_step_cap_label.grid_remove()
+                self.steps_entry.grid_remove()
             else:
                 self.queue_step_cap_label.grid_remove()
                 self.steps_entry.grid()
                 self.steps_entry.configure(state=tk.NORMAL)
+        if hasattr(self, "project_chat_row"):
+            if mode == "Project task":
+                self.project_chat_row.grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=(4, 0))
+                self.project_status_label.grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
+                if hasattr(self, "_task_options_open"):
+                    self._task_options_open.set(True)
+                    # Force collapsible body visible for test_cmd (project needs meaningful check).
+                    parent = self.test_entry.master
+                    if parent and not parent.winfo_ismapped():
+                        parent.pack(fill=tk.X)
+            else:
+                self.project_chat_row.grid_remove()
+                self.project_status_label.grid_remove()
         if hasattr(self, "_shell_pages"):
             self._layout_shell_page(self._shell_tab_key())
 
@@ -370,11 +420,15 @@ class CliChatApp:
         if self._is_queue_mode():
             self._refresh_queue_list()
             return
+        if self._is_project_mode():
+            self._refresh_project_list()
+            return
         key = self._store_key()
         active = self.store.get_active_chat_id(key)
         self.chats_list.delete(0, tk.END)
         self._chat_id_by_list_index = []
         self._queue_task_ids = []
+        self._project_task_ids = []
         for meta in self.store.list_chats(key=key, include_archived=self.show_archived_var.get()):
             mark = "● " if meta.id == active else "  "
             if (self.store._find_chat(meta.id) or {}).get("archived"):
@@ -410,6 +464,9 @@ class CliChatApp:
         self.status_var.set("Диагностика скопирована. Перед пересылкой проверьте содержимое: события могут содержать текст задачи.")
 
     def _manage_local_chat(self, action: str) -> None:
+        if self._is_project_mode():
+            self.status_var.set("Здесь проектные задачи; история чатов не изменяется.")
+            return
         if self._busy or getattr(self, "_chrome_connecting", False) or self._is_queue_mode():
             self.status_var.set("Управление доступно для локальной истории чатов после завершения запроса.")
             return
@@ -442,6 +499,7 @@ class CliChatApp:
         self.chats_list.delete(0, tk.END)
         self._chat_id_by_list_index = []
         self._queue_task_ids = []
+        self._project_task_ids = []
         aid = self.queue_store.active_id()
         for task in self.queue_store.list_tasks():
             mark = "● " if task.id == aid else "  "
@@ -452,9 +510,42 @@ class CliChatApp:
             self.chats_list.insert(tk.END, label)
             self._queue_task_ids.append(task.id)
 
+    def _is_project_mode(self) -> bool:
+        return self.mode_var.get() == "Project task"
+
+    def _open_selected_project_task(self) -> None:
+        self._project_ui.open_selected()
+
+    def _refresh_project_list(self) -> None:
+        self.chats_list.delete(0, tk.END)
+        self._chat_id_by_list_index = []
+        self._queue_task_ids = []
+        self._project_task_ids = []
+        aid = self.project_store.active_id()
+        for task in self.project_store.list():
+            mark = "● " if task.id == aid else "  "
+            state = {
+                "complete": "Готово",
+                "needs_user": "Нужно решение",
+                "stopped": "Остановлено",
+                "failed": "Ошибка",
+                "error": "Ошибка",
+                "running": "Работает",
+                "prepare": "Подготовка",
+                "coordinator": "Координатор",
+                "executor": "Cursor",
+                "host_tests": "Проверки",
+            }.get(task.state, task.state)
+            goal = (task.goal or "").replace("\n", " ")[:48] or "(без цели)"
+            label = f"{mark}[{state}] r{task.executor_count}/{task.max_executor} · {goal}"
+            self.chats_list.insert(tk.END, label)
+            self._project_task_ids.append(task.id)
+
     def _on_left_list_activate(self) -> None:
         if self._is_queue_mode():
             self._open_selected_queue_task()
+        elif self._is_project_mode():
+            self._open_selected_project_task()
         else:
             self._open_selected_chat()
 
@@ -486,7 +577,14 @@ class CliChatApp:
         if task.state == "awaiting_approve" and not self._busy:
             self._restore_queue_approve_gate(task_id=task.id)
 
-    def _show_text_window(self, title: str, text: str, *, confirm: bool = False) -> bool:
+    def _show_text_window(
+        self,
+        title: str,
+        text: str,
+        *,
+        confirm: bool = False,
+        approval_label: str | None = None,
+    ) -> bool:
         """Full scrollable proposal/report; closing never approves an operation."""
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -504,7 +602,8 @@ class CliChatApp:
             result[0] = True
             win.destroy()
         if confirm:
-            ttk.Button(controls, text="Подтвердить изменения", command=approve).pack(side=tk.LEFT)
+            label = approval_label or "Подтвердить изменения"
+            ttk.Button(controls, text=label, command=approve).pack(side=tk.LEFT)
         ttk.Button(controls, text="Отмена" if confirm else "Закрыть", command=win.destroy).pack(side=tk.RIGHT)
         if confirm:
             win.grab_set()
@@ -1472,6 +1571,8 @@ class CliChatApp:
         self._sync_chrome_ui()
 
     def _history_key(self) -> str:
+        if self._is_project_mode():
+            return "project_loop"
         if self._is_relay_mode():
             return RELAY_HISTORY_KEY
         if self._is_safe_mode():
@@ -1542,6 +1643,12 @@ class CliChatApp:
         )
 
     def _on_mode_change(self) -> None:
+        if self._project_ui.active() and not self._is_project_mode():
+            self.mode_var.set("Project task")
+        if self._is_project_mode():
+            self._project_ui.enter()
+            return
+        self._project_ui.leave()
         if not self._busy:
             self._sync_shell_from_mode(self.mode_var.get(), select_tab=False)
         dispatcher_ux.sync_primary_button(self)
@@ -1625,6 +1732,8 @@ class CliChatApp:
         self.session_var.set(f"Codex={c} · Cursor={u}")
 
     def _on_provider_change(self) -> None:
+        if self._project_ui.active():
+            return
         if getattr(self, "_chrome_connecting", False) or getattr(self, "_chrome_picking", False):
             # Keep selection stable while connect/list/pick is active.
             if self.provider_name.get() != "Chrome GPT":
@@ -1688,7 +1797,7 @@ class CliChatApp:
     def _load_history(self) -> None:
         saved_tab = self.store._data.get("last_shell_tab")
         saved_mode = self.store._data.get("last_mode")
-        if saved_mode in ("Queue", "Single", "Safe task", "Relay test"):
+        if saved_mode in ("Queue", "Single", "Safe task", "Relay test", "Project task"):
             self.mode_var.set(saved_mode)
         if saved_tab in getattr(self._ux, "tab_ids", {}):
             dispatcher_ux.select_tab(self._ux, saved_tab)
@@ -1698,6 +1807,9 @@ class CliChatApp:
         self._refresh_model_label()
 
     def _reload_chat_view(self) -> None:
+        if self._is_project_mode():
+            self._project_ui.render()
+            return
         key = self._history_key()
         messages = self.store.get_messages(key)  # Establish active identity before saving drafts.
         if hasattr(self, "input"):
@@ -1750,6 +1862,9 @@ class CliChatApp:
         self.chat.see(tk.END)
 
     def _new_chat(self) -> None:
+        if self._is_project_mode():
+            self._project_ui.new_task()
+            return
         if self._busy or getattr(self, "_chrome_connecting", False):
             messagebox.showinfo("Busy", "Stop the current turn first.")
             return
@@ -1831,8 +1946,12 @@ class CliChatApp:
         elif self._is_queue_mode():
             self._restore_queue_approve_gate()
         self._sync_chrome_ui()
+        self._project_ui.controls(busy)
 
     def _send(self) -> None:
+        if self._is_project_mode():
+            self._project_ui.prepare()
+            return
         if getattr(self, "_chrome_connecting", False):
             if getattr(self, "_chrome_wait_user", False):
                 self.status_var.set(
@@ -1939,6 +2058,8 @@ class CliChatApp:
             )
 
     def _queue_kick_next(self) -> None:
+        if self._project_ui.active():
+            return
         if self._busy:
             return
         if self.queue_store.is_paused() or self.queue_store.has_active():
@@ -2461,6 +2582,9 @@ class CliChatApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _stop(self) -> None:
+        if self._project_ui.active():
+            self._project_ui.stop()
+            return
         if (
             getattr(self, "_chrome_connecting", False)
             or getattr(self, "_chrome_setup_cancel", None)
@@ -2487,6 +2611,9 @@ class CliChatApp:
         try:
             while True:
                 kind, payload = self._ui_q.get_nowait()
+                if kind.startswith("project_"):
+                    self._project_ui.handle(kind, payload)
+                    continue
                 if kind == "single_message":
                     token, kind, payload = payload
                     if token is not self._single_token or token.is_set():

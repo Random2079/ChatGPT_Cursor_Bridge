@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-28 (stage0: ACK floor verify + docs/TZ bootstrap под `project_loop`). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-29 (stage0: ACK floor verify + docs/TZ bootstrap под `project_loop`). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
@@ -17,23 +17,24 @@
 ## ✅ Что есть сейчас
 
 - Legacy: Чат / Задачи (Queue + Safe-task) / Настройки; Chrome connect flow; ACK virtualized + floor **0.35s** в `chrome_adapter` (проверено: 14 passed, 1 native skipped).
-- Docs IDEA-020: `docs/TZ.md` + parts 01–03 под `project_loop` (engine/UI цикла ещё нет).
+- Docs IDEA-020: `docs/TZ.md` + parts 01–03 под `project_loop` (core и UI реализованы; живой цикл не подтверждён).
 - Pending/uncertain не auto-clear; `проверка-2` не трогать. Live Send этой сессией не гонять без отдельного «да».
 
 ## 🟡 Очередь
 
 | Stage | Суть | Статус |
 |-------|------|--------|
-| **0** | ACK floor verify + TZ/docs/MAP | ✅ проверено координатором, закрыто этим коммитом |
-| **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ 36 offline tests; защищённый WIP неизменён |
-| **2** | UI «Проектная задача» + offline acceptance | ⬜ |
+| **0** | ACK floor verify + TZ/docs/MAP | ✅ `170fafd`: 14 passed / 1 native skipped |
+| **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ `00e2809`: 36 offline tests; защищённый WIP неизменён |
+| **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
 | **Live** | Новые live Chrome sends | ⬜ отдельное разрешение |
 
-## ⬜ План следующего куска (после коммита stage0)
+## ⬜ Следующий шаг — отдельная живая приёмка
 
-1. **Stage1** по [TZ](docs/TZ.md) + [part 01](docs/parts/01-context-and-executor.md) / [02](docs/parts/02-project-loop.md): protocol + executor + persist; без UI цикла и без live.
-2. **Stage2** — [part 03](docs/parts/03-ui-and-acceptance.md).
-3. Legacy Queue playbook остаётся запасным путём до готовности `project_loop`.
+1. Закрыть Dispatcher штатно и открыть существующий ярлык, чтобы загрузить код. Авторизации Cursor CLI/version проверены read-only.
+2. Пользователь выбирает отдельный тестовый чат и маленькую задачу; preview+разрешение обязательны. Пока нет разрешения — не Send/не browser automation.
+3. Подтвердить живой полный GPT Chrome→Cursor edit→host check→GPT acceptance. Офлайн-проверки не выдавать за этот live результат.
+4. React и параллельные исполнители — позже. Обычный личный Chrome-чат пользователя не трогать.
 
 ## 🔒 Сохранность / запреты
 

@@ -1,6 +1,7 @@
 """Russian Tk layout for CLI Chat Dispatcher — tabs, labels, grid panels.
 
-Backend modes stay on ``mode_var``: Single · Queue · Safe task · Relay test.
+Backend modes stay on ``mode_var``:
+Single · Queue · Safe task · Relay test · Project task.
 """
 
 from __future__ import annotations
@@ -71,24 +72,42 @@ AGENT_CHOICES_DISPLAY = tuple(AGENT_DISPLAY_TO_KEY.keys())
 
 SCENARIO_HINT = {
     TAB_CHATS: "Сообщение одному агенту: ответ справа, локальная история слева.",
-    TAB_TASKS: "Очередь проекта: Codex планирует и проверяет, Cursor — замечания; патч только после подтверждения.",
+    TAB_TASKS: (
+        "Сценарий на вкладке Задачи: «Проектная задача» (GPT→Cursor Auto) "
+        "или legacy «Очередь». Safe-task — в Настройках."
+    ),
 }
 
 TASK_KIND_QUEUE = "Queue"
 TASK_KIND_SAFE = "Safe task"
+TASK_KIND_PROJECT = "Project task"
 
 TASK_KIND_DISPLAY = {
     TASK_KIND_QUEUE: "Очередь",
     TASK_KIND_SAFE: "Одна задача",
+    TASK_KIND_PROJECT: "Проектная задача",
 }
 TASK_KIND_FROM_DISPLAY = {v: k for k, v in TASK_KIND_DISPLAY.items()}
+
+# Visible on Tasks page (Safe stays under Settings → additional modes).
+TASKS_PAGE_SCENARIO_DISPLAY = {
+    TASK_KIND_QUEUE: "Очередь",
+    TASK_KIND_PROJECT: "Проектная задача",
+}
+SETTINGS_EXTRA_KIND_DISPLAY = {
+    TASK_KIND_QUEUE: "Очередь",
+    TASK_KIND_SAFE: "Одна задача",
+}
 
 PRIMARY_LABEL = {
     "Queue": "Добавить задачу",
     "Safe task": "Подготовить план",
+    "Project task": "Подготовить запуск",
     "Single": "Отправить",
     "Relay test": "Запустить проверку",
 }
+
+PROJECT_CHAT_PLACEHOLDER = "Подключите отдельный проектный чат на вкладке «Чат»"
 
 BTN_APPROVE = "Подтвердить изменения"
 BTN_DENY = "Отклонить"
@@ -338,7 +357,7 @@ def _collapsible_section(
 def normalize_task_kind(display_or_mode: str) -> str:
     if display_or_mode in TASK_KIND_FROM_DISPLAY:
         return TASK_KIND_FROM_DISPLAY[display_or_mode]
-    if display_or_mode in (TASK_KIND_QUEUE, TASK_KIND_SAFE):
+    if display_or_mode in (TASK_KIND_QUEUE, TASK_KIND_SAFE, TASK_KIND_PROJECT):
         return display_or_mode
     return TASK_KIND_QUEUE
 
@@ -346,6 +365,9 @@ def normalize_task_kind(display_or_mode: str) -> str:
 def mode_for_tab(tab: str, task_kind: str) -> str:
     kind = normalize_task_kind(task_kind)
     if tab == TAB_TASKS:
+        if kind == TASK_KIND_PROJECT:
+            return TASK_KIND_PROJECT
+        # Safe is Settings-only; Tasks page stays Queue unless Project selected.
         return TASK_KIND_QUEUE
     if tab == TAB_CHATS:
         return "Single"
@@ -356,6 +378,8 @@ def tab_for_mode(mode: str) -> tuple[str, str]:
     """Return (notebook tab, task_kind)."""
     if mode == "Queue":
         return TAB_TASKS, TASK_KIND_QUEUE
+    if mode == "Project task":
+        return TAB_TASKS, TASK_KIND_PROJECT
     if mode == "Safe task":
         return TAB_SETTINGS, TASK_KIND_SAFE
     if mode == "Relay test":
@@ -374,6 +398,11 @@ def sync_agent_display_from_key(app: CliChatApp) -> None:
 def empty_state_text(mode: str) -> str:
     if mode == "Queue":
         return "Укажите проект, опишите задачу внизу и нажмите «Добавить задачу»."
+    if mode == "Project task":
+        return (
+            "Выберите проект и проверенный Chrome-чат проекта, укажите цель и команду проверки, "
+            "затем «Подготовить запуск». Сообщения уйдут только после подтверждения превью."
+        )
     if mode == "Safe task":
         return "В «Настройках» выберите «Одна задача», задайте проект и нажмите «Подготовить план»."
     if mode == "Relay test":
@@ -473,6 +502,16 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         style="Muted.TLabel",
     ).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
 
+    ttk.Label(tasks_panel, text="Сценарий:").grid(row=1, column=0, sticky=tk.W, pady=2)
+    app.tasks_scenario_box = ttk.Combobox(
+        tasks_panel,
+        textvariable=task_kind_var,
+        values=tuple(TASKS_PAGE_SCENARIO_DISPLAY.values()),
+        state="readonly",
+        width=22,
+    )
+    app.tasks_scenario_box.grid(row=1, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
+
     app.queue_roles_label = ttk.Label(
         tasks_panel,
         text=QUEUE_ROLES_HINT,
@@ -480,7 +519,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         justify=tk.LEFT,
         style="Muted.TLabel",
     )
-    app.queue_roles_label.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
+    app.queue_roles_label.grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(0, PAD_S))
 
     app.safe_row = ttk.Frame(tab_tasks, padding=(0, PAD_S, 0, 0))
     app.safe_row.columnconfigure(1, weight=1)
@@ -494,12 +533,45 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         style="Secondary.TButton",
         command=app._browse_project,
     ).grid(row=0, column=2, padx=2, pady=2)
+
+    app.project_chat_row = ttk.Frame(app.safe_row)
+    app.project_chat_row.columnconfigure(1, weight=1)
+    ttk.Label(app.project_chat_row, text="Чат проекта:").grid(row=0, column=0, sticky=tk.W, pady=2)
+    app.project_chat_var = tk.StringVar(master=root, value=PROJECT_CHAT_PLACEHOLDER)
+    app.project_chat_box = ttk.Combobox(
+        app.project_chat_row,
+        textvariable=app.project_chat_var,
+        values=(PROJECT_CHAT_PLACEHOLDER,),
+        state="readonly",
+        width=56,
+    )
+    app.project_chat_box.grid(row=0, column=1, sticky=tk.EW, padx=(PAD_S, 0), pady=2)
+    app.project_chat_ids: list[str | None] = [None]
+    app.project_chat_hint = ttk.Label(
+        app.project_chat_row,
+        text="Нужен отдельный проверенный Chrome-чат (вкладка «Чат»). Личный чат не выбирается сам.",
+        wraplength=780,
+        style="Muted.TLabel",
+        justify=tk.LEFT,
+    )
+    app.project_chat_hint.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(2, 0))
+    # Shown only in Project task mode (see app._on_mode_change).
+
+    app.project_status_var = tk.StringVar(master=root, value="")
+    app.project_status_label = ttk.Label(
+        app.safe_row,
+        textvariable=app.project_status_var,
+        wraplength=880,
+        style="Muted.TLabel",
+        justify=tk.LEFT,
+    )
+
     details_host = ttk.Frame(app.safe_row)
-    details_host.grid(row=1, column=0, columnspan=4, sticky=tk.EW)
-    task_options, _task_options_open = _collapsible_section(
+    details_host.grid(row=3, column=0, columnspan=4, sticky=tk.EW)
+    task_options, app._task_options_open = _collapsible_section(
         details_host, "Параметры проверки", open_default=False
     )
-    ttk.Label(task_options, text="Тесты:").grid(row=1, column=0, sticky=tk.W, pady=2)
+    ttk.Label(task_options, text="Команда проверки:").grid(row=1, column=0, sticky=tk.W, pady=2)
     app.test_entry = ttk.Entry(task_options, textvariable=app.test_cmd_var, width=32)
     app.test_entry.grid(row=1, column=1, sticky=tk.W, padx=(PAD_S, 0), pady=2)
     app._bind_entry_clipboard(app.test_entry)
@@ -616,7 +688,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     task_kind_box = ttk.Combobox(
         extra_modes,
         textvariable=task_kind_var,
-        values=tuple(TASK_KIND_DISPLAY.values()),
+        values=tuple(SETTINGS_EXTRA_KIND_DISPLAY.values()),
         state="readonly",
         width=18,
     )
@@ -1016,9 +1088,17 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app._ux = shell
 
     def on_task_kind(_e=None) -> None:
+        if getattr(app, "_busy", False) or getattr(app, "_project_loop_active", False):
+            # Keep selection stable while a project loop / send is running.
+            tab, kind = tab_for_mode(app.mode_var.get())
+            task_kind_var.set(TASK_KIND_DISPLAY.get(kind, TASKS_PAGE_SCENARIO_DISPLAY.get(kind, kind)))
+            return
         kind = normalize_task_kind(task_kind_var.get())
         if kind == TASK_KIND_SAFE:
             app.mode_var.set("Safe task")
+            select_tab(shell, TAB_SETTINGS)
+        elif kind == TASK_KIND_PROJECT:
+            app.mode_var.set("Project task")
             select_tab(shell, TAB_TASKS)
         else:
             app.mode_var.set("Queue")
@@ -1027,6 +1107,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         app._apply_mode_from_shell()
 
     task_kind_box.bind("<<ComboboxSelected>>", on_task_kind)
+    app.tasks_scenario_box.bind("<<ComboboxSelected>>", on_task_kind)
 
     def on_tab_changed(_e=None) -> None:
         app._on_shell_tab_changed()
