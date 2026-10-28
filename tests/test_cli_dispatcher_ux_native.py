@@ -410,7 +410,11 @@ def test_native_first_run_connects_after_manual_message_without_provider_send(gu
     assert gui.session_var.get() == 'owned-conversation'
     assert calls == ['prepare', 'check', ('connect', 'owned-conversation')]
     assert 'проверен' in gui.status_var.get()
-    assert not gui.store.get_messages('Chrome GPT')  # no invented sent/received turn
+    # System readiness line is OK; connect must not invent a user/assistant turn.
+    msgs = gui.store.get_messages('Chrome GPT')
+    assert all(m.role == 'system' for m in msgs)
+    assert not any(m.role in ('user', 'assistant') for m in msgs)
+    assert 'Подключено' in gui.chat.get('1.0', 'end')
 
 
 def test_native_cancel_ignores_late_setup_result(gui):
@@ -699,6 +703,39 @@ def test_native_discovery_fail_unlocks_connect_button(gui, monkeypatch):
     assert 'Не подключён' in gui.chat.get('1.0', 'end')
 
 
+def test_native_hide_blocked_until_verified_and_offline_hint_uses_connect(gui, monkeypatch):
+    from cli_dispatcher import ux as dispatcher_ux
+    from cli_dispatcher.session_store import ChatMessage
+    import cli_dispatcher.app as app_mod
+
+    shown = []
+    monkeypatch.setattr(app_mod.messagebox, 'showinfo', lambda *a, **k: shown.append(a))
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    gui.chrome_pin_var.set('only-pin-field')
+    gui._chrome_state = 'unchecked'
+    gui._chrome_verified_pin = None
+    # Hide must not succeed on a pin field alone.
+    gui._chrome_hide_window()
+    assert shown
+    assert dispatcher_ux.CHROME_BTN_CONNECT in gui.chrome_setup_var.get()
+    assert gui._chrome_state != 'ready'
+
+    gui.store.append_message(
+        'Chrome GPT',
+        ChatMessage(role='user', text='offline marker', provider='Chrome GPT'),
+    )
+    gui.store.set_session_id('Chrome GPT', 'offline-hint-pin')
+    meta = gui.store.list_chats(key='Chrome GPT')[0]
+    gui._chat_id_by_list_index = [meta.id]
+    gui.chats_list.delete(0, 'end')
+    gui.chats_list.insert('end', meta.title)
+    gui.chats_list.selection_set(0)
+    gui._open_selected_chat()
+    assert dispatcher_ux.CHROME_BTN_CONNECT in gui.status_var.get()
+    assert 'Подключить ChatGPT' not in gui.status_var.get()
+
+
 def test_native_cancel_ignores_late_connect_result(gui, monkeypatch):
     import threading
 
@@ -870,7 +907,9 @@ def test_native_busy_browser_or_draft_requires_readiness_check_without_submit(gu
     _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
     assert not gui.store._data.get('chrome_operations')
     assert gui.input.get('1.0', 'end-1c') == 'preserve this draft'
-    assert not gui.store.get_messages('Chrome GPT')
+    msgs = gui.store.get_messages('Chrome GPT')
+    assert all(m.role == 'system' for m in msgs)
+    assert not any(m.role in ('user', 'assistant') for m in msgs)
 
 
 def test_native_launch_builds_app_once_when_optional_taskbar_fails(gui, monkeypatch):

@@ -567,7 +567,7 @@ class CliChatApp:
             detail = f"Открыта локальная история: {meta.title} · сообщений: {count}"
         if meta.key == "Chrome GPT":
             detail += (
-                " · просмотр offline; для отправки нажмите «Подключить ChatGPT»"
+                f" · просмотр offline; для отправки нажмите «{dispatcher_ux.CHROME_BTN_CONNECT}»"
             )
         self.status_var.set(detail)
 
@@ -1137,10 +1137,12 @@ class CliChatApp:
         return pin
 
     def _chrome_show_window(self) -> None:
-        """Step 1: bring .chrome-bridge on-screen for manual /c/ setup."""
+        """Bring Bridge Chrome (.chrome-bridge) on-screen — technical action, no send."""
         port = int(self.budget.prefs.chrome_port or 9222)
-        self._set_chrome_setup(1, "opening Bridge Chrome window…")
-        self.status_var.set("Show Bridge Chrome…")
+        show_name = dispatcher_ux.CHROME_BTN_SHOW
+        self._set_chrome_setup(1, f"{show_name}…")
+        self.status_var.set(f"{show_name}…")
+        op_id = int(getattr(self, "_chrome_op_id", 0) or 0)
 
         def worker() -> None:
             try:
@@ -1151,7 +1153,7 @@ class CliChatApp:
                 )
 
                 if not probe_cdp(port).get("cdp_ok"):
-                    self._ui_q.put(("status", f"Starting Bridge Chrome :{port} (visible)…"))
+                    self._ui_q.put(("status", f"Запуск Bridge Chrome :{port}…"))
                     launch = start_bridge_chrome(
                         port=port,
                         log=lambda m: self._ui_q.put(("status", m)),
@@ -1161,8 +1163,14 @@ class CliChatApp:
                         self._ui_q.put(
                             (
                                 "chrome_connect_fail",
-                                f"Show Bridge Chrome failed: {launch['error']}. "
-                                "Check Chrome is installed; personal Chrome is not used.",
+                                {
+                                    "error": (
+                                        f"{show_name}: не удалось запустить браузер — {launch['error']}. "
+                                        "Личный Chrome не используется."
+                                    ),
+                                    "stage": 1,
+                                    "op": op_id,
+                                },
                             )
                         )
                         return
@@ -1173,8 +1181,11 @@ class CliChatApp:
                     self._ui_q.put(
                         (
                             "chrome_connect_fail",
-                            f"Show Bridge Chrome failed: {out['error']}. "
-                            "Press Show Bridge Chrome again.",
+                            {
+                                "error": f"{show_name} не удался: {out['error']}. Нажмите «{show_name}» снова.",
+                                "stage": 1,
+                                "op": op_id,
+                            },
                         )
                     )
                     return
@@ -1183,38 +1194,46 @@ class CliChatApp:
                         "chrome_setup",
                         (
                             2,
-                            "Браузер открыт. Для нового подключения нажмите «Подключить ChatGPT». "
-                            "Для существующего разговора выберите его в списке и нажмите «Подключить выбранный чат».",
+                            f"Браузер открыт. Дальше на вкладке «Чат»: «{dispatcher_ux.CHROME_BTN_CONNECT}» "
+                            f"→ выберите вкладку → «{dispatcher_ux.CHROME_BTN_CONNECT_SELECTED}».",
                         ),
                     )
                 )
                 self._ui_q.put(
                     (
                         "status",
-                        "Браузер открыт. Вернитесь к подключению в диспетчере.",
+                        f"Браузер открыт. Нажмите «{dispatcher_ux.CHROME_BTN_CONNECT}» в диспетчере.",
                     )
                 )
             except Exception as exc:  # noqa: BLE001
-                self._ui_q.put(("chrome_connect_fail", str(exc)))
+                self._ui_q.put(
+                    ("chrome_connect_fail", {"error": str(exc), "stage": 1, "op": op_id})
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _chrome_hide_window(self) -> None:
-        """Step 5: minimize .chrome-bridge after setup (explicit only)."""
+        """Minimize Bridge Chrome after setup — explicit only; no send."""
         port = int(self.budget.prefs.chrome_port or 9222)
+        hide_name = dispatcher_ux.CHROME_BTN_HIDE
         pin = (self.chrome_pin_var.get() or "").strip()
-        if not pin:
+        if not pin or self._chrome_state != "ready" or self._chrome_verified_pin != pin:
             messagebox.showinfo(
-                "Hide",
-                "Подключение ещё не завершено. Нажмите «Подключить ChatGPT» и выполните подсказку рядом с кнопкой.",
+                hide_name,
+                "Сначала завершите подключение:\n"
+                f"1) «{dispatcher_ux.CHROME_BTN_CONNECT}»\n"
+                f"2) выберите вкладку → «{dispatcher_ux.CHROME_BTN_CONNECT_SELECTED}»\n"
+                f"3) дождитесь «Подключено ✅»\n"
+                f"4) затем «{hide_name}»",
             )
             self._set_chrome_setup(
                 2,
-                "Hide blocked until Connect Chrome GPT succeeds — finish setup first",
+                f"«{hide_name}» недоступно до успешного «{dispatcher_ux.CHROME_BTN_CONNECT}».",
             )
             return
-        self._set_chrome_setup(5, "hiding Bridge Chrome (personal Chrome untouched)…")
-        self.status_var.set("Hide Bridge Chrome…")
+        self._set_chrome_setup(4, f"{hide_name}…")
+        self.status_var.set(f"{hide_name}…")
+        op_id = int(getattr(self, "_chrome_op_id", 0) or 0)
 
         def worker() -> None:
             try:
@@ -1224,8 +1243,14 @@ class CliChatApp:
                     self._ui_q.put(
                         (
                             "chrome_connect_fail",
-                            "Hide: Bridge Chrome is not running. "
-                            "Press Show Bridge Chrome if you still need the window.",
+                            {
+                                "error": (
+                                    f"«{hide_name}»: Bridge Chrome не запущен. "
+                                    f"Нажмите «{dispatcher_ux.CHROME_BTN_SHOW}», если окно нужно снова."
+                                ),
+                                "stage": 1,
+                                "op": op_id,
+                            },
                         )
                     )
                     return
@@ -1233,19 +1258,37 @@ class CliChatApp:
                     port, log=lambda m: self._ui_q.put(("status", m))
                 )
                 if out.get("error") and not out.get("changed") and not out.get("minimized"):
-                    self._ui_q.put(("chrome_connect_fail", f"Hide failed: {out['error']}"))
+                    self._ui_q.put(
+                        (
+                            "chrome_connect_fail",
+                            {
+                                "error": f"«{hide_name}» не удался: {out['error']}",
+                                "stage": 4,
+                                "op": op_id,
+                            },
+                        )
+                    )
                     return
                 self._ui_q.put(
                     (
                         "chrome_setup",
-                        (5, "Bridge Chrome hidden. Chrome GPT still connected — Send works."),
+                        (
+                            4,
+                            f"«{hide_name}» выполнен · Bridge Chrome в панели задач · "
+                            "подключение сохранено · «Отправить» работает",
+                        ),
                     )
                 )
                 self._ui_q.put(
-                    ("status", "Hide done · Bridge Chrome on taskbar · personal Chrome untouched")
+                    (
+                        "status",
+                        f"«{hide_name}» · Bridge Chrome свёрнут · личный Chrome не трогали",
+                    )
                 )
             except Exception as exc:  # noqa: BLE001
-                self._ui_q.put(("chrome_connect_fail", str(exc)))
+                self._ui_q.put(
+                    ("chrome_connect_fail", {"error": str(exc), "stage": 4, "op": op_id})
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
