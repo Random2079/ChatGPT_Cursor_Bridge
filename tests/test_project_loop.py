@@ -142,6 +142,76 @@ def test_prepare_project_explicit_omissions_and_no_send(repo: Path, tmp_path: Pa
     assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
+def test_prepare_project_utf8_cyrillic_docs_not_binary(repo: Path) -> None:
+    """UTF-8 Cyrillic priority/allowlisted docs must pack; genuine binary must not."""
+    map_body = "# MAP — тест\n\nОбновлено: проверка юникода project_loop\n"
+    tz_body = "# ТЗ — CLI Chat Dispatcher\n\nЦель: project_loop с кириллицей\n"
+    handoff_body = "# Handoff — снимок\n\nЭто переносимый снимок для приёмки\n"
+    # write_bytes: exact UTF-8 (same encoding as live MAP/HANDOFF/TZ); avoid Win text newline rewrite
+    (repo / "MAP.md").write_bytes(map_body.encode("utf-8"))
+    docs = repo / "docs"
+    docs.mkdir()
+    (docs / "TZ.md").write_bytes(tz_body.encode("utf-8"))
+    (repo / "HANDOFF_CURRENT.md").write_bytes(handoff_body.encode("utf-8"))
+    # Text suffixes so candidates reach _is_probably_binary (not suffix short-circuit).
+    nul_blob = b"\x00\x01\x02\xff" * 40
+    # Invalid UTF-8 high bytes, no NULs — ASCII-ratio fallback must still reject.
+    high_blob = bytes([0x80, 0x81, 0xFE, 0xFF, 0x01, 0x02, 0x03, 0x1F] * 80)
+    (repo / "nul_blob.txt").write_bytes(nul_blob)
+    (repo / "high_blob.txt").write_bytes(high_blob)
+    subprocess.run(
+        [
+            "git",
+            "add",
+            "MAP.md",
+            "docs/TZ.md",
+            "HANDOFF_CURRENT.md",
+            "nul_blob.txt",
+            "high_blob.txt",
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "commit", "-m", "unicode docs"], cwd=repo, check=True, capture_output=True)
+
+    # Mirror live preflight allowlist; keep binary fixtures in scope for rejection asserts.
+    prev = prepare_project(
+        repo,
+        "goal",
+        "cid-utf8",
+        "python check_ok.py",
+        allowed_paths=["HANDOFF_CURRENT.md", "nul_blob.txt", "high_blob.txt"],
+        char_budget=20_000,
+    )
+    assert prev.error is None
+    assert prev.payload
+    included = set(prev.manifest.get("included_files") or [])
+    assert "MAP.md" in included
+    assert "docs/TZ.md" in included
+    assert "HANDOFF_CURRENT.md" in included
+    assert "проверка юникода" in prev.payload
+    assert "кириллицей" in prev.payload
+    assert "переносимый снимок" in prev.payload
+    assert "nul_blob.txt" not in included
+    assert "high_blob.txt" not in included
+    assert not any(o.path == "MAP.md" and o.reason == "binary" for o in prev.omissions)
+    assert not any(o.path == "docs/TZ.md" and o.reason == "binary" for o in prev.omissions)
+    assert not any(o.path == "HANDOFF_CURRENT.md" and o.reason == "binary" for o in prev.omissions)
+    assert any(o.path == "nul_blob.txt" and o.reason == "binary" for o in prev.omissions)
+    assert any(o.path == "high_blob.txt" and o.reason == "binary" for o in prev.omissions)
+    # On-disk samples remain decodable UTF-8 with Cyrillic (live docs encoding)
+    for rel, needle in (
+        ("MAP.md", "проверка юникода"),
+        ("docs/TZ.md", "кириллицей"),
+        ("HANDOFF_CURRENT.md", "переносимый снимок"),
+    ):
+        raw = (repo / rel).read_bytes()
+        assert b"\x00" not in raw[:64]
+        decoded = raw.decode("utf-8")
+        assert needle in decoded.replace("\r\n", "\n")
+
+
 def test_prepare_secret_refuses_payload(repo: Path) -> None:
     (repo / "leak.py").write_text(
         "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n",
@@ -648,3 +718,13 @@ def test_execute_resolves_node_directly_instead_of_expanding_prompt_in_cmd(tmp_p
     prompt='edit a quote \" and an ampersand & safely'
     CursorCliProvider(tmp_path).execute(prompt,session_id=None)
     assert captured[0][-1]==prompt and captured[0][0]==str(version/'node.exe')
+
+
+@pytest.mark.parametrize("sample, expected", [
+    (b"\x01\x02\x03\x04" * 40, True),
+    ("Русский текст и эмодзи ✅\n".encode("utf-8"), False),
+    ("Я".encode("utf-8") * 4095 + b"\xd0", False),
+], ids=["controls", "unicode", "truncated-utf8"])
+def test_binary_detection_unicode_and_controls(sample: bytes, expected: bool) -> None:
+    from cli_dispatcher.project_context import _is_probably_binary
+    assert _is_probably_binary(sample) is expected

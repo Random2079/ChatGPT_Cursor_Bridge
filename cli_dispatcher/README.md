@@ -137,3 +137,7 @@ python tools/run_dispatcher_native_tests.py tests/test_project_loop_ui.py tests/
 ```
 
 Второй запуск создаёт невидимый desktop без SwitchDesktop, использует fake providers/temp HOME и подменяет clipboard; пользовательский Chrome не участвует. Нативный транспорт буфера обмена этим запуском не проверяется.
+
+### Контекст с русским текстом
+
+MAP/ТЗ и остальные UTF-8 тексты включаются в контекст независимо от языка. Бинарные данные, секреты и прежний WIP по-прежнему защищены. Перед живым запуском проверьте preview и omissions.

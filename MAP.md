@@ -29,6 +29,12 @@
 | **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
 | **Live** | Новые live Chrome sends | ⬜ отдельное разрешение |
 
+## Проверка перед live — 2026-10-29
+
+- Пользователь разрешил тест в `Dispatcher setup readiness`; прежняя uncertain-операция отмечена штатным `chrome_checked` после ручной проверки. Исходный digest остаётся запрещён к повтору.
+- Preflight нашёл ASCII-only эвристику: русские UTF-8 MAP/ТЗ/HANDOFF ошибочно исключались как binary. Cursor Auto исправил; координатор сохранил отсев управляющих байтов и проверил границу UTF-8.
+- Приёмка этого фикса: `python -m pytest tests/test_project_loop.py -q -p no:cacheprovider`. Полный живой цикл пока НЕ подтверждён.
+
 ## ⬜ Следующий шаг — отдельная живая приёмка
 
 1. Закрыть Dispatcher штатно и открыть существующий ярлык, чтобы загрузить код. Авторизации Cursor CLI/version проверены read-only.

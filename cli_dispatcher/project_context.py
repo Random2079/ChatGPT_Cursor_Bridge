@@ -217,7 +217,21 @@ def _is_probably_binary(sample: bytes) -> bool:
         return True
     if not sample:
         return False
-    # high ratio of non-text bytes
+    # Count printable Unicode as text (Cyrillic docs etc.). A sample may end mid
+    # multi-byte sequence — strip the incomplete trailing lead and retry.
+    check = sample
+    for _ in range(4):
+        try:
+            decoded = check.decode("utf-8")
+            textish = sum(ch.isprintable() or ch in "\t\n\r" for ch in decoded)
+            return textish / max(len(decoded), 1) < 0.85
+        except UnicodeDecodeError as exc:
+            if exc.reason == "unexpected end of data" and exc.start > 0:
+                check = check[: exc.start]
+                if check:
+                    continue
+            break
+    # Fallback for non-UTF-8 / latin-1-ish: ASCII printable + common whitespace.
     textish = sum(1 for b in sample if b in (9, 10, 13) or 32 <= b < 127)
     return (textish / max(len(sample), 1)) < 0.85
 
