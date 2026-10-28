@@ -27,7 +27,7 @@
 | **0** | ACK floor verify + TZ/docs/MAP | ✅ `170fafd`: 14 passed / 1 native skipped |
 | **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ `00e2809`: 36 offline tests; защищённый WIP неизменён |
 | **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
-| **Live** | Новые live Chrome sends | ⬜ отдельное разрешение |
+| **Live** | Новые live Chrome sends | 🟡 разрешённая попытка остановлена на insert; цикл НЕ пройден |
 
 ## Проверка перед live — 2026-10-29
 
@@ -35,7 +35,16 @@
 - Preflight нашёл ASCII-only эвристику: русские UTF-8 MAP/ТЗ/HANDOFF ошибочно исключались как binary. Cursor Auto исправил; координатор сохранил отсев управляющих байтов и проверил границу UTF-8.
 - Приёмка этого фикса: `python -m pytest tests/test_project_loop.py -q -p no:cacheprovider`. Полный живой цикл пока НЕ подтверждён.
 
-## ⬜ Следующий шаг — отдельная живая приёмка
+## Живая приёмка 2026-10-29 — остановлена, НЕ пройдена
+
+- Пользователь подтвердил отдельный прогон в `Dispatcher setup readiness` и ручную проверку прежней операции. `chrome_checked` сохранил запрет исходного digest.
+- Preflight выявил ASCII-only классификацию: UTF-8 русские MAP/ТЗ/HANDOFF исключались как binary. Исправлено `36198e9`: Cursor Auto + ревью координатора; 32 целевых offline теста прошли. WIP model_prefs.py/helper неизменны.
+- Новая попытка task `79fa370d-13ce-43de-8312-7b08faefc66e`: phase=insert, CDP evaluate timeout/drop при budget=2.00s. `needs_user`/`uncertain`, executor_count=0, host checks не запускались. Не считать живой цикл работоспособным.
+- Повторной вставки/отправки не было. Последующее read-only подключение тоже не удалось: `CDP loop failed to start`; доставка/черновик не подтверждены. Новую uncertain-блокировку не снимать автоматически.
+- Следующее: пользователь проверяет, появился ли текст/черновик задачи в выбранном тестовом чате; затем диагностика CDP/insert без повторения старого payload. Не трогать обычные чаты.
+- Runtime-отчёт: `C:/Dev/DS/ChatGPT_Cursor_Bridge/work/dispatcher-live-acceptance/result.json`. Полный автоматический прогон UI при этой попытке не проверялся: использован существующий ProjectLoopRunner напрямую.
+
+## ⬜ Следующий шаг — проверка новой uncertain-операции
 
 1. Закрыть Dispatcher штатно и открыть существующий ярлык, чтобы загрузить код. Авторизации Cursor CLI/version проверены read-only.
 2. Пользователь выбирает отдельный тестовый чат и маленькую задачу; preview+разрешение обязательны. Пока нет разрешения — не Send/не browser automation.
