@@ -672,7 +672,8 @@ def test_native_connect_fail_restores_controls_with_stage(gui, monkeypatch):
     gui._chrome_picking = True
     gui._chrome_connect_selected()
     _pump(gui, lambda: gui._chrome_state == 'error')
-    assert 'проверка подключения' in gui.chrome_connection_var.get().lower()
+    detail = gui.chrome_connection_var.get().lower()
+    assert 'проверк' in detail or 'открытие выбранного' in detail
     assert 'cdp target missing' in gui.chrome_connection_var.get()
     assert 'Подключиться' in gui.chrome_connection_var.get()
     assert gui.send_btn.cget('text') == 'Подключиться'
@@ -697,7 +698,7 @@ def test_native_discovery_fail_unlocks_connect_button(gui, monkeypatch):
     _pump(gui, lambda: gui._chrome_state == 'error')
     assert not gui._chrome_picking
     assert not gui._chrome_connecting
-    assert 'поиск вкладок' in gui.chrome_connection_var.get().lower()
+    assert 'боковой панели' in gui.chrome_connection_var.get().lower() or 'панел' in gui.chrome_connection_var.get().lower()
     assert gui.send_btn.cget('text') == 'Подключиться'
     assert str(gui.send_btn.cget('state')) == 'normal'
     assert 'Не подключён' in gui.chat.get('1.0', 'end')

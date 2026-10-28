@@ -115,8 +115,9 @@ def test_restore_missing_tab_creates_exact_url_once_without_any_send(monkeypatch
     import cli_dispatcher.chrome_setup as setup
     provider = ChromeGptProvider()
     opened = []
+    # Open-tab probe (not sidebar): empty → empty → present after create_tab.
     reads = iter([[], [], [{'conversation_id': 'saved-id'}]])
-    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: next(reads))
+    monkeypatch.setattr(provider, '_open_tab_targets', lambda: next(reads))
     monkeypatch.setattr(setup, 'create_tab', lambda port, url: opened.append((port, url)))
     connected = []
     monkeypatch.setattr(provider, 'connect', lambda *, pin: (connected.append(pin) or pin))
@@ -128,7 +129,7 @@ def test_restore_missing_tab_creates_exact_url_once_without_any_send(monkeypatch
 def test_restore_existing_tab_never_creates_another(monkeypatch):
     import cli_dispatcher.chrome_setup as setup
     provider = ChromeGptProvider()
-    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: [{'conversation_id': 'saved-id'}])
+    monkeypatch.setattr(provider, '_open_tab_targets', lambda: [{'conversation_id': 'saved-id'}])
     monkeypatch.setattr(setup, 'create_tab', lambda *a: (_ for _ in ()).throw(AssertionError('duplicate tab')))
     monkeypatch.setattr(provider, 'connect', lambda *, pin: pin)
     assert provider.restore('saved-id') == 'saved-id'
@@ -138,9 +139,9 @@ def test_restore_discovery_error_does_not_open_or_submit(monkeypatch):
     import cli_dispatcher.chrome_setup as setup
     import pytest
     provider = ChromeGptProvider()
-    monkeypatch.setattr(provider, 'list_pinned_targets', lambda: (_ for _ in ()).throw(OSError('CDP offline')))
+    monkeypatch.setattr(provider, '_open_tab_targets', lambda: (_ for _ in ()).throw(OSError('CDP offline')))
     monkeypatch.setattr(setup, 'create_tab', lambda *a: (_ for _ in ()).throw(AssertionError('must not create')))
-    with pytest.raises(OSError, match='CDP offline'):
+    with pytest.raises(RuntimeError, match='CDP offline'):
         provider.restore('saved-id')
 
 

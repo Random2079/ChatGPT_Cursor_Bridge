@@ -43,9 +43,9 @@ CHROME_BTN_HIDE = "Скрыть"
 
 # Sequential ChatGPT connect flow shown on the Chats tab (no fake %).
 CHROME_FLOW_STEPS = (
-    (1, "Подготовка браузера / поиск вкладок"),
+    (1, "Подготовка браузера / список из боковой панели"),
     (2, "Выбор конкретного разговора"),
-    (3, "Проверка подключения"),
+    (3, "Открытие выбранного чата и проверка"),
     (4, "Подключено — можно отправлять"),
 )
 
@@ -412,9 +412,10 @@ def empty_state_text(mode: str) -> str:
 
 def chrome_setup_steps_text() -> str:
     return (
-        "Последовательность: «Подключиться» → выбор вкладки → проверка → «Отправить». "
-        "Сохранённый чат открывается без смены разговора. Новый чат — в «Настройках». "
-        "Сообщения при подключении не отправляются."
+        "Последовательность: «Подключиться» → список из боковой панели ChatGPT → "
+        "выбор разговора → открытие только выбранного → проверка → «Отправить». "
+        "При обнаружении списка чужие чаты не открываются и сообщения не читаются. "
+        "Новый чат — в «Настройках». Сообщения при подключении не отправляются."
     )
 
 
@@ -632,10 +633,13 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app.chrome_progress_label.pack(anchor=tk.W, pady=(2, 0))
 
     app.chrome_picker = ttk.Frame(tab_chats)
-    ttk.Label(app.chrome_picker, text="Открытые вкладки Chrome:").pack(anchor=tk.W)
+    app.chrome_picker_title_var = tk.StringVar(
+        master=root, value="Разговоры ChatGPT (боковая панель):"
+    )
+    ttk.Label(app.chrome_picker, textvariable=app.chrome_picker_title_var).pack(anchor=tk.W)
     chrome_chat_list = tk.Listbox(
         app.chrome_picker,
-        height=4,
+        height=6,
         exportselection=False,
         font=THEME_FONT_MONO,
         bg=THEME_PANEL,
@@ -644,7 +648,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         selectforeground="#ffffff",
     )
     chrome_chat_list.pack(fill=tk.X, pady=4)
-    chrome_chat_list.bind("<<ListboxSelect>>", lambda _e: app._sync_chrome_ui())
+    chrome_chat_list.bind("<<ListboxSelect>>", lambda _e: app._on_chrome_list_select())
     chrome_chat_list.bind("<Double-Button-1>", lambda _e: app._chrome_connect_selected())
     chrome_chat_ids: list[str] = []
     picker_tools = ttk.Frame(app.chrome_picker)

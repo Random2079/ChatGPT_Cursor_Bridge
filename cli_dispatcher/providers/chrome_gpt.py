@@ -68,20 +68,44 @@ class ChromeGptProvider:
     def stop(self) -> None:
         self._stop.set()
 
-    def list_pinned_targets(self) -> list[dict]:
-        """Discover /c/ chats on Bridge Chrome (live). Offline tests mock this."""
-        from bridge.cdp.discover import list_chatgpt_chats
+    def discover_conversations(self) -> dict:
+        """Read ChatGPT sidebar titles/ids (RO). Does not open conversations."""
+        from bridge.cdp.discover import discover_chatgpt_sidebar
 
+        return discover_chatgpt_sidebar(self.port)
+
+    def list_pinned_targets(self) -> list[dict]:
+        """Discover /c/ chats from the ChatGPT sidebar (live). Offline tests mock this.
+
+        Raises when the sidebar cannot be read — never returns [] to mean “read failed”.
+        An empty list means the sidebar was readable but had no /c/ links.
+        """
+        result = self.discover_conversations()
+        if not result.get("ok"):
+            raise RuntimeError(
+                str(result.get("error") or "Не удалось прочитать список разговоров ChatGPT.")
+            )
         out = []
-        for t in list_chatgpt_chats(self.port):
+        for c in result.get("chats") or []:
+            cid = str(c.get("conversation_id") or "").strip()
+            if not cid:
+                continue
             out.append(
                 {
-                    "target_id": t.target_id,
-                    "title": t.title,
-                    "url": t.url,
-                    "conversation_id": _conv_from_url(t.url),
+                    "target_id": c.get("target_id"),
+                    "title": c.get("title") or "ChatGPT",
+                    "url": c.get("url") or f"https://chatgpt.com/c/{cid}",
+                    "conversation_id": cid,
+                    "source": c.get("source") or "sidebar",
                 }
             )
+        # Preserve empty_reason for UI via attribute (tests may ignore).
+        self._last_discover_meta = {
+            "source": result.get("source") or "sidebar",
+            "empty_reason": result.get("empty_reason"),
+            "page_url": result.get("page_url"),
+            "chrome_connected": bool(result.get("chrome_connected")),
+        }
         return out
 
     def connect(self, *, pin: str | None = None) -> str:
@@ -102,8 +126,8 @@ class ChromeGptProvider:
         if match is None:
             titles = [f"{_conv_from_url(t.url)}:{t.title[:40]}" for t in targets[:8]]
             raise RuntimeError(
-                f"Chrome GPT: pin {want!r} not found on :{self.port}. "
-                f"Open that chat in Bridge Chrome. Seen: {titles or 'none'}"
+                f"Chrome GPT: pin {want!r} not found among open /c/ tabs on :{self.port}. "
+                f"После выбора из списка разговор открывается отдельно. Seen: {titles or 'none'}"
             )
         adapter = DispatcherChatGPTAdapter(match, require_conversation=True)
         try:
@@ -126,19 +150,53 @@ class ChromeGptProvider:
                 pass
         return want
 
+    def _open_tab_targets(self) -> list[dict]:
+        """Open /c/ browser tabs only (not sidebar titles). Used after user pick."""
+        from bridge.cdp.discover import list_chatgpt_chats
+
+        out = []
+        for t in list_chatgpt_chats(self.port):
+            cid = _conv_from_url(t.url)
+            if not cid:
+                continue
+            out.append(
+                {
+                    "target_id": t.target_id,
+                    "title": t.title,
+                    "url": t.url,
+                    "conversation_id": cid,
+                    "source": "open_tab",
+                }
+            )
+        return out
+
     def restore(self, pin: str) -> str:
-        """Explicitly restore exactly one saved conversation; never submit a turn."""
+        """Open exactly one chosen conversation if needed; never submit a turn.
+
+        Sidebar discovery only supplies titles/ids. This method opens the selected
+        /c/ URL (fresh tab) when it is not already open, then verifies the pin.
+        """
         from cli_dispatcher.chrome_setup import create_tab
         if not pin or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in pin):
             raise ValueError("Некорректный conversation ID")
-        targets = self.list_pinned_targets()  # Failure is not an empty list: never open on error.
+        # Open-tab probe — must not use sidebar list (ids appear there without a tab).
+        try:
+            targets = self._open_tab_targets()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Не удалось проверить открытые вкладки перед открытием чата: {exc}"
+            ) from exc
         if any(t.get("conversation_id") == pin for t in targets):
             return self.connect(pin=pin)
         create_tab(self.port, "https://chatgpt.com/c/" + pin)
         # Create exactly once; only read/verify operations repeat while DOM loads.
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if any(t.get("conversation_id") == pin for t in self.list_pinned_targets()):
+            try:
+                opened = self._open_tab_targets()
+            except Exception:  # noqa: BLE001
+                opened = []
+            if any(t.get("conversation_id") == pin for t in opened):
                 try:
                     return self.connect(pin=pin)
                 except RuntimeError as exc:

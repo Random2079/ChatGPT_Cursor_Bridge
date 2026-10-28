@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-29 (CDP timeout/cancel consistency: real evaluate timeout, pending cancel, insert budget ≤8s, ACK floor 0.35s). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-29 (sidebar discovery: список разговоров из боковой панели ChatGPT без открытия каждого чата). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
@@ -28,7 +28,8 @@
 | **1** | Context pack, JSON protocol, Cursor Auto executor, persist/core cycle | ✅ `00e2809`: 36 offline tests; защищённый WIP неизменён |
 | **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
 | **Live** | Новые live Chrome sends | 🟡 попытка `79fa370d` остановлена на insert (budget=2s / ~70k); цикл НЕ пройден |
-| **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | 🟡 offline-правка после `79fa370d`; live не перепроверялся |
+| **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | ✅ `296179e` offline; live не перепроверялся |
+| **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | 🟡 offline слой |
 
 ## Проверка перед live — 2026-10-29
 
@@ -47,8 +48,8 @@
 
 ## ⬜ Следующий шаг
 
-1. Offline CDP timeout/cancel слой закрыть коммитом (без live Send, без повтора `79fa370d`).
-2. Пользователь вручную смотрит uncertain insert в тестовом чате; digest не повторять.
+1. Sidebar discovery: offline ✅ → push; live ручной Connect (список→выбор→проверка) без Send.
+2. Uncertain `79fa370d` / старые digests не повторять.
 3. Только после явного «да»: маленькая live-задача в отдельном чате (не 70k pack). Офлайн ≠ live.
 4. React / параллельные исполнители — позже. Личный Chrome-чат не трогать.
 
