@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import threading
 import time
@@ -17,6 +18,13 @@ from cli_dispatcher.providers.chrome_adapter import (
     DispatcherChatGPTAdapter,
     dispatcher_phase_budget,
 )
+
+
+def test_timeout_error_aliases_same_type_on_py312():
+    """Transport diagnostic premise: these names are one type on 3.11+."""
+    assert asyncio.TimeoutError is TimeoutError
+    assert concurrent.futures.TimeoutError is TimeoutError
+    assert asyncio.TimeoutError is concurrent.futures.TimeoutError
 
 
 class _FakeWs:
@@ -105,7 +113,7 @@ def test_async_evaluate_passes_timeout_to_wait():
         ws.auto_reply = False
         await _attach_fake(cdp, ws)
         t0 = time.monotonic()
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(TimeoutError, match=r"CDP Runtime\.evaluate response timed out after"):
             await cdp.evaluate("1+1", await_promise=False, timeout=0.15)
         assert time.monotonic() - t0 < 1.0
         assert cdp._pending == {}
@@ -134,7 +142,7 @@ def test_async_timeout_cancels_pending_late_reply_ignored():
             await ws._q.put(raw)
 
         asyncio.create_task(late_reply())
-        with pytest.raises(asyncio.TimeoutError):
+        with pytest.raises(TimeoutError, match=r"CDP Runtime\.evaluate response timed out"):
             await cdp.evaluate("late()", await_promise=False, timeout=0.08)
         await asyncio.sleep(0.45)
         assert cdp._pending == {}
@@ -154,6 +162,58 @@ def test_async_connection_drop_fails_pending():
         assert cdp._pending == {}
 
     asyncio.run(body())
+
+
+def test_sync_submit_preserves_completed_inner_timeout(monkeypatch):
+    """Inner wait_for TimeoutError must not become 'timed out after N' outer label.
+
+    Patches run_coroutine_threadsafe to return an already-failed Future — no
+    network / real asyncio CDP wait required.
+    """
+    sync = object.__new__(SyncCdp)
+    sync._closed = False
+    sync._loop = object()  # unused; submit is patched
+
+    done = concurrent.futures.Future()
+    inner = TimeoutError("CDP Runtime.evaluate response timed out after 2.00s")
+    done.set_exception(inner)
+
+    def _take(coro, _loop):
+        coro.close()
+        return done
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _take)
+
+    with pytest.raises(TimeoutError) as ei:
+        sync._submit(_noop_coro(), timeout=3.0)
+    msg = str(ei.value)
+    assert "response timed out after 2.00s" in msg
+    assert "CDP call timed out after 3.00s" not in msg
+    assert done.cancelled() is False
+
+
+async def _noop_coro() -> None:
+    return None
+
+
+def test_sync_submit_outer_timeout_cancels_unfinished(monkeypatch):
+    """Genuinely unfinished Future: outer wait expires and cancels pending only."""
+    sync = object.__new__(SyncCdp)
+    sync._closed = False
+    sync._loop = object()
+
+    pending = concurrent.futures.Future()
+
+    def _take(_coro, _loop):
+        # Close unused coroutine to avoid RuntimeWarning; Future is pre-built.
+        _coro.close()
+        return pending
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _take)
+
+    with pytest.raises(TimeoutError, match=r"CDP call timed out after 0\.12s"):
+        sync._submit(_noop_coro(), timeout=0.12)
+    assert pending.cancelled() is True
 
 
 def test_sync_submit_cancels_on_thread_timeout():
@@ -180,7 +240,7 @@ def test_sync_submit_cancels_on_thread_timeout():
             raise
 
     try:
-        with pytest.raises(TimeoutError, match="timed out"):
+        with pytest.raises(TimeoutError, match=r"CDP call timed out after"):
             sync._submit(slow(), timeout=0.12)
         assert started.wait(1.0)
         assert cancelled.wait(1.0)
@@ -264,6 +324,23 @@ def test_bridge_timeout_diagnostic_includes_phase_and_budget():
     assert "refuse retry" in msg
 
 
+def test_bridge_preserves_inner_response_timeout_detail():
+    """Adapter must surface named inner CDP timeout, not outer 3.00s relabel."""
+    ad = ChatGPTCdpAdapter.__new__(ChatGPTCdpAdapter)
+    ad.pinned_conversation_id = "PIN"
+
+    class Boom:
+        def evaluate(self, *a, **k):
+            raise TimeoutError("CDP Runtime.evaluate response timed out after 2.01s")
+
+    ad._cdp = Boom()
+    with pytest.raises(AdapterSendUncertain) as ei:
+        ad._evaluate_send_phase("x", phase="insert", cancel=None, timeout=2.0)
+    msg = str(ei.value)
+    assert "response timed out after 2.01s" in msg
+    assert "CDP call timed out after 3.00s" not in msg
+
+
 def test_dispatcher_insert_budget_forwarded(monkeypatch):
     ad = DispatcherChatGPTAdapter.__new__(DispatcherChatGPTAdapter)
     seen = []
@@ -294,3 +371,43 @@ def test_cancel_flag_still_uncertain_without_evaluate():
     with pytest.raises(AdapterSendUncertain, match="cancelled"):
         ad._evaluate_send_phase("x", phase="insert", cancel=lambda: True, timeout=2.0)
     assert calls["n"] == 0
+
+
+def test_sync_outer_timeout_never_accepts_racing_late_success(monkeypatch):
+    from unittest.mock import MagicMock
+    sync = object.__new__(SyncCdp)
+    sync._closed = False
+    sync._loop = object()
+    future = MagicMock(spec=concurrent.futures.Future)
+    future.result.side_effect = TimeoutError()
+    future.done.return_value = True
+    future.cancelled.return_value = False
+    future.exception.return_value = None
+    def take(coro, loop):
+        coro.close()
+        return future
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", take)
+    with pytest.raises(TimeoutError, match="CDP call timed out"):
+        sync._submit(_noop_coro(), timeout=0.1)
+    future.cancel.assert_not_called()
+
+
+def test_response_timeout_debug_trace_has_stages_but_no_payload(caplog):
+    async def body():
+        cdp = _AsyncCdp("ws://fake")
+        ws = _FakeWs()
+        ws.auto_reply = False
+        await _attach_fake(cdp, ws)
+        with pytest.raises(TimeoutError, match="Runtime.evaluate response timed out"):
+            await cdp.evaluate("SECRET_JS_NEVER_LOG_THIS", await_promise=False, timeout=0.02)
+        assert cdp._pending == {}
+        await cdp.close()
+    with caplog.at_level("DEBUG", logger="bridge.cdp.client"):
+        asyncio.run(body())
+    logs = "\n".join(r.getMessage() for r in caplog.records if r.name == "bridge.cdp.client")
+    assert "cdp call begin" in logs
+    assert "cdp request encoded" in logs
+    assert "cdp send end" in logs
+    assert "cdp response timeout" in logs
+    assert "SECRET_JS_NEVER_LOG_THIS" not in logs
+    assert "ws://fake" not in logs

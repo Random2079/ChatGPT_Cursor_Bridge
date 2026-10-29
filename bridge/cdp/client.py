@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
 import threading
+import time
 import urllib.request
 from typing import Any
 
 from bridge.cdp.errors import CdpProtocolError
+
+# Opt-in: enable DEBUG on this logger for stage timings (no payloads/JS/urls).
+_log = logging.getLogger("bridge.cdp.client")
 
 
 def list_targets(port: int) -> list[dict]:
@@ -44,6 +49,7 @@ class _AsyncCdp:
                     mid = msg.get("id")
                     fut = self._pending.get(mid) if mid is not None else None
                     if fut is not None and not fut.done():
+                        _log.debug("cdp response received id=%s", mid)
                         fut.set_result(msg)
             finally:
                 # Connection drop / reader exit: fail waiters so callers do not hang.
@@ -80,16 +86,62 @@ class _AsyncCdp:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         self._pending[msg_id] = fut
+        t0 = time.monotonic()
+        _log.debug("cdp call begin method=%s id=%s", method, msg_id)
+        payload = json.dumps({"id": msg_id, "method": method, "params": params or {}})
+        payload_len = len(payload)
+        _log.debug("cdp request encoded method=%s id=%s encode_elapsed=%.3f", method, msg_id, time.monotonic() - t0)
         try:
-            await self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+            _log.debug(
+                "cdp send start method=%s id=%s payload_len=%s timeout=%.3f",
+                method,
+                msg_id,
+                payload_len,
+                timeout,
+            )
+            t_send0 = time.monotonic()
+            await self.ws.send(payload)
+            t_send1 = time.monotonic()
+            _log.debug(
+                "cdp send end method=%s id=%s send_elapsed=%.3f",
+                method,
+                msg_id,
+                t_send1 - t_send0,
+            )
             try:
                 resp = await asyncio.wait_for(fut, timeout=timeout)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                # Abandon late CDP replies so a timed-out/cancelled call cannot
-                # complete later and look like a successful phase.
+            except asyncio.CancelledError:
+                # Abandon late CDP replies so a cancelled call cannot complete
+                # later and look like a successful phase.
                 if not fut.done():
                     fut.cancel()
+                _log.debug(
+                    "cdp response cancelled method=%s id=%s elapsed=%.3f",
+                    method, msg_id, time.monotonic() - t0,
+                )
                 raise
+            except TimeoutError:
+                # asyncio.TimeoutError == builtin TimeoutError on 3.11+.
+                elapsed = time.monotonic() - t0
+                if not fut.done():
+                    fut.cancel()
+                # wait_for already cancels the awaited Future before raising.
+                # Log unconditionally, otherwise the ordinary timeout disappears.
+                _log.debug(
+                    "cdp response timeout method=%s id=%s elapsed=%.3f budget=%.3f",
+                    method, msg_id, elapsed, timeout,
+                )
+                # Named diagnostic; keep TimeoutError for callers/adapters.
+                raise TimeoutError(
+                    f"CDP {method} response timed out after {elapsed:.2f}s"
+                ) from None
+            _log.debug(
+                "cdp response matched method=%s id=%s elapsed=%.3f resp_keys=%s",
+                method,
+                msg_id,
+                time.monotonic() - t0,
+                len(resp) if isinstance(resp, dict) else -1,
+            )
         finally:
             self._pending.pop(msg_id, None)
         if "error" in resp:
@@ -154,13 +206,41 @@ class SyncCdp:
     def _submit(self, coro, timeout: float = 30.0):
         if self._closed:
             raise RuntimeError("CDP session closed")
+        t0 = time.monotonic()
+        _log.debug("cdp thread queue submit outer_timeout=%.3f", timeout)
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
-            return fut.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            # Cancel the in-flight CDP wait so a late reply cannot finish after
-            # the caller already treated the phase as timed out / uncertain.
-            fut.cancel()
+            result = fut.result(timeout=timeout)
+            _log.debug(
+                "cdp outer wait done elapsed=%.3f",
+                time.monotonic() - t0,
+            )
+            return result
+        except TimeoutError:
+            # On 3.11+, concurrent.futures.TimeoutError is builtin TimeoutError,
+            # same type as asyncio.wait_for's TimeoutError. A Future that already
+            # finished with an inner response timeout must not be cancelled or
+            # relabeled as the outer thread-wait timeout.
+            if fut.done():
+                _log.debug(
+                    "cdp outer wait got completed future elapsed=%.3f",
+                    time.monotonic() - t0,
+                )
+                if fut.cancelled():
+                    raise RuntimeError("CDP call cancelled") from None
+                inner = fut.exception()
+                if inner is not None:
+                    raise inner from None
+                # A result that raced the outer deadline is not confirmed success.
+                # Abandoning this wait never undoes JavaScript already executing.
+            # Outer wait expired — cancel only work that is still pending.
+            _log.debug(
+                "cdp outer wait expired elapsed=%.3f budget=%.3f cancelling",
+                time.monotonic() - t0,
+                timeout,
+            )
+            if not fut.done():
+                fut.cancel()
             raise TimeoutError(f"CDP call timed out after {timeout:.2f}s") from None
         except concurrent.futures.CancelledError as exc:
             raise RuntimeError("CDP call cancelled") from exc

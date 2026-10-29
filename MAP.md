@@ -74,11 +74,18 @@
 - Диагностика: `C:/Dev/DS/ChatGPT_Cursor_Bridge/work/disposable-live-projects/acceptance_result_20261029_341aa899-19f1-49d3-9930-e0f3051b4afd.json`.
 - Один текущий блокер: отсутствие подтверждённого ответа CDP на вставку даже маленького сообщения. Следующий шаг — узкая offline-диагностика insert/CDP timeout; не объявлять причину доказанной и не просто повышать timeout без проверки. Любой новый live-цикл требует нового согласия; uncertain автоматически не снимать.
 
+## Диагностика insert timeout — 2026-10-29
+
+- Task 341aa899: причина исторической задержки 2s **не доказана**. Доказан и исправлен дефект _submit: внутренний TimeoutError ошибочно маркировался внешними 3s; baseline воспроизведён offline за 0.0s с сообщением про 1s.
+- Добавлены opt-in DEBUG timing-метки без текста/JS/URL. Отмена ожидания не откатывает уже начатый JS; поздний ответ после outer timeout не считается успехом. Send budgets/ACK/insert_js/uncertain не изменялись.
+- 95 offline passed / 1 skipped. Read-only: noop 31ms; state 125ms; существующий op SHA совпал с task, submitted=false, черновик есть; uncertain fingerprint неизменён. Точный reader innerText дал 1970 символов вместо 1921 — отдельный кандидат на проблему сериализации переносов, НЕ доказанная причина тайм-аута.
+- Отчёт: [docs/reports/2026-10-29-cdp-insert-timeout.md](docs/reports/2026-10-29-cdp-insert-timeout.md). Ни Send/insert, ни повторов payload, ни нового live-цикла не было. Auto дал частичную правку до timeout; координатор завершил ревью/проверки.
+
 ## ⬜ Следующий шаг
 
-1. Разобрать один блокер новой live-приёмки: insert/CDP timeout на 1921 символе, без новых отправок.
-2. Read-only подключение принято; полный GPT→Cursor→checks→GPT цикл НЕ пройден.
-3. Не повторять payloads 79fa370d и 341aa899, не снимать uncertain автоматически. Новый live — только по отдельному согласию. React и параллельные исполнители отложены.
+1. Offline-регрессия многострочного contenteditable и readComposerExact: проверить различие представления переносов без ослабления точного сравнения.
+2. Историческая причина insert timeout пока не доказана; полный GPT→Cursor→checks→GPT цикл НЕ пройден.
+3. Не повторять payloads 79fa370d и 341aa899, не снимать uncertain автоматически. Нового live-разрешения нет.
 
 ## 🔒 Сохранность / запреты
 
