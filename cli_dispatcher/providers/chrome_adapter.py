@@ -30,23 +30,26 @@ def dispatcher_phase(expression: str, phase: str) -> str:
 def reply_js(pin, turn_id, text):
     # Reuse exact role/container/identity validation, but pair DOM neighbours,
     # not users[i] with assistants[i] (virtualization invalidates that pairing).
+    # wantedText may still carry CRLF; transcript/op.text are LF + ChatGPT markdown strip.
     return ('(() => { const pinned=' + json.dumps(pin) + '; const wantedId=' + json.dumps(turn_id)
-            + '; const wantedText=' + json.dumps(text) + ';' + shared._COMMON_HELPERS + r'''
+            + '; let wantedText=' + json.dumps(text) + ';'
+            + 'wantedText=String(wantedText).replace(/\\r\\n/g,\'\\n\').replace(/\\r/g,\'\\n\');'
+            + shared._COMMON_HELPERS + r'''
       const bad=pinCheck(pinned); if(bad) return bad;
       const op=readOp();
       const main=document.querySelector('main, [role="main"]');
-      if(!op || !op.submitted || op.turnScope !== main || op.text !== wantedText)
+      if(!op || !op.submitted || op.turnScope !== main || !textsMatch(op.text, wantedText))
         return {ok:false,reason:'reply_operation_changed'};
       const users=listUserTurns();
-      const index=users.findIndex(t=>t.id===wantedId && t.text===wantedText);
+      const index=users.findIndex(t=>t.id===wantedId && forAckText(t.text)===forAckText(wantedText));
       if(index<0) return {ok:false,reason:'acknowledged_user_not_visible'};
       const heads=[...main.querySelectorAll('h4.sr-only, h5.sr-only, h6.sr-only')].filter(h=>
-        /^(Вы сказали:|You said:|ChatGPT сказал:|ChatGPT said:)$/i.test(h.textContent.trim()));
-      const userHeads=heads.filter(h=>/^(Вы сказали:|You said:)$/i.test(h.textContent.trim()));
+        userLabel(headerLabel(h)) || assistantLabel(headerLabel(h)));
+      const userHeads=heads.filter(h=>userLabel(headerLabel(h)));
       if(userHeads.length!==users.length) return {ok:false,reason:'unverifiable_reply_structure'};
       const next=heads[heads.indexOf(userHeads[index])+1];
       if(!next) return {ok:true,ready:false};
-      if(!/^(ChatGPT сказал:|ChatGPT said:)$/i.test(next.textContent.trim()))
+      if(!assistantLabel(headerLabel(next)))
         return {ok:false,reason:'no_adjacent_assistant'};
       const candidates=[...next.parentElement.querySelectorAll('[data-markdown-text-style="assistant-message"], .markdown')];
       const blocks=candidates.filter(n=>!candidates.some(parent=>parent!==n && parent.contains(n)));
@@ -61,22 +64,30 @@ def reply_js(pin, turn_id, text):
 _ACK_CDP_FLOOR = 0.35
 _DEFAULT_PHASE_CAP = 2.0
 # Insert needs a separate capped budget (not a blind raise of ack/probe/click).
-# Live hello packs (~2k payload / writeComposerExact) left a full draft while the
-# 2s CDP wait timed out — floor raised from evidence, still hard-capped.
-_INSERT_PHASE_FLOOR = 5.0
-_INSERT_PHASE_CAP = 8.0
-_INSERT_CHARS_PER_EXTRA_SEC = 4_000
+# Live hello ~2k writeComposerExact: 2s/5s/8s CDP timeouts left drafts; RO diag
+# insert_ms≈18s with probe ready — floor/cap from that evidence.
+_INSERT_PHASE_FLOOR = 20.0
+_INSERT_PHASE_CAP = 30.0
+_INSERT_CHARS_PER_EXTRA_SEC = 2_000
+
+
+_CLICK_PHASE_FLOOR = 8.0
+_CLICK_PHASE_CAP = 15.0
 
 
 def dispatcher_phase_budget(phase: str, timeout: float, expression: str = "") -> float:
-    """Dispatcher CDP budgets: ACK floor 0.35s; insert sized 5–8s; other phases ≤2s."""
+    """Dispatcher CDP budgets: ACK floor 0.35s; insert 20–30s; click 8–15s; else ≤2s."""
     if phase == "insert":
         extra = len(expression) // _INSERT_CHARS_PER_EXTRA_SEC
         return float(
             max(
                 _INSERT_PHASE_FLOOR,
-                min(int(_INSERT_PHASE_CAP), 2 + extra),
+                min(_INSERT_PHASE_CAP, 12.0 + extra),
             )
+        )
+    if phase == "click_send":
+        return float(
+            max(_CLICK_PHASE_FLOOR, min(_CLICK_PHASE_CAP, float(timeout or _CLICK_PHASE_FLOOR)))
         )
     return max(_ACK_CDP_FLOOR, min(_DEFAULT_PHASE_CAP, float(timeout or 2.0)))
 
@@ -122,7 +133,9 @@ class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
                 raise AdapterAmbiguity('ChatGPT: correlated reply unstable')
             return data['text']
         first = read()
-        time.sleep(.4)
+        # Live hello: ACK ok then first reply snapshot sometimes landed mid-render
+        # as non-JSON; a slightly longer settle reduced that race.
+        time.sleep(1.0)
         if read() != first:
             raise AdapterAmbiguity('ChatGPT: correlated reply unstable')
         return first

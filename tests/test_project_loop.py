@@ -228,6 +228,10 @@ def test_prepare_secret_refuses_payload(repo: Path) -> None:
 def test_parse_coordinator_json_variants() -> None:
     ok = parse_coordinator_response('```json\n{"action":"execute","instruction":"edit","reason":"x"}\n```')
     assert ok.ok and ok.action == "execute"
+    prefixed = parse_coordinator_response(
+        'JSON\n{"action":"need_user","instruction":"","reason":"stop"}'
+    )
+    assert prefixed.ok and prefixed.action == "need_user"
     bad = parse_coordinator_response("not json")
     assert not bad.ok and bad.action == "need_user"
     multi = parse_coordinator_response(

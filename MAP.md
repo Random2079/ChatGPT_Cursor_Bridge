@@ -84,8 +84,8 @@
 ## ⬜ Следующий шаг
 
 1. ~~Offline multiline contenteditable / readComposerExact~~ ✅.
-2. Live hello `6715fa87`: insert оставил полный черновик (check_result/hello/OK, submitted=false), CDP wait 2s → uncertain. Insert floor → **5s** (cap 8s) по этому свидетельству.
-3. Не повторять старые digests; uncertain снять только кнопкой владельца; затем clear draft + один retry. Полный GPT→Cursor цикл ещё НЕ пройден.
+2. Live hello CDP path ✅: insert floor **20s** (cap 30) / click **8–15s**; LF+CRLF normalize; trailing-`\\n` + bilingual `Вы сказали:You` labels; ACK `forAckText` (fence/backtick strip); reply_js textsMatch/forAckText. Chrome `outcome=ok`.
+3. Hello file ✅ via resume after GPT `execute` (parser also accepts `JSON\\n{...}` prefix). Полный auto-loop parse race на reply settle — sleep 1.0s.
 
 ## 🔒 Сохранность / запреты
 

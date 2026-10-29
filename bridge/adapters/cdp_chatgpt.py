@@ -233,8 +233,14 @@ class ChatGPTCdpAdapter(AgentAdapter):
             raise AdapterSendUncertain("ChatGPT send cancelled — outcome unknown; refuse retry")
 
     def _phase_cdp_budget(self, phase: str, timeout: float) -> float:
-        """Per-phase CDP evaluate ceiling. Insert may use up to 8s; others stay ≤2s."""
-        cap = 8.0 if phase == "insert" else 2.0
+        """Per-phase CDP evaluate ceiling. Insert ≤30s; click_send ≤15s; else ≤2s."""
+        # Live hello: insert≈18s; click_send blocked isolate past the old 2s cap.
+        if phase == "insert":
+            cap = 30.0
+        elif phase == "click_send":
+            cap = 15.0
+        else:
+            cap = 2.0
         return max(0.001, min(cap, float(timeout or 2.0)))
 
     def _evaluate_send_phase(

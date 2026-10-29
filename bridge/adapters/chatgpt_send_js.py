@@ -10,6 +10,11 @@ def _inject(template: str, **values: str) -> str:
     return re.sub(r"%%([A-Z_]+)%%", lambda m: values[m.group(1)], template)
 
 
+def normalize_composer_text(text: str) -> str:
+    """Contendeditable innerText is LF-only; Windows CRLF in prompts breaks === after ProseMirror settles."""
+    return str(text).replace("\r\n", "\n").replace("\r", "\n")
+
+
 _COMMON_HELPERS = r"""
   const convId = () => ((location.href || '').match(/\/c\/([a-zA-Z0-9_-]+)/i) || [])[1] || '';
   const pinCheck = (pin) => (!pin || convId() !== pin)
@@ -41,6 +46,9 @@ _COMMON_HELPERS = r"""
   const readComposerExact = (el) => el.tagName === 'TEXTAREA'
     ? String(el.value || '') : String(el.innerText || '');
   const writeComposerExact = (el, text) => {
+    // ChatGPT contenteditable serializes newlines as \n; bare \r from Windows
+    // payloads can pass an immediate === check then mutate (\r→space) before probe.
+    text = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     if (el.tagName === 'TEXTAREA') {
       const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
       if (desc && desc.set) desc.set.call(el, text); else el.value = text;
@@ -91,6 +99,16 @@ _COMMON_HELPERS = r"""
   const enabled = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true';
   const readOp = () => window.__bridgeChatGptSendOp || null;
   const sameTurns = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+  // ChatGPT may mash bilingual sr-only labels into textContent ("Вы сказали:You")
+  // while innerText stays the visible mono label ("Вы сказали:").
+  const userLabel = (s) => /^(Вы сказали:|You said:)(You)?$/i.test(String(s || '').trim());
+  const assistantLabel = (s) => /^(ChatGPT сказал:|ChatGPT said:)(ChatGPT)?$/i.test(String(s || '').trim());
+  const headerLabel = (el) => {
+    if (!el) return '';
+    const inner = String(el.innerText || '').trim();
+    if (inner) return inner;
+    return String(el.textContent || '').trim();
+  };
   const listUserTurns = () => {
     const mains = [...new Set(document.querySelectorAll('main, [role="main"]'))].filter(isVisible);
     if (mains.length !== 1) throw Error('transcript_scope_missing_or_ambiguous');
@@ -102,14 +120,13 @@ _COMMON_HELPERS = r"""
       for (const a of articles) {
         // Trust a UI role header in a turn container, never strings in body/message content.
         const head = a.querySelector(':scope > h5, :scope > h6, :scope > .sr-only');
-        const label = head ? (head.innerText || head.textContent || '').trim() : '';
-        if (/^(Вы сказали:|You said:)$/i.test(label)) nodes.push(a);
-        else if (!/^(ChatGPT сказал:|ChatGPT said:)$/i.test(label)) throw Error('unreadable_turn_role');
+        const label = headerLabel(head);
+        if (userLabel(label)) nodes.push(a);
+        else if (!assistantLabel(label)) throw Error('unreadable_turn_role');
       }
     }
     if (!nodes.length) {
-      const headers = [...main.querySelectorAll('h4.sr-only')].filter(h =>
-        /^(Вы сказали:|You said:)$/i.test((h.textContent || '').trim()));
+      const headers = [...main.querySelectorAll('h4.sr-only')].filter(h => userLabel(headerLabel(h)));
       if (headers.length) {
         let identity = window.__bridgeChatGptTurnIds;
         if (!identity || identity.root !== main || identity.pinned !== pinned) {
@@ -148,15 +165,28 @@ _COMMON_HELPERS = r"""
       return {id, text:String(content.innerText || '')};
     });
   };
+  // ProseMirror may append one trailing \n after a successful exact write.
+  const textsMatch = (a, b) => a === b || a === b + '\n' || b === a + '\n';
+  // Transcript bubbles strip fences/backticks and tweak blank lines vs the composer.
+  // Collapse for ACK only — composer ownership stays on exact/near-exact text.
+  const forAckText = (s) => String(s || '')
+    .replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    .replace(/```[\w-]*\n?/g, '').replace(/```/g, '').replace(/`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   const ownedComposer = (token, expected) => {
     const op = readOp();
-    if (!op || op.token !== token || op.text !== expected) return {ok:false,reason:'op_missing_or_changed'};
+    if (!op || op.token !== token || !textsMatch(op.text, expected))
+      return {ok:false,reason:'op_missing_or_changed'};
     const picked = pickUniqueComposer();
     if (!picked.ok) return picked;
     const el = picked.el;
     const root = composerScopeRoot(el);
     if (el !== op.el || root !== op.root || !root) return {ok:false,reason:'composer_or_scope_replaced'};
-    if (readComposerExact(el) !== expected) return {ok:false,reason:'composer_text_changed'};
+    const cur = readComposerExact(el);
+    if (!textsMatch(cur, expected)) return {ok:false,reason:'composer_text_changed'};
+    // Latch settled composer (incl. trailing \n) so later phases stay consistent.
+    op.text = cur;
     return {ok:true,op,el,root};
   };
 """
@@ -176,7 +206,8 @@ BASELINE_USER_TURNS_JS_TMPL = r"""(() => {
 
 INSERT_JS_TMPL = r"""(() => {
   // BRIDGE_CG_PHASE=insert
-  const text = %%TEXT%%;
+  let text = %%TEXT%%;
+  text = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const pinned = %%PINNED%%;
   const opToken = %%OP_TOKEN%%;
   const baseline = %%BASELINE%%;
@@ -196,8 +227,9 @@ INSERT_JS_TMPL = r"""(() => {
   el.focus({preventScroll:true});
   if (document.activeElement !== el && !el.contains(document.activeElement)) return {ok:false,reason:'focus_failed'};
   if (!writeComposerExact(el, text)) return {ok:false,reason:'composer_text_changed'};
+  op.text = readComposerExact(el);
   const bad3 = pinCheck(pinned); if (bad3) return bad3;
-  const owned = ownedComposer(opToken,text);
+  const owned = ownedComposer(opToken,op.text);
   if (!owned.ok) return owned;
   return {ok:true,phase:'insert',href:location.href,id:convId()};
 })()"""
@@ -206,7 +238,8 @@ PROBE_SEND_JS_TMPL = r"""(() => {
   // BRIDGE_CG_PHASE=probe_send
   const pinned = %%PINNED%%;
   const opToken = %%OP_TOKEN%%;
-  const expected = %%TEXT%%;
+  let expected = %%TEXT%%;
+  expected = String(expected).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 """ + _COMMON_HELPERS + r"""
   const bad = pinCheck(pinned); if (bad) return bad;
   const owned = ownedComposer(opToken,expected); if (!owned.ok) return owned;
@@ -224,7 +257,8 @@ CLICK_SEND_JS_TMPL = r"""(() => {
   // BRIDGE_CG_PHASE=click_send
   const pinned = %%PINNED%%;
   const opToken = %%OP_TOKEN%%;
-  const expected = %%TEXT%%;
+  let expected = %%TEXT%%;
+  expected = String(expected).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 """ + _COMMON_HELPERS + r"""
   const bad = pinCheck(pinned); if (bad) return bad;
   const owned = ownedComposer(opToken,expected); if (!owned.ok) return owned;
@@ -236,6 +270,8 @@ CLICK_SEND_JS_TMPL = r"""(() => {
     return {ok:false,reason:'send_changed_before_click',clicked:false};
   const bad2 = pinCheck(pinned); if (bad2) return bad2;
   // Latch BEFORE dispatch: a lost CDP result must not permit a second click.
+  // click() may block the isolate while ChatGPT handles submit — dispatcher gives
+  // click_send a higher CDP budget (live hello timed out at the old 2s cap).
   op.submitted = true;
   buttons[0].click();
   return {ok:true,clicked:true,href:location.href,id:convId()};
@@ -245,7 +281,8 @@ ACK_USER_TURN_JS_TMPL = r"""(() => {
   // BRIDGE_CG_PHASE=ack
   const pinned = %%PINNED%%;
   const opToken = %%OP_TOKEN%%;
-  const expected = %%TEXT%%;
+  let expected = %%TEXT%%;
+  expected = String(expected).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const baseline = %%BASELINE%%;
 """ + _COMMON_HELPERS + r"""
   const bad = pinCheck(pinned); if (bad) return bad;
@@ -258,7 +295,7 @@ ACK_USER_TURN_JS_TMPL = r"""(() => {
   if (current.length !== baseline.length + 1 || !sameTurns(current.slice(0,-1),baseline))
     return {ok:false,reason:'ambiguous_user_turn_delta'};
   const last = current[current.length-1];
-  if (baseline.some(t=>t.id === last.id) || last.text !== expected)
+  if (baseline.some(t=>t.id === last.id) || forAckText(last.text) !== forAckText(expected))
     return {ok:false,reason:'new_turn_text_or_id_mismatch'};
   return {ok:true,confirmed:true,turnId:last.id,href:location.href,id:convId()};
 })()"""
@@ -269,18 +306,22 @@ def baseline_js(pinned: str) -> str:
 
 
 def insert_js(text: str, pinned: str, op_token: str, baseline_turns: list[dict] | None = None) -> str:
+    text = normalize_composer_text(text)
     return _inject(INSERT_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned),
                    OP_TOKEN=json.dumps(op_token), BASELINE=json.dumps(baseline_turns or []))
 
 
 def probe_send_js(text: str, pinned: str, op_token: str) -> str:
+    text = normalize_composer_text(text)
     return _inject(PROBE_SEND_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned), OP_TOKEN=json.dumps(op_token))
 
 
 def click_send_js(text: str, pinned: str, op_token: str) -> str:
+    text = normalize_composer_text(text)
     return _inject(CLICK_SEND_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned), OP_TOKEN=json.dumps(op_token))
 
 
 def ack_js(text: str, pinned: str, op_token: str, baseline_turns: list[dict]) -> str:
+    text = normalize_composer_text(text)
     return _inject(ACK_USER_TURN_JS_TMPL, TEXT=json.dumps(text), PINNED=json.dumps(pinned),
                    OP_TOKEN=json.dumps(op_token), BASELINE=json.dumps(baseline_turns))

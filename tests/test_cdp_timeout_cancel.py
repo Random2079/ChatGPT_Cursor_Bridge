@@ -283,13 +283,15 @@ def test_dispatcher_ack_floor_and_insert_budget_separate():
     assert dispatcher_phase_budget("ack", 0.001) == pytest.approx(0.35)
     assert dispatcher_phase_budget("probe_send", 1.5) == pytest.approx(1.5)
     assert dispatcher_phase_budget("baseline", 9.0) == pytest.approx(2.0)
-    # ~2k hello-class expression must not stay on the old 2s floor.
+    # Live hello: RO diag insert≈18s → floor 20 / cap 30.
     mid = "x" * 8_000
-    assert dispatcher_phase_budget("insert", 2.0, mid) == 5.0  # floor
-    big = "x" * 24_000
-    assert dispatcher_phase_budget("insert", 2.0, big) == 8.0  # 2+6 capped? 2+24k/4k=2+6→8
-    assert dispatcher_phase_budget("insert", 2.0, "x" * 200_000) == 8.0  # hard cap
-    assert dispatcher_phase_budget("insert", 2.0, "hi") == 5.0  # insert floor
+    assert dispatcher_phase_budget("insert", 2.0, mid) == 20.0  # floor
+    big = "x" * 40_000
+    assert dispatcher_phase_budget("insert", 2.0, big) == 30.0  # 12+20 capped
+    assert dispatcher_phase_budget("insert", 2.0, "x" * 200_000) == 30.0  # hard cap
+    assert dispatcher_phase_budget("insert", 2.0, "hi") == 20.0  # insert floor
+    assert dispatcher_phase_budget("click_send", 2.0) == 8.0  # click floor
+    assert dispatcher_phase_budget("click_send", 20.0) == 15.0  # click cap
 
 
 def test_bridge_insert_cap_allows_dispatcher_budget():
@@ -304,8 +306,9 @@ def test_bridge_insert_cap_allows_dispatcher_budget():
 
     ad._cdp = FakeCdp()
     ad._evaluate_send_phase("return 1", phase="insert", cancel=None, timeout=5.5)
+    ad._evaluate_send_phase("return 1", phase="insert", cancel=None, timeout=20.0)
     ad._evaluate_send_phase("return 1", phase="ack", cancel=None, timeout=5.5)
-    assert seen == [5.5, 2.0]
+    assert seen == [5.5, 20.0, 2.0]
 
 
 def test_bridge_timeout_diagnostic_includes_phase_and_budget():

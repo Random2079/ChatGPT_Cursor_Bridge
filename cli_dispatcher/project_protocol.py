@@ -80,6 +80,16 @@ def parse_coordinator_response(text: str) -> CoordinatorDecision:
         data = _try_load_object(fences[0].group(1).strip())
     else:
         data = _try_load_object(stripped)
+        if data is None:
+            # Live ChatGPT sometimes prefixes a bare object with "JSON" (no fences).
+            start = stripped.find("{")
+            if start >= 0 and "}" not in stripped[:start]:
+                try:
+                    loaded, _end = json.JSONDecoder().raw_decode(stripped[start:])
+                except json.JSONDecodeError:
+                    loaded = None
+                if isinstance(loaded, dict):
+                    data = loaded
     if data is None:
         return CoordinatorDecision('need_user', '', 'malformed JSON', raw, 'malformed JSON')
     if any(not isinstance(data.get(k, ''), str) for k in ('action', 'instruction', 'reason')):

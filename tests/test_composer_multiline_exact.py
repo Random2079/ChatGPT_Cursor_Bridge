@@ -9,7 +9,12 @@ import pytest
 
 from bridge.adapters.base import AdapterSendUncertain, AgentRole
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
-from bridge.adapters.chatgpt_send_js import _COMMON_HELPERS
+from bridge.adapters.chatgpt_send_js import (
+    _COMMON_HELPERS,
+    insert_js,
+    normalize_composer_text,
+    probe_send_js,
+)
 from bridge.cdp.discover import ChatTarget
 from chatgpt_node_cdp import NodeCdp
 
@@ -129,3 +134,24 @@ def test_empty_and_trailing_newline_exact(node_adapter):
     payload = "одна\n\nдве\n"
     ad.paste_and_send(payload)
     assert cdp.stats()["receipts"] == [payload]
+
+
+def test_normalize_composer_text_strips_crlf():
+    assert normalize_composer_text("a\r\nb\rc") == "a\nb\nc"
+    js = insert_js("line1\r\n\r\nline2", PIN, "tok", [])
+    assert r"line1\r\n" not in js
+    assert "line1\\n\\nline2" in js
+    assert "line1\\n\\nline2" in probe_send_js("line1\r\n\r\nline2", PIN, "tok")
+
+
+def test_ack_helper_collapses_transcript_markdown():
+    assert "forAckText" in _COMMON_HELPERS
+    assert ".replace(/`/g, '')" in _COMMON_HELPERS or '.replace(/`/g, "")' in _COMMON_HELPERS
+
+
+def test_crlf_payload_round_trips_as_lf(node_adapter):
+    ad, cdp = node_adapter({"contenteditable": True})
+    payload = "Проверка\r\n\r\nхвост"
+    ad.paste_and_send(payload)
+    assert cdp.stats()["receipts"] == ["Проверка\n\nхвост"]
+    assert ad._pending_outbound == payload
