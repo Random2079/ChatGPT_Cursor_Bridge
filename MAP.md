@@ -83,9 +83,9 @@
 
 ## ⬜ Следующий шаг
 
-1. Offline-регрессия многострочного contenteditable и readComposerExact: проверить различие представления переносов без ослабления точного сравнения.
+1. ~~Offline multiline contenteditable / readComposerExact~~ ✅: insertText→block innerText ≠ payload; writeComposerExact text+`<br>` с тем же строгим `===`.
 2. Историческая причина insert timeout пока не доказана; полный GPT→Cursor→checks→GPT цикл НЕ пройден.
-3. Не повторять payloads 79fa370d и 341aa899, не снимать uncertain автоматически. Нового live-разрешения нет.
+3. Не повторять payloads 79fa370d и 341aa899, не снимать uncertain автоматически. Нового live-разрешения нет. ProseMirror может переписать DOM после input — fail-closed если `===` не сходится.
 
 ## 🔒 Сохранность / запреты
 
