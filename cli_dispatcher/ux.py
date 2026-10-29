@@ -624,11 +624,11 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
         master=root, value=chrome_flow_progress(1, waiting_user=True)
     )
     app.chrome_chat_status = ttk.Label(
-        tab_chats, textvariable=app.chrome_connection_var, wraplength=900, style="Muted.TLabel"
+        tab_chats, textvariable=app.chrome_connection_var, wraplength=720, style="Muted.TLabel"
     )
     app.chrome_chat_status.pack(anchor=tk.W, pady=(PAD_S, 0))
     app.chrome_progress_label = ttk.Label(
-        tab_chats, textvariable=app.chrome_progress_var, wraplength=900, style="Muted.TLabel"
+        tab_chats, textvariable=app.chrome_progress_var, wraplength=720, style="Muted.TLabel"
     )
     app.chrome_progress_label.pack(anchor=tk.W, pady=(2, 0))
 
@@ -639,7 +639,8 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     ttk.Label(app.chrome_picker, textvariable=app.chrome_picker_title_var).pack(anchor=tk.W)
     chrome_chat_list = tk.Listbox(
         app.chrome_picker,
-        height=6,
+        # Compact so Connect Selected stays on-screen at 960×620 with long errors.
+        height=4,
         exportselection=False,
         font=THEME_FONT_MONO,
         bg=THEME_PANEL,
@@ -988,14 +989,16 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app._compose_panel = bottom
 
     empty_state_var = tk.StringVar(value=empty_state_text(normalize_task_kind(task_kind_var.get())))
-    ttk.Label(
+    app.composer_hint_label = ttk.Label(
         bottom,
         textvariable=empty_state_var,
         style="Muted.TLabel",
         wraplength=920,
-    ).pack(anchor=tk.W, pady=(0, PAD_S))
+    )
+    app.composer_hint_label.pack(anchor=tk.W, pady=(0, PAD_S))
 
-    ttk.Label(bottom, text="Задача / сообщение", style="Muted.TLabel").pack(anchor=tk.W)
+    app.input_label = ttk.Label(bottom, text="Задача / сообщение", style="Muted.TLabel")
+    app.input_label.pack(anchor=tk.W)
     app.input = scrolledtext.ScrolledText(
         bottom,
         height=3,
@@ -1012,6 +1015,7 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app._bind_input_clipboard(app.input)
 
     btns = ttk.Frame(bottom)
+    app._composer_actions = btns
     btns.pack(fill=tk.X)
     app.send_btn = ttk.Button(
         btns,

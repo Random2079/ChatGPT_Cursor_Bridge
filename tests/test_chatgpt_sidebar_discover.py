@@ -184,25 +184,24 @@ def test_restore_uses_open_tabs_not_sidebar(monkeypatch, tmp_path):
 
     def open_tabs():
         seen["n"] += 1
-        if seen["n"] == 1:
-            return []
-        return [{"conversation_id": "picked-id"}]
+        return []
 
     def fake_create(port, url):
         calls["create"] += 1
         assert url.endswith("/c/picked-id")
         return {"id": "new-tab"}
 
-    def fake_connect(*, pin=None):
+    def fake_connect(*, pin=None, target_id=None):
         calls["connect"] += 1
         assert pin == "picked-id"
         return pin
 
     monkeypatch.setattr(prov, "_open_tab_targets", open_tabs)
+    monkeypatch.setattr(prov, "_raw_target", lambda tid: {"id": tid, "url": "https://chatgpt.com/c/picked-id"})
     monkeypatch.setattr("cli_dispatcher.chrome_setup.create_tab", fake_create)
     monkeypatch.setattr(prov, "connect", fake_connect)
     out = prov.restore("picked-id")
     assert out == "picked-id"
     assert calls["create"] == 1
     assert calls["connect"] == 1
-    assert seen["n"] >= 2
+    assert seen["n"] >= 1

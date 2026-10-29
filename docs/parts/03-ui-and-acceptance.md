@@ -35,3 +35,13 @@ Native Tk — только `DISPATCHER_NATIVE_TESTS=1`, targeted; не весь 
 ## Live
 
 Новые live Chrome sends — **отдельное** разрешение пользователя. Старую uncertain/`проверка-2` не повторять и не auto-resolve.
+
+## Read-only connection readiness
+
+- Sidebar metadata is discovery only; never proof of a loaded /c/ conversation.
+- One explicit pick opens at most one chosen target. Retain returned target id; read only that target and confirm actual conversation ID plus composer.
+- Transitional about:blank/missing composer may be polled within the navigation wait budget. Wrong conversation, login/foreign URL, closed target or failed CDP lookup must stop; no fallback to another target.
+- Saved local history must not bypass sidebar selection on a disconnected main Connect action.
+- At 960×620 both picker list and primary action must stay visible. Hide message input until connection; preserve its draft. Full diagnostic text remains available, rather than expanding the primary panel indefinitely.
+- Offline commands: `python -m pytest tests/test_cli_dispatcher_chrome_gpt.py tests/test_cli_dispatcher_chrome_restore_ready.py tests/test_cli_dispatcher_binding.py tests/test_chatgpt_sidebar_discover.py tests/test_cli_dispatcher_chrome_setup.py -q -p no:cacheprovider`; `python tools/run_dispatcher_native_tests.py tests/test_cli_dispatcher_ux_native.py tests/test_project_loop_ui.py`.
+- Live UI is separate: observe list → explicit test-chat pick → connect → exact ID/readiness, without Send/insert. Escape stops Computer Use; report unobserved steps honestly.

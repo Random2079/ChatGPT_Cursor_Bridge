@@ -103,6 +103,7 @@ class CliChatApp:
         self._chrome_connecting = False
         self._chrome_picking = False
         self._chrome_wait_user = False
+        self._chrome_pick_id = None  # last explicit sidebar row; survives layout resize
         self._chrome_flow_step = 1
         self._chrome_op_id = 0
         self._chrome_setup_cancel = None
@@ -193,7 +194,11 @@ class CliChatApp:
         self._apply_mode_from_shell()
 
     def _layout_shell_page(self, tab: str) -> None:
-        """Reserve actions first; notebook height follows its selected page only."""
+        """Reserve actions first; notebook height follows its selected page only.
+
+        Cap notebook growth so the compose panel (primary Connect / Connect Selected)
+        stays reachable at the supported 960×620 size even with picker + long errors.
+        """
         if not hasattr(self, "_shell_pages"):
             return
         self._selected_page = tab
@@ -211,7 +216,15 @@ class CliChatApp:
             self._compose_panel.pack(side=tk.BOTTOM, fill=tk.X, padx=0)
             self._body.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         self.root.update_idletasks()
-        self._ux.notebook.configure(height=page.winfo_reqheight())
+        req = int(page.winfo_reqheight() or 0)
+        if not settings_only and self._compose_panel.winfo_ismapped():
+            root_h = max(int(self.root.winfo_height() or 0), 620)
+            compose_h = int(self._compose_panel.winfo_reqheight() or 0)
+            # Keep compose (primary Connect) on-screen; leave room for picker rows.
+            # header/status ≈80px; body floor ≈80px — do not crush the listbox to 0.
+            max_nb = max(220, root_h - compose_h - 80 - 80)
+            req = min(req, max_nb)
+        self._ux.notebook.configure(height=req)
 
     def _on_relay_starter_change(self) -> None:
         if self._shell_tab_key() != dispatcher_ux.TAB_SETTINGS:
@@ -971,7 +984,9 @@ class CliChatApp:
             detail = self._chrome_detail or "Подключение выполняется…"
         elif not verified:
             detail = "Сохранённый чат выбран; подключение не проверено" if cid else "Браузер и чат не подключены"
-        self.chrome_connection_var.set(detail)
+        # Keep the primary route readable; full detail remains in technical diagnostics/log.
+        shown_detail = detail if len(detail) <= 240 else detail[:237] + "…"
+        self.chrome_connection_var.set(shown_detail)
         step = int(getattr(self, "_chrome_flow_step", 1) or 1)
         if verified and not needs_check and not blocked:
             step = 4
@@ -1011,6 +1026,18 @@ class CliChatApp:
         )
         if not hasattr(self, "send_btn"):
             return  # During UI construction.
+        if hasattr(self, "_composer_actions"):
+            # No message input is needed before explicit connection. Reserve the
+            # action row instead of letting duplicate hints/input hide the picker.
+            connecting_view = is_chrome and (not verified or picking or checking)
+            if connecting_view:
+                self.composer_hint_label.pack_forget()
+                self.input_label.pack_forget()
+                self.input.pack_forget()
+            else:
+                self.composer_hint_label.pack(anchor=tk.W, pady=(0, dispatcher_ux.PAD_S), before=self._composer_actions)
+                self.input_label.pack(anchor=tk.W, before=self._composer_actions)
+                self.input.pack(fill=tk.X, pady=(4, dispatcher_ux.PAD_S), before=self._composer_actions)
         if is_chrome:
             if self._shell_tab_key() == dispatcher_ux.TAB_CHATS:
                 if not self.chrome_chat_status.winfo_manager():
@@ -1077,11 +1104,19 @@ class CliChatApp:
         if getattr(self, "_chrome_picking", False):
             self._chrome_connect_selected()
             return
-        cid = self.store.get_session_id("Chrome GPT")
-        if cid:
-            self._open_connected_chrome_chat()
-        else:
-            self._chrome_choose_chat()
+        # Draft/streaming on an already verified pin → re-check same conversation.
+        # Saved local history alone is NOT fresh selection / verified readiness:
+        # normal disconnected Connect always discovers sidebar → explicit pick.
+        cid = (self.store.get_session_id("Chrome GPT") or "").strip()
+        if (
+            cid
+            and self._chrome_state == "ready"
+            and self._chrome_verified_pin == cid
+            and self._chrome_needs_ready_check()
+        ):
+            self._chrome_connect_picked(cid, restore=True)
+            return
+        self._chrome_choose_chat()
 
     def _chrome_choose_chat(self) -> None:
         if self._busy or getattr(self, "_chrome_connecting", False):

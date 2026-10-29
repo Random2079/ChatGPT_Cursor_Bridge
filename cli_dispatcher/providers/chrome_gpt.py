@@ -19,6 +19,39 @@ from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
 # Lazy/optional bridge imports kept inside methods where possible for offline
 # unit tests that inject a fake adapter.
 
+# Bound how long restore may wait for SPA navigation / composer after create_tab.
+_RESTORE_WAIT_S = 10.0
+_RESTORE_POLL_S = 0.2
+
+
+def _connect_error_kind(exc: BaseException) -> str:
+    """Classify connect/restore failures: ``wait`` (loading) or ``fail`` (safe stop).
+
+    Metadata ``/c/`` is not readiness. Transitional ``about:blank`` / missing
+    composer may wait; wrong conversation or login must not become "ready".
+    """
+    msg = str(exc)
+    low = msg.lower()
+    if "поле сообщения недоступно" in msg:
+        return "wait"
+    if "about:blank" in low:
+        return "wait"
+    login_marks = ("/auth", "login", "accounts.google", "signin", "auth0")
+    if "conversation mismatch" in low:
+        if "current=none" in low:
+            if any(m in low for m in login_marks):
+                return "fail"
+            return "wait"
+        return "fail"
+    if "not on /c/ conversation" in low:
+        if any(m in low for m in login_marks):
+            return "fail"
+        return "wait"
+    # Tab metadata may still omit /c/ while the chosen target is navigating.
+    if isinstance(exc, RuntimeError) and "not found among open" in low:
+        return "wait"
+    return "fail"
+
 
 class ChromeGptProvider:
     name = "Chrome GPT"
@@ -108,7 +141,7 @@ class ChromeGptProvider:
         }
         return out
 
-    def connect(self, *, pin: str | None = None) -> str:
+    def connect(self, *, pin: str | None = None, target_id: str | None = None) -> str:
         """Bind adapter to pinned /c/ conversation. Returns conversation id."""
         want = (pin or self.pin or "").strip()
         if not want:
@@ -120,7 +153,7 @@ class ChromeGptProvider:
         match = None
         for t in targets:
             cid = _conv_from_url(t.url)
-            if cid == want:
+            if cid == want and (not target_id or getattr(t, "target_id", None) == target_id):
                 match = t
                 break
         if match is None:
@@ -170,11 +203,79 @@ class ChromeGptProvider:
             )
         return out
 
+    def _raw_target(self, target_id: str) -> dict | None:
+        """Lookup one CDP target by id. Raises when CDP list itself fails."""
+        from bridge.cdp.client import list_targets
+
+        for t in list_targets(self.port):
+            if t.get("id") == target_id:
+                return t
+        return None
+
+    def _connect_when_ready(
+        self, pin: str, *, created_target_id: str | None = None
+    ) -> str:
+        """Bounded read-only wait until live pin + composer are proven.
+
+        CDP open-tab metadata URL is never treated as navigation proof. The
+        optional ``created_target_id`` keeps identity of the one new tab and
+        forbids opening another while waiting.
+        """
+        deadline = time.monotonic() + _RESTORE_WAIT_S
+        last_err: BaseException | None = None
+        while time.monotonic() < deadline:
+            if created_target_id:
+                try:
+                    meta = self._raw_target(created_target_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"Не удалось проверить выбранную вкладку: {exc}. Сообщения не отправлялись."
+                    ) from exc
+                else:
+                    if meta is None:
+                        raise RuntimeError(
+                            "Созданная вкладка закрыта до проверки. Сообщения не отправлялись."
+                        )
+                    meta_cid = _conv_from_url(str(meta.get("url") or ""))
+                    if meta_cid and meta_cid != pin:
+                        raise RuntimeError(
+                            f"Во вкладке открыт другой разговор ({meta_cid}). "
+                            f"Нужный /c/{pin} не подключён. Сообщения не отправлялись."
+                        )
+                    # about:blank / non-/c/ metadata → keep waiting; do not connect yet.
+                    if not meta_cid:
+                        url = str(meta.get("url") or "")
+                        if url not in ("", "about:blank", "https://chatgpt.com/", "https://chatgpt.com"):
+                            raise RuntimeError(
+                                "В выбранной вкладке не открыт разговор ChatGPT. Проверьте вход; сообщения не отправлялись."
+                            )
+                        last_err = RuntimeError(
+                            f"Вкладка ещё загружается (metadata url={meta.get('url')!r})"
+                        )
+                        time.sleep(_RESTORE_POLL_S)
+                        continue
+            try:
+                if created_target_id:
+                    return self.connect(pin=pin, target_id=created_target_id)
+                return self.connect(pin=pin)
+            except Exception as exc:  # noqa: BLE001
+                if _connect_error_kind(exc) == "fail":
+                    raise
+                last_err = exc
+                time.sleep(_RESTORE_POLL_S)
+        detail = f" Последняя причина: {last_err}" if last_err else ""
+        raise RuntimeError(
+            "Не удалось проверить загруженный чат за 10 секунд. "
+            "Проверьте вкладку и вход в Chrome; сообщения не отправлялись."
+            + detail
+        )
+
     def restore(self, pin: str) -> str:
         """Open exactly one chosen conversation if needed; never submit a turn.
 
         Sidebar discovery only supplies titles/ids. This method opens the selected
-        /c/ URL (fresh tab) when it is not already open, then verifies the pin.
+        /c/ URL (fresh tab) when it is not already open, then verifies the pin via
+        live page state — not via open-tab metadata alone.
         """
         from cli_dispatcher.chrome_setup import create_tab
         if not pin or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in pin):
@@ -187,23 +288,16 @@ class ChromeGptProvider:
                 f"Не удалось проверить открытые вкладки перед открытием чата: {exc}"
             ) from exc
         if any(t.get("conversation_id") == pin for t in targets):
-            return self.connect(pin=pin)
-        create_tab(self.port, "https://chatgpt.com/c/" + pin)
+            # Already-open tab may still be loading (about:blank / no composer).
+            return self._connect_when_ready(pin)
+        created = create_tab(self.port, "https://chatgpt.com/c/" + pin)
+        created_id = str((created or {}).get("id") or "").strip()
+        if not created_id:
+            raise RuntimeError(
+                "Не удалось получить id новой вкладки. Сообщения не отправлялись."
+            )
         # Create exactly once; only read/verify operations repeat while DOM loads.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                opened = self._open_tab_targets()
-            except Exception:  # noqa: BLE001
-                opened = []
-            if any(t.get("conversation_id") == pin for t in opened):
-                try:
-                    return self.connect(pin=pin)
-                except RuntimeError as exc:
-                    if "поле сообщения недоступно" not in str(exc):
-                        raise
-            time.sleep(.2)
-        raise RuntimeError("Не удалось проверить загруженный чат за 10 секунд. Проверьте вкладку и вход в Chrome; сообщения не отправлялись.")
+        return self._connect_when_ready(pin, created_target_id=created_id)
 
     def ensure_adapter(self) -> object:
         with self._lock:

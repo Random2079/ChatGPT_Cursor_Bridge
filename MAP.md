@@ -29,7 +29,7 @@
 | **2** | UI «Проектная задача» + offline acceptance | ✅ 86 offline passed / 5 skipped; 49 native passed на отдельном desktop; full fake cycle, preview/Stop/restart/legacy |
 | **Live** | Новые live Chrome sends | 🟡 попытка `79fa370d` остановлена на insert (budget=2s / ~70k); цикл НЕ пройден |
 | **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | ✅ `296179e` offline; live не перепроверялся |
-| **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | 🟡 offline слой |
+| **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | ✅ список/выбор проверены в UI; итоговый Connect ещё не подтверждён |
 
 ## Проверка перед live — 2026-10-29
 
@@ -46,18 +46,27 @@
 - Следующее: пользователь проверяет, появился ли текст/черновик задачи в выбранном тестовом чате; затем диагностика CDP/insert без повторения старого payload. Не трогать обычные чаты.
 - Runtime-отчёт: `C:/Dev/DS/ChatGPT_Cursor_Bridge/work/dispatcher-live-acceptance/result.json`. Полный автоматический прогон UI при этой попытке не проверялся: использован существующий ProjectLoopRunner напрямую.
 
+## Приёмка подключения и исправление — 2026-10-29
+
+- Причина преждевременного отказа установлена по коду и UI: metadata URL вкладки уже мог содержать /c/, пока Runtime page state ещё был about:blank. restore сразу вызывал connect и пропускал наружу AdapterAmbiguity; повторно ожидал только RuntimeError с текстом про composer. ID созданного target терялся.
+- Исправлено: ограниченное read-only ожидание загрузки, точный created target id, проверка живого conversation ID и composer; about:blank никогда не ready, чужой ID/login/потеря target останавливают подключение. Ошибка CDP lookup не разрешает fallback.
+- Отключён обход списка по сохранённой локальной истории. До подключения поле сообщения и дублирующая подсказка скрыты, сохраняется введённый текст; список и основная кнопка помещаются в 960×620. Полные ошибки сохранены для диагностики, основной текст ограничен.
+- Cursor Auto run 20261029-163209-bce9502d завершился timeout 600s; частичный diff проверен и доведён координатором. Результаты: 56 offline passed; 51 native GUI passed на private desktop с fake providers и изолированным clipboard. Это НЕ live provider цикл.
+- Реальный UI новой версии: обычная «Подключиться» показала список из 3 разговоров вместо восстановления сохранённого чата; выбран Dispatcher setup readiness (6ad9065a-8d94-83ed-82dd-f713b472d8df). Список и «Подключить выбранный чат» видимы в обычном небольшом окне. Последнюю кнопку нажал пользователь; до наблюдения результата Computer Use остановлен физическим Escape. Финальный live статус/ID на экране НЕ подтверждены.
+- Send/insert не выполнялись, старые uncertain/digests не снимались и не повторялись; личные разговоры не открывались. Чужие model_prefs.py и _tmp_run_ux_tests.ps1 сохранены.
+- Пользователь явно разрешил коммит и push только в ai/cli-chat-dispatcher; merge запрещён. Следующее действие: посмотреть итоговый статус read-only подключения, не нажимая Send. Полный GPT→Cursor→GPT цикл по-прежнему не подтверждён.
+
 ## ⬜ Следующий шаг
 
-1. Sidebar discovery: offline ✅ → push; live ручной Connect (список→выбор→проверка) без Send.
-2. Uncertain `79fa370d` / старые digests не повторять.
-3. Только после явного «да»: маленькая live-задача в отдельном чате (не 70k pack). Офлайн ≠ live.
-4. React / параллельные исполнители — позже. Личный Chrome-чат не трогать.
+1. Подтвердить итоговый статус/точный ID после ручного «Подключить выбранный чат» в реальном UI. Никаких Send/insert.
+2. Uncertain 79fa370d и старые digests не повторять. Проектный live-цикл — только по новому отдельному разрешению.
+3. React и параллельные исполнители отложены.
 
 ## 🔒 Сохранность / запреты
 
 - Чужой WIP `cli_dispatcher/model_prefs.py` — не менять / не коммитить. `_tmp_run_ux_tests.ps1` не трогать.
 - Не удалять/чистить `%USERPROFILE%/.cli_chat_dispatcher`. Не писать shared real sessions из тестов.
-- Нет push/merge/публикаций; нет force/yolo/платных API; нет `--sandbox enabled` на Windows для цикла.
+- Для этого исправления push в `ai/cli-chat-dispatcher` явно разрешён пользователем; без merge/публикаций; нет force/yolo/платных API; нет `--sandbox enabled` на Windows для цикла.
 - Не коммитить runtime, ключи, `.env`, dumps. Полный handoff: `C:/Dev/DS/ChatGPT_Cursor_Bridge/HANDOFF_2026-10-28.md`.
 
 ---

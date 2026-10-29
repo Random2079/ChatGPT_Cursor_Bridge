@@ -799,6 +799,7 @@ def test_native_restart_restores_exact_history_not_global_pin_and_preserves_unce
     import tkinter as tk
     from cli_dispatcher.app import CliChatApp
     from cli_dispatcher.session_store import ChatMessage
+    from cli_dispatcher import ux as dispatcher_ux
     from cli_dispatcher.ux import select_tab
     first = gui.store.open_chrome_conversation('saved-a')
     gui.store.rename_chat(first, 'Saved A')
@@ -817,7 +818,18 @@ def test_native_restart_restores_exact_history_not_global_pin_and_preserves_unce
     restarted = CliChatApp(window)
     calls = []
     monkeypatch.setattr(restarted.providers['Chrome GPT'], 'restore', lambda pin: (calls.append(pin) or pin))
+    monkeypatch.setattr(
+        restarted.providers['Chrome GPT'],
+        'list_pinned_targets',
+        lambda: [{
+            'conversation_id': 'saved-a',
+            'title': 'Saved A',
+            'target_id': 't-a',
+            'url': 'https://chatgpt.com/c/saved-a',
+        }],
+    )
     try:
+        window.deiconify()  # Listbox selection events require a mapped test window.
         select_tab(restarted._ux, 'chats'); window.update()
         assert restarted.provider_name.get() == 'Chrome GPT'
         assert restarted.session_var.get() == 'saved-a'
@@ -826,8 +838,18 @@ def test_native_restart_restores_exact_history_not_global_pin_and_preserves_unce
         assert restarted._chrome_verified_pin is None
         assert 'не проверено' in restarted.chrome_connection_var.get()
         assert restarted.send_btn.cget('text') == 'Подключиться'
+        # Saved session must NOT skip picker — discover → explicit select → Connect Selected.
         restarted.send_btn.invoke()
         _pump(restarted, lambda: not getattr(restarted, '_chrome_connecting', False))
+        assert calls == []
+        assert restarted._chrome_picking
+        assert restarted._ux.chrome_chat_ids == ['saved-a']
+        restarted._ux.chrome_chat_list.selection_set(0)
+        restarted._ux.chrome_chat_list.event_generate('<<ListboxSelect>>')
+        window.update()
+        assert restarted.send_btn.cget('text') == dispatcher_ux.CHROME_BTN_CONNECT_SELECTED
+        restarted.send_btn.invoke()
+        _pump(restarted, lambda: restarted._chrome_verified_pin == 'saved-a')
         assert calls == ['saved-a']
         assert restarted.store.get_active_chat_id('Chrome GPT') == first
         assert restarted.session_var.get() == restarted.chrome_pin_var.get() == 'saved-a'
@@ -944,3 +966,94 @@ def test_native_launch_builds_app_once_when_optional_taskbar_fails(gui, monkeypa
             if command in (window._tclCommands or []):
                 window.after_cancel(callback)
         window.destroy()
+
+
+def test_native_connect_with_saved_session_cannot_skip_picker(gui, monkeypatch):
+    """Saved local history is not verified readiness — Connect must open sidebar picker."""
+    from cli_dispatcher import ux as dispatcher_ux
+    from cli_dispatcher.ux import select_tab
+
+    restores = []
+    gui.store.open_chrome_conversation('saved-local')
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    select_tab(gui._ux, 'chats')
+    gui.root.update()
+    assert gui._chrome_verified_pin is None
+    assert gui.send_btn.cget('text') == 'Подключиться'
+    monkeypatch.setattr(
+        gui.providers['Chrome GPT'],
+        'restore',
+        lambda pin: restores.append(pin) or pin,
+    )
+    monkeypatch.setattr(
+        gui.providers['Chrome GPT'],
+        'list_pinned_targets',
+        lambda: [{
+            'conversation_id': 'sidebar-row',
+            'title': 'From sidebar',
+            'target_id': 't1',
+            'url': 'https://chatgpt.com/c/sidebar-row',
+        }],
+    )
+    gui.send_btn.invoke()
+    _pump(gui, lambda: not getattr(gui, '_chrome_connecting', False))
+    assert restores == []
+    assert gui._chrome_picking
+    assert gui.chrome_picker.winfo_manager()
+    assert gui._ux.chrome_chat_ids == ['sidebar-row']
+    assert dispatcher_ux.CHROME_BTN_CONNECT_SELECTED in (
+        gui.send_btn.cget('text'),
+        gui.chrome_connection_var.get(),
+    )
+
+
+def test_native_primary_connect_selected_reachable_at_960x620_with_picker_and_long_error(gui):
+    """Primary Connect Selected must stay inside the supported window with picker + long error."""
+    from cli_dispatcher import ux as dispatcher_ux
+    from cli_dispatcher.ux import select_tab
+
+    gui.root.geometry('960x620')
+    gui.root.minsize(960, 620)
+    gui.root.deiconify()
+    gui.root.update_idletasks()
+    gui.root.update()
+    select_tab(gui._ux, 'chats')
+    gui.provider_name.set('Chrome GPT')
+    gui._on_provider_change()
+    gui._chrome_picking = True
+    gui._chrome_wait_user = True
+    gui._chrome_flow_step = 2
+    gui._chrome_detail = (
+        "Не подключён · этап «открытие выбранного чата / проверка»: "
+        "ChatGPT conversation mismatch — pinned='6ad9065a-8d94-83ed-82dd-f713b472d8df' "
+        "current=None href='about:blank' — refuse (Bridge-only chat required). "
+        "История сохранена. Дальше: исправьте причину и снова нажмите «Подключиться». "
+        + ("техническая деталь · " * 24)
+    )
+    gui._ux.chrome_chat_ids[:] = ['a', 'b', 'c']
+    gui._ux.chrome_chat_list.delete(0, 'end')
+    for title in ('Chat one', 'Chat two', 'Chat three'):
+        gui._ux.chrome_chat_list.insert('end', title)
+    after = gui.chrome_progress_label if hasattr(gui, 'chrome_progress_label') else gui.chrome_chat_status
+    if not gui.chrome_picker.winfo_manager():
+        gui.chrome_picker.pack(fill='x', pady=4, after=after)
+    gui._ux.chrome_chat_list.selection_set(1)
+    gui._sync_chrome_ui()
+    gui._layout_shell_page('chats')
+    gui.root.update_idletasks()
+    gui.root.update()
+    assert gui.chrome_picker.winfo_ismapped()
+    assert gui._ux.chrome_chat_list.winfo_ismapped()
+    assert gui._ux.chrome_chat_list.winfo_height() >= 40
+    assert gui._ux.chrome_chat_list.winfo_rooty() + gui._ux.chrome_chat_list.winfo_height() <= gui.root.winfo_rooty() + gui.root.winfo_height()
+    assert gui.send_btn.cget('text') == dispatcher_ux.CHROME_BTN_CONNECT_SELECTED
+    gui.root.update_idletasks()
+    btn_bottom = gui.send_btn.winfo_rooty() + gui.send_btn.winfo_height()
+    root_bottom = gui.root.winfo_rooty() + gui.root.winfo_height()
+    assert gui.send_btn.winfo_height() > 0
+    assert btn_bottom <= root_bottom + 2, (
+        f'primary button below window: btn_bottom={btn_bottom} root_bottom={root_bottom}'
+    )
+    assert gui.send_btn.winfo_rooty() >= gui.root.winfo_rooty() - 2
+    gui.root.withdraw()
