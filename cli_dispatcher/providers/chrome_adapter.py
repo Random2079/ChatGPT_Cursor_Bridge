@@ -60,18 +60,24 @@ def reply_js(pin, turn_id, text):
 # ACK near-deadline polls must never drop below this CDP floor.
 _ACK_CDP_FLOOR = 0.35
 _DEFAULT_PHASE_CAP = 2.0
-# Insert of large coordinator packs (tens of KB) needs a separate capped budget —
-# not a blind raise of ack/probe/click timeouts.
+# Insert needs a separate capped budget (not a blind raise of ack/probe/click).
+# Live hello packs (~2k payload / writeComposerExact) left a full draft while the
+# 2s CDP wait timed out — floor raised from evidence, still hard-capped.
+_INSERT_PHASE_FLOOR = 5.0
 _INSERT_PHASE_CAP = 8.0
-_INSERT_CHARS_PER_EXTRA_SEC = 20_000
+_INSERT_CHARS_PER_EXTRA_SEC = 4_000
 
 
 def dispatcher_phase_budget(phase: str, timeout: float, expression: str = "") -> float:
-    """Dispatcher CDP budgets: ACK floor 0.35s; insert sized ≤8s; other phases ≤2s."""
+    """Dispatcher CDP budgets: ACK floor 0.35s; insert sized 5–8s; other phases ≤2s."""
     if phase == "insert":
-        # Whole extra seconds per 20k chars — avoids float noise on tiny inserts.
         extra = len(expression) // _INSERT_CHARS_PER_EXTRA_SEC
-        return float(max(2, min(int(_INSERT_PHASE_CAP), 2 + extra)))
+        return float(
+            max(
+                _INSERT_PHASE_FLOOR,
+                min(int(_INSERT_PHASE_CAP), 2 + extra),
+            )
+        )
     return max(_ACK_CDP_FLOOR, min(_DEFAULT_PHASE_CAP, float(timeout or 2.0)))
 
 

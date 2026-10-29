@@ -83,9 +83,9 @@
 
 ## ⬜ Следующий шаг
 
-1. ~~Offline multiline contenteditable / readComposerExact~~ ✅: insertText→block innerText ≠ payload; writeComposerExact text+`<br>` с тем же строгим `===`.
-2. Историческая причина insert timeout пока не доказана; полный GPT→Cursor→checks→GPT цикл НЕ пройден.
-3. Не повторять payloads 79fa370d и 341aa899, не снимать uncertain автоматически. Нового live-разрешения нет. ProseMirror может переписать DOM после input — fail-closed если `===` не сходится.
+1. ~~Offline multiline contenteditable / readComposerExact~~ ✅.
+2. Live hello `6715fa87`: insert оставил полный черновик (check_result/hello/OK, submitted=false), CDP wait 2s → uncertain. Insert floor → **5s** (cap 8s) по этому свидетельству.
+3. Не повторять старые digests; uncertain снять только кнопкой владельца; затем clear draft + один retry. Полный GPT→Cursor цикл ещё НЕ пройден.
 
 ## 🔒 Сохранность / запреты
 
