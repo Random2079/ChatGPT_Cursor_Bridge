@@ -359,7 +359,8 @@ def test_dispatcher_insert_budget_forwarded(monkeypatch):
     ad._evaluate_send_phase(big, phase="insert", timeout=2.0)
     assert seen[0][0] == "insert"
     assert seen[0][1] > 2.0
-    assert seen[0][1] <= 8.0
+    # Live hello evidence raised insert floor/cap to 20–30s (was ≤8).
+    assert seen[0][1] <= 30.0
 
 
 def test_cancel_flag_still_uncertain_without_evaluate():
