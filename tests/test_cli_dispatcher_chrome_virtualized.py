@@ -18,6 +18,10 @@ def prepare(make, drop=0, extra='', options=None):
         return original(expression,**kw)
     cdp.evaluate=evaluate
     ad.is_generating=lambda:False
+    # Fast settle for offline DOM fixture (production uses longer budget/gap).
+    ad.reply_stable_samples = 2
+    ad.reply_stable_gap = 0.001
+    ad.reply_stable_budget = 2.0
     return ad,cdp
 
 

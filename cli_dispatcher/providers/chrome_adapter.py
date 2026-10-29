@@ -53,12 +53,28 @@ def reply_js(pin, turn_id, text):
         return {ok:false,reason:'no_adjacent_assistant'};
       const candidates=[...next.parentElement.querySelectorAll('[data-markdown-text-style="assistant-message"], .markdown')];
       const blocks=candidates.filter(n=>!candidates.some(parent=>parent!==n && parent.contains(n)));
-      if(!blocks.length) return {ok:true,ready:false};
+      if(!blocks.length) return {ok:true,ready:false,streaming:false};
       if(blocks.length!==1) return {ok:false,reason:'ambiguous_reply_content'};
+      // Same streaming signals as page-state / is_generating — atomic with the text read.
+      const streaming = !!(
+        document.querySelector('.result-streaming')
+        || document.querySelector('button[data-testid="stop-button"]')
+        || [...document.querySelectorAll('button')].some(b => {
+          const a = (b.getAttribute('aria-label') || '') + (b.innerText || '');
+          return /stop streaming|остановить генерац|stop generating/i.test(a);
+        })
+      );
       const text=String(blocks[0].innerText||'').trim();
-      return {ok:true,ready:!!text,text,turnId:wantedId};
+      // Partial bubbles during generation must not look "ready".
+      return {ok:true,ready:!!text && !streaming,text,turnId:wantedId,streaming};
     })()''')
 
+
+# Correlated reply settle: require identical snapshots while not streaming.
+# Fixed sleep(1) after one ready read was a race (live hello: ACK ok, mid-render JSON).
+_REPLY_STABLE_SAMPLES = 3
+_REPLY_STABLE_GAP = 0.35
+_REPLY_STABLE_BUDGET = 12.0
 
 # ACK near-deadline polls must never drop below this CDP floor.
 _ACK_CDP_FLOOR = 0.35
@@ -119,23 +135,61 @@ class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
         return result
 
     def copy_last_response(self):
+        """Return the assistant reply paired to the ACK'd outbound, only when settled.
+
+        Fail closed: no ack/outbound, pin/op mismatch, or settle budget exhausted
+        without identical non-streaming snapshots. Does not resend or clear uncertain.
+        """
         ack = getattr(self, '_dispatcher_ack', None)
         if not ack or not self._pending_outbound:
             raise AdapterAmbiguity('Dispatcher: no acknowledged outbound; refuse stale reply')
-        def read():
+        samples = int(getattr(self, 'reply_stable_samples', _REPLY_STABLE_SAMPLES) or _REPLY_STABLE_SAMPLES)
+        gap = float(getattr(self, 'reply_stable_gap', _REPLY_STABLE_GAP) or _REPLY_STABLE_GAP)
+        budget = float(getattr(self, 'reply_stable_budget', _REPLY_STABLE_BUDGET) or _REPLY_STABLE_BUDGET)
+        samples = max(2, samples)
+        gap = max(0.05, gap)
+        budget = max(gap * samples, budget)
+        deadline = time.monotonic() + budget
+        stable_text = None
+        streak = 0
+        while time.monotonic() < deadline:
+            # Prefer atomic streaming from reply_js; keep page-state as a belt check.
             if self.is_generating():
-                raise AdapterAmbiguity('ChatGPT still generating')
-            data = self._cdp.evaluate(reply_js(self.pinned_conversation_id, ack, self._pending_outbound),
-                                      await_promise=False, timeout=5)
+                stable_text = None
+                streak = 0
+                time.sleep(gap)
+                continue
+            data = self._cdp.evaluate(
+                reply_js(self.pinned_conversation_id, ack, self._pending_outbound),
+                await_promise=False,
+                timeout=5,
+            )
             if not isinstance(data, dict) or not data.get('ok'):
+                # Wrong pin / replaced op / structure — hard stop, not a settle retry signal.
                 raise AdapterAmbiguity('Dispatcher reply: ' + str(data))
-            if not data.get('ready'):
-                raise AdapterAmbiguity('ChatGPT: correlated reply unstable')
-            return data['text']
-        first = read()
-        # Live hello: ACK ok then first reply snapshot sometimes landed mid-render
-        # as non-JSON; a slightly longer settle reduced that race.
-        time.sleep(1.0)
-        if read() != first:
-            raise AdapterAmbiguity('ChatGPT: correlated reply unstable')
-        return first
+            if data.get('streaming') or not data.get('ready'):
+                stable_text = None
+                streak = 0
+                time.sleep(gap)
+                continue
+            text = data.get('text')
+            if not isinstance(text, str) or not text:
+                stable_text = None
+                streak = 0
+                time.sleep(gap)
+                continue
+            if text == stable_text:
+                streak += 1
+            else:
+                stable_text = text
+                streak = 1
+            if streak >= samples:
+                if self.is_generating():
+                    stable_text = None
+                    streak = 0
+                    time.sleep(gap)
+                    continue
+                return stable_text
+            time.sleep(gap)
+        # Transient for ChromeGptProvider poll until reply_timeout; never a resend.
+        raise AdapterAmbiguity('ChatGPT: correlated reply unstable')

@@ -84,8 +84,8 @@
 ## ⬜ Следующий шаг
 
 1. ~~Offline multiline contenteditable / readComposerExact~~ ✅.
-2. Live hello CDP path ✅: insert floor **20s** (cap 30) / click **8–15s**; LF+CRLF normalize; trailing-`\\n` + bilingual `Вы сказали:You` labels; ACK `forAckText` (fence/backtick strip); reply_js textsMatch/forAckText. Chrome `outcome=ok`.
-3. Hello file ✅ via resume after GPT `execute` (parser also accepts `JSON\\n{...}` prefix). Полный auto-loop parse race на reply settle — sleep 1.0s.
+2. Live hello CDP path ✅: insert floor **20s** (cap 30) / click **8–15s**; LF+CRLF normalize; trailing-`\\n` + bilingual labels; ACK/reply `forAckText`. Chrome `outcome=ok`.
+3. Hello file ✅ via resume after GPT `execute`. **Reply settle:** убран fixed `sleep(1)` — atomic `streaming` в `reply_js` + N одинаковых non-streaming снимков (`copy_last_response`). Полный auto-loop E2E ещё НЕ подтверждён.
 
 ## 🔒 Сохранность / запреты
 
