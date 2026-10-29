@@ -20,13 +20,34 @@ function matches(el, selector) {
 class El {
   constructor(tag, attrs={},text='') {this.tagName=tag.toUpperCase();this.attrs={...attrs};this.children=[];
     this.parentElement=null;this._text=text;this.offsetWidth=100;this.offsetHeight=25;
-    this.disabled=false;this.value='';this.readOnly=false;}
+    this.disabled=false;this.value='';this.readOnly=false;
+    this.nodeType = tag === '#text' ? 3 : 1;}
   get id(){return this.attrs.id||''} get className(){return this.attrs.class||''}
   getAttribute(n){return Object.hasOwn(this.attrs,n)?this.attrs[n]:null}
   hasAttribute(n){return Object.hasOwn(this.attrs,n)}
-  get innerText(){return this._text || this.children.map(c=>c.innerText).join('\n')}
+  // Chrome-ish: BR → \n; text nodes → data; block DIVs (insertText mimic) join with \n\n.
+  get innerText(){
+    if (this.tagName === 'BR') return '\n';
+    if (this.tagName === '#TEXT') return this._text || '';
+    if (this._text && !this.children.length) return this._text;
+    if (!this.children.length) return this._text || '';
+    const blocks = this.children.filter(c => c.tagName === 'DIV' || c.tagName === 'P');
+    if (blocks.length && blocks.length === this.children.length) {
+      return blocks.map(c => c.innerText).join('\n\n');
+    }
+    return this.children.map(c => c.innerText).join('');
+  }
   set innerText(s){this._text=s;this.children=[]}
-  get textContent(){return this.innerText} set textContent(s){this.innerText=s}
+  get textContent(){
+    if (this.tagName === 'BR') return '';
+    if (this.tagName === '#TEXT') return this._text || '';
+    if (this._text && !this.children.length) return this._text;
+    return this.children.map(c => c.textContent).join('');
+  }
+  set textContent(s){this.innerText=s}
+  get firstChild(){return this.children[0] || null}
+  appendChild(e){return this.append(e)}
+  removeChild(e){this.remove(e);return e}
   append(e){e.parentElement=this;this.children.push(e);return e}
   remove(e){this.children=this.children.filter(c=>c!==e);e.parentElement=null}
   contains(e){for(let p=e;p;p=p.parentElement)if(p===this)return true;return false}
@@ -44,6 +65,8 @@ class El {
     state.pending=state.receipts.at(-1);if(prompt.tagName==='TEXTAREA')prompt.value='';else prompt.innerText='';
     if(state.opts.clickError)throw Error('CDP/handler lost click response');}
 }
+function textNode(s){return new El('#text',{},s)}
+function brNode(){return new El('br')}
 function button(root=form){const b=root.append(new El('button',{'data-testid':'send-button','aria-label':'Send',type:'submit'}));return b}
 function addUser(text,id='u'+state.users,role=true,root=userBox) {
   state.users++;
@@ -81,7 +104,20 @@ function init(opts={}) {
   global.document={title:'Bridge test',body,documentElement:html,activeElement:null,
     querySelectorAll:s=>html.querySelectorAll(s),querySelector:s=>html.querySelector(s),
     createRange:()=>({selectNodeContents(el){selected=el}}),
-    execCommand(cmd,unused,text){if(cmd!=='insertText')throw Error('unexpected mutation command');selected.innerText=text;selected.dispatchEvent({type:'input'});return true;}};
+    createTextNode:s=>textNode(s),
+    createElement:tag=>new El(tag),
+    // Default insertText mimics Chrome contenteditable: one DIV per line → innerText
+    // joins with \n\n (not identity). writeComposerExact must fall back to text+<br>.
+    execCommand(cmd,unused,text){
+      if(cmd!=='insertText')throw Error('unexpected mutation command');
+      selected._text='';
+      selected.children=[];
+      String(text).split('\n').forEach(part=>{
+        selected.append(new El('div',{'data-chrome-line':'1'},part));
+      });
+      selected.dispatchEvent({type:'input'});
+      return true;
+    }};
   global.window={getComputedStyle:e=>({display:'block',visibility:'visible',opacity:e.attrs.hidden?'0':'1'}),
     getSelection:()=>({removeAllRanges(){},addRange(){}}),HTMLTextAreaElement:function(){}};
   Object.defineProperty(window.HTMLTextAreaElement.prototype,'value',{set(t){this.value=t}});

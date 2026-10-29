@@ -34,8 +34,44 @@ _COMMON_HELPERS = r"""
     if (els.length !== 1) return {ok:false, reason:els.length ? 'ambiguous_composer' : 'no composer'};
     return {ok:true, el:els[0]};
   };
+  // Strict reader: TEXTAREA.value or contenteditable innerText. No trim/normalize.
+  // Chrome insertText often turns \n into block/<br> structure whose innerText
+  // is NOT identical to the payload (extra or missing newlines) — write path must
+  // round-trip through this reader before ownedComposer compares with ===.
   const readComposerExact = (el) => el.tagName === 'TEXTAREA'
     ? String(el.value || '') : String(el.innerText || '');
+  const writeComposerExact = (el, text) => {
+    if (el.tagName === 'TEXTAREA') {
+      const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+      return readComposerExact(el) === text;
+    }
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let inserted = false;
+    try {
+      inserted = !!document.execCommand('insertText', false, text);
+    } catch (_e) {
+      inserted = false;
+    }
+    if (inserted && readComposerExact(el) === text) return true;
+    // Deterministic contenteditable shape: text nodes + <br> between lines.
+    // Chrome innerText serializes that as the original \n-separated string.
+    while (el.firstChild) el.removeChild(el.firstChild);
+    const parts = String(text).split('\n');
+    for (let i = 0; i < parts.length; i++) {
+      el.appendChild(document.createTextNode(parts[i]));
+      if (i < parts.length - 1) el.appendChild(document.createElement('br'));
+    }
+    el.dispatchEvent(new InputEvent('input', {
+      bubbles: true, data: text, inputType: 'insertText'
+    }));
+    return readComposerExact(el) === text;
+  };
   const composerScopeRoot = (el) => {
     const root = el.closest('[data-composer-body]') || el.closest('[class*="ComposerLayoutRoot-"]')
       || el.closest('[data-testid="composer"], [data-testid="composer-container"]') || el.closest('form');
@@ -159,20 +195,7 @@ INSERT_JS_TMPL = r"""(() => {
   const bad2 = pinCheck(pinned); if (bad2) return bad2;
   el.focus({preventScroll:true});
   if (document.activeElement !== el && !el.contains(document.activeElement)) return {ok:false,reason:'focus_failed'};
-  if (el.tagName === 'TEXTAREA') {
-    const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-    if (desc && desc.set) desc.set.call(el,text); else el.value = text;
-    el.dispatchEvent(new Event('input',{bubbles:true}));
-  } else {
-    const selection = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range);
-    const inserted = document.execCommand('insertText', false, text);
-    if (!inserted) {
-      el.textContent = text;
-      el.dispatchEvent(new InputEvent('input',{bubbles:true,data:text,inputType:'insertText'}));
-    }
-  }
+  if (!writeComposerExact(el, text)) return {ok:false,reason:'composer_text_changed'};
   const bad3 = pinCheck(pinned); if (bad3) return bad3;
   const owned = ownedComposer(opToken,text);
   if (!owned.ok) return owned;
