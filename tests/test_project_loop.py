@@ -441,6 +441,34 @@ def test_max_executor_rounds(repo: Path, tmp_path: Path) -> None:
     assert "max executor" in (rec.error or "").lower()
 
 
+def test_stop_before_run_entry_is_not_cleared(repo: Path, tmp_path: Path) -> None:
+    """Stop in the confirm→run gap must not be wiped by entry clear (REACT R1 TZ)."""
+    store = ProjectLoopStore(tmp_path / "project_tasks.json")
+    chrome = FakeChrome(
+        [
+            {"action": "execute", "instruction": "edit", "reason": "x"},
+            {"action": "complete", "reason": "done", "summary": "ok"},
+        ]
+    )
+    # Soft stop: provider.stop() must not sticky-block; only runner._stop matters.
+    chrome.stop = lambda: None  # type: ignore[method-assign]
+    cursor = FakeCursor()
+    cursor.stop = lambda: None  # type: ignore[method-assign]
+    runner = ProjectLoopRunner(
+        store,
+        chrome,
+        cursor,
+        session_store=SessionStore(tmp_path / "s.json"),
+    )
+    runner.stop()
+    rec = runner.run(_preview(repo), approved=True)
+    assert rec.state == "stopped"
+    assert "before run entry" in (rec.reason or "")
+    assert chrome.sent == []
+    assert cursor.calls == []
+    assert store.list() == []
+
+
 def test_stop_during_host_test(repo: Path, tmp_path: Path) -> None:
     store = ProjectLoopStore(tmp_path / "project_tasks.json")
     sleep_cmd = 'python -c "import time; time.sleep(30)"'

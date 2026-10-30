@@ -33,4 +33,6 @@ launch/_icon_*.png
 tools/*_result.json
 tools/live_test_report.json
 work/
+node_modules/
+desktop_ui/test-results/
 !.gitkeep

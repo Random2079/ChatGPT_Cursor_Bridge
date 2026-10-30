@@ -74,7 +74,12 @@ def test_stage_rows_follow_real_phase_not_fiction():
     by_id = {r["id"]: r for r in rows}
     assert by_id["cursor_exec"]["status"] == "active"
     assert by_id["host_check"]["status"] == "pending"
-    assert by_id["gpt_plan"]["status"] == "done"
+    assert by_id["gpt_plan"]["status"] == "pending"  # no completion evidence
+    evidenced = build_stage_rows(phase="executor", state="running", history=[
+        {"event": "pending", "phase": "coordinator", "operation_id": "plan"},
+        {"event": "finish_pending", "operation_id": "plan", "outcome": "ok"},
+    ])
+    assert evidenced[0]["status"] == "done"
     done = build_stage_rows(phase="complete", state="complete", reason="ok")
     assert done[-1]["status"] == "done"
     blocked = build_stage_rows(phase="needs_user", state="needs_user", error="stop")

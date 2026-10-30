@@ -1,14 +1,15 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-31 (UX: главный экран «Мои проекты»). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-31 (R1 React Desktop offline + Stop gap fix). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
-- Папка: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · ветка `ai/cli-chat-dispatcher`.
-- Запуск: `python launch_gui.py` или Desktop **CLI Chat Dispatcher.lnk**.
-- Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · промпт [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md).
+- **R1 React worktree:** `C:/Users/Home/.codex/worktrees/bridge-react-r1/ChatGPT_Cursor_Bridge` · ветка `codex/bridge-react-r1` (WIP, без push/merge).
+- Tk sandbox (прежний канон GUI): `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · `ai/cli-chat-dispatcher`.
+- Fixture R1: `python desktop_fixture_main.py` / `launch_react_fixture.vbs`. Tk: `python launch_gui.py`.
+- Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · React R1 [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md).
 - GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [HANDOFF_CURRENT.md](HANDOFF_CURRENT.md) — не второй план.
-- Старый CDP Bridge ниже — **архив справки, не рабочая очередь**.
+- Старый CDP Bridge / корневой `C:/Dev/DS/ChatGPT_Cursor_Bridge` — **архив справки, не рабочая очередь**.
 
 ## 🎯 Цель
 
@@ -32,6 +33,15 @@
 | **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | ✅ реальный read-only UI: список → выбор → подключение; точный ID совпал |
 | **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; abort/reconnect/tab hops; без Live Send |
 | **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
+| **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | 🟡 WIP в `codex/bridge-react-r1`; Stop gap fixed; live/R2–R4 нет |
+
+## R1 React Desktop — 2026-10-31
+
+- 🎯 DesktopService без tkinter; injected fixture providers; consent/preview в Python; React UI (`desktop_ui/`).
+- 🐛 Stop: `ProjectLoopRunner.run()` больше не сбрасывает `_stop` на входе — Stop в зазоре confirm→run не теряется; clear только в `finally` после run.
+- Stages: evidence-based `project_stages` (ранний needs_user/stopped ≠ done).
+- Тесты: `test_desktop_service.py`, `test_project_loop.py` (+ `test_stop_before_run_entry_is_not_cleared`), vitest `desktop_ui`. Push/merge/Live Send нет.
+- Tech part: [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md).
 
 ## UX: «Мои проекты» — 2026-10-31
 

@@ -1,0 +1,335 @@
+"""Tk-independent application boundary. Runs the EXISTING ProjectLoopRunner."""
+from __future__ import annotations
+import hashlib
+import json
+import threading
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+from cli_dispatcher.desktop_events import DesktopEvents
+from cli_dispatcher.desktop_lock import InstanceLock
+from cli_dispatcher.project_catalog import ProjectCatalog
+from cli_dispatcher.project_context import prepare_project, verify_preview_unchanged
+from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_test_cmd
+from cli_dispatcher.project_loop_store import ProjectLoopStore
+from cli_dispatcher.project_stages import build_stage_rows
+from cli_dispatcher.session_store import SessionStore
+
+
+class TrackedProvider:
+    """Keep the service busy even when runner returns before a provider thread."""
+    def __init__(self, provider, cancelled):
+        self.provider = provider
+        self.condition = threading.Condition()
+        self.active = 0
+        self.reply_timeout = 600
+        self.cancelled = cancelled
+        self.sealed = False
+
+    def _call(self, name, *args, **kwargs):
+        with self.condition:
+            if self.sealed or self.cancelled.is_set():
+                from cli_dispatcher.providers.base import TurnResult
+                return TurnResult('', stopped=True, outcome='stopped')
+            self.active += 1
+        try:
+            self.provider.reply_timeout = self.reply_timeout
+            return getattr(self.provider, name)(*args, **kwargs)
+        finally:
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+    def send(self, *args, **kwargs):
+        return self._call('send', *args, **kwargs)
+
+    def execute(self, *args, **kwargs):
+        return self._call('execute', *args, **kwargs)
+
+    def stop(self):
+        self.provider.stop()
+
+    def wait(self):
+        with self.condition:
+            self.sealed = True
+            self.condition.wait_for(lambda: self.active == 0)
+
+
+class DesktopService:
+    def __init__(self, data_dir: Path, projects: list[Path], provider_factory, test_cmd: str,
+                 *, prepare=prepare_project, runner_factory=ProjectLoopRunner):
+        self.instance = InstanceLock(data_dir)
+        try:
+            for filename in ('project_catalog.json', 'project_tasks.json', 'sessions.json'):
+                path = data_dir / filename
+                if path.exists() and not isinstance(json.loads(path.read_text(encoding='utf-8')), dict):
+                    raise ValueError(f'Invalid {filename}')
+        except Exception:
+            self.instance.close()
+            raise RuntimeError('Повреждены сохранённые данные. Автоматический сброс запрещён.')
+        self.lock = threading.RLock()
+        self.prepare = prepare
+        self.runner_factory = runner_factory
+        self.factory = provider_factory
+        self.command = test_cmd
+        self.catalog = ProjectCatalog(data_dir / 'project_catalog.json')
+        self.store = ProjectLoopStore(data_dir / 'project_tasks.json')
+        self.sessions = SessionStore(data_dir / 'sessions.json')
+        self.events = DesktopEvents(data_dir / 'desktop_events.jsonl')
+        self.projects = {hashlib.sha256(str(p.resolve()).encode()).hexdigest()[:16]: p.resolve()
+                         for p in projects}
+        for p in self.projects.values():
+            self.catalog.add_extra(str(p))
+        if self.catalog.selected not in [str(p) for p in self.projects.values()] and projects:
+            self.catalog.set_selected(str(projects[0].resolve()))
+        self.busy = False
+        self.stopping = False
+        self.preview = None
+        self.preview_id = None
+        self.operation = None
+        self.current_task = None
+        self.runner = None
+        self.worker = None
+        self.cancel = threading.Event()
+        self.requests = {}
+        self.message = 'Выберите тестовый проект и опишите цель.'
+        self.closed = False
+
+    def _project(self, project_id):
+        if project_id not in self.projects:
+            raise ValueError('Неизвестный проект')
+        p = self.projects[project_id]
+        if p.resolve() != p or p.is_symlink() or not p.is_dir():
+            raise ValueError('Путь проекта изменился')
+        return p
+
+    def _ensure_idle(self):
+        if self.closed or self.busy:
+            raise ValueError('Дождитесь завершения текущей операции')
+
+    def select_project(self, project_id):
+        with self.lock:
+            self._ensure_idle()
+            self.catalog.set_selected(str(self._project(project_id)))
+            self.preview = self.preview_id = None
+            self.current_task = self.operation = None
+            self.message = 'Выберите цель для тестового проекта.'
+        return {}
+
+    def prepare_task(self, project_id, goal):
+        with self.lock:
+            self._ensure_idle()
+            project = self._project(project_id)
+            if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
+                raise ValueError('Введите цель длиной до 10000 символов')
+            error = validate_approved_test_cmd(self.command)
+            if error:
+                raise ValueError(error)
+            self.catalog.set_selected(str(project))
+            self.catalog.update_binding(str(project), test_cmd=self.command, last_goal=goal.strip(),
+                                        chrome_session_id='fixture-' + project_id)
+            self.preview = self.preview_id = None
+            self.cancel = threading.Event()
+            self.busy, self.stopping = True, False
+            self.operation = uuid.uuid4().hex
+            op = self.operation
+            self.current_task = None
+            self.message = 'Собираю контекст. Отправок нет.'
+            self.events.append(op, 'prepare', self.message, source='host')
+
+            def work():
+                try:
+                    value = self.prepare(project, goal.strip(), 'fixture-' + project_id,
+                                         self.command, allowed_paths=['result.txt'])
+                    with self.lock:
+                        if self.cancel.is_set():
+                            self.message = 'Подготовка отменена. Ничего не запущено.'
+                        elif value.error or value.secrets_detected:
+                            raise ValueError(value.error or 'Контекст содержит секреты')
+                        else:
+                            self.preview, self.preview_id = value, uuid.uuid4().hex
+                            self.message = 'Контекст готов. Нужно подтверждение.'
+                        self.events.append(op, 'prepare_result', self.message, source='host')
+                except Exception as exc:
+                    self._error(op, exc)
+                finally:
+                    with self.lock:
+                        self.busy = self.stopping = False
+            self.worker = threading.Thread(target=work, daemon=True)
+            self.worker.start()
+            return {'operation_id': op}
+
+    def confirm_start(self, preview_id, request_id):
+        with self.lock:
+            if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+                raise ValueError('Invalid request ID')
+            if request_id in self.requests:
+                previous = self.requests[request_id]
+                if previous['preview_id'] != preview_id:
+                    raise ValueError('Request ID reused for a different preview')
+                return previous
+            self._ensure_idle()
+            if not self.preview or preview_id != self.preview_id:
+                raise ValueError('Подготовьте новый запуск: подтверждение недействительно')
+            preview = self.preview
+            binding = self.catalog.binding_for(preview.project)
+            if (binding.last_goal != preview.goal or binding.chrome_session_id != preview.chrome_session_id
+                    or binding.test_cmd != preview.test_cmd or self.command != preview.test_cmd
+                    or self.catalog.selected != preview.project):
+                self.preview = self.preview_id = None
+                raise ValueError('Настройки изменились. Подготовьте новый запуск')
+            drift = verify_preview_unchanged(preview)
+            if drift:
+                self.preview = self.preview_id = None
+                raise ValueError(drift)
+            op = self.operation
+            self.preview = self.preview_id = None
+            self.busy, self.stopping = True, False
+            self.cancel = threading.Event()
+            stop_event = self.cancel
+            result = {'operation_id': op, 'preview_id': preview_id}
+            self.requests[request_id] = result
+            self.message = 'Запуск подтверждён.'
+
+            def work():
+                providers = []
+                try:
+                    if stop_event.is_set():
+                        return
+                    providers = [TrackedProvider(p, stop_event) for p in self.factory(Path(preview.project))]
+                    def phase(name, details):
+                        task_id = details.get('task_id') or self.store.active_id()
+                        rec = self.store.get(task_id) if task_id else None
+                        display = 'review' if name == 'coordinator' and rec and rec.executor_count else name
+                        with self.lock:
+                            self.current_task = task_id or self.current_task
+                        self.events.append(op, 'phase', display, phase=name, source='runner',
+                                           task_id=task_id, details=details)
+                    runner = self.runner_factory(self.store, *providers, session_store=self.sessions,
+                        should_stop=stop_event.is_set, on_phase=phase,
+                        on_event=lambda ev: self.events.append(op, ev.kind, ev.summary,
+                                                             source=ev.provider, detail=ev.detail))
+                    with self.lock:
+                        self.runner = runner
+                    if stop_event.is_set():
+                        return
+                    rec = runner.run(preview, approved=True)
+                    with self.lock:
+                        self.current_task = rec.id
+                        self.message = rec.reason or rec.error or rec.state
+                        result['task_id'] = rec.id
+                    # Validation can return an unpersisted needs_user record.
+                    if self.store.get(rec.id) is None:
+                        self.events.append(op, 'error', rec.error or rec.reason or rec.state, source='runner')
+                    self.events.append(op, 'result', rec.state, source='runner', task_id=rec.id,
+                                       outcome=rec.state, detail=rec.reason or rec.error)
+                except Exception as exc:
+                    self._error(op, exc)
+                    tid = self.store.active_id() or self.current_task
+                    rec = self.store.get(tid) if tid else None
+                    if rec:
+                        rec.state, rec.phase = 'needs_user', 'needs_user'
+                        rec.error = 'Worker interrupted; no automatic retry'
+                        self.store.update(rec)  # pending evidence is deliberately retained
+                finally:
+                    for provider in providers:
+                        provider.wait()
+                    with self.lock:
+                        self.runner = None
+                        self.busy = self.stopping = False
+                        if stop_event.is_set():
+                            self.message = 'Остановлено. Автоматического повтора нет.'
+            self.worker = threading.Thread(target=work, daemon=True)
+            self.worker.start()
+            return result.copy()
+
+    def _error(self, op, exc):
+        with self.lock:
+            self.message = str(exc)
+        self.events.append(op, 'error', str(exc), source='host')
+
+    def stop_task(self, operation_id):
+        with self.lock:
+            if operation_id != self.operation:
+                raise ValueError('Неизвестная операция')
+            self.cancel.set()
+            self.preview = self.preview_id = None
+            self.stopping = self.busy
+            self.message = 'Останавливаю…' if self.busy else 'Подготовка отменена.'
+            runner = self.runner
+        if runner:
+            # stop can wait for process termination; never block the RPC/UI thread.
+            threading.Thread(target=runner.stop, daemon=True).start()
+        return {}
+
+    def get_task(self, task_id):
+        rec = self.store.get(task_id)
+        if not rec:
+            raise ValueError('Неизвестная задача')
+        public = rec.to_public_dict()
+        public.pop('artifact_path', None)
+        public['stages'] = build_stage_rows(phase=rec.phase, state=rec.state, history=rec.history,
+            executor_count=rec.executor_count, last_checks_passed=rec.last_checks_passed,
+            reason=rec.reason, error=rec.error)
+        artifact = self.store.read_artifact(task_id) or {}
+        public['reports'] = artifact.get('reports', [])
+        return public
+
+    def get_snapshot(self):
+        with self.lock:
+            preview = None
+            if self.preview:
+                preview = self.preview.to_public_dict()
+                preview.update(preview_id=self.preview_id, payload=self.preview.payload,
+                               omissions=[asdict(o) for o in self.preview.omissions])
+            return dict(protocol_version=1, fixture=True, busy=self.busy, stopping=self.stopping,
+                message=self.message, operation_id=self.operation, task_id=self.current_task,
+                selected=next((k for k,p in self.projects.items() if str(p)==self.catalog.selected), ''),
+                projects=[dict(id=k, name=p.name, path=str(p)) for k,p in self.projects.items()],
+                preview=preview, tasks=[dict(id=r.id, goal=r.goal, state=r.state, project=r.project)
+                                       for r in self.store.list()])
+
+    def get_events(self, after_seq=0):
+        return self.events.read(after_seq)
+
+    def close(self):
+        with self.lock:
+            if self.busy:
+                raise RuntimeError('Сначала остановите текущую задачу')
+            self.closed = True
+            self.instance.close()
+
+
+class DesktopApi:
+    """Only this facade is exposed to JavaScript, never service internals."""
+    def __init__(self, service):
+        self._service = service
+
+    def _call(self, method, *args):
+        try:
+            return {'ok': True, 'data': getattr(self._service, method)(*args)}
+        except Exception as exc:
+            return {'ok': False, 'error': {'code': 'REQUEST_BLOCKED', 'message': str(exc),
+                                          'safe_next_action': 'Проверьте состояние задачи'}}
+
+    def get_snapshot(self):
+        return self._call('get_snapshot')
+
+    def select_project(self, project_id):
+        return self._call('select_project', project_id)
+
+    def prepare_task(self, project_id, goal):
+        return self._call('prepare_task', project_id, goal)
+
+    def confirm_start(self, preview_id, request_id):
+        return self._call('confirm_start', preview_id, request_id)
+
+    def stop_task(self, operation_id):
+        return self._call('stop_task', operation_id)
+
+    def get_task(self, task_id):
+        return self._call('get_task', task_id)
+
+    def get_events(self, after_seq=0):
+        return self._call('get_events', after_seq)

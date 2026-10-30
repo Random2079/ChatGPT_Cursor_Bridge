@@ -1,0 +1,101 @@
+"""Offline developer entrypoint. Only disposable projects and fake agents."""
+from __future__ import annotations
+import argparse
+import json
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from cli_dispatcher.desktop_fixture import FixtureProvider, create_fixture, fixture_command
+from cli_dispatcher.desktop_service import DesktopApi, DesktopService
+
+
+def make_service(root: Path, *, delay=1.0):
+    root = root.resolve()
+    marker = root / 'BRIDGE_R1_FIXTURE'
+    if root.exists() and not marker.exists():
+        raise RuntimeError('Нужна новая папка fixture, а не существующая рабочая папка')
+    root.mkdir(parents=True, exist_ok=True)
+    marker.write_text('Disposable R1 data only', encoding='utf-8')
+    index = root / 'projects.json'
+    if index.exists():
+        projects = [Path(p).resolve() for p in json.loads(index.read_text(encoding='utf-8'))]
+        if any(not p.is_relative_to(root / 'projects') for p in projects):
+            raise ValueError('Fixture project escaped data root')
+    else:
+        projects = [create_fixture(root / 'projects') for _ in range(2)]
+        index.write_text(json.dumps([str(p) for p in projects]), encoding='utf-8')
+    return DesktopService(root / 'state', projects,
+        lambda p: (FixtureProvider(p, 'coordinator', delay), FixtureProvider(p, 'cursor', delay)),
+        fixture_command())
+
+
+def launch(service, root, *, ready_callback=None):
+    import webview
+    dist = Path(__file__).parent / 'desktop_ui' / 'dist' / 'index.html'
+    if not dist.is_file():
+        raise RuntimeError('Нет сборки UI. Выполните npm ci и npm run build в desktop_ui.')
+    webview.settings['ALLOW_DOWNLOADS'] = False
+    webview.settings['ALLOW_FILE_URLS'] = False
+    window = webview.create_window('Bridge R1 — тестовые агенты, без отправки',
+        str(dist), js_api=DesktopApi(service), width=1100, height=780,
+        min_size=(600, 450), text_select=True, zoomable=True)
+    closing = threading.Event()
+
+    def on_close():
+        if not service.get_snapshot()['busy']:
+            return True
+        if closing.is_set():
+            return False
+        if window.create_confirmation_dialog('Завершить работу?',
+                'Остановить текущую тестовую задачу и закрыть окно?'):
+            closing.set()
+            service.stop_task(service.operation)
+            def wait_close():
+                while service.get_snapshot()['busy']:
+                    time.sleep(.1)
+                window.destroy()
+            threading.Thread(target=wait_close, daemon=True).start()
+        return False
+    window.events.closing += on_close
+    # Only local assets enter this privileged window. Engine-level navigation guard
+    # is installed synchronously before the form becomes visible.
+    def guard():
+        form = window.native
+        browser = form.browser.webview
+        origin = {'value': None}
+        def navigating(sender, args):
+            from urllib.parse import urlsplit
+            uri = urlsplit(str(args.Uri))
+            allowed = uri.scheme == 'http' and uri.hostname in ('127.0.0.1', 'localhost')
+            current = (uri.scheme, uri.netloc)
+            if allowed and origin['value'] is None:
+                origin['value'] = current
+            if not allowed or current != origin['value']:
+                args.Cancel = True
+        browser.NavigationStarting += navigating
+    window.events.before_show += guard
+    if ready_callback:
+        window.events.loaded += lambda: threading.Thread(target=ready_callback, args=(window,), daemon=True).start()
+    try:
+        webview.start(gui='edgechromium', debug=False, http_server=True,
+                      storage_path=str(root / 'webview'))
+    finally:
+        if service.busy:
+            service.stop_task(service.operation)
+            service.worker.join()
+        service.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', type=Path,
+                        default=Path(tempfile.gettempdir()) / 'Bridge-React-R1-demo')
+    args = parser.parse_args()
+    launch(make_service(args.data_dir), args.data_dir)
+
+
+if __name__ == '__main__':
+    main()

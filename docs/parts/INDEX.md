@@ -7,5 +7,6 @@
 | [01-context-and-executor.md](01-context-and-executor.md) | Consent, bounded context, JSON decisions, Cursor Auto executor | `cli_dispatcher/` (новые модули stage1) · существующие providers |
 | [02-project-loop.md](02-project-loop.md) | Cycle, deadlines, persist, WIP/hash, commit policy, stop | core/engine stage1 |
 | [03-ui-and-acceptance.md](03-ui-and-acceptance.md) | Tasks UI «Проектная задача», offline acceptance | GUI / Tasks |
+| [04-react-desktop-r1.md](04-react-desktop-r1.md) | React Desktop R1: DesktopService, fixture UI, Stop/consent offline | `desktop_service` / `desktop_ui` / fixture entry |
 
-Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/`; `project_loop` — новый workflow рядом, не замена без миграции.
+Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/`; `project_loop` — новый workflow рядом, не замена без миграции. React R1 — отдельный shell рядом с Tk, не удаляет Tk.

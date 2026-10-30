@@ -226,10 +226,23 @@ class ProjectLoopRunner:
             if self._active_task_id:
                 self.store.release_lease(self._active_task_id)
             self._active_task_id = None
+            # Reset after the run finishes so a reused runner can start again.
+            # Must NOT clear at entry: Stop in the confirm→run gap would be lost.
+            self._stop.clear()
             self._run_lock.release()
 
     def _run_inner(self, preview: ProjectPreview, *, approved: bool) -> ProjectLoopRecord:
-        self._stop.clear()
+        # Honor Stop signaled before entry (runner.stop() in confirm/worker gap).
+        if self._stopped():
+            return ProjectLoopRecord(
+                id=str(uuid.uuid4()),
+                state="stopped",
+                phase="consent",
+                error="",
+                reason="stopped before run entry",
+                project=preview.project,
+                goal=preview.goal,
+            )
         if not approved:
             return ProjectLoopRecord(
                 id=str(uuid.uuid4()),
@@ -504,7 +517,10 @@ class ProjectLoopRunner:
         result = []
         def invoke():
             try:
-                result.append(call(*args, **kwargs))
+                if self._stopped():
+                    result.append(TurnResult(text='', stopped=True, outcome='stopped'))
+                else:
+                    result.append(call(*args, **kwargs))
             except Exception as exc:
                 result.append(TurnResult(text='', error=str(exc), outcome='error'))
             finally:
@@ -748,6 +764,9 @@ class ProjectLoopRunner:
         timeout = max(1.0, min(budget, self.provider_timeout_s))
         stop_check = self._make_op_should_stop(time.monotonic() + timeout)
 
+        if stop_check():
+            self.store.finish_pending(rec.id, operation_id=op_id, outcome='stopped')
+            return HostCheckResult(command=cmd, exit_code=1, stdout='', stderr='', stopped=True)
         try:
             proc = subprocess.Popen(
                 cmd,

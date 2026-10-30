@@ -3436,7 +3436,7 @@ class CliChatApp:
         self.root.destroy()
 
 
-def main() -> None:
+def _main_window() -> None:
     root = tk.Tk()
     try:
         root.call("tk", "scaling", 1.25)
@@ -3467,6 +3467,13 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             pass  # Optional icon/AUMID failure leaves the single app usable.
     root.mainloop()
+
+
+def main() -> None:
+    from cli_dispatcher.desktop_lock import InstanceLock
+    from cli_dispatcher.session_store import default_data_dir
+    with InstanceLock(default_data_dir()):
+        _main_window()
 
 
 if __name__ == "__main__":
