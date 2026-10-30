@@ -83,9 +83,9 @@
 
 ## ⬜ Следующий шаг
 
-1. ~~Offline multiline contenteditable / readComposerExact~~ ✅.
-2. Live hello CDP path ✅: insert floor **20s** (cap 30) / click **8–15s**; LF+CRLF normalize; trailing-`\\n` + bilingual labels; ACK/reply `forAckText`. Chrome `outcome=ok`.
-3. Hello file ✅ via resume after GPT `execute`. **Reply settle:** убран fixed `sleep(1)` — atomic `streaming` в `reply_js` + N одинаковых non-streaming снимков (`copy_last_response`). Полный auto-loop E2E ещё НЕ подтверждён.
+1. Offline после settle/`9404a98`: **209 passed**, 1 skipped (native Tk opt-in — не считать пройденным). Reply settle / insert-cap / ACK / no-resend / JSON — зелёные.
+2. E2E prepared: `work/disposable-live-projects/hello_20261030_150857` + `current_acceptance.json` (nonce `E2E_20261030_150857_settle4e8861d`). Pin hint `6ad9065a…`. **Chrome Send только после явного подтверждения в Dispatcher.**
+3. Критерий: GPT `execute` → Cursor → `python check_result.py` → GPT `complete` без resume. Пока НЕ объявлять цикл подтверждённым.
 
 ## 🔒 Сохранность / запреты
 
