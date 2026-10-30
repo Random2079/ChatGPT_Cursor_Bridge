@@ -107,6 +107,10 @@ class CliChatApp:
         self._chrome_flow_step = 1
         self._chrome_op_id = 0
         self._chrome_setup_cancel = None
+        # Preserve «Проектная задача» across Chats picker / connect (no auto Queue/Single).
+        self._chrome_return_mode: str | None = None
+        self._chrome_return_tab: str | None = None
+        self._chrome_return_snapshot: dict | None = None
         self._last_chat_provider = self.store._data.get("last_chat_provider", "Codex")
         self.provider_name.set(self._last_chat_provider if self._last_chat_provider in self.providers else "Codex")
         self._single_token = None
@@ -181,7 +185,16 @@ class CliChatApp:
         ):
             dispatcher_ux.select_tab(self._ux, self._ux._last_tab)
             return
+        prev = getattr(self._ux, "_last_tab", None)
         tab = self._shell_tab_key()
+        # Leaving Tasks while in Project task (e.g. to pick a Chrome chat) must not
+        # forget the scenario — connect/abort restores it.
+        if (
+            prev == dispatcher_ux.TAB_TASKS
+            and tab != dispatcher_ux.TAB_TASKS
+            and self.mode_var.get() == "Project task"
+        ):
+            self._chrome_remember_return_context()
         self._ux._last_tab = tab
         if hasattr(self, "scenario_hint_var") and tab in dispatcher_ux.SCENARIO_HINT:
             self.scenario_hint_var.set(dispatcher_ux.SCENARIO_HINT[tab])
@@ -192,6 +205,96 @@ class CliChatApp:
             if self.mode_var.get() == "Relay test":
                 self._on_relay_starter_change()
         self._apply_mode_from_shell()
+
+    def _chrome_remember_return_context(self) -> None:
+        """Snapshot Project-task UI so Chrome connect does not force Queue/Single.
+
+        Refresh while still on Project task; keep the last snapshot once the picker
+        left Tasks (mode may still say Project, but fields are not the picker source).
+        """
+        on_project = self.mode_var.get() == "Project task" or self._is_project_mode()
+        if not on_project:
+            return
+        # Already snapped and user is on Chats picker — do not clobber with empty page widgets.
+        if (
+            getattr(self, "_chrome_return_mode", None) == "Project task"
+            and getattr(self, "_shell_tab_key", lambda: "")() == dispatcher_ux.TAB_CHATS
+        ):
+            return
+        scope = ""
+        ctl = getattr(self, "_project_ui", None)
+        if ctl is not None and getattr(ctl, "scope", None) is not None:
+            try:
+                scope = str(ctl.scope.get() or "")
+            except Exception:  # noqa: BLE001
+                scope = ""
+        goal = ""
+        if hasattr(self, "input"):
+            try:
+                goal = self.input.get("1.0", "end-1c")
+            except Exception:  # noqa: BLE001
+                goal = ""
+        self._chrome_return_mode = "Project task"
+        self._chrome_return_tab = dispatcher_ux.TAB_TASKS
+        self._chrome_return_snapshot = {
+            "project": self.project_var.get() if hasattr(self, "project_var") else "",
+            "goal": goal,
+            "test_cmd": self.test_cmd_var.get() if hasattr(self, "test_cmd_var") else "",
+            "scope": scope,
+            "task_kind": dispatcher_ux.TASK_KIND_DISPLAY[dispatcher_ux.TASK_KIND_PROJECT],
+        }
+
+    def _chrome_clear_return_context(self) -> None:
+        self._chrome_return_mode = None
+        self._chrome_return_tab = None
+        self._chrome_return_snapshot = None
+
+    def _chrome_select_project_chat_pin(self, cid: str) -> None:
+        ctl = getattr(self, "_project_ui", None)
+        if ctl is not None and hasattr(ctl, "refresh_choices"):
+            ctl.refresh_choices()
+        ids = getattr(self, "project_chat_ids", None) or []
+        if cid and cid in ids and hasattr(self, "project_chat_box"):
+            try:
+                self.project_chat_box.current(ids.index(cid))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _chrome_restore_return_context(self, *, cid: str | None = None) -> bool:
+        """Return to «Проектная задача» after Chrome pick/connect/abort. No Send."""
+        if getattr(self, "_chrome_return_mode", None) != "Project task":
+            self._chrome_clear_return_context()
+            return False
+        snap = dict(getattr(self, "_chrome_return_snapshot", None) or {})
+        if hasattr(self, "project_var"):
+            self.project_var.set(snap.get("project") or self.project_var.get())
+        if hasattr(self, "test_cmd_var") and snap.get("test_cmd") is not None:
+            self.test_cmd_var.set(snap.get("test_cmd") or self.test_cmd_var.get())
+        ctl = getattr(self, "_project_ui", None)
+        if ctl is not None and getattr(ctl, "scope", None) is not None and "scope" in snap:
+            try:
+                ctl.scope.set(snap.get("scope") or ctl.scope.get())
+            except Exception:  # noqa: BLE001
+                pass
+        if hasattr(self, "input") and "goal" in snap:
+            try:
+                self.input.delete("1.0", tk.END)
+                self.input.insert("1.0", snap.get("goal") or "")
+            except Exception:  # noqa: BLE001
+                pass
+        self.provider_name.set("Chrome GPT")
+        self.mode_var.set("Project task")
+        if hasattr(self, "_ux"):
+            self._ux.task_kind_var.set(
+                snap.get("task_kind")
+                or dispatcher_ux.TASK_KIND_DISPLAY[dispatcher_ux.TASK_KIND_PROJECT]
+            )
+        self._sync_shell_from_mode("Project task", select_tab=True)
+        self._on_mode_change()
+        if cid:
+            self._chrome_select_project_chat_pin(cid)
+        self._chrome_clear_return_context()
+        return True
 
     def _layout_shell_page(self, tab: str) -> None:
         """Reserve actions first; notebook height follows its selected page only.
@@ -243,6 +346,22 @@ class CliChatApp:
             "Relay test",
             "Safe task",
         ):
+            return
+        # Chrome picker lives on Chats; do not erase «Проектная задача» into Single/Queue.
+        if (
+            getattr(self, "_chrome_return_mode", None) == "Project task"
+            and (
+                getattr(self, "_chrome_picking", False)
+                or getattr(self, "_chrome_connecting", False)
+                or tab == dispatcher_ux.TAB_CHATS
+            )
+        ):
+            if self.mode_var.get() != "Project task":
+                self.mode_var.set("Project task")
+            if hasattr(self, "_ux"):
+                self._ux.task_kind_var.set(
+                    dispatcher_ux.TASK_KIND_DISPLAY[dispatcher_ux.TASK_KIND_PROJECT]
+                )
             return
         kind = dispatcher_ux.normalize_task_kind(self._ux.task_kind_var.get())
         mode = dispatcher_ux.mode_for_tab(tab, kind)
@@ -952,7 +1071,19 @@ class CliChatApp:
             return
         cid = self.store.get_session_id("Chrome GPT") or ""
         meta = self.store._find_chat(self.store.get_active_chat_id("Chrome GPT")) or {}
-        is_chrome = self.mode_var.get() == "Single" and self.provider_name.get() == "Chrome GPT"
+        # Project-task Chrome pick keeps mode «Project task»; still show Chrome connect UI
+        # while the Chats picker/connect is active — not after returning to Tasks.
+        chrome_flow = bool(
+            getattr(self, "_chrome_picking", False)
+            or getattr(self, "_chrome_connecting", False)
+            or (
+                getattr(self, "_chrome_return_mode", None) == "Project task"
+                and self._shell_tab_key() == dispatcher_ux.TAB_CHATS
+            )
+        )
+        is_chrome = self.provider_name.get() == "Chrome GPT" and (
+            self.mode_var.get() == "Single" or chrome_flow
+        )
         connecting = bool(getattr(self, "_chrome_connecting", False))
         wait_user = bool(getattr(self, "_chrome_wait_user", False))
         picking = bool(getattr(self, "_chrome_picking", False))
@@ -1121,6 +1252,8 @@ class CliChatApp:
     def _chrome_choose_chat(self) -> None:
         if self._busy or getattr(self, "_chrome_connecting", False):
             return
+        self._chrome_remember_return_context()
+        self.provider_name.set("Chrome GPT")
         dispatcher_ux.select_tab(self._ux, dispatcher_ux.TAB_CHATS)
         self._ux._last_tab = dispatcher_ux.TAB_CHATS
         self._layout_shell_page(dispatcher_ux.TAB_CHATS)
@@ -1128,8 +1261,26 @@ class CliChatApp:
         self._chrome_wait_user = False
         self._chrome_flow_step = 1
         self._chrome_detail = "Chrome: список разговоров загружается…"
-        after = self.chrome_progress_label if hasattr(self, "chrome_progress_label") else self.chrome_chat_status
-        self.chrome_picker.pack(fill=tk.X, pady=4, after=after)
+        # Keep scenario identity while the Chats picker is open.
+        if getattr(self, "_chrome_return_mode", None) == "Project task":
+            self.mode_var.set("Project task")
+            self._ux.task_kind_var.set(
+                dispatcher_ux.TASK_KIND_DISPLAY[dispatcher_ux.TASK_KIND_PROJECT]
+            )
+        # Pack Chrome status/progress before picker (Project mode used to hide them).
+        self._sync_chrome_ui()
+        after = self.chrome_chat_status
+        if hasattr(self, "chrome_progress_label") and self.chrome_progress_label.winfo_manager():
+            after = self.chrome_progress_label
+        elif hasattr(self, "chrome_progress_label") and self.chrome_chat_status.winfo_manager():
+            self.chrome_progress_label.pack(
+                anchor=tk.W, pady=(2, 0), after=self.chrome_chat_status
+            )
+            after = self.chrome_progress_label
+        if after.winfo_manager():
+            self.chrome_picker.pack(fill=tk.X, pady=4, after=after)
+        else:
+            self.chrome_picker.pack(fill=tk.X, pady=4)
         self.chrome_seed_row.pack_forget()
         self._chrome_refresh_chat_list()
 
@@ -1168,6 +1319,11 @@ class CliChatApp:
         if hasattr(self, "chrome_picker"):
             self.chrome_picker.pack_forget()
         self._set_chrome_setup(1, detail)
+        restored = self._chrome_restore_return_context(cid=None)
+        if restored:
+            self.status_var.set(
+                "Подключение отменено. Сценарий «Проектная задача» и поля сохранены."
+            )
         self._sync_chrome_ui()
 
     def _set_chrome_setup(self, step: int, detail: str) -> None:
@@ -1312,10 +1468,12 @@ class CliChatApp:
         if not cid:
             self._chrome_choose_chat()
             return
+        self._chrome_remember_return_context()
         self.provider_name.set("Chrome GPT")
-        self.mode_var.set("Single")
-        self._sync_shell_from_mode("Single", select_tab=True)
-        self._on_mode_change()
+        if getattr(self, "_chrome_return_mode", None) != "Project task":
+            self.mode_var.set("Single")
+            self._sync_shell_from_mode("Single", select_tab=True)
+            self._on_mode_change()
         self._chrome_connect_picked(cid, restore=True)
 
     def _normalize_chrome_pin(self, raw: str) -> str:
@@ -1490,10 +1648,17 @@ class CliChatApp:
             return
         # First-run is a ChatGPT operation even when started from Codex/settings.
         # Establish the visible Chrome panel before placing the seed beneath it.
+        self._chrome_remember_return_context()
         self.provider_name.set("Chrome GPT")
-        self.mode_var.set("Single")
-        self._sync_shell_from_mode("Single", select_tab=True)
-        self._on_mode_change()
+        if getattr(self, "_chrome_return_mode", None) != "Project task":
+            self.mode_var.set("Single")
+            self._sync_shell_from_mode("Single", select_tab=True)
+            self._on_mode_change()
+        else:
+            self.mode_var.set("Project task")
+            self._ux.task_kind_var.set(
+                dispatcher_ux.TASK_KIND_DISPLAY[dispatcher_ux.TASK_KIND_PROJECT]
+            )
         dispatcher_ux.select_tab(self._ux, dispatcher_ux.TAB_CHATS)
         self._ux._last_tab = dispatcher_ux.TAB_CHATS
         self._layout_shell_page(dispatcher_ux.TAB_CHATS)
@@ -1568,6 +1733,7 @@ class CliChatApp:
         if not isinstance(prov, ChromeGptProvider):
             return
         pin = self._normalize_chrome_pin(pin)
+        self._chrome_remember_return_context()
         # Local selection changes only when connection succeeds; failure keeps history intact.
         self._chrome_picking = False
         self._chrome_wait_user = False
@@ -1640,23 +1806,41 @@ class CliChatApp:
         self.chrome_picker.pack_forget()
         self.chrome_seed_row.pack_forget()
         self.provider_name.set("Chrome GPT")
-        self.mode_var.set("Single")
-        self._sync_shell_from_mode("Single", select_tab=True)
-        self._on_mode_change()
-        self._set_chrome_setup(
-            4,
-            "Разговор открыт во вкладке «Чаты». Введите сообщение и нажмите «Отправить».",
-        )
-        ready_line = (
-            f"Подключено ✅ · /c/{cid[:18]}… · {self._chrome_detail} "
-            f"Сообщений при подключении не было. Дальше: «Отправить»."
-        )
+        restored = self._chrome_restore_return_context(cid=cid)
+        if restored:
+            self._set_chrome_setup(
+                4,
+                "Разговор проверен. Вернулись к «Проектной задаче» — чат подставлен в поле «Чат проекта». "
+                "Сообщения при подключении не отправлялись.",
+            )
+            ready_line = (
+                f"Подключено ✅ · /c/{cid[:18]}… · сценарий «Проектная задача» сохранён. "
+                f"{self._chrome_detail} Сообщений при подключении не было."
+            )
+            self.status_var.set(
+                "Выбранный Chrome-чат проверен. Вернулись к «Проектной задаче». "
+                "Сообщения при подключении не отправлялись."
+            )
+        else:
+            self.mode_var.set("Single")
+            self._sync_shell_from_mode("Single", select_tab=True)
+            self._on_mode_change()
+            self._set_chrome_setup(
+                4,
+                "Разговор открыт во вкладке «Чаты». Введите сообщение и нажмите «Отправить».",
+            )
+            ready_line = (
+                f"Подключено ✅ · /c/{cid[:18]}… · {self._chrome_detail} "
+                f"Сообщений при подключении не было. Дальше: «Отправить»."
+            )
+            self.status_var.set(
+                "Выбранный Chrome-чат проверен. Сообщения при подключении не отправлялись."
+            )
         self._append_view("system", ready_line, tag="system", prefix="sys")
         self.store.append_message(
             "Chrome GPT",
             ChatMessage(role="system", text=ready_line, provider="Chrome GPT"),
         )
-        self.status_var.set("Выбранный Chrome-чат проверен. Сообщения при подключении не отправлялись.")
         self._sync_chrome_ui()
 
     def _history_key(self) -> str:

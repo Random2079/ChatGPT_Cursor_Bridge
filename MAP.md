@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-29 (sidebar discovery: список разговоров из боковой панели ChatGPT без открытия каждого чата). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-30 (UX: Chrome connect сохраняет «Проектную задачу»). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
@@ -30,6 +30,13 @@
 | **Live** | Новые live Chrome sends | 🟡 попытка `79fa370d` остановлена на insert (budget=2s / ~70k); цикл НЕ пройден |
 | **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | ✅ `296179e` offline; live не перепроверялся |
 | **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | ✅ реальный read-only UI: список → выбор → подключение; точный ID совпал |
+| **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; чат в «Чат проекта»; abort/reconnect/tab hops; offline+native 9 passed; без Live Send |
+
+## UX: Chrome connect ↔ «Проектная задача» — 2026-10-30
+
+- Причина: `_apply_chrome_connection` всегда ставил Single; выбор чата уводил на «Чат»; `_apply_mode_from_shell` на Chats → Single/Queue; Chrome UI считал is_chrome только при Single → picker ломался при Project.
+- Фикс: `_chrome_return_*` snapshot полей; restore после connect/abort; guard в `_apply_mode_from_shell`; Chrome UI на Chats во время pick/connect при Project; pin в `project_chat_box`. Connect сам ничего не шлёт.
+- Тесты: `tests/test_project_chrome_return_ux.py` (7 offline + 2 native). Чужой WIP `model_prefs.py` / `_tmp_run_ux_tests.ps1` не трогали. Push/merge нет.
 
 ## Проверка перед live — 2026-10-29
 
