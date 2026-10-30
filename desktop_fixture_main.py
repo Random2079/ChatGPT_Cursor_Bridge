@@ -32,14 +32,15 @@ def make_service(root: Path, *, delay=1.0):
         fixture_command())
 
 
-def launch(service, root, *, ready_callback=None):
+def launch(service, root, *, ready_callback=None,
+           title='Bridge R1 — тестовые агенты, без отправки'):
     import webview
     dist = Path(__file__).parent / 'desktop_ui' / 'dist' / 'index.html'
     if not dist.is_file():
         raise RuntimeError('Нет сборки UI. Выполните npm ci и npm run build в desktop_ui.')
     webview.settings['ALLOW_DOWNLOADS'] = False
     webview.settings['ALLOW_FILE_URLS'] = False
-    window = webview.create_window('Bridge R1 — тестовые агенты, без отправки',
+    window = webview.create_window(title,
         str(dist), js_api=DesktopApi(service), width=1100, height=780,
         min_size=(600, 450), text_select=True, zoomable=True)
     closing = threading.Event()

@@ -58,7 +58,9 @@ class TrackedProvider:
 
 class DesktopService:
     def __init__(self, data_dir: Path, projects: list[Path], provider_factory, test_cmd: str,
-                 *, prepare=prepare_project, runner_factory=ProjectLoopRunner):
+                 *, prepare=prepare_project, runner_factory=ProjectLoopRunner,
+                 chrome_session_id: str | None = None, sandbox_root: Path | None = None,
+                 is_fixture: bool = True, allowed_paths: list[str] | None = None):
         self.instance = InstanceLock(data_dir)
         try:
             for filename in ('project_catalog.json', 'project_tasks.json', 'sessions.json'):
@@ -73,6 +75,14 @@ class DesktopService:
         self.runner_factory = runner_factory
         self.factory = provider_factory
         self.command = test_cmd
+        self.is_fixture = bool(is_fixture)
+        self.sandbox_root = sandbox_root.resolve() if sandbox_root is not None else None
+        self.chrome_session_id = (chrome_session_id or '').strip() or None
+        self.allowed_paths = list(allowed_paths) if allowed_paths else ['result.txt']
+        if self.sandbox_root is not None and self.is_fixture:
+            raise ValueError('sandbox_root requires is_fixture=False (R2 disposable mode)')
+        if not self.is_fixture and not self.chrome_session_id:
+            raise ValueError('R2 mode requires chrome_session_id (GPT pin)')
         self.catalog = ProjectCatalog(data_dir / 'project_catalog.json')
         self.store = ProjectLoopStore(data_dir / 'project_tasks.json')
         self.sessions = SessionStore(data_dir / 'sessions.json')
@@ -80,6 +90,7 @@ class DesktopService:
         self.projects = {hashlib.sha256(str(p.resolve()).encode()).hexdigest()[:16]: p.resolve()
                          for p in projects}
         for p in self.projects.values():
+            self._guard_project_path(p)
             self.catalog.add_extra(str(p))
         if self.catalog.selected not in [str(p) for p in self.projects.values()] and projects:
             self.catalog.set_selected(str(projects[0].resolve()))
@@ -93,8 +104,26 @@ class DesktopService:
         self.worker = None
         self.cancel = threading.Event()
         self.requests = {}
-        self.message = 'Выберите тестовый проект и опишите цель.'
+        self.message = ('Disposable hello sandbox. Live Send только после отдельного подтверждения.'
+                        if not self.is_fixture else
+                        'Выберите тестовый проект и опишите цель.')
         self.closed = False
+
+    def _guard_project_path(self, path: Path) -> Path:
+        p = path.resolve()
+        if p.is_symlink() or path.is_symlink() or not p.is_dir():
+            raise ValueError('Путь проекта изменился')
+        if self.sandbox_root is not None:
+            try:
+                p.relative_to(self.sandbox_root)
+            except ValueError as exc:
+                raise ValueError(f'Проект вне disposable sandbox: {p}') from exc
+        return p
+
+    def _session_id(self, project_id: str) -> str:
+        if self.chrome_session_id:
+            return self.chrome_session_id
+        return 'fixture-' + project_id
 
     def _project(self, project_id):
         if project_id not in self.projects:
@@ -102,7 +131,7 @@ class DesktopService:
         p = self.projects[project_id]
         if p.resolve() != p or p.is_symlink() or not p.is_dir():
             raise ValueError('Путь проекта изменился')
-        return p
+        return self._guard_project_path(p)
 
     def _ensure_idle(self):
         if self.closed or self.busy:
@@ -127,8 +156,9 @@ class DesktopService:
             if error:
                 raise ValueError(error)
             self.catalog.set_selected(str(project))
+            session_id = self._session_id(project_id)
             self.catalog.update_binding(str(project), test_cmd=self.command, last_goal=goal.strip(),
-                                        chrome_session_id='fixture-' + project_id)
+                                        chrome_session_id=session_id)
             self.preview = self.preview_id = None
             self.cancel = threading.Event()
             self.busy, self.stopping = True, False
@@ -140,8 +170,8 @@ class DesktopService:
 
             def work():
                 try:
-                    value = self.prepare(project, goal.strip(), 'fixture-' + project_id,
-                                         self.command, allowed_paths=['result.txt'])
+                    value = self.prepare(project, goal.strip(), session_id,
+                                         self.command, allowed_paths=list(self.allowed_paths))
                     with self.lock:
                         if self.cancel.is_set():
                             self.message = 'Подготовка отменена. Ничего не запущено.'
@@ -283,7 +313,12 @@ class DesktopService:
                 preview = self.preview.to_public_dict()
                 preview.update(preview_id=self.preview_id, payload=self.preview.payload,
                                omissions=[asdict(o) for o in self.preview.omissions])
-            return dict(protocol_version=1, fixture=True, busy=self.busy, stopping=self.stopping,
+            return dict(
+                protocol_version=1, fixture=self.is_fixture,
+                sandbox=self.sandbox_root is not None,
+                live_send_armed=False,  # Live Send never auto-armed; owner must confirm separately.
+                chrome_session_id=self.chrome_session_id,
+                busy=self.busy, stopping=self.stopping,
                 message=self.message, operation_id=self.operation, task_id=self.current_task,
                 selected=next((k for k,p in self.projects.items() if str(p)==self.catalog.selected), ''),
                 projects=[dict(id=k, name=p.name, path=str(p)) for k,p in self.projects.items()],
