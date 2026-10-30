@@ -17,6 +17,8 @@ sessions/
 .chrome-bridge/
 launch/BridgeLauncher/bin/
 launch/BridgeLauncher/obj/
+launch/ReactR1Launcher/bin/
+launch/ReactR1Launcher/obj/
 launch/*.pdb
 launch/*.dll
 launch/*.json
@@ -26,10 +28,15 @@ launch/_icon_*.png
 !launch/app.ico
 !launch/app_icon_source.png
 !launch/bridge_taskbar.ico
+!launch/react_r1_taskbar.ico
 !launch/BridgeLauncher.exe
 !launch/BridgeLauncher.dll
 !launch/BridgeLauncher.deps.json
 !launch/BridgeLauncher.runtimeconfig.json
+!launch/ReactR1Launcher.exe
+!launch/ReactR1Launcher.dll
+!launch/ReactR1Launcher.deps.json
+!launch/ReactR1Launcher.runtimeconfig.json
 tools/*_result.json
 tools/live_test_report.json
 work/

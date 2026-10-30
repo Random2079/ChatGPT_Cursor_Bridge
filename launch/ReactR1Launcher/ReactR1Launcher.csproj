@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ReactR1Launcher</AssemblyName>
+    <RootNamespace>ReactR1Launcher</RootNamespace>
+    <ApplicationIcon>..\react_r1_taskbar.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>Bridge — React (тестовый)</Product>
+    <AssemblyTitle>Bridge — React (тестовый)</AssemblyTitle>
+    <Company>Yan.DS</Company>
+    <Description>Taskbar launcher stub for Bridge React R1 fixture</Description>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+</Project>

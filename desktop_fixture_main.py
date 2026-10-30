@@ -63,6 +63,12 @@ def launch(service, root, *, ready_callback=None):
     # Only local assets enter this privileged window. Engine-level navigation guard
     # is installed synchronously before the form becomes visible.
     def guard():
+        # Taskbar identity before the form is shown (AUMID + Relaunch* → pin ≠ pythonw).
+        try:
+            from cli_dispatcher.react_win_taskbar import apply_to_webview_window
+            apply_to_webview_window(window, root_dir=Path(__file__).resolve().parent)
+        except Exception:
+            pass
         form = window.native
         browser = form.browser.webview
         origin = {'value': None}
