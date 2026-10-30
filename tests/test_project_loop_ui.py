@@ -122,11 +122,15 @@ def test_project_scenario_is_visible_and_can_be_selected_again(gui,repo):
     gui.tasks_scenario_box.event_generate('<<ComboboxSelected>>')
     gui.root.deiconify();gui.root.update()
     assert gui._is_project_mode() and gui._shell_tab_key()=='tasks'
-    assert gui.project_chat_box.winfo_ismapped()
+    # Main path: catalog home + GPT status; technical chat combobox stays hidden.
+    assert hasattr(gui, 'projects_home') and gui.projects_home.winfo_ismapped()
+    assert hasattr(gui, 'gpt_link_var')
+    assert not gui.project_chat_box.winfo_ismapped()
     assert gui.project_scope_entry.winfo_ismapped()
     gui.mode_var.set('Queue');gui._on_mode_change();gui.root.update()
     gui.mode_var.set('Project task');gui._on_mode_change();gui.root.update()
     assert gui.project_scope_entry.winfo_ismapped()
+    assert gui.projects_home.winfo_ismapped()
 
 
 def test_project_draft_does_not_replace_manual_chat_draft(gui,repo):

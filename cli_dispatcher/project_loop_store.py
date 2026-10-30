@@ -43,8 +43,10 @@ class ProjectLoopRecord:
     phase: str = "idle"
     project: str = ""
     goal: str = ""
+    title: str = ""  # optional display name in history (not a project path)
     chrome_session_id: str = ""
     test_cmd: str = ""
+    sort_order: int | None = None  # lower = higher in waiting list; None = natural
     allowed_paths: list[str] = field(default_factory=list)
     content_hash: str = ""
     round: int = 0
@@ -345,6 +347,88 @@ class ProjectLoopStore:
                 self._data["active_id"] = None
                 self._data["lease"] = None
                 self.save()
+
+    def rename_task(self, task_id: str, title: str) -> ProjectLoopRecord | None:
+        """Rename history label only — does not touch project files."""
+        with self._lock:
+            rec = self.get(task_id)
+            if rec is None:
+                return None
+            rec.title = (title or "").strip()[:120]
+            rec.history.append(
+                {"ts": _utc_now(), "event": "rename", "detail": rec.title}
+            )
+            return self.update(rec)
+
+    def delete_task(self, task_id: str, *, confirm: bool) -> bool:
+        """Remove a history record. Active / leased tasks are refused."""
+        if not confirm:
+            return False
+        with self._lock:
+            if self._data.get("active_id") == task_id:
+                return False
+            lease = self._data.get("lease") or {}
+            if isinstance(lease, dict) and lease.get("task_id") == task_id:
+                return False
+            tasks = self._data.setdefault("tasks", [])
+            kept: list[Any] = []
+            removed = False
+            for t in tasks:
+                if isinstance(t, dict) and t.get("id") == task_id:
+                    st = str(t.get("state") or "")
+                    if st in NONTERMINAL_STATES or st == "running":
+                        return False
+                    removed = True
+                    continue
+                kept.append(t)
+            if not removed:
+                return False
+            self._data["tasks"] = kept
+            self.save()
+            return True
+
+    def reorder_tasks(self, ordered_ids: list[str]) -> bool:
+        """Reorder saved/waiting tasks. Active task position is frozen."""
+        with self._lock:
+            active = self._data.get("active_id")
+            tasks = [t for t in (self._data.get("tasks") or []) if isinstance(t, dict)]
+            by_id = {str(t.get("id")): t for t in tasks}
+            if active and active not in by_id:
+                active = None
+            # Refuse silently dropping unknown ids; require full set equality.
+            if set(ordered_ids) != set(by_id):
+                return False
+            if active:
+                # Active must stay at the same relative index as before.
+                old_index = next(i for i, t in enumerate(tasks) if t.get("id") == active)
+                new_index = ordered_ids.index(active)
+                if old_index != new_index:
+                    return False
+            rebuilt = [by_id[i] for i in ordered_ids]
+            for i, t in enumerate(rebuilt):
+                t["sort_order"] = i
+            self._data["tasks"] = rebuilt
+            self.save()
+            return True
+
+    def move_task(self, task_id: str, *, direction: int) -> bool:
+        """Move one step up (-1) or down (+1). Active task cannot move."""
+        with self._lock:
+            if self._data.get("active_id") == task_id:
+                return False
+            tasks = [t for t in (self._data.get("tasks") or []) if isinstance(t, dict)]
+            ids = [str(t.get("id")) for t in tasks]
+            if task_id not in ids:
+                return False
+            i = ids.index(task_id)
+            j = i + int(direction)
+            if j < 0 or j >= len(ids):
+                return False
+            active = self._data.get("active_id")
+            if active and ids[j] == active:
+                return False
+            ids[i], ids[j] = ids[j], ids[i]
+            return self.reorder_tasks(ids)
 
     def add_report(self, task_id: str, kind: str, text: str) -> None:
         """Bounded, filtered run details for the final GUI report (not public status)."""

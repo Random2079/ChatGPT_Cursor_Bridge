@@ -58,7 +58,7 @@ TAB_DIAG = TAB_SETTINGS
 
 TAB_TITLES = {
     TAB_CHATS: "Чат",
-    TAB_TASKS: "Задачи",
+    TAB_TASKS: "Мои проекты",
     TAB_SETTINGS: "Настройки",
 }
 
@@ -73,8 +73,8 @@ AGENT_CHOICES_DISPLAY = tuple(AGENT_DISPLAY_TO_KEY.keys())
 SCENARIO_HINT = {
     TAB_CHATS: "Сообщение одному агенту: ответ справа, локальная история слева.",
     TAB_TASKS: (
-        "Сценарий на вкладке Задачи: «Проектная задача» (GPT→Cursor Auto) "
-        "или legacy «Очередь». Safe-task — в Настройках."
+        "Мои проекты: выберите папку и проект, подключите GPT один раз, "
+        "затем цель → подготовка → подтверждение. Очередь — legacy-сценарий."
     ),
 }
 
@@ -91,8 +91,8 @@ TASK_KIND_FROM_DISPLAY = {v: k for k, v in TASK_KIND_DISPLAY.items()}
 
 # Visible on Tasks page (Safe stays under Settings → additional modes).
 TASKS_PAGE_SCENARIO_DISPLAY = {
-    TASK_KIND_QUEUE: "Очередь",
     TASK_KIND_PROJECT: "Проектная задача",
+    TASK_KIND_QUEUE: "Очередь",
 }
 SETTINGS_EXTRA_KIND_DISPLAY = {
     TASK_KIND_QUEUE: "Очередь",
@@ -905,6 +905,10 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     left = ttk.Frame(body, padding=4)
     body.add(left, weight=1)
+    try:
+        body.pane(left, minsize=160)
+    except tk.TclError:
+        pass
     app.left_list_label = ttk.Label(left, text="Очередь задач")
     app.left_list_label.pack(anchor=tk.W)
     app.open_selected_btn = open_selected_btn = ttk.Button(
@@ -933,9 +937,18 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
 
     right = ttk.Panedwindow(body, orient=tk.VERTICAL)
     body.add(right, weight=4)
+    try:
+        body.pane(right, minsize=320)
+    except tk.TclError:
+        pass
 
     chat_frame = ttk.Frame(right, padding=(0, 0, 0, 4))
+    app.chat_frame = chat_frame
     right.add(chat_frame, weight=3)
+    try:
+        right.pane(chat_frame, minsize=160)
+    except tk.TclError:
+        pass
     ttk.Label(chat_frame, text="История чата", style="Muted.TLabel").pack(anchor=tk.W)
     app.chat = scrolledtext.ScrolledText(
         chat_frame,
@@ -962,6 +975,10 @@ def build_dispatcher_ui(app: CliChatApp) -> UxShell:
     app.ev_frame = ev_frame
     app._right_pane = right
     right.add(ev_frame, weight=1)
+    try:
+        right.pane(ev_frame, minsize=80)
+    except tk.TclError:
+        pass
     ttk.Label(ev_frame, text="События агентов", style="Muted.TLabel").pack(anchor=tk.W)
     app.events = scrolledtext.ScrolledText(
         ev_frame,

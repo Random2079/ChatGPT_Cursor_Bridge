@@ -253,6 +253,8 @@ class CliChatApp:
         ctl = getattr(self, "_project_ui", None)
         if ctl is not None and hasattr(ctl, "refresh_choices"):
             ctl.refresh_choices()
+        if ctl is not None and hasattr(ctl, "remember_pin_for_project") and cid:
+            ctl.remember_pin_for_project(cid)
         ids = getattr(self, "project_chat_ids", None) or []
         if cid and cid in ids and hasattr(self, "project_chat_box"):
             try:
@@ -398,8 +400,9 @@ class CliChatApp:
                 self.steps_entry.configure(state=tk.NORMAL)
         if hasattr(self, "project_chat_row"):
             if mode == "Project task":
-                self.project_chat_row.grid(row=1, column=0, columnspan=4, sticky=tk.EW, pady=(4, 0))
-                self.project_status_label.grid(row=2, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
+                # Main path uses catalog + «Подключить GPT…»; keep technical combobox hidden.
+                self.project_chat_row.grid_remove()
+                self.project_status_label.grid(row=4, column=0, columnspan=4, sticky=tk.W, pady=(4, 0))
                 if hasattr(self, "_task_options_open"):
                     self._task_options_open.set(True)
                     # Force collapsible body visible for test_cmd (project needs meaningful check).
@@ -668,8 +671,8 @@ class CliChatApp:
                 "executor": "Cursor",
                 "host_tests": "Проверки",
             }.get(task.state, task.state)
-            goal = (task.goal or "").replace("\n", " ")[:48] or "(без цели)"
-            label = f"{mark}[{state}] r{task.executor_count}/{task.max_executor} · {goal}"
+            title = (task.title or task.goal or "").replace("\n", " ")[:48] or "(без цели)"
+            label = f"{mark}[{state}] r{task.executor_count}/{task.max_executor} · {title}"
             self.chats_list.insert(tk.END, label)
             self._project_task_ids.append(task.id)
 
@@ -1808,9 +1811,12 @@ class CliChatApp:
         self.provider_name.set("Chrome GPT")
         restored = self._chrome_restore_return_context(cid=cid)
         if restored:
+            ctl = getattr(self, "_project_ui", None)
+            if ctl is not None and hasattr(ctl, "remember_pin_for_project"):
+                ctl.remember_pin_for_project(cid)
             self._set_chrome_setup(
                 4,
-                "Разговор проверен. Вернулись к «Проектной задаче» — чат подставлен в поле «Чат проекта». "
+                "Разговор проверен. Вернулись к проекту — GPT-чат сохранён для этого проекта. "
                 "Сообщения при подключении не отправлялись.",
             )
             ready_line = (

@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-30 (UX: Chrome connect сохраняет «Проектную задачу»). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
+Обновлено: 2026-10-31 (UX: главный экран «Мои проекты»). **Это актуальный канон статуса/очереди для ветки `ai/cli-chat-dispatcher`.**
 
 ## 📍 Актуальный проект
 
@@ -30,7 +30,15 @@
 | **Live** | Новые live Chrome sends | 🟡 попытка `79fa370d` остановлена на insert (budget=2s / ~70k); цикл НЕ пройден |
 | **CDP timeout** | Передача timeout в evaluate + cancel pending + insert ≤8s | ✅ `296179e` offline; live не перепроверялся |
 | **Sidebar discover** | Список /c/ из боковой панели → выбор в GUI → open только выбранного | ✅ реальный read-only UI: список → выбор → подключение; точный ID совпал |
-| **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; чат в «Чат проекта»; abort/reconnect/tab hops; offline+native 9 passed; без Live Send |
+| **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; abort/reconnect/tab hops; без Live Send |
+| **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
+
+## UX: «Мои проекты» — 2026-10-31
+
+- Вкладка Tasks → **Мои проекты**: корневая папка → список проектов (+ «Другой…»), цель, статус GPT/Cursor, подготовка/запуск, ход по реальным фазам, история с rename/delete/reorder (активную нельзя).
+- Технический «Чат проекта» убран с основного пути; GPT-чат привязывается к проекту через «Подключить GPT…» и `project_catalog.json`.
+- События CLI → кнопка «Логи»; «Как работает этот режим» скрыт на project home. PanedWindow minsize; backend project_loop без ломки.
+- Тесты: `test_project_catalog.py`, `test_project_home_ux.py` (+ правки loop UI). Чужой WIP `model_prefs.py` / `_tmp_run_ux_tests.ps1` не трогали. Push/merge нет.
 
 ## UX: Chrome connect ↔ «Проектная задача» — 2026-10-30
 
