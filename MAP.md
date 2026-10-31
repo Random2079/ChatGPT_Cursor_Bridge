@@ -37,6 +37,15 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## R2 final read-only preflight — 2026-10-31
+
+- Chrome CDP :9222 реальный, отдельный существующий Bridge profile. Точный /c/6ad9065a-8d94-83ed-82dd-f713b472d8df (Dispatcher setup readiness), авторизация/видимый composer подтверждены DOM; прочитаны 5 ответов. После ручной очистки владельцем draft_chars=0.
+- Исправлен false GO: общий Python readiness/preflight читает только закреплённую вкладку; непустой draft → composer_not_empty; отсутствующий/нечитаемый composer, login/wrong pin/guest/ошибка чтения → NO-GO. Новые blockers учитываются и в CLI, и перед real provider actions. Draft/тексты не возвращаются в диагностику.
+- **78 Python tests passed + 8 React tests passed; build passed.** Отдельно уточнённый isolation-тест legacy guard прошёл. Новые кейсы: draft/guest/wrong-pin/missing composer, preflight NO-GO, Chrome connected/DISARMED/Stop в jsdom (это НЕ native smoke).
+- Реальный обновлённый preflight: infra go=true, live_send_armed=false, chat authorized=true, draft_chars=0, assistants=5. Блокировки shared sessions неизменны (SHA256 0D278123D00B70637E78A736B74A2AD80430542F0A8604712F502A8330DEB9B4).
+- **Общий E2E NO-GO пока не закрыта визуальная проверка обновлённого R2.** Инструмент native UI недоступен в текущей сессии. Старое окно уже запущено; обновлённый dist собран, но окно/процесс требуют переоткрытия. Stop проверен offline, не объявлять проверенным в настоящем окне этого этапа.
+- Следующий шаг владельца: закрыть и заново открыть R2 для финального read-only UI smoke. Никакого Live Send/ARM/реального цикла/GPT или Cursor вызовов/push/merge не было.
+
 ## R2 NO-GO fixes — проверка 2026-10-31
 
 - Закрыты Python DISARMED gates (confirm/factory/каждый provider call), честные React статусы и потеря backend, отдельный безопасный R2 launcher/AUMID, единая hello-песочница preflight/UI.

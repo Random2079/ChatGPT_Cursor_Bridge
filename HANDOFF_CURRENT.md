@@ -1,3 +1,8 @@
+## Final RO preflight — 2026-10-31
+
+Пустой реальный composer подтверждён через :9222; exact test /c/, auth, 5 ответов. Новый общий draft gate закрывает false GO в backend/CLI. 78 Python + 8 React passed, build passed; только fake providers в регрессиях.
+Infra GO; Live Send остаётся DISARMED. Общий E2E NO-GO до native UI smoke обновлённого R2: UI tools сейчас недоступны, старый процесс не перечитал Python/сборку. Пользователю переоткрыть R2; далее проверка connected/DISARMED/Stop без Send. Не повторять uncertain, не ARM и не запускать цикл автоматически. Код см. MAP.
+
 ## R2 safety closure — 2026-10-31
 
 Актуальная копия: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix`, branch `codex/bridge-react-r1`. См. MAP и part05.

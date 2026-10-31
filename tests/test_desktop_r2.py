@@ -313,6 +313,7 @@ def test_readiness_legacy_uncertain_fail_closed(tmp_path, monkeypatch):
         'cdp_ok': True, 'listening': True, 'open_pins': [pin], 'titles': {pin: 't'},
     })
     monkeypatch.setattr('cli_dispatcher.desktop_r2.cursor_agent_available', lambda: True)
+    monkeypatch.setattr('cli_dispatcher.desktop_r2._probe_chat_readonly', lambda *a: {'ok': True, 'blockers': []})
     clear_readiness_cache()
     snap = probe_r2_readiness(pin=pin, port=9222, use_cache=False, sessions_path=sessions)
     assert snap['status'] == 'blocked'
@@ -562,3 +563,65 @@ def test_confirm_uses_fresh_guard_even_when_snapshot_ready(sandbox):
         service.confirm_start(service.preview_id, 'fresh-check')
     assert calls == []
     service.close()
+
+
+@pytest.mark.parametrize('draft,composer,href,login,expected', [
+    ('', True, 'https://chatgpt.com/c/offline-pin', False, None),
+    ('my draft', True, 'https://chatgpt.com/c/offline-pin', False, 'composer_not_empty'),
+    ('', False, 'https://chatgpt.com/c/offline-pin', False, 'draft_unreadable'),
+    (None, True, 'https://chatgpt.com/c/offline-pin', False, 'draft_unreadable'),
+    ('', True, 'https://chatgpt.com/uc/guest', True, 'chat_not_authorized_or_ready'),
+    ('', True, 'https://chatgpt.com/c/other', False, 'chat_not_authorized_or_ready'),
+])
+def test_chat_probe_blocks_draft_or_unreadable_state(monkeypatch, draft, composer, href, login, expected):
+    from cli_dispatcher.desktop_r2 import _probe_chat_readonly
+    commands = []
+    monkeypatch.setattr('bridge.cdp.client.list_targets', lambda port: [{
+        'type': 'page', 'url': 'https://chatgpt.com/c/offline-pin', 'webSocketDebuggerUrl': 'fake'}])
+    class ReadOnlyCdp:
+        def __init__(self, *a, **k): pass
+        def evaluate(self, expression, **kw):
+            commands.append(expression)
+            return dict(href=href, conversationId='offline-pin', isConversation='/c/' in href,
+                        hasComposer=composer, draft=draft, loginVisible=login, streaming=False, body='')
+        def close(self): pass
+    monkeypatch.setattr('bridge.cdp.client.SyncCdp', ReadOnlyCdp)
+    result = _probe_chat_readonly('offline-pin', 9222)
+    assert result['ok'] is (expected is None)
+    assert (expected in result['blockers']) if expected else result['blockers'] == []
+    assert commands and not any(x in commands[0] for x in ('insertText(', '.click(', '.focus(', 'execCommand('))
+    assert 'draft' not in result  # never return contents
+
+
+def test_preflight_draft_is_nogo_without_real_providers(tmp_path, monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+    import tools.r2_preflight_ro as tool
+    monkeypatch.setattr(sys, 'argv', ['preflight', '--data-dir', str(tmp_path)])
+    monkeypatch.setattr(tool, 'ensure_sandbox_root', lambda p: p)
+    monkeypatch.setattr(tool, 'load_or_create_hello', lambda p: p)
+    monkeypatch.setattr(tool, 'cursor_agent_available', lambda: True)
+    monkeypatch.setattr(tool, 'find_agent_cmd', lambda: ['offline'])
+    monkeypatch.setattr(tool, 'inspect_legacy_chrome_guard', lambda p: {'ok': True})
+    monkeypatch.setattr(tool, 'prepare_project', lambda *a: SimpleNamespace(
+        error=None, secrets_detected=False, omissions=[], payload='safe', allowed_paths=HELLO_ALLOWED_PATHS, content_hash='hash'))
+    monkeypatch.setattr(tool, 'probe_r2_readiness', lambda **kw: dict(
+        status='disarmed', cdp={'cdp_ok': True}, pin_open=True,
+        chat={'draft_chars': 4}, blockers=['live_send_disarmed','composer_not_empty'],
+        infra_blockers=['composer_not_empty']))
+    assert tool.main() == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result['go'] is False and result['live_send_armed'] is False
+    assert 'composer_not_empty' in result['blockers']
+
+
+def test_readiness_blocks_real_draft_before_factory(tmp_path, monkeypatch):
+    arm_for_test()  # isolated offline process only, CDP/provider calls are all replaced
+    monkeypatch.setattr('cli_dispatcher.desktop_r2._cdp_ro_probe', lambda port: {
+        'cdp_ok': True, 'open_pins': ['offline-pin']})
+    monkeypatch.setattr('cli_dispatcher.desktop_r2._probe_chat_readonly', lambda *a: {
+        'ok': False, 'draft_chars': 3, 'blockers': ['composer_not_empty']})
+    monkeypatch.setattr('cli_dispatcher.desktop_r2.cursor_agent_available', lambda: True)
+    snap = probe_r2_readiness(pin='offline-pin', use_cache=False, sessions_path=tmp_path/'absent.json')
+    assert snap['ready'] is False and snap['status'] == 'not_ready'
+    assert 'composer_not_empty' in snap['infra_blockers']

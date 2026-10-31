@@ -243,6 +243,61 @@ def _cdp_ro_probe(port: int) -> dict:
     return out
 
 
+
+def _probe_chat_readonly(pin: str, port: int) -> dict:
+    """Read only the exact pinned page; never log drafts/messages or mutate DOM."""
+    from urllib.parse import urlsplit
+    from bridge.cdp.client import list_targets, SyncCdp
+    from bridge.adapters.cdp_chatgpt import _PAGE_STATE_JS
+    from bridge.adapters.chatgpt_guard import extract_conversation_id
+    from bridge.adapters.chatgpt_turns import parse_chatgpt_assistant_turns
+    result = dict(ok=False, authorized=False, has_composer=False, draft_chars=None,
+                  assistant_turns_read=0, blockers=[])
+    client = None
+    try:
+        targets = [t for t in list_targets(port) if t.get('type') == 'page'
+            and urlsplit(t.get('url', '')).hostname in ('chatgpt.com', 'chat.openai.com')
+            and extract_conversation_id(t.get('url', '')) == pin]
+        if len(targets) != 1:
+            raise ValueError('pinned target missing or ambiguous')
+        client = SyncCdp(targets[0]['webSocketDebuggerUrl'], enable_runtime=False)
+        expression = "(() => { const s = " + _PAGE_STATE_JS.strip() + "; " + r"""
+            s.loginVisible = Array.from(document.querySelectorAll('button,a')).some(e =>
+                !!e.getClientRects().length && /^(log in|login|sign in|войти|вход)$/i.test((e.innerText||'').trim()));
+            return s; })()
+        """
+        state = client.evaluate(expression, await_promise=False, timeout=5)
+        if not isinstance(state, dict):
+            raise ValueError('invalid page state')
+        actual = urlsplit(state.get('href') or '')
+        authorized = (actual.hostname in ('chatgpt.com', 'chat.openai.com')
+            and extract_conversation_id(state.get('href') or '') == pin
+            and state.get('conversationId') == pin and state.get('isConversation') is True
+            and state.get('hasComposer') is True and state.get('loginVisible') is False)
+        result.update(authorized=authorized, has_composer=state.get('hasComposer') is True)
+        blockers = []
+        if not authorized:
+            blockers.append('chat_not_authorized_or_ready')
+        draft = state.get('draft')
+        if not isinstance(draft, str) or not result['has_composer']:
+            blockers.append('draft_unreadable')
+        else:
+            result['draft_chars'] = len(draft.strip())
+            if draft.strip():
+                blockers.append('composer_not_empty')
+        if state.get('streaming'):
+            blockers.append('chat_generating')
+        replies = parse_chatgpt_assistant_turns(state.get('body') or '')
+        result['assistant_turns_read'] = len(replies)
+        result.update(ok=not blockers, blockers=blockers)
+    except Exception:
+        result['blockers'] = ['chat_probe_failed']
+    finally:
+        if client is not None:
+            client.close()
+    return result
+
+
 def probe_r2_readiness(
     *,
     pin: str,
@@ -289,6 +344,9 @@ def probe_r2_readiness(
     elif not pin_open:
         blockers.append("pin_not_open")
 
+    chat = _probe_chat_readonly(pin, int(port)) if pin_open else {
+        'ok': False, 'authorized': False, 'draft_chars': None, 'blockers': ['chat_not_open']}
+    blockers.extend(chat.get('blockers') or [])
     cursor_ok = cursor_agent_available()
     if not cursor_ok:
         blockers.append("cursor_agent_missing")
@@ -316,6 +374,7 @@ def probe_r2_readiness(
         "cdp": {k: cdp.get(k) for k in ("cdp_ok", "listening", "port", "error", "list_error")},
         "pin": pin,
         "pin_open": pin_open,
+        "chat": chat,
         "pin_title": (cdp.get("titles") or {}).get(pin),
         "cursor_available": cursor_ok,
         "legacy_guard": legacy,

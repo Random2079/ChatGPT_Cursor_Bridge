@@ -67,6 +67,7 @@ def main() -> int:
     out["cdp"] = readiness.get("cdp") or {}
     out["pin_open"] = readiness.get("pin_open")
     out["pin_title"] = readiness.get("pin_title")
+    out["chat"] = readiness.get("chat") or {}
     out["readiness"] = readiness.get("status")
     out["readiness_blockers"] = list(readiness.get("blockers") or [])
 
@@ -96,7 +97,7 @@ def main() -> int:
 
     # Infra GO blockers — independent of process arm (preflight never arms).
     infra = list(readiness.get("infra_blockers") or [])
-    blockers = []
+    blockers = list(dict.fromkeys(infra))
     if "cdp_down" in infra:
         blockers.append("cdp_down")
     if not out["pin_open"]:
@@ -114,6 +115,7 @@ def main() -> int:
     if prev.error or prev.secrets_detected:
         blockers.append("preview_blocked")
 
+    blockers = list(dict.fromkeys(blockers))
     out["blockers"] = blockers
     out["go"] = len(blockers) == 0
     out["live_authorized"] = False  # preflight never authorizes send

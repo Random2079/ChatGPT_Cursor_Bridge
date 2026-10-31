@@ -59,3 +59,8 @@ python desktop_main.py --live-send-confirm OWNER_ALLOWS_LIVE_SEND
 - Elevated Windows HTTP probe 127.0.0.1:9222: connection refused. Это наблюдение доступной среды, не доказанная поломка Chrome на пользовательском ПК. Браузер не запускали/не меняли.
 - Safe launcher всегда disarm; отдельный owner CLI flag живёт только в процессе desktop_main. R1 launcher/ярлыки сохранены; R2 имеет отдельные AUMID/relaunch.
 - Ранее указанного worktree нет в Git registration, в родительской папке был только .codex-worktree-name. Историческая причина отсутствия НЕ доказана. Ветка b8912f5 сохранена; новая настоящая Git worktree восстановлена в DS и переключена на ту же ветку.
+
+## Draft gate (2026-10-31)
+
+`_probe_chat_readonly` выбирает единственный exact /c/ target только ChatGPT host и проверяет runtime pin, авторизацию, видимый composer, пустой draft и отсутствие streaming. Никаких insert/focus/click/отправок. Любая неопределённость — fail closed. Readiness backend перед действием использует эту проверку без кеша; CLI preflight учитывает все infra blockers. В выводе только длина draft и число ответов, без содержимого.
+Regression: 78 Python + 8 React passed; build passed. Настоящий CDP подтвердил 5 ответов и пустой draft. Native UI недоступен в текущем наборе tools; проверка updated R2/Stop на экране остаётся открытой, jsdom не считается заменой.
