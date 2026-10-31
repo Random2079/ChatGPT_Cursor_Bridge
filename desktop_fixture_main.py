@@ -34,16 +34,40 @@ def make_service(root: Path, *, delay=1.0):
 
 def launch(service, root, *, ready_callback=None,
            title='Bridge R1 — тестовые агенты, без отправки',
-           taskbar_apply=None):
+           taskbar_apply=None, show_when_ready=False):
     import webview
     dist = Path(__file__).parent / 'desktop_ui' / 'dist' / 'index.html'
     if not dist.is_file():
         raise RuntimeError('Нет сборки UI. Выполните npm ci и npm run build в desktop_ui.')
     webview.settings['ALLOW_DOWNLOADS'] = False
     webview.settings['ALLOW_FILE_URLS'] = False
+    shown = threading.Event()
+    host_closed = threading.Event()
+    startup_failed = threading.Event()
+    reveal_lock = threading.Lock()
+
+    def reveal():
+        if not show_when_ready:
+            return
+        with reveal_lock:
+            if not shown.is_set() and not host_closed.is_set():
+                window.show()
+                shown.set()
+                service.events.append('ui-startup', 'status', 'Интерфейс готов')
+
     window = webview.create_window(title,
-        str(dist), js_api=DesktopApi(service), width=1100, height=780,
-        min_size=(600, 450), text_select=True, zoomable=True)
+        str(dist), js_api=DesktopApi(service, on_ui_ready=reveal), width=1100, height=780,
+        min_size=(600, 450), text_select=True, zoomable=True, hidden=show_when_ready)
+    window.events.closed += lambda: host_closed.set()
+
+    def startup_watch():
+        if not shown.wait(30) and not host_closed.is_set():
+            startup_failed.set()
+            window.destroy()
+
+    if show_when_ready:
+        window.events.before_show += lambda: threading.Thread(target=startup_watch, daemon=True).start()
+
     closing = threading.Event()
 
     def on_close():
@@ -93,7 +117,10 @@ def launch(service, root, *, ready_callback=None,
     try:
         webview.start(gui='edgechromium', debug=False, http_server=True,
                       storage_path=str(root / 'webview'))
+        if startup_failed.is_set():
+            raise RuntimeError('Интерфейс Bridge не подготовился за 30 секунд. Переоткройте приложение.')
     finally:
+        host_closed.set()
         if service.busy:
             service.stop_task(service.operation)
             service.worker.join()

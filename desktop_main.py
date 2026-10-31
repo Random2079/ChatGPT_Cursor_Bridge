@@ -64,6 +64,7 @@ def main():
         title=('Bridge R2 — disposable hello (Live Send разрешён)' if is_live_send_armed()
                else 'Bridge R2 — disposable hello (Live Send DISARMED)'),
         taskbar_apply=apply_r2_taskbar,
+        show_when_ready=True,
     )
 
 

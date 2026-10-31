@@ -103,12 +103,15 @@ def _focus_existing_r2() -> bool:
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowW.restype = wintypes.HWND
     user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     for title in ('Bridge R2 — disposable hello (Live Send DISARMED)',
                   'Bridge R2 — disposable hello (Live Send разрешён)'):
         hwnd = user32.FindWindowW(None, title)
         if hwnd:
+            if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                return True  # R2 is preparing its first frame; do not expose the loader.
             user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
             return bool(user32.SetForegroundWindow(hwnd))
     return False

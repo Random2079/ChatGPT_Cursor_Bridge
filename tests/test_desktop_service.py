@@ -321,3 +321,12 @@ def test_draft_survives_restart_and_short_title_covers_old_hello(setup):
     assert reopened.get_task(tid)['state']=='draft'
     reopened.close()
     assert task_title('Disposable hello only. Create hello_dispatcher.txt with GPT_CURSOR_BRIDGE_OK')=='Проверка связки GPT → Cursor'
+
+
+def test_ui_ready_reveals_only_without_starting_providers(setup):
+    s,p,providers=setup
+    revealed=[]
+    api=DesktopApi(s,on_ui_ready=lambda:revealed.append(True))
+    assert api.ui_ready()['ok'] is True
+    assert revealed==[True]
+    assert not providers and not s.busy and not s.store.list()

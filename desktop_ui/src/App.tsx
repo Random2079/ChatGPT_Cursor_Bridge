@@ -70,6 +70,7 @@ export function App(){
   void poll();
   return()=>{live=false;clearTimeout(timer);window.removeEventListener('pywebviewready',ready);};
  },[]);
+ useEffect(()=>{if(snap?.backend_ok===true)void rpc('ui_ready').catch(()=>{});},[snap?.backend_ok]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{const result=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return result;}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
  function newTask(){setView(null);setTask(null);setGoal('');setDraftMode(true);setCopied('');setMenu(false);}

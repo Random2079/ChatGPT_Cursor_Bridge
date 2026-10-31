@@ -170,3 +170,15 @@ test('first snapshot opens projects without waiting for event log',async()=>{
  expect(screen.queryByText('Запускаю Bridge…')).toBeNull();
  release({ok:true,data:[]});
 });
+
+
+test('host window is notified only after the first real backend snapshot',async()=>{
+ delete window.pywebview;render(<App/>);
+ const calls=bridge(state());
+ expect(calls.filter(x=>x[0]==='ui_ready')).toHaveLength(0);
+ fireEvent(window,new Event('pywebviewready'));
+ expect(await screen.findByText('Начать работу')).toBeTruthy();
+ await waitFor(()=>expect(calls.filter(x=>x[0]==='ui_ready')).toHaveLength(1));
+ expect(calls.findIndex(x=>x[0]==='ui_ready')).toBeGreaterThan(calls.findIndex(x=>x[0]==='get_snapshot'));
+ expect(calls.some(x=>x[0]==='confirm_start')).toBe(false);
+});

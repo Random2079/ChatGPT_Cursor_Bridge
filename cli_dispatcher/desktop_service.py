@@ -521,8 +521,9 @@ class DesktopService:
 
 class DesktopApi:
     """Only this facade is exposed to JavaScript, never service internals."""
-    def __init__(self, service):
+    def __init__(self, service, on_ui_ready=None):
         self._service = service
+        self._on_ui_ready = on_ui_ready
 
     def _call(self, method, *args):
         try:
@@ -530,6 +531,15 @@ class DesktopApi:
         except Exception as exc:
             return {'ok': False, 'error': {'code': 'REQUEST_BLOCKED', 'message': str(exc),
                                           'safe_next_action': 'Проверьте состояние задачи'}}
+
+    def ui_ready(self):
+        """Reveal the host window only; never authorizes or starts a task."""
+        try:
+            if self._on_ui_ready:
+                self._on_ui_ready()
+            return {'ok': True, 'data': {}}
+        except Exception as exc:
+            return {'ok': False, 'error': {'code': 'WINDOW_NOT_READY', 'message': str(exc)}}
 
     def get_snapshot(self):
         return self._call('get_snapshot')
