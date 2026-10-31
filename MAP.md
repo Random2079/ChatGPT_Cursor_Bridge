@@ -37,6 +37,15 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## Первый настоящий backend hello E2E — PASS, 2026-11-01
+
+- Владелец явно разрешил один живой hello E2E. Через production DesktopService → ProjectLoopRunner (НЕ визуальный UI click): выбран тот же hello_17c6cdf3, та же GPT /c/ сессия, утверждённый pythonw check_result.py. Настроены hard limits 600s/2 executor, provider ≤240s. Старый DISARMED R2 закрыт штатно для instance lock.
+- Task **2f7a5894-f5a0-4651-a418-da9cea6f0af1**: complete, **1 настоящий Cursor Auto executor**, scope_valid=true, last_checks_passed=true. Оба новых Chrome turns outcome=ok. GPT дал execute и после host report подтвердил complete. Старые uncertain не повторялись и не снимались.
+- Создан только hello_dispatcher.txt: точные bytes GPT_CURSOR_BRIDGE_OK, без BOM/newline. Host check: exit=0, skipped=False, stdout HELLO_DISPATCHER_CHECK_OK. Координатор отдельно прочитал bytes; README/check_result неизменны по scope gate.
+- ARM был только в процессе одобренного запуска и выключен finally; R2 снова запущен safe launcher (DISARMED). Ни push/merge, ни автоматического нового цикла.
+- Runtime evidence: C:/Dev/DS/ChatGPT_Cursor_Bridge/work/r2-live-20261031-235927-4de5dfb9/result.json; текущий указатель work/r2_current_live.json. Sandbox теперь содержит результат — не запускать в ней hello повторно и не удалять файл ради зелёного preflight.
+- Ограничение: полная цепочка реальная, но подтверждение запуска выполнялось через backend, поскольку UI tools отсутствуют. Не объявлять автоматический запуск кнопками/native UI/Stop под нагрузкой принятым. Следующий продуктовый шаг отдельно согласовать, никаких новых sends автоматически.
+
 ## R2 desktop launcher UX — 2026-10-31
 
 - Desktop «Bridge R2 — DISARMED» теперь напрямую вызывает Python3.12 pythonw + launch_react_r2.py: без cmd-консоли. Другие ярлыки не менялись.
