@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-31 (R2 NO-GO: default DISARMED + readiness; Live Send нет). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (backend hello E2E PASS; черновики, история, копирование; текущий UI DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -36,6 +36,13 @@
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
+
+## Добавление задач и компактная история — 2026-11-01
+
+- «+ Новая задача» очищает редактор; «Добавить задачу» сохраняет отдельный persistent draft без provider calls. Черновики переживают restart; отдельная «Подготовить запуск» использует прежний preview/confirm/ARM gate. При фактическом старте draft заменяется записью run, не дублируя историю.
+- История: короткое название из первой фразы (≤72 символов), максимум две строки; полный промпт внутри/в tooltip. Старый hello отображается как «Проверка связки GPT → Cursor» без миграции данных.
+- «Удалить задачу» с подтверждением удаляет только запись истории, не файлы проекта. Active/leased/nonterminal задачи защищены и backend, и UI. Сохраняется существующий sandbox scope; добавление рабочих проектов этим слоем не разрешалось.
+- 49 Python (service/R2) + 12 React tests passed, build passed. Только offline fake providers; никаких новых Live Send/ARM/циклов. Native UI и настоящий clipboard visual smoke не подтверждены, UI tools недоступны.
 
 ## Копирование и первая загрузка — 2026-11-01
 

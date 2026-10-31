@@ -128,3 +128,23 @@ test('clipboard denied fallback restores focus and reports failure',async()=>{
   expect(document.querySelector('textarea')).toBeNull();
  }finally{input.remove();delete (navigator as any).clipboard;delete (document as any).execCommand;}
 });
+
+
+test('new task clears editor and adds a draft without prepare or confirm',async()=>{
+ const calls=bridge(state());render(<App/>);
+ fireEvent.click(await screen.findByText('+ Новая задача'));
+ const field=screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement;
+ expect(field.value).toBe('');
+ fireEvent.change(field,{target:{value:'Исправить поиск новостей'}});
+ fireEvent.click(screen.getByText('Добавить задачу'));
+ await waitFor(()=>expect(calls.filter(x=>x[0]==='add_task')).toHaveLength(1));
+ expect(calls.some(x=>['prepare_task','confirm_start'].includes(x[0]))).toBe(false);
+});
+
+test('history uses short title, full goal remains in tooltip',async()=>{
+ const s={...state(),tasks:[{id:'old',title:'Проверка связки GPT → Cursor',goal:'VERY_LONG_MACHINE_PROTOCOL',state:'complete',project:'fixture'}]};
+ bridge(s);render(<App/>);
+ expect(await screen.findByText('Проверка связки GPT → Cursor')).toBeTruthy();
+ expect(screen.queryByText('VERY_LONG_MACHINE_PROTOCOL')).toBeNull();
+ expect(screen.getByTitle('VERY_LONG_MACHINE_PROTOCOL')).toBeTruthy();
+});

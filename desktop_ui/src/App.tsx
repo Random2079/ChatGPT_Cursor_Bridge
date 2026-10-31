@@ -5,7 +5,7 @@ export async function rpc(method:string,...args:any[]){
  const api=window.pywebview?.api;if(!api)throw Error('Python bridge недоступен.');
  const r=await api[method](...args);if(!r.ok)throw Error(r.error?.message||'Ошибка');return r.data;
 }
-const labels:Record<string,string>={complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
+const labels:Record<string,string>={draft:'Черновик',complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
 const phases:Record<string,string>={coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
 const FIXTURE_GOAL='Записать ready в result.txt и проверить результат';
 function modeBadge(snap:any){
@@ -34,6 +34,7 @@ export async function copyToClipboard(text:string){
 export function App(){
  const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState(FIXTURE_GOAL);
  const [events,setEvents]=useState<any[]>([]),[error,setError]=useState(''),[task,setTask]=useState<any>(null),[view,setView]=useState<string|null>(null);
+ const [draftMode,setDraftMode]=useState(false);
  const [copied,setCopied]=useState(''),[copying,setCopying]=useState(false);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
  const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
@@ -50,7 +51,11 @@ export function App(){
   }}finally{if(live)timer=setTimeout(poll,500);}}
   void poll();return()=>{live=false;clearTimeout(timer);};},[]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
- async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{await rpc(method,...args);setSnap(await rpc('get_snapshot'));}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
+ async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{const result=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return result;}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
+ function newTask(){setView(null);setTask(null);setGoal('');setDraftMode(true);setCopied('');setMenu(false);}
+ async function addDraft(){const result=await act('add_task',snap.selected,goal);if(result?.task_id){setView(result.task_id);setDraftMode(false);}}
+ async function removeTask(){if(!task||!window.confirm('Удалить эту задачу из истории? Файлы проекта останутся.'))return;
+  const result=await act('delete_task',task.id,true);if(result){setView(null);setTask(null);}}
  async function copyExport(kind:'report'|'logs'){
   setCopying(true);setCopied('');setError('');
   try{const result=await rpc('export_text',kind,kind==='report'?(view||snap?.task_id||null):null);
@@ -65,21 +70,23 @@ export function App(){
  const canLaunch=!real||(snap.backend_ok!==false&&snap.live_send_armed&&snap.readiness==='ready');
  const asideHint=real?'Disposable hello R2':'Изолированные примеры R1';
  return <><header><strong>Bridge</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
- <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><p className="muted">{asideHint}</p>
+ <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><button disabled={snap.busy||pending||!!preview} onClick={newTask}>+ Новая задача</button><p className="muted">{asideHint}</p>
  {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}</button>)}
- <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span>{t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
+ <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
  {!snap.tasks.length&&<p className="muted">Здесь появятся результаты запусков.</p>}</aside>
  <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p></div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
  {error&&<p className="error" role="alert">{error}</p>}
  {copied&&<p role="status">{copied}</p>}
  {real&&<p className="muted" role="status">Chrome GPT: {snap.readiness_detail?.chat?.authorized===true?'подключён':'не подтверждён'} · readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>}
- {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';void act('prepare_task',snap.selected,goal);}}>Начать работу</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
+ {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void act('prepare_task',snap.selected,goal);}}}>{draftMode?'Добавить задачу':'Начать работу'}</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
  <details><summary>Пропуски контекста ({preview.omissions.length})</summary><pre>{preview.omissions.map((o:any)=>`${o.path}: ${o.reason}`).join('\n')||'Нет'}</pre></details><details><summary>Точный контекст</summary><pre>{preview.payload}</pre></details>
  <div className="actions"><button className="primary" disabled={pending||!canLaunch} onClick={()=>{confirmId.current ||= crypto.randomUUID();void act('confirm_start',preview.preview_id,confirmId.current);}}>{canLaunch?'Подтвердить и запустить':'Запуск недоступен (DISARMED / не готов)'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
  <section className="work"><div className="heading"><h2>Ход работы</h2>{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}</div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
- {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.reason||task.error}</p><ul className="stages">{task.stages.map((s:any)=><li key={s.id} data-status={s.status}><span>{s.title}</span><b>{labels[s.status]}</b></li>)}</ul></>}
+ {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.title}</p>{view&&<p>{task.goal}</p>}
+ <div className="actions">{task.state==='draft'&&!preview&&<button className="primary" disabled={snap.busy||pending} onClick={()=>{setView(null);void act('prepare_task',snap.selected,task.goal,task.id);}}>Подготовить запуск</button>}
+ <button disabled={snap.busy||pending||!['draft','complete','done','needs_user','stopped','failed','error'].includes(task.state)} onClick={()=>void removeTask()}>Удалить задачу</button></div><p>{task.reason||task.error}</p><ul className="stages">{task.stages.map((s:any)=><li key={s.id} data-status={s.status}><span>{s.title}</span><b>{labels[s.status]}</b></li>)}</ul></>}
  <ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
  {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Отчёт</h2>{task.reports.map((r:any,i:number)=><details key={i} open><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section></main></div>

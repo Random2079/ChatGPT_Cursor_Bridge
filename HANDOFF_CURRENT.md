@@ -1,3 +1,8 @@
+## R2 usability — 2026-11-01
+
+Актуальные изменения: persistent drafts, короткая история, безопасное удаление записей, копирование отчёта/всех логов; устранён искусственный 5s wait CDP close (offline 5.014s → 0.0003s).
+49 Python service/R2 + 12 React passed/build passed; предыдущие CDP/export 41 Python + 10 React passed. Новых live циклов/ARM не было. Backend hello PASS остаётся; ordinary working projects всё ещё не подключены, sandbox scope сохранён. UI tools недоступны: screenshot/native clipboard/визуальную скорость не выдавать за проверенные. См. MAP.
+
 ## Live hello result — 2026-11-01: PASS (production backend)
 
 Task 2f7a5894-f5a0-4651-a418-da9cea6f0af1: GPT execute → real Cursor Auto (1 round) → exact hello_dispatcher.txt → host check exit0/HELLO_DISPATCHER_CHECK_OK → GPT complete. Scope valid. Hard600s/2rounds. Runtime result: work/r2-live-20261031-235927-4de5dfb9/result.json under C:/Dev/DS/ChatGPT_Cursor_Bridge.

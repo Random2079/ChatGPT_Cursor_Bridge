@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import re
 import threading
 import uuid
 from dataclasses import asdict
@@ -16,6 +17,17 @@ from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_tes
 from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.project_stages import build_stage_rows
 from cli_dispatcher.session_store import SessionStore
+
+
+def task_title(goal: str) -> str:
+    if 'hello_dispatcher.txt' in goal and 'GPT_CURSOR_BRIDGE_OK' in goal:
+        return 'Проверка связки GPT → Cursor'
+    text = re.sub(r'\s+', ' ', goal.strip()).strip('#*` ')
+    sentence = re.split(r'(?<=[.!?])\s', text, maxsplit=1)[0]
+    if len(sentence) <= 72:
+        return sentence or 'Новая задача'
+    short = sentence[:69].rsplit(' ', 1)[0] or sentence[:69]
+    return short + '…'
 
 
 class TrackedProvider:
@@ -105,6 +117,7 @@ class DesktopService:
         self.preview_id = None
         self.operation = None
         self.current_task = None
+        self.source_draft = None
         self.runner = None
         self.worker = None
         self.cancel = threading.Event()
@@ -207,12 +220,17 @@ class DesktopService:
             self.message = 'Выберите цель для тестового проекта.'
         return {}
 
-    def prepare_task(self, project_id, goal):
+    def prepare_task(self, project_id, goal, draft_id=None):
         with self.lock:
             self._ensure_idle()
             project = self._project(project_id)
             if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
                 raise ValueError('Введите цель длиной до 10000 символов')
+            if draft_id:
+                draft = self.store.get(draft_id)
+                if not draft or draft.state != 'draft' or draft.project != str(project) or draft.goal != goal.strip():
+                    raise ValueError('Черновик изменился или недоступен')
+            self.source_draft = draft_id
             error = validate_approved_test_cmd(self.command)
             if error:
                 raise ValueError(error)
@@ -298,6 +316,13 @@ class DesktopService:
                     def phase(name, details):
                         task_id = details.get('task_id') or self.store.active_id()
                         rec = self.store.get(task_id) if task_id else None
+                        if rec and self.source_draft:
+                            draft = self.store.get(self.source_draft)
+                            if draft and draft.state == 'draft':
+                                rec.title = draft.title or task_title(draft.goal)
+                                self.store.update(rec)
+                                self.store.delete_task(draft.id, confirm=True)
+                            self.source_draft = None
                         display = 'review' if name == 'coordinator' and rec and rec.executor_count else name
                         with self.lock:
                             self.current_task = task_id or self.current_task
@@ -362,11 +387,47 @@ class DesktopService:
             threading.Thread(target=runner.stop, daemon=True).start()
         return {}
 
+    def add_task(self, project_id, goal):
+        with self.lock:
+            self._ensure_idle()
+            project = self._project(project_id)
+            if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
+                raise ValueError('Введите задачу длиной до 10000 символов')
+            rec = self.store.create(project=str(project), goal=goal.strip(),
+                chrome_session_id=self._session_id(project_id), test_cmd=self.command,
+                allowed_paths=list(self.allowed_paths))
+            rec.state = rec.phase = 'draft'
+            rec.title = task_title(goal)
+            self.store.update(rec)
+            self.catalog.set_selected(str(project))
+            self.preview = self.preview_id = None
+            self.current_task = rec.id
+            self.operation = self.source_draft = None
+            self.message = 'Черновик сохранён. Отправок нет.'
+            return {'task_id': rec.id}
+
+    def delete_task(self, task_id, confirm=False):
+        with self.lock:
+            self._ensure_idle()
+            rec = self.store.get(task_id)
+            if not rec or rec.project not in [str(p) for p in self.projects.values()]:
+                raise ValueError('Неизвестная задача')
+            if confirm is not True or not self.store.delete_task(task_id, confirm=True):
+                raise ValueError('Удаление не подтверждено или задача ещё выполняется')
+            if self.current_task == task_id:
+                self.current_task = None
+            if self.source_draft == task_id:
+                self.preview = self.preview_id = None
+                self.source_draft = None
+            self.message = 'Запись удалена из истории. Файлы проекта сохранены.'
+            return {}
+
     def get_task(self, task_id):
         rec = self.store.get(task_id)
         if not rec:
             raise ValueError('Неизвестная задача')
         public = rec.to_public_dict()
+        public['title'] = rec.title or task_title(rec.goal)
         public.pop('artifact_path', None)
         public['stages'] = build_stage_rows(phase=rec.phase, state=rec.state, history=rec.history,
             executor_count=rec.executor_count, last_checks_passed=rec.last_checks_passed,
@@ -401,8 +462,8 @@ class DesktopService:
                 message=self.message, operation_id=self.operation, task_id=self.current_task,
                 selected=next((k for k,p in self.projects.items() if str(p)==self.catalog.selected), ''),
                 projects=[dict(id=k, name=p.name, path=str(p)) for k,p in self.projects.items()],
-                preview=preview, tasks=[dict(id=r.id, goal=r.goal, state=r.state, project=r.project)
-                                       for r in self.store.list()])
+                preview=preview, tasks=[dict(id=r.id, title=r.title or task_title(r.goal), goal=r.goal, state=r.state, project=r.project)
+                                       for r in reversed(self.store.list())])
 
     def get_events(self, after_seq=0):
         return self.events.read(after_seq)
@@ -476,8 +537,14 @@ class DesktopApi:
     def select_project(self, project_id):
         return self._call('select_project', project_id)
 
-    def prepare_task(self, project_id, goal):
-        return self._call('prepare_task', project_id, goal)
+    def prepare_task(self, project_id, goal, draft_id=None):
+        return self._call('prepare_task', project_id, goal, draft_id)
+
+    def add_task(self, project_id, goal):
+        return self._call('add_task', project_id, goal)
+
+    def delete_task(self, task_id, confirm=False):
+        return self._call('delete_task', task_id, confirm)
 
     def confirm_start(self, preview_id, request_id):
         return self._call('confirm_start', preview_id, request_id)
@@ -493,4 +560,3 @@ class DesktopApi:
 
     def export_text(self, kind, task_id=None):
         return self._call('export_text', kind, task_id)
-

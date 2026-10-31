@@ -278,3 +278,46 @@ def test_export_full_logs_and_latest_task_with_provider_events(setup):
     assert not providers and not s.busy
     assert DesktopApi(s).export_text('report', '../../bad')['ok'] is False
     assert DesktopApi(s).export_text('invalid')['ok'] is False
+
+
+def test_add_delete_drafts_never_starts_providers_and_preserves_files(setup):
+    s,p,providers=setup
+    before={str(f.relative_to(p)):f.read_bytes() for f in p.iterdir() if f.is_file()}
+    result=s.add_task(s.get_snapshot()['selected'],'Исправить поиск новостей. Не менять фильтр.')
+    tid=result['task_id']
+    task=s.get_task(tid)
+    assert task['state']=='draft' and task['title']=='Исправить поиск новостей.'
+    assert not providers and not s.busy
+    with pytest.raises(ValueError):s.delete_task(tid,False)
+    assert s.store.acquire_lease(tid,holder='offline')
+    with pytest.raises(ValueError):s.delete_task(tid,True)
+    s.store.release_lease(tid)
+    s.delete_task(tid,True)
+    assert s.store.get(tid) is None and not providers
+    assert before=={str(f.relative_to(p)):f.read_bytes() for f in p.iterdir() if f.is_file()}
+
+
+def test_draft_becomes_one_run_record_without_duplicate_history(setup):
+    s,p,providers=setup
+    tid=s.add_task(s.get_snapshot()['selected'],'Подготовить результат проверки.')['task_id']
+    s.prepare_task(s.get_snapshot()['selected'],s.get_task(tid)['goal'],tid)
+    until(lambda:not s.busy)
+    s.confirm_start(s.preview_id,'draft-run')
+    until(lambda:not s.busy)
+    assert len(s.store.list())==1
+    task=s.get_task(s.current_task)
+    assert task['id']!=tid and task['state']=='complete'
+    assert task['title']=='Подготовить результат проверки.'
+    assert [p.calls for p in providers]==[2,1]
+
+
+def test_draft_survives_restart_and_short_title_covers_old_hello(setup):
+    from cli_dispatcher.desktop_service import task_title
+    s,p,providers=setup
+    tid=s.add_task(s.get_snapshot()['selected'],'Сделать '+('удобный интерфейс '*15))['task_id']
+    assert len(s.get_task(tid)['title'])<=72
+    data=s.store.path.parent;s.close()
+    reopened=DesktopService(data,[p],lambda p:pytest.fail('no executor'),fixture_command())
+    assert reopened.get_task(tid)['state']=='draft'
+    reopened.close()
+    assert task_title('Disposable hello only. Create hello_dispatcher.txt with GPT_CURSOR_BRIDGE_OK')=='Проверка связки GPT → Cursor'
