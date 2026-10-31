@@ -39,17 +39,37 @@ export function App(){
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
  const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
  viewed.current=view;
- useEffect(()=>{let live=true;let timer:ReturnType<typeof setTimeout>;async function poll(){
-  try{if(!window.pywebview)throw Error('Python bridge недоступен.');{const s=await rpc('get_snapshot');const rows=await rpc('get_events',cursor.current);
-   const id=viewed.current||s.task_id;const t=id?await rpc('get_task',id).catch(()=>null):null;
-   if(live){setError('');setSnap({...s,backend_ok:true});setTask(t);
+ useEffect(()=>{
+  let live=true,inflight=false,connected=false;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  const started=Date.now();
+  async function poll(){
+   if(!live||inflight)return;
+   inflight=true;
+   try{
+    const api=window.pywebview?.api;
+    if(!api||typeof api.get_snapshot!=='function'){
+     if(connected||Date.now()-started>10000)throw Error('Не удалось подключить приложение. Переоткройте Bridge.');
+     return;
+    }
+    const s=await rpc('get_snapshot');
+    if(!live)return;
+    connected=true;setError('');setSnap({...s,backend_ok:true});
     if(!goalInit.current&&typeof s.default_goal==='string'&&s.default_goal){goalInit.current=true;setGoal(s.default_goal);}
-    if(rows.length){cursor.current=rows.at(-1).seq;setEvents(old=>[...old,...rows].slice(-2000));}}}}
-  catch(e){if(live){setError(String(e));
-   // Backend loss must clear stale ready — do not keep last successful readiness.
-   setSnap((old:any)=>old?{...old,backend_ok:false,readiness:'not_ready',live_send_armed:false,readiness_blockers:['backend_unreachable']}:null);
-  }}finally{if(live)timer=setTimeout(poll,500);}}
-  void poll();return()=>{live=false;clearTimeout(timer);};},[]);
+    // Show the first snapshot without blocking on the event journal.
+    const rows=await rpc('get_events',cursor.current);
+    const id=viewed.current||s.task_id;
+    const t=id?await rpc('get_task',id).catch(()=>null):null;
+    if(live){setTask(t);if(rows.length){cursor.current=rows.at(-1).seq;setEvents(old=>[...old,...rows].slice(-2000));}}
+   }catch(e){if(live){setError(String(e));
+    setSnap((old:any)=>old?{...old,backend_ok:false,readiness:'not_ready',live_send_armed:false,readiness_blockers:['backend_unreachable']}:null);
+   }}finally{inflight=false;if(live)timer=setTimeout(poll,500);}
+  }
+  function ready(){clearTimeout(timer);void poll();}
+  window.addEventListener('pywebviewready',ready);
+  void poll();
+  return()=>{live=false;clearTimeout(timer);window.removeEventListener('pywebviewready',ready);};
+ },[]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{const result=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return result;}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
  function newTask(){setView(null);setTask(null);setGoal('');setDraftMode(true);setCopied('');setMenu(false);}

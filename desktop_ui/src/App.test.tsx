@@ -148,3 +148,25 @@ test('history uses short title, full goal remains in tooltip',async()=>{
  expect(screen.queryByText('VERY_LONG_MACHINE_PROTOCOL')).toBeNull();
  expect(screen.getByTitle('VERY_LONG_MACHINE_PROTOCOL')).toBeTruthy();
 });
+
+
+test('late WebView injection waits without a false error and ready event opens projects',async()=>{
+ delete window.pywebview;render(<App/>);
+ expect(screen.getByText('Запускаю Bridge…')).toBeTruthy();
+ expect(screen.queryByRole('alert')).toBeNull();
+ await new Promise(resolve=>setTimeout(resolve,50));
+ expect(screen.queryByRole('alert')).toBeNull();
+ const calls=bridge(state());fireEvent(window,new Event('pywebviewready'));
+ expect(await screen.findByText('Начать работу')).toBeTruthy();
+ expect(screen.queryByRole('alert')).toBeNull();
+ expect(calls.some(x=>['prepare_task','confirm_start'].includes(x[0]))).toBe(false);
+});
+
+test('first snapshot opens projects without waiting for event log',async()=>{
+ let release:any;const delayed=new Promise(resolve=>{release=resolve;});
+ const api:any={get_snapshot:vi.fn(async()=>({ok:true,data:state()})),get_events:vi.fn(()=>delayed)};
+ window.pywebview={api};render(<App/>);
+ expect(await screen.findByText('Начать работу')).toBeTruthy();
+ expect(screen.queryByText('Запускаю Bridge…')).toBeNull();
+ release({ok:true,data:[]});
+});
