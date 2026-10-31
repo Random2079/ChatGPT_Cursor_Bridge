@@ -37,6 +37,14 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## R2 window restart — 2026-10-31
+
+- По явной просьбе владельца закрыт только прежний R2 PID12968 штатным taskkill без /F; Bridge Chrome/основной Chrome не закрывались.
+- Реальный запуск через .cmd выявил выбор Python3.13 (нет pywebview). Минимальная правка: py -3.12. Проверены import webview и повторный запуск через .cmd.
+- Новый процесс Python3.12 PID13412, native MainWindowTitle: Bridge R2 — disposable hello (Live Send DISARMED). Это подтверждение процесса/заголовка, НЕ визуальной проверки содержимого.
+- CDP :9222, нужный авторизованный /c/, пустой draft, 5 ответов и Cursor CLI доступны. Shared uncertain hashes сохранены. Никаких ARM/Send/циклов.
+- **NO-GO полной UI-приёмки:** инструмент UI по-прежнему недоступен; экран подключения, disabled launch и Stop в настоящем окне вручную не подтверждены, скриншот не получен. Следующий шаг: read-only ручной smoke R2 (без запуска цикла).
+
 ## R2 final read-only preflight — 2026-10-31
 
 - Chrome CDP :9222 реальный, отдельный существующий Bridge profile. Точный /c/6ad9065a-8d94-83ed-82dd-f713b472d8df (Dispatcher setup readiness), авторизация/видимый composer подтверждены DOM; прочитаны 5 ответов. После ручной очистки владельцем draft_chars=0.
