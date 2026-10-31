@@ -2,7 +2,7 @@
 import React from 'react';
 import {afterEach,expect,test,vi} from 'vitest';
 import {cleanup,render,screen,fireEvent,waitFor} from '@testing-library/react';
-import {App} from './App';
+import {App,copyToClipboard} from './App';
 afterEach(()=>{cleanup();delete window.pywebview;});
 function bridge(snapshot:any){
  const calls:any[]=[];
@@ -10,6 +10,7 @@ function bridge(snapshot:any){
    calls.push([key,...args]);
    if(key==='get_snapshot')return {ok:true,data:snapshot};
    if(key==='get_events')return {ok:true,data:[]};
+   if(key==='export_text')return {ok:true,data:{text:'FULL_REPORT_AND_LOGS'}};
    if(key==='prepare_task')snapshot.preview={preview_id:'p',goal:args[1],project:'fixture',chrome_session_id:'fake',test_cmd:'python check.py',allowed_paths:['result.txt'],dirty_paths:[],omissions:[],payload:'context'};
    if(key==='confirm_start'){snapshot.preview=null;snapshot.busy=true;}
    return {ok:true,data:{}};
@@ -96,4 +97,34 @@ test('real disarmed displays verified Chrome and Stop only cancels current prepa
  fireEvent.click(screen.getByText('Остановить'));
  await waitFor(()=>expect(calls.filter(x=>x[0]==='stop_task')).toHaveLength(1));
  expect(calls.filter(x=>x[0]==='confirm_start')).toHaveLength(0);
+});
+
+
+test('report and full logs copy with one click without starting a task',async()=>{
+ const writeText=vi.fn().mockResolvedValue(undefined);
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ try{
+  const calls=bridge(state());render(<App/>);
+  fireEvent.click(await screen.findByText('Скопировать отчёт'));
+  expect(await screen.findByText('Отчёт с журналом скопирован')).toBeTruthy();
+  expect(writeText).toHaveBeenCalledWith('FULL_REPORT_AND_LOGS');
+  fireEvent.click(screen.getByText('Логи'));
+  fireEvent.click(screen.getByText('Скопировать все логи'));
+  expect(await screen.findByText('Все логи скопированы')).toBeTruthy();
+  expect(calls.filter(x=>x[0]==='export_text').map(x=>x[1])).toEqual(['report','logs']);
+  expect(calls.filter(x=>['prepare_task','confirm_start'].includes(x[0]))).toHaveLength(0);
+ }finally{delete (navigator as any).clipboard;}
+});
+
+test('clipboard denied fallback restores focus and reports failure',async()=>{
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:vi.fn().mockRejectedValue(Error('denied'))}});
+ const command=vi.fn().mockReturnValue(false);
+ Object.defineProperty(document,'execCommand',{configurable:true,value:command});
+ const input=document.createElement('input');document.body.appendChild(input);input.focus();
+ try{
+  await expect(copyToClipboard('report')).rejects.toThrow('Буфер обмена недоступен');
+  expect(command).toHaveBeenCalledWith('copy');
+  expect(document.activeElement).toBe(input);
+  expect(document.querySelector('textarea')).toBeNull();
+ }finally{input.remove();delete (navigator as any).clipboard;delete (document as any).execCommand;}
 });

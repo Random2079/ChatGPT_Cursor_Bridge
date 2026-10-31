@@ -417,3 +417,22 @@ def test_response_timeout_debug_trace_has_stages_but_no_payload(caplog):
     assert "cdp response timeout" in logs
     assert "SECRET_JS_NEVER_LOG_THIS" not in logs
     assert "ws://fake" not in logs
+
+
+@pytest.mark.parametrize('close_error', [False, True])
+def test_sync_close_does_not_wait_for_timeout_after_loop_stop(monkeypatch, close_error):
+    import time
+    from bridge.cdp.client import _AsyncCdp, SyncCdp
+    async def connect(self): pass
+    async def close(self):
+        await asyncio.sleep(0)
+        if close_error:
+            raise RuntimeError('offline close failure')
+    monkeypatch.setattr(_AsyncCdp, 'connect', connect)
+    monkeypatch.setattr(_AsyncCdp, 'close', close)
+    client=SyncCdp('offline-no-network')
+    started=time.perf_counter()
+    client.close()
+    assert time.perf_counter()-started < 3
+    assert not client._thread.is_alive()
+    client.close()  # idempotent

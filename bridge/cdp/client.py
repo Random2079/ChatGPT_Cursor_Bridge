@@ -312,10 +312,13 @@ class SyncCdp:
             async def _shutdown() -> None:
                 assert self._cdp is not None
                 await self._cdp.close()
-                self._loop.stop()
 
             try:
                 asyncio.run_coroutine_threadsafe(_shutdown(), self._loop).result(timeout=5)
             except Exception:
+                pass
+            finally:
+                # The concurrent Future must finish BEFORE stopping the loop;
+                # otherwise its completion callback cannot run and every close waits 5s.
                 self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=3)

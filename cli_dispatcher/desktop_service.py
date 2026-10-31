@@ -407,6 +407,49 @@ class DesktopService:
     def get_events(self, after_seq=0):
         return self.events.read(after_seq)
 
+    def export_text(self, kind, task_id=None):
+        """Local text export only. No provider calls, clipboard writes or arbitrary paths."""
+        if kind not in ('report', 'logs'):
+            raise ValueError('Неизвестный вид экспорта')
+        with self.events.lock:
+            events = [dict(row) for row in self.events.rows]
+        if kind == 'logs':
+            return {'text': '\n'.join(json.dumps(row, ensure_ascii=False) for row in events),
+                    'event_count': len(events)}
+        if not task_id:
+            task_id = self.current_task or next((r.id for r in reversed(self.store.list())
+                if r.project == self.catalog.selected), None)
+        task = self.get_task(task_id) if task_id else None
+        state = task['state'] if task else 'задача ещё не запущена'
+        lines = ['Bridge R2 — отчёт',
+                 'Режим: ' + ('fixture' if self.is_fixture else 'реальные адаптеры'),
+                 'Live Send: ' + ('разрешён' if not self.is_fixture and is_live_send_armed() else 'DISARMED'),
+                 'Проект: ' + (task['project'] if task else self.catalog.selected or 'не выбран'),
+                 'Состояние: ' + state]
+        if task:
+            lines += ['Задача: ' + task['goal'], 'ID: ' + task['id'],
+                      'Этап: ' + task['phase'],
+                      'Запусков Cursor: ' + str(task['executor_count']),
+                      'Проверки: ' + ('пропущены' if task['last_checks_skipped'] else
+                          'PASS' if task['last_checks_passed'] is True else
+                          'FAIL' if task['last_checks_passed'] is False else 'не выполнялись'),
+                      'Команда проверки: ' + task['test_cmd'],
+                      'Итог: ' + (task['reason'] or task['error'] or state)]
+            for report in task.get('reports', []):
+                lines += ['', '--- ' + report['kind'] + ' ---', report['text']]
+            # Match operation IDs too: provider events lack task_id.
+            operations = {row.get('operation_id') for row in events if row.get('task_id') == task_id}
+            events = [row for row in events if row.get('task_id') == task_id
+                      or (row.get('operation_id') and row.get('operation_id') in operations)]
+        else:
+            if self.preview:
+                lines += ['Задача: ' + self.preview.goal, 'Запуск требует отдельного подтверждения.']
+            lines += ['Статус: ' + self.message]
+            events = [row for row in events if row.get('operation_id') == self.operation] if self.operation else []
+        lines += ['', '--- Журнал задачи (' + str(len(events)) + ' событий) ---']
+        lines.extend(json.dumps(row, ensure_ascii=False) for row in events)
+        return {'text': '\n'.join(lines), 'event_count': len(events)}
+
     def close(self):
         with self.lock:
             if self.busy:
@@ -447,3 +490,7 @@ class DesktopApi:
 
     def get_events(self, after_seq=0):
         return self._call('get_events', after_seq)
+
+    def export_text(self, kind, task_id=None):
+        return self._call('export_text', kind, task_id)
+

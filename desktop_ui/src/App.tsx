@@ -23,9 +23,18 @@ function consentNote(snap:any){
  if(snap.readiness==='blocked')return 'Запуск заблокирован legacy uncertain/pending. Preview можно смотреть; Send запрещён.';
  return 'До 60 минут и 6 запусков. Disposable hello. Live Send DISARMED — подтверждение preview ≠ разрешение на отправку.';
 }
+export async function copyToClipboard(text:string){
+ if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return;}catch{/* WebView may deny browser clipboard. */}}
+ const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';
+ const focused=document.activeElement as HTMLElement|null;
+ document.body.appendChild(area);
+ try{area.select();if(!document.execCommand('copy'))throw Error('Не удалось скопировать. Буфер обмена недоступен.');}
+ finally{area.remove();focused?.focus();}
+}
 export function App(){
  const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState(FIXTURE_GOAL);
  const [events,setEvents]=useState<any[]>([]),[error,setError]=useState(''),[task,setTask]=useState<any>(null),[view,setView]=useState<string|null>(null);
+ const [copied,setCopied]=useState(''),[copying,setCopying]=useState(false);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
  const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
  viewed.current=view;
@@ -42,7 +51,13 @@ export function App(){
   void poll();return()=>{live=false;clearTimeout(timer);};},[]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{await rpc(method,...args);setSnap(await rpc('get_snapshot'));}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
- if(!snap)return <main><h1>Bridge</h1><p>Ожидаю подключение к Python…</p>{error&&<p role="alert">{error}</p>}</main>;
+ async function copyExport(kind:'report'|'logs'){
+  setCopying(true);setCopied('');setError('');
+  try{const result=await rpc('export_text',kind,kind==='report'?(view||snap?.task_id||null):null);
+   await copyToClipboard(result.text);setCopied(kind==='report'?'Отчёт с журналом скопирован':'Все логи скопированы');
+  }catch(e){setError(String(e));}finally{setCopying(false);}
+ }
+ if(!snap)return <main><h1>Bridge</h1><p>Запускаю Bridge…</p>{error&&<p role="alert">{error}</p>}</main>;
  const selected=snap.projects.find((p:any)=>p.id===snap.selected);
  const rows=view?task?.history||[]:events.filter(e=>e.operation_id===snap.operation_id);
  const preview=snap.preview;
@@ -54,8 +69,9 @@ export function App(){
  {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}</button>)}
  <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span>{t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
  {!snap.tasks.length&&<p className="muted">Здесь появятся результаты запусков.</p>}</aside>
- <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p></div><button onClick={()=>setLogs(true)}>Логи</button></div>
+ <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p></div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
  {error&&<p className="error" role="alert">{error}</p>}
+ {copied&&<p role="status">{copied}</p>}
  {real&&<p className="muted" role="status">Chrome GPT: {snap.readiness_detail?.chat?.authorized===true?'подключён':'не подтверждён'} · readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>}
  {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';void act('prepare_task',snap.selected,goal);}}>Начать работу</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
@@ -67,5 +83,5 @@ export function App(){
  <ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
  {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Отчёт</h2>{task.reports.map((r:any,i:number)=><details key={i} open><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section></main></div>
- {logs&&<dialog open aria-label="Технические логи"><div className="heading"><h2>Технические логи</h2><button autoFocus onClick={()=>setLogs(false)}>Закрыть</button></div><input aria-label="Поиск в логах" placeholder="Поиск" value={filter} onChange={e=>setFilter(e.target.value)}/><pre>{events.filter(e=>JSON.stringify(e).toLowerCase().includes(filter.toLowerCase())).map(e=>JSON.stringify(e)).join('\n')}</pre><p className="muted">Последние 2000 событий. Полный журнал сохранён в папке данных.</p></dialog>}</>;
+ {logs&&<dialog open aria-label="Технические логи"><div className="heading"><h2>Технические логи</h2><button disabled={copying} onClick={()=>void copyExport('logs')}>Скопировать все логи</button><button autoFocus onClick={()=>setLogs(false)}>Закрыть</button></div><input aria-label="Поиск в логах" placeholder="Поиск" value={filter} onChange={e=>setFilter(e.target.value)}/><pre>{events.filter(e=>JSON.stringify(e).toLowerCase().includes(filter.toLowerCase())).map(e=>JSON.stringify(e)).join('\n')}</pre><p className="muted">Последние 2000 событий. Полный журнал сохранён в папке данных.</p></dialog>}</>;
 }

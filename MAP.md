@@ -37,6 +37,12 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## Копирование и первая загрузка — 2026-11-01
+
+- «Скопировать отчёт»: выбранная задача (или последняя текущего проекта), цель/статус/проверки/итог/Cursor/diff + её журнал с provider events без task_id. «Логи → Скопировать все логи»: весь сохранённый журнал, без UI-лимитов 200/2000. Clipboard API с fallback и явным успехом/ошибкой; ничего не отправляет.
+- Задержка startup: SyncCdp.close останавливал loop раньше завершения concurrent Future. Offline baseline 5.014s → после исправления 0.0003s на том же noop; stop loop перенесён после ожидания Future. Send/ACK guards/budgets не менялись. Стартовая надпись стала «Запускаю Bridge…».
+- Проверки: 41 Python (CDP timeout/cancel/close + desktop service/export) и 10 React passed; build passed. Clipboard/визуальная скорость native UI не проверены, UI tools недоступны. Изменение загрузится после переоткрытия R2.
+
 ## Подготовка задачи без консольных вспышек — 2026-11-01
 
 - При «Начать работу» запускались фоновые git rev-parse/status/ls-files/diff без Windows CREATE_NO_WINDOW. Все четыре вызова project_context.py теперь скрыты; команды, stdout/error и условия безопасности сохранены.

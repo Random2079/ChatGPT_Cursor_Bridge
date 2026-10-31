@@ -255,3 +255,26 @@ def test_new_run_after_stop_requires_new_consent(setup):
     new_id=prepare(s);assert pid!=new_id
     s.confirm_start(new_id,'new');until(lambda:not s.busy)
     assert s.store.list()[0].state=='complete'
+
+
+def test_export_full_logs_and_latest_task_with_provider_events(setup):
+    s,p,providers=setup
+    old=s.store.create(project=str(p),goal='old',chrome_session_id='fake',test_cmd='python check.py')
+    task=s.store.create(project=str(p),goal='new',chrome_session_id='fake',test_cmd='python check.py',
+        artifact={'reports':[{'kind':'Checks','text':'HELLO_CHECK_PASS'}]})
+    task.state='complete';task.last_checks_passed=True;s.store.update(task)
+    s.events.append('other-op','phase','OTHER_TASK',task_id=old.id)
+    s.events.append('target-op','phase','coordinator',task_id=task.id)
+    s.events.append('target-op','result','PROVIDER_REPLY_WITHOUT_TASK_ID')
+    # Test complete saved log, beyond both the 200-page and 2000 UI event limits.
+    with s.events.lock:
+        s.events.rows.extend(dict(seq=100+i, operation_id='other-op',kind='test',summary=str(i)) for i in range(2001))
+    all_logs=s.export_text('logs')
+    assert all_logs['event_count']==2004
+    assert '2000' in all_logs['text']
+    report=s.export_text('report')['text']
+    assert 'Задача: new' in report and 'Проверки: PASS' in report and 'HELLO_CHECK_PASS' in report
+    assert 'PROVIDER_REPLY_WITHOUT_TASK_ID' in report and 'OTHER_TASK' not in report
+    assert not providers and not s.busy
+    assert DesktopApi(s).export_text('report', '../../bad')['ok'] is False
+    assert DesktopApi(s).export_text('invalid')['ok'] is False
