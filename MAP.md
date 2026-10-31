@@ -4,7 +4,8 @@
 
 ## 📍 Актуальный проект
 
-- **R2 React worktree (этот слой):** `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix` · ветка `codex/bridge-react-r1` (восстановлена из `b8912f5`, локальный этап; без push/merge).
+- **Основная рабочая папка Bridge R2:** `C:/Dev/DS/ChatGPT_Cursor_Bridge` · ветка `codex/bridge-react-r1`. Ярлык Desktop **Bridge** → Python3.12 pythonw → `launch_react_r2.py`, default DISARMED.
+- Прежний `bridge-react-r2-fix` сохранён без удаления, detached на опубликованном `4d9f9fb`; не рабочий launcher.
 - Tk sandbox (прежний канон GUI): `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · `ai/cli-chat-dispatcher`.
 - Fixture R1: `python desktop_fixture_main.py` / `launch_react_gui.py` (AUMID R1). R2 safe: `python launch_react_r2.py` / `desktop_main.py --dry-ui` (DISARMED, AUMID R2). Tk: `python launch_gui.py`.
 - Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · React R1 [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md) · R2 [docs/parts/05-react-desktop-r2.md](docs/parts/05-react-desktop-r2.md).
@@ -36,6 +37,18 @@
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
+
+## Консолидация — 2026-11-01
+
+- Main root переведён через Git с `841ba48` на ветку React R2 `codex/bridge-react-r1`, опубликованная кодовая база `4d9f9fb`. Merge/push не выполнялись; исходники вручную не переносились. Все 13 worktree сохранены, WIP старых worktree не изменён.
+- Backup: `C:/Dev/DS/_backups/ChatGPT_Cursor_Bridge/consolidation-20261101-034028`. Проверены SHA256 копий main root, прежней R2-копии, ~/.cli_chat_dispatcher, hello runtime и актуального Chrome профиля; all-refs.bundle проверен, WIP patches/untracked/ярлыки сохранены. Rollback ref: `backup/pre-consolidation-20261101-034028`.
+- Основной Chrome профиль теперь `.chrome-bridge/` внутри main root, копия актуального ai-cli profile; прежний main профиль не удалён — сохранён в backup/original-primary-chrome-profile. Старый ai-cli профиль также оставлен.
+- Runtime намеренно не переносился: `%TEMP%/Bridge-React-R2-hello` (state/history/hello), legacy `%USERPROFILE%/.cli_chat_dispatcher`. Существующие абсолютные пути и настройки сохранены; runtime полностью резервирован. Не чистить TEMP до отдельного согласованного переноса runtime.
+- Основной ярлык **Bridge.lnk** → main `launch_react_r2.py` через Python3.12 pythonw без консоли. Прежние ярлыки не удалены и сохранены в backup/shortcuts.
+- Проверено из main: production backend, real mode/DISARMED, отказ confirm до provider, Stop отмены preview; task-history bytes неизменны, прежний журнал сохранён префиксом, 1 successful hello complete и точные bytes файла. Новый E2E/ARM/Send не выполнялись. 15 React tests и build прошли.
+- `.chrome-bridge` :9222 отвечает, exact test /c/ авторизован, draft=0, читаются 5 ответов, Cursor CLI найден. Источник frontend/backend — основной root.
+- Новый ярлык реально запустил основной root: PID14388, native заголовок DISARMED и startup handshake seq76 «Интерфейс готов». Виден один процесс R2. Старые ярлыки/WIP/legacy guards и байты hello task history повторно сверены с backup.
+- Старые worktree/ярлыки не удалять до пользовательской приёмки окна. Native UI tools отсутствуют: Stop проверен backend+React regression, не кликом в реальном окне. Для будущей очистки сначала проверить WIP/backup и перенести TEMP runtime отдельно; это не часть текущего этапа.
 
 ## Окно сразу с готовым интерфейсом — 2026-11-01
 

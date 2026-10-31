@@ -1,3 +1,9 @@
+## Основная версия после консолидации — 2026-11-01
+
+Канон: C:/Dev/DS/ChatGPT_Cursor_Bridge, branch codex/bridge-react-r1. Desktop Bridge.lnk, Python3.12 pythonw + launch_react_r2.py, DISARMED. Кодовая база 4d9f9fb; только docs о консолидации добавлены локально, без push/merge.
+Backup: C:/Dev/DS/_backups/ChatGPT_Cursor_Bridge/consolidation-20261101-034028; Git all refs bundle, WIP, root/R2, настройки/логи/профили/ярлыки/hello проверены. Старые worktree и ярлыки не удалены. Прежний R2 worktree detached 4d9f9fb.
+Runtime оставлен по прежним путям (TEMP/Bridge-React-R2-hello и ~/.cli_chat_dispatcher), не чистить TEMP. Сохранённый hello complete НЕ перезапускать. Backend DISARMED/Stop/история проверены из main; 15 React tests/build passed. Chrome :9222 с перенесённым профилем авторизован. Native Stop click не заявлять проверенным, UI tools отсутствуют. См. MAP.
+
 ## R2 usability — 2026-11-01
 
 Актуальные изменения: persistent drafts, короткая история, безопасное удаление записей, копирование отчёта/всех логов; устранён искусственный 5s wait CDP close (offline 5.014s → 0.0003s).

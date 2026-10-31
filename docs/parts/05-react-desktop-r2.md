@@ -4,7 +4,7 @@
 
 ## 📍 Worktree (этот слой)
 
-- **Актуальный путь:** `C:\Dev\DS\_ai_sandboxes\ChatGPT_Cursor_Bridge\bridge-react-r2-fix`
+- **Актуальный путь:** `C:\Dev\DS\ChatGPT_Cursor_Bridge`
 - Ветка: `codex/bridge-react-r1` (координатор коммитит; исполнитель этого слоя **не** коммитит без явной команды).
 
 ## Граница R2 (этот слой)

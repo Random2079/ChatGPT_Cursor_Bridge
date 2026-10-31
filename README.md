@@ -7,7 +7,8 @@
 
 ## React R2 — безопасный запуск
 
-Рабочая копия: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix`.
+Рабочая копия: **`C:/Dev/DS/ChatGPT_Cursor_Bridge`**. Основной ярлык на рабочем столе: **Bridge**.
+Старые worktree/ярлыки пока сохранены для отката; не использовать их как основной запуск.
 `python launch_react_r2.py` (или `launch_react_r2.cmd`) открывает **R2 real adapters, Live Send DISARMED**. Существующий R1 launcher остаётся fixture.
 `python tools/r2_preflight_ro.py` и `python desktop_main.py --dry-ui` используют ту же hello-песочницу, ничего агентам не отправляют.
 Preview не разрешает Live Send. Python проверяет разрешение до runner и перед каждой отправкой; restart возвращает DISARMED.
