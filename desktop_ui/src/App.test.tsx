@@ -15,7 +15,7 @@ function bridge(snapshot:any){
    return {ok:true,data:{}};
  })});window.pywebview={api};return calls;
 }
-const state=()=>({selected:'demo',projects:[{id:'demo',name:'Пример',path:'fixture'}],tasks:[],busy:false,operation_id:'op',message:'Готово'});
+const state=()=>({selected:'demo',projects:[{id:'demo',name:'Пример',path:'fixture'}],tasks:[],busy:false,operation_id:'op',message:'Готово',fixture:true,mode:'fixture',live_send_armed:false,readiness:'fixture',backend_ok:true,default_goal:'Записать ready в result.txt и проверить результат'});
 test('preparation and explicit confirmation are separate; no auto start',async()=>{
  const calls=bridge(state());render(<App/>);
  fireEvent.click(await screen.findByText('Начать работу'));
@@ -36,4 +36,52 @@ test('Stop targets current operation; logs remain separate',async()=>{
 test('text is escaped, not executable HTML',async()=>{
  const s={...state(),message:'<img src=x onerror=alert(1)>'};bridge(s);render(<App/>);
  expect(await screen.findByText(s.message)).toBeTruthy();expect(document.querySelector('img')).toBeNull();
+});
+test('real disarmed: no fixture slogans; launch disabled',async()=>{
+ const s={...state(),fixture:false,mode:'real',live_send_armed:false,readiness:'disarmed',readiness_blockers:['live_send_disarmed'],default_goal:'Disposable hello only.',sandbox:true};
+ bridge(s);render(<App/>);
+ expect(await screen.findByText('Реальный режим · Live Send DISARMED')).toBeTruthy();
+ expect(screen.queryByText('Тестовые агенты, без отправки')).toBeNull();
+ fireEvent.click(await screen.findByText('Начать работу'));
+ expect(await screen.findByText(/Live Send DISARMED/)).toBeTruthy();
+ expect(screen.queryByText('Реальных отправок нет')).toBeNull();
+ expect((screen.getByText('Запуск недоступен (DISARMED / не готов)') as HTMLButtonElement).disabled).toBe(true);
+});
+test('real ready: confirm enabled only when armed+ready',async()=>{
+ const s={...state(),fixture:false,mode:'real',live_send_armed:true,readiness:'ready',readiness_blockers:[],default_goal:'Disposable hello only.',sandbox:true};
+ const calls=bridge(s);render(<App/>);
+ expect(await screen.findByText('Реальный режим · Live Send готов')).toBeTruthy();
+ fireEvent.click(await screen.findByText('Начать работу'));
+ const btn=await screen.findByText('Подтвердить и запустить') as HTMLButtonElement;
+ expect(btn.disabled).toBe(false);
+ fireEvent.click(btn);
+ await waitFor(()=>expect(calls.filter(x=>x[0]==='confirm_start')).toHaveLength(1));
+});
+test('backend loss clears stale ready',async()=>{
+ const s={...state(),fixture:false,mode:'real',live_send_armed:true,readiness:'ready',backend_ok:true,default_goal:'hi'};
+ let fail=false;
+ const api:any=new Proxy({}, {get:(_,key:string)=>vi.fn(async()=>{
+  if(key==='get_snapshot'){
+   if(fail)throw Error('backend down');
+   return {ok:true,data:s};
+  }
+  if(key==='get_events')return {ok:true,data:[]};
+  return {ok:true,data:{}};
+ })});
+ window.pywebview={api};
+ render(<App/>);
+ expect(await screen.findByText('Реальный режим · Live Send готов')).toBeTruthy();
+ fail=true;
+ await waitFor(()=>expect(screen.getByText('Нет связи с backend')).toBeTruthy(),{timeout:2000});
+ expect(screen.queryByText('Реальный режим · Live Send готов')).toBeNull();
+});
+
+
+test('missing bridge object clears previously ready status',async()=>{
+ const s={...state(),fixture:false,mode:'real',live_send_armed:true,readiness:'ready'};
+ bridge(s);render(<App/>);
+ expect(await screen.findByText('Реальный режим · Live Send готов')).toBeTruthy();
+ delete window.pywebview;
+ await waitFor(()=>expect(screen.getByText('Нет связи с backend')).toBeTruthy(),{timeout:2000});
+ expect(screen.queryByText('Реальный режим · Live Send готов')).toBeNull();
 });

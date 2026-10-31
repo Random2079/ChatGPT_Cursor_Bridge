@@ -1,12 +1,12 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-10-31 (R2 disposable hello wiring + GO/NO-GO prep; Live Send нет). **Канон статуса/очереди.**
+Обновлено: 2026-10-31 (R2 NO-GO: default DISARMED + readiness; Live Send нет). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
-- **R1/R2 React worktree:** `C:/Users/Home/.codex/worktrees/bridge-react-r1/ChatGPT_Cursor_Bridge` · ветка `codex/bridge-react-r1` (WIP, без push/merge).
+- **R2 React worktree (этот слой):** `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix` · ветка `codex/bridge-react-r1` (восстановлена из `b8912f5`, локальный этап; без push/merge).
 - Tk sandbox (прежний канон GUI): `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · `ai/cli-chat-dispatcher`.
-- Fixture R1: `python desktop_fixture_main.py` / ярлык `Bridge — React (тестовый)`. R2 dry: `python desktop_main.py --dry-ui`. Tk: `python launch_gui.py`.
+- Fixture R1: `python desktop_fixture_main.py` / `launch_react_gui.py` (AUMID R1). R2 safe: `python launch_react_r2.py` / `desktop_main.py --dry-ui` (DISARMED, AUMID R2). Tk: `python launch_gui.py`.
 - Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · React R1 [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md) · R2 [docs/parts/05-react-desktop-r2.md](docs/parts/05-react-desktop-r2.md).
 - GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [HANDOFF_CURRENT.md](HANDOFF_CURRENT.md) — не второй план.
 - Старый CDP Bridge / корневой `C:/Dev/DS/ChatGPT_Cursor_Bridge` — **архив справки, не рабочая очередь**.
@@ -34,15 +34,26 @@
 | **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; abort/reconnect/tab hops; без Live Send |
 | **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
-| **R2 React wiring** | Real Chrome/Cursor via same runner, disposable hello only; RO preflight | 🟡 код+offline tests; Live Send **запрещён** до явного «да» |
+| **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
-## R2 React — disposable hello (2026-10-31)
+## R2 NO-GO fixes — проверка 2026-10-31
 
-- 🎯 Тот же `ProjectLoopRunner` через `DesktopService`; factory в `desktop_r2.py` (sandbox gate).
-- 📁 Только `BRIDGE_R2_SANDBOX` + `hello_*/`; пути наружу → ValueError. Изолированный `state/`.
-- 🚫 `live_send_armed=false`; snapshot не армит Send. Preflight: `tools/r2_preflight_ro.py` (CDP/pin/Cursor/uncertain, без insert).
-- 🟡 Launcher R1: `ReactR1Launcher.exe` + AUMID `Yan.DS.BridgeReactR1Fixture`; Tk `CLI Chat Dispatcher.lnk` не тронут.
+- Закрыты Python DISARMED gates (confirm/factory/каждый provider call), честные React статусы и потеря backend, отдельный безопасный R2 launcher/AUMID, единая hello-песочница preflight/UI.
+- Старые pending/uncertain и blocked payload digests из legacy sessions читаются без изменения; isolated R2 uncertain сохраняется. Кеш только для отображения, перед действием — свежая проверка.
+- **70 Python + 7 React passed; build passed.** Настоящее окно R2 показало real/DISARMED и правильный hello; native preview-кнопка не принята: пользователь остановил Computer Use Escape. Никаких Live Send/insert/реальных executor в продуктовом цикле.
+- **NO-GO Live E2E:** в доступной Windows-среде :9222 connection refused; сначала восстановить доступ к тестовому CDP и закончить read-only preview smoke. Затем отдельное разрешение владельца на Live Send. READY/E2E PASS не объявлять.
+- Cursor Auto run 20261031-143940-cd7aecb3 timeout 600s → координатор завершил ревью/регрессии. Историческая причина исчезновения прежнего worktree не доказана; новая рабочая копия восстановлена.
+
+## R2 React — NO-GO / DISARMED (2026-10-31)
+
+- 📍 Worktree: `bridge-react-r2-fix` (не старый codex worktrees path).
+- 🎯 Тот же `ProjectLoopRunner` через `DesktopService`; factory в `desktop_r2.py` (sandbox + live-send gate).
+- 🚫 Default **DISARMED** (`live_send_auth`); `confirm_start` real отказывает **до** providers/runner; direct factory/send тоже 0 calls. Preview ≠ arm. Нет React RPC arm.
+- 📁 Snapshot: `mode` / `readiness` (`disarmed|not_ready|blocked|ready|fixture`) + blockers; RO probe cached; legacy sessions read-only fail-closed.
+- 🎨 React: без unconditional «тестовые агенты»/«реальных отправок нет» в real; backend loss снимает stale ready; default goal hello; launch disabled пока disarmed/not ready.
+- 🧪 Offline: `test_desktop_r2`+service+project_loop **66 passed**; vitest **6 passed**; `npm run build` ok. **Не** заявлено: real Windows UI / CDP.
+- 🟡 Launcher R2: `launch_react_r2.py` + AUMID `Yan.DS.BridgeReactR2Hello` (отдельно от R1). Preflight `--data-dir` = desktop_main (`%TEMP%/Bridge-React-R2-hello`); `go` ≠ `live_authorized`.
 - Tech: [docs/parts/05-react-desktop-r2.md](docs/parts/05-react-desktop-r2.md).
 
 ## R1 React Desktop — 2026-10-31

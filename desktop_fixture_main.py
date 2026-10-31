@@ -33,7 +33,8 @@ def make_service(root: Path, *, delay=1.0):
 
 
 def launch(service, root, *, ready_callback=None,
-           title='Bridge R1 — тестовые агенты, без отправки'):
+           title='Bridge R1 — тестовые агенты, без отправки',
+           taskbar_apply=None):
     import webview
     dist = Path(__file__).parent / 'desktop_ui' / 'dist' / 'index.html'
     if not dist.is_file():
@@ -65,9 +66,12 @@ def launch(service, root, *, ready_callback=None,
     # is installed synchronously before the form becomes visible.
     def guard():
         # Taskbar identity before the form is shown (AUMID + Relaunch* → pin ≠ pythonw).
+        # R2 passes its own apply fn so relaunch never opens R1 fixture.
         try:
-            from cli_dispatcher.react_win_taskbar import apply_to_webview_window
-            apply_to_webview_window(window, root_dir=Path(__file__).resolve().parent)
+            apply = taskbar_apply
+            if apply is None:
+                from cli_dispatcher.react_win_taskbar import apply_to_webview_window as apply
+            apply(window, root_dir=Path(__file__).resolve().parent)
         except Exception:
             pass
         form = window.native

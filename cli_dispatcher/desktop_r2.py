@@ -2,23 +2,28 @@
 
 Uses the EXISTING ProjectLoopRunner via DesktopService. Does not create a
 second runner, does not touch real working projects, and never auto-sends.
-Live Send remains a separate explicit owner confirmation.
+Live Send remains a separate explicit owner confirmation (default DISARMED).
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
 from cli_dispatcher.desktop_service import DesktopService
+from cli_dispatcher.live_send_auth import is_live_send_armed, require_live_send_armed
 from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider, find_agent_cmd
 
 SANDBOX_MARKER = "BRIDGE_R2_SANDBOX"
 HELLO_ALLOWED_PATHS = ["hello_dispatcher.txt"]
 DEFAULT_PIN_HINT = "6ad9065a-8d94-83ed-82dd-f713b472d8df"
+DEFAULT_DATA_DIR_NAME = "Bridge-React-R2-hello"
 DEFAULT_GOAL = (
     "Disposable hello only. First reply MUST be exactly one JSON object "
     "(fenced ```json or bare) with action=execute and instruction: create only "
@@ -28,9 +33,22 @@ DEFAULT_GOAL = (
     "successful host check, confirm complete. At most 2 executor rounds."
 )
 
+# Bounded RO probe cache — avoid blocking every React poll.
+_READINESS_TTL_S = 2.0
+_readiness_lock = threading.Lock()
+_readiness_cache: dict[str, tuple[float, dict]] = {}
+
+LEGACY_SESSIONS = Path.home() / ".cli_chat_dispatcher" / "sessions.json"
+
 
 def hello_command() -> str:
     return f'"{sys.executable}" check_result.py'
+
+
+def default_r2_data_dir() -> Path:
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / DEFAULT_DATA_DIR_NAME
 
 
 def ensure_sandbox_root(root: Path) -> Path:
@@ -121,24 +139,277 @@ def load_or_create_hello(sandbox_root: Path) -> Path:
     return project
 
 
-def live_provider_factory(*, pin: str, sandbox_root: Path, port: int = 9222):
-    """Factory for DesktopService: real providers, sandbox-gated on every call."""
+def cursor_agent_available() -> bool:
+    return find_agent_cmd() is not None
+
+
+def inspect_legacy_chrome_guard(pin: str, *, sessions_path: Path | None = None) -> dict:
+    """Read-only consult of global Tk sessions. Never clear/copy/write shared file.
+
+    Fail closed on missing/invalid structure when the file exists but is unreadable.
+    """
+    path = sessions_path or LEGACY_SESSIONS
+    pin = (pin or "").strip()
+    out: dict = {
+        "sessions_path": str(path),
+        "exists": path.is_file(),
+        "ok": True,
+        "blocked": False,
+        "state": None,
+        "blocked_n": 0,
+        "note": "Read-only; digests not cleared; no chrome_checked.",
+    }
+    if not path.is_file():
+        return out
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {
+                **out,
+                "ok": False,
+                "blocked": True,
+                "error": "invalid sessions.json root (fail closed)",
+            }
+        ops = raw.get("chrome_operations")
+        if ops is None:
+            return out
+        if not isinstance(ops, dict):
+            return {
+                **out,
+                "ok": False,
+                "blocked": True,
+                "error": "invalid chrome_operations (fail closed)",
+            }
+        op = ops.get(pin) or {}
+        if op and not isinstance(op, dict):
+            return {
+                **out,
+                "ok": False,
+                "blocked": True,
+                "error": "invalid chrome op entry (fail closed)",
+            }
+        state = op.get("state")
+        blocked = op.get("blocked") or []
+        if state not in (None, "pending", "uncertain", "ok", "manually_checked") or not isinstance(blocked, list) or not all(isinstance(x, str) for x in blocked):
+            raise ValueError("invalid guard state/blocked digests")
+        out.update(state=state, blocked_n=len(blocked))
+        if state in ("pending", "uncertain"):
+            out["blocked"] = True
+            out["pending_or_uncertain"] = True
+        else:
+            out["pending_or_uncertain"] = False
+        return out
+    except Exception as exc:  # noqa: BLE001
+        return {
+            **out,
+            "ok": False,
+            "blocked": True,
+            "error": f"sessions read failed (fail closed): {exc}",
+        }
+
+
+def _cdp_ro_probe(port: int) -> dict:
+    """Read-only CDP probe. Never create_tab / navigate / insert."""
+    out: dict = {"port": int(port), "cdp_ok": False, "listening": False, "open_pins": []}
+    try:
+        from bridge.cdp.launch import probe_cdp
+        from bridge.cdp.client import list_targets
+        from bridge.adapters.chatgpt_guard import extract_conversation_id
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"import: {exc}"
+        return out
+    try:
+        probe = probe_cdp(port)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = str(exc)
+        return out
+    out.update({k: probe.get(k) for k in ("cdp_ok", "listening", "browser", "error")})
+    pins: list[str] = []
+    titles: dict[str, str] = {}
+    if probe.get("cdp_ok"):
+        try:
+            for t in list_targets(port):
+                if t.get("type") != "page":
+                    continue
+                cid = extract_conversation_id(t.get("url") or "")
+                if not cid:
+                    continue
+                pins.append(cid)
+                titles[cid] = (t.get("title") or "")[:80]
+        except Exception as exc:  # noqa: BLE001
+            out["list_error"] = str(exc)
+    out["open_pins"] = sorted(set(pins))
+    out["titles"] = titles
+    return out
+
+
+def probe_r2_readiness(
+    *,
+    pin: str,
+    port: int = 9222,
+    use_cache: bool = True,
+    sessions_path: Path | None = None,
+) -> dict:
+    """Truthful RO readiness: disarmed | not_ready | blocked | ready.
+
+    Never ready without: armed, CDP, exact pin open, Cursor available, legacy guard OK.
+    Does not navigate or create Chrome tabs.
+    """
+    pin = (pin or "").strip()
+    armed = is_live_send_armed()
+    # Cache key includes arm bit so arming after a disarmed probe is not sticky.
+    cache_key = f"{pin}|{int(port)}|{sessions_path}|armed={int(armed)}"
+    now = time.monotonic()
+    if use_cache:
+        with _readiness_lock:
+            hit = _readiness_cache.get(cache_key)
+            if hit and now - hit[0] < _READINESS_TTL_S:
+                cached = dict(hit[1])
+                cached["cached"] = True
+                cached["live_send_armed"] = armed
+                if not armed:
+                    cached["status"] = "disarmed"
+                    cached["ready"] = False
+                    blockers = list(cached.get("blockers") or [])
+                    if "live_send_disarmed" not in blockers:
+                        blockers.append("live_send_disarmed")
+                    cached["blockers"] = blockers
+                return cached
+
+    blockers: list[str] = []
+    if not armed:
+        blockers.append("live_send_disarmed")
+
+    cdp = _cdp_ro_probe(int(port))
+    if not cdp.get("cdp_ok"):
+        blockers.append("cdp_down")
+    pin_open = bool(pin) and pin in (cdp.get("open_pins") or [])
+    if not pin:
+        blockers.append("pin_missing")
+    elif not pin_open:
+        blockers.append("pin_not_open")
+
+    cursor_ok = cursor_agent_available()
+    if not cursor_ok:
+        blockers.append("cursor_agent_missing")
+
+    legacy = inspect_legacy_chrome_guard(pin, sessions_path=sessions_path)
+    if not legacy.get("ok") or legacy.get("blocked"):
+        blockers.append("legacy_sessions_blocked")
+
+    infra_blockers = [b for b in blockers if b != "live_send_disarmed"]
+    if not armed:
+        status = "disarmed"
+    elif "legacy_sessions_blocked" in blockers:
+        status = "blocked"
+    elif infra_blockers:
+        status = "not_ready"
+    else:
+        status = "ready"
+
+    result = {
+        "status": status,
+        "ready": status == "ready",
+        "live_send_armed": armed,
+        "blockers": blockers,
+        "infra_blockers": infra_blockers,
+        "cdp": {k: cdp.get(k) for k in ("cdp_ok", "listening", "port", "error", "list_error")},
+        "pin": pin,
+        "pin_open": pin_open,
+        "pin_title": (cdp.get("titles") or {}).get(pin),
+        "cursor_available": cursor_ok,
+        "legacy_guard": legacy,
+        "cached": False,
+        "backend_ok": True,
+    }
+    with _readiness_lock:
+        _readiness_cache[cache_key] = (now, dict(result))
+    return result
+
+
+def clear_readiness_cache() -> None:
+    with _readiness_lock:
+        _readiness_cache.clear()
+
+
+class LiveSendGuardProvider:
+    """Wrap real R2 providers: re-check arm+readiness before every send/execute."""
+
+    def __init__(self, provider, *, readiness_check, pin=None, sessions_path=None):
+        self.pin = pin
+        self.sessions_path = sessions_path
+        self.provider = provider
+        self.readiness_check = readiness_check
+        self.reply_timeout = getattr(provider, "reply_timeout", 600)
+
+    def _gate(self, action: str, prompt=None) -> None:
+        require_live_send_armed(action=action)
+        snap = self.readiness_check()
+        if not snap.get("ready"):
+            raise RuntimeError(
+                f"Live Send refused ({action}): readiness={snap.get('status')} "
+                f"blockers={snap.get('blockers')}"
+            )
+
+    def send(self, *args, **kwargs):
+        prompt = args[0] if args else kwargs.get("prompt")
+        self._gate("send", prompt)
+        if self.pin:
+            path = self.sessions_path or LEGACY_SESSIONS
+            guard = inspect_legacy_chrome_guard(self.pin, sessions_path=path)
+            if not guard["ok"] or guard["blocked"]:
+                raise RuntimeError("SEND_UNCERTAIN: legacy guard blocked; no retry")
+            if path.is_file():
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                blocked = ((raw.get("chrome_operations") or {}).get(self.pin) or {}).get("blocked") or []
+                digest = hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
+                if digest in blocked:
+                    raise RuntimeError("SEND_UNCERTAIN: original payload remains blocked")
+        self.provider.reply_timeout = self.reply_timeout
+        return self.provider.send(*args, **kwargs)
+
+    def execute(self, *args, **kwargs):
+        self._gate("execute")
+        self.provider.reply_timeout = self.reply_timeout
+        return self.provider.execute(*args, **kwargs)
+
+    def stop(self):
+        return self.provider.stop()
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+
+def live_provider_factory(*, pin: str, sandbox_root: Path, port: int = 9222,
+                          sessions_path: Path | None = None):
+    """Factory for DesktopService: real providers, sandbox-gated + live-send gated."""
     pin = (pin or "").strip()
     if not pin:
         raise ValueError("R2 требует chrome pin (/c/ conversation id)")
     root = ensure_sandbox_root(sandbox_root)
+    port = int(port)
+
+    def readiness_check():
+        return probe_r2_readiness(pin=pin, port=port, use_cache=False, sessions_path=sessions_path)
 
     def factory(project: Path):
+        # Refuse constructing real adapters while disarmed / not ready (bypass guard).
+        require_live_send_armed(action="provider_factory")
+        snap = readiness_check()
+        if not snap.get("ready"):
+            raise RuntimeError(
+                f"R2 provider factory refused: readiness={snap.get('status')} "
+                f"blockers={snap.get('blockers')}"
+            )
         project = assert_in_sandbox(Path(project), root)
-        chrome = ChromeGptProvider(project, port=int(port), pin=pin)
+        chrome = ChromeGptProvider(project, port=port, pin=pin)
         cursor = CursorCliProvider(project, model="auto")
-        return chrome, cursor
+        return (
+            LiveSendGuardProvider(chrome, readiness_check=readiness_check, pin=pin, sessions_path=sessions_path),
+            LiveSendGuardProvider(cursor, readiness_check=readiness_check),
+        )
 
     return factory
-
-
-def cursor_agent_available() -> bool:
-    return find_agent_cmd() is not None
 
 
 def make_r2_service(
@@ -147,18 +418,41 @@ def make_r2_service(
     pin: str,
     port: int = 9222,
     provider_factory=None,
+    readiness_probe=None,
+    sessions_path: Path | None = None,
 ) -> DesktopService:
-    """DesktopService bound to one disposable hello project + isolated state."""
+    """DesktopService bound to one disposable hello project + isolated state.
+
+    Default live_send DISARMED. Injected provider_factory for offline tests still
+    goes through DesktopService real-mode confirm/readiness gates unless the test
+    supplies an explicit readiness_probe that reports ready AND arms live send.
+    """
     root = ensure_sandbox_root(sandbox_root)
     project = load_or_create_hello(root)
-    factory = provider_factory or live_provider_factory(pin=pin, sandbox_root=root, port=port)
+    pin = pin.strip()
+    port = int(port)
+    if readiness_probe is None:
+        def readiness_probe():
+            return probe_r2_readiness(
+                pin=pin, port=port, use_cache=True, sessions_path=sessions_path
+            )
+    def launch_guard():
+        return probe_r2_readiness(pin=pin, port=port, use_cache=False, sessions_path=sessions_path)
+    factory = provider_factory
+    if factory is None:
+        factory = live_provider_factory(
+            pin=pin, sandbox_root=root, port=port, sessions_path=sessions_path
+        )
     return DesktopService(
         root / "state",
         [project],
         factory,
         hello_command(),
-        chrome_session_id=pin.strip(),
+        chrome_session_id=pin,
         sandbox_root=root,
         is_fixture=False,
         allowed_paths=list(HELLO_ALLOWED_PATHS),
+        readiness_probe=readiness_probe,
+        readiness_guard=(launch_guard if provider_factory is None else readiness_probe),
+        default_goal=DEFAULT_GOAL,
     )

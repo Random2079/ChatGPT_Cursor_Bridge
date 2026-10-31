@@ -1,12 +1,14 @@
 """R2 read-only preflight: CDP / selected chat / Cursor / SEND_UNCERTAIN.
 
 Never inserts, clicks Send, or starts ProjectLoopRunner live cycle.
+Uses the SAME default --data-dir as desktop_main (no separate -preflight sandbox).
+GO (infra) is separate from live authorization (always disarmed here).
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,75 +19,41 @@ from cli_dispatcher.desktop_r2 import (  # noqa: E402
     DEFAULT_PIN_HINT,
     HELLO_ALLOWED_PATHS,
     cursor_agent_available,
+    default_r2_data_dir,
     ensure_sandbox_root,
     hello_command,
+    inspect_legacy_chrome_guard,
     load_or_create_hello,
+    probe_r2_readiness,
 )
+from cli_dispatcher.live_send_auth import is_live_send_armed  # noqa: E402
 from cli_dispatcher.project_context import prepare_project  # noqa: E402
 from cli_dispatcher.providers.cursor_cli import find_agent_cmd  # noqa: E402
-from cli_dispatcher.session_store import SessionStore  # noqa: E402
-
-
-def _cdp_probe(port: int = 9222) -> dict:
-    out: dict = {"port": port}
-    try:
-        from bridge.cdp.launch import probe_cdp
-        from bridge.cdp.client import list_targets
-        from bridge.adapters.chatgpt_guard import extract_conversation_id
-    except Exception as exc:  # noqa: BLE001
-        out.update(cdp_ok=False, listening=False, error=f"import: {exc}")
-        return out
-    try:
-        probe = probe_cdp(port)
-    except Exception as exc:  # noqa: BLE001
-        out.update(cdp_ok=False, listening=False, error=str(exc))
-        return out
-    out.update({k: probe.get(k) for k in ("cdp_ok", "listening", "browser", "error")})
-    pins: list[str] = []
-    titles: dict[str, str] = {}
-    if probe.get("cdp_ok"):
-        try:
-            for t in list_targets(port):
-                if t.get("type") != "page":
-                    continue
-                cid = extract_conversation_id(t.get("url") or "")
-                if not cid:
-                    continue
-                pins.append(cid)
-                titles[cid] = (t.get("title") or "")[:80]
-        except Exception as exc:  # noqa: BLE001
-            out["list_error"] = str(exc)
-    out["open_pins"] = sorted(set(pins))
-    out["titles"] = titles
-    return out
-
-
-def _inspect_uncertain(pin: str) -> dict:
-    # Read-only look at the real Dispatcher sessions (do not mutate).
-    path = Path.home() / ".cli_chat_dispatcher" / "sessions.json"
-    if not path.is_file():
-        return {"sessions_path": str(path), "exists": False, "state": None, "blocked_n": 0}
-    store = SessionStore(path)
-    op = (store._data.get("chrome_operations") or {}).get(pin) or {}
-    return {
-        "sessions_path": str(path),
-        "exists": True,
-        "state": op.get("state"),
-        "blocked_n": len(op.get("blocked") or []),
-        "pending_or_uncertain": op.get("state") in ("pending", "uncertain"),
-        "note": "Read-only; digests not cleared; no chrome_checked.",
-    }
 
 
 def main() -> int:
-    pin = (sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PIN_HINT).strip()
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 9222
-    data = Path(tempfile.gettempdir()) / "Bridge-React-R2-hello-preflight"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pin", nargs="?", default=DEFAULT_PIN_HINT)
+    parser.add_argument("port", nargs="?", type=int, default=9222)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=default_r2_data_dir(),
+        help="Must match desktop_main --data-dir (default: %%TEMP%%/Bridge-React-R2-hello).",
+    )
+    args = parser.parse_args()
+    pin = (args.pin or DEFAULT_PIN_HINT).strip()
+    port = int(args.port)
+    data = args.data_dir
+
     out: dict = {
         "mode": "r2_preflight_ro",
         "live_send": False,
+        "live_send_armed": bool(is_live_send_armed()),
+        "live_authorized": False,
         "pin": pin,
         "port": port,
+        "data_dir": str(data.resolve()),
     }
 
     root = ensure_sandbox_root(data)
@@ -95,9 +63,12 @@ def main() -> int:
     out["hello_exists"] = (project / "hello_dispatcher.txt").exists()
     out["check_script_ok"] = (project / "check_result.py").is_file()
 
-    out["cdp"] = _cdp_probe(port)
-    out["pin_open"] = pin in (out["cdp"].get("open_pins") or [])
-    out["pin_title"] = (out["cdp"].get("titles") or {}).get(pin)
+    readiness = probe_r2_readiness(pin=pin, port=port, use_cache=False)
+    out["cdp"] = readiness.get("cdp") or {}
+    out["pin_open"] = readiness.get("pin_open")
+    out["pin_title"] = readiness.get("pin_title")
+    out["readiness"] = readiness.get("status")
+    out["readiness_blockers"] = list(readiness.get("blockers") or [])
 
     agent = find_agent_cmd()
     out["cursor"] = {
@@ -105,7 +76,7 @@ def main() -> int:
         "cmd": agent,
     }
 
-    out["send_uncertain"] = _inspect_uncertain(pin)
+    out["send_uncertain"] = inspect_legacy_chrome_guard(pin)
 
     prev = prepare_project(
         project,
@@ -123,13 +94,19 @@ def main() -> int:
         "content_hash": prev.content_hash,
     }
 
+    # Infra GO blockers — independent of process arm (preflight never arms).
+    infra = list(readiness.get("infra_blockers") or [])
     blockers = []
-    if not out["cdp"].get("cdp_ok"):
+    if "cdp_down" in infra:
         blockers.append("cdp_down")
     if not out["pin_open"]:
         blockers.append("pin_not_open_in_chrome")
-    if out["send_uncertain"].get("pending_or_uncertain"):
+    if out["send_uncertain"].get("pending_or_uncertain") or (
+        out["send_uncertain"].get("blocked") and out["send_uncertain"].get("ok")
+    ):
         blockers.append("SEND_UNCERTAIN_or_pending")
+    if not out["send_uncertain"].get("ok", True):
+        blockers.append("legacy_sessions_invalid")
     if not out["cursor"]["available"]:
         blockers.append("cursor_agent_missing")
     if out["hello_exists"]:
@@ -139,15 +116,16 @@ def main() -> int:
 
     out["blockers"] = blockers
     out["go"] = len(blockers) == 0
+    out["live_authorized"] = False  # preflight never authorizes send
     out["next_user_action_if_go"] = (
-        "Явно написать в чат: «да, Live Send» / «можно отправлять». Затем в React R2 UI: "
-        "выбрать disposable hello → цель → Начать работу → просмотреть preview → "
-        "Подтвердить и запустить. До этой фразы Send/insert запрещены."
+        "Infra GO ≠ Live Send. Для реальной отправки нужен отдельный owner arm "
+        "(в том же процессе Python, где будет запущен desktop_main) "
+        "и явная фраза в чат. До arm: UI только preview/DISARMED."
     )
     out["next_user_action_if_nogo"] = (
         "Снять блокеры без Send: открыть тестовый чат в Chrome с CDP :9222, "
         "проверить uncertain вручную в браузере (не повторять payload), убедиться что "
-        "cursor-agent в PATH, удалить stale hello_dispatcher.txt только в disposable sandbox."
+        "cursor-agent в PATH. Тот же --data-dir что у desktop_main; hello не пересоздавать."
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out["go"] else 2

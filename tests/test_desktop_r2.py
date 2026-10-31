@@ -1,6 +1,7 @@
 """R2 wiring: disposable sandbox + same ProjectLoopRunner. No live CDP/send."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -12,15 +13,26 @@ from cli_dispatcher.desktop_r2 import (
     DEFAULT_GOAL,
     HELLO_ALLOWED_PATHS,
     SANDBOX_MARKER,
+    LiveSendGuardProvider,
     assert_in_sandbox,
+    clear_readiness_cache,
     create_hello_project,
+    default_r2_data_dir,
     ensure_sandbox_root,
     hello_command,
+    inspect_legacy_chrome_guard,
     live_provider_factory,
     load_or_create_hello,
     make_r2_service,
+    probe_r2_readiness,
 )
 from cli_dispatcher.desktop_service import DesktopService
+from cli_dispatcher.live_send_auth import (
+    CONFIRM_PHRASE,
+    arm_live_send,
+    disarm_live_send,
+    is_live_send_armed,
+)
 from cli_dispatcher.project_loop import ProjectLoopRunner
 
 
@@ -34,11 +46,34 @@ def until(predicate, timeout=20):
     raise AssertionError('timeout')
 
 
+@pytest.fixture(autouse=True)
+def _disarm_after():
+    disarm_live_send()
+    clear_readiness_cache()
+    yield
+    disarm_live_send()
+    clear_readiness_cache()
+
+
 @pytest.fixture
 def sandbox(tmp_path):
     root = ensure_sandbox_root(tmp_path / 'r2')
     project = load_or_create_hello(root)
     yield root, project
+
+
+def ready_probe():
+    return {
+        'status': 'ready',
+        'ready': True,
+        'live_send_armed': True,
+        'blockers': [],
+        'backend_ok': True,
+    }
+
+
+def arm_for_test():
+    arm_live_send(confirm_phrase=CONFIRM_PHRASE, reason='offline-test')
 
 
 def test_sandbox_marker_and_path_guard(tmp_path):
@@ -69,18 +104,26 @@ def test_service_rejects_project_outside_sandbox(sandbox, tmp_path):
             sandbox_root=root,
             is_fixture=False,
             allowed_paths=HELLO_ALLOWED_PATHS,
+            readiness_probe=ready_probe,
         )
 
 
 def test_live_factory_blocks_escape(sandbox, tmp_path, monkeypatch):
     root, _ = sandbox
-    # Do not construct real CDP/CLI — stub provider classes.
+    arm_for_test()
+
     class FakeChrome:
         def __init__(self, *a, **k):
             self.pin = k.get('pin')
 
         def stop(self):
             pass
+
+        def send(self, *a, **k):
+            return 'sent'
+
+        def execute(self, *a, **k):
+            return 'exec'
 
     class FakeCursor:
         def __init__(self, *a, **k):
@@ -89,13 +132,24 @@ def test_live_factory_blocks_escape(sandbox, tmp_path, monkeypatch):
         def stop(self):
             pass
 
+        def send(self, *a, **k):
+            return 'sent'
+
+        def execute(self, *a, **k):
+            return 'exec'
+
     monkeypatch.setattr('cli_dispatcher.desktop_r2.ChromeGptProvider', FakeChrome)
     monkeypatch.setattr('cli_dispatcher.desktop_r2.CursorCliProvider', FakeCursor)
+    monkeypatch.setattr(
+        'cli_dispatcher.desktop_r2.probe_r2_readiness',
+        lambda **kw: ready_probe(),
+    )
     factory = live_provider_factory(pin='6ad9065a-8d94-83ed-82dd-f713b472d8df', sandbox_root=root)
     inside = load_or_create_hello(root)
     chrome, cursor = factory(inside)
-    assert chrome.pin.startswith('6ad9065a')
-    assert cursor.workspace == inside.resolve()
+    assert isinstance(chrome, LiveSendGuardProvider)
+    assert chrome.provider.pin.startswith('6ad9065a')
+    assert cursor.provider.workspace == inside.resolve()
     outside = tmp_path / 'nope'
     outside.mkdir()
     with pytest.raises(ValueError, match='вне disposable sandbox'):
@@ -149,17 +203,8 @@ class HelloOfflineProvider:
         return self.send(prompt, **kwargs)
 
 
-def test_r2_runner_cycle_stop_and_uncertain(sandbox):
-    root, project = sandbox
-    providers = []
-
-    def factory(p):
-        assert p.resolve() == project.resolve()
-        pair = [HelloOfflineProvider(p, 'coordinator'), HelloOfflineProvider(p, 'cursor')]
-        providers.extend(pair)
-        return pair
-
-    service = DesktopService(
+def _r2_service(root, project, factory, **extra):
+    return DesktopService(
         root / 'state',
         [project],
         factory,
@@ -168,12 +213,170 @@ def test_r2_runner_cycle_stop_and_uncertain(sandbox):
         sandbox_root=root,
         is_fixture=False,
         allowed_paths=HELLO_ALLOWED_PATHS,
+        readiness_probe=ready_probe,
+        default_goal=DEFAULT_GOAL,
+        **extra,
     )
+
+
+def test_default_disarmed_refuses_confirm_before_providers(sandbox):
+    root, project = sandbox
+    factory_calls = []
+    runner_calls = []
+
+    def factory(p):
+        factory_calls.append(p)
+        return (
+            HelloOfflineProvider(p, 'coordinator'),
+            HelloOfflineProvider(p, 'cursor'),
+        )
+
+    class CountingRunner(ProjectLoopRunner):
+        def __init__(self, *a, **k):
+            runner_calls.append(1)
+            super().__init__(*a, **k)
+
+    service = _r2_service(root, project, factory)
+    service.runner_factory = CountingRunner
+    snap = service.get_snapshot()
+    assert snap['fixture'] is False
+    assert snap['mode'] == 'real'
+    assert snap['live_send_armed'] is False
+    assert snap['readiness'] == 'disarmed'
+    assert is_live_send_armed() is False
+
+    service.prepare_task(snap['selected'], DEFAULT_GOAL)
+    until(lambda: not service.busy)
+    pid = service.preview_id
+    with pytest.raises(RuntimeError, match='DISARMED'):
+        service.confirm_start(pid, 'disarmed-block')
+    assert factory_calls == []
+    assert runner_calls == []
+    assert service.preview_id == pid  # preview kept — confirm refused early
+    service.close()
+
+
+def test_direct_provider_factory_bypass_disarmed(sandbox, monkeypatch):
+    root, _ = sandbox
+
+    class FakeChrome:
+        def __init__(self, *a, **k):
+            self.calls = 0
+
+        def send(self, *a, **k):
+            self.calls += 1
+            return 'nope'
+
+        def execute(self, *a, **k):
+            self.calls += 1
+            return 'nope'
+
+        def stop(self):
+            pass
+
+    class FakeCursor(FakeChrome):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.workspace = a[0] if a else None
+
+    monkeypatch.setattr('cli_dispatcher.desktop_r2.ChromeGptProvider', FakeChrome)
+    monkeypatch.setattr('cli_dispatcher.desktop_r2.CursorCliProvider', FakeCursor)
+    monkeypatch.setattr(
+        'cli_dispatcher.desktop_r2.probe_r2_readiness',
+        lambda **kw: ready_probe(),
+    )
+    factory = live_provider_factory(pin='pin-x', sandbox_root=root)
+    inside = load_or_create_hello(root)
+    with pytest.raises(RuntimeError, match='DISARMED'):
+        factory(inside)
+
+    arm_for_test()
+    chrome, cursor = factory(inside)
+    disarm_live_send()
+    with pytest.raises(RuntimeError, match='DISARMED'):
+        chrome.send('hi', session_id='pin-x')
+    with pytest.raises(RuntimeError, match='DISARMED'):
+        cursor.execute('hi')
+    assert chrome.provider.calls == 0
+    assert cursor.provider.calls == 0
+
+
+def test_readiness_legacy_uncertain_fail_closed(tmp_path, monkeypatch):
+    pin = 'pin-legacy'
+    sessions = tmp_path / 'sessions.json'
+    sessions.write_text(
+        json.dumps({'chrome_operations': {pin: {'state': 'uncertain', 'blocked': ['x'], 'digest': 'x'}}}),
+        encoding='utf-8',
+    )
+    arm_for_test()
+    monkeypatch.setattr('cli_dispatcher.desktop_r2._cdp_ro_probe', lambda port: {
+        'cdp_ok': True, 'listening': True, 'open_pins': [pin], 'titles': {pin: 't'},
+    })
+    monkeypatch.setattr('cli_dispatcher.desktop_r2.cursor_agent_available', lambda: True)
+    clear_readiness_cache()
+    snap = probe_r2_readiness(pin=pin, port=9222, use_cache=False, sessions_path=sessions)
+    assert snap['status'] == 'blocked'
+    assert 'legacy_sessions_blocked' in snap['blockers']
+    assert snap['ready'] is False
+
+    bad = tmp_path / 'bad.json'
+    bad.write_text('[]', encoding='utf-8')
+    g = inspect_legacy_chrome_guard(pin, sessions_path=bad)
+    assert g['ok'] is False and g['blocked'] is True
+
+
+def test_confirm_refuses_when_not_ready_even_if_armed(sandbox):
+    root, project = sandbox
+    arm_for_test()
+    factory_calls = []
+
+    def factory(p):
+        factory_calls.append(1)
+        return HelloOfflineProvider(p, 'coordinator'), HelloOfflineProvider(p, 'cursor')
+
+    service = DesktopService(
+        root / 'state-nr',
+        [project],
+        factory,
+        hello_command(),
+        chrome_session_id='pin-r2-offline',
+        sandbox_root=root,
+        is_fixture=False,
+        allowed_paths=HELLO_ALLOWED_PATHS,
+        readiness_probe=lambda: {
+            'status': 'not_ready',
+            'ready': False,
+            'blockers': ['cdp_down'],
+            'live_send_armed': True,
+        },
+    )
+    service.prepare_task(service.get_snapshot()['selected'], DEFAULT_GOAL)
+    until(lambda: not service.busy)
+    with pytest.raises(RuntimeError, match='not_ready|cdp_down|отказ'):
+        service.confirm_start(service.preview_id, 'not-ready')
+    assert factory_calls == []
+    service.close()
+
+
+def test_r2_runner_cycle_stop_and_uncertain(sandbox):
+    root, project = sandbox
+    providers = []
+    arm_for_test()
+
+    def factory(p):
+        assert p.resolve() == project.resolve()
+        pair = [HelloOfflineProvider(p, 'coordinator'), HelloOfflineProvider(p, 'cursor')]
+        providers.extend(pair)
+        return pair
+
+    service = _r2_service(root, project, factory)
     snap = service.get_snapshot()
     assert snap['fixture'] is False
     assert snap['sandbox'] is True
-    assert snap['live_send_armed'] is False
+    assert snap['live_send_armed'] is True
+    assert snap['readiness'] == 'ready'
     assert snap['chrome_session_id'] == 'pin-r2-offline'
+    assert snap['default_goal'] == DEFAULT_GOAL
 
     # Stop in confirm→run gap must survive (same runner).
     entered = threading.Event()
@@ -228,6 +431,7 @@ def test_r2_runner_cycle_stop_and_uncertain(sandbox):
     data = service.store.path.parent
     service.close()
 
+    arm_for_test()
     restored = DesktopService(
         data,
         [project],
@@ -240,12 +444,14 @@ def test_r2_runner_cycle_stop_and_uncertain(sandbox):
         sandbox_root=root,
         is_fixture=False,
         allowed_paths=HELLO_ALLOWED_PATHS,
+        readiness_probe=ready_probe,
     )
     assert restored.get_task(unc['id'])['state'] == 'needs_user'
     restored.prepare_task(restored.get_snapshot()['selected'], 'retry blocked')
     until(lambda: not restored.busy)
-    restored.confirm_start(restored.preview_id, 'r2-retry')
-    until(lambda: not restored.busy)
+    with pytest.raises(RuntimeError, match='r2_sessions_blocked'):
+        restored.confirm_start(restored.preview_id, 'r2-retry')
+    assert not restored.busy
     assert any(r.state == 'needs_user' for r in restored.store.list())
     assert restored.sessions._data['chrome_operations'][pin]['state'] == 'uncertain'
     restored.close()
@@ -260,8 +466,99 @@ def test_make_r2_service_uses_same_runner_class(sandbox, monkeypatch):
             FixtureProvider(p, 'cursor', 0.01),
         )),
     )
-    service = make_r2_service(root, pin='pin-wired')
+    service = make_r2_service(
+        root,
+        pin='pin-wired',
+        readiness_probe=ready_probe,
+    )
     assert service.runner_factory is ProjectLoopRunner
     assert service.is_fixture is False
     assert service.sandbox_root == root.resolve()
+    assert service.get_snapshot()['readiness'] == 'disarmed'
+    service.close()
+
+
+def test_default_data_dir_shared_with_preflight():
+    assert default_r2_data_dir().name == 'Bridge-React-R2-hello'
+
+
+def test_fixture_mode_still_runs_without_arm(tmp_path):
+    """R1 fixture path must not require live_send arm."""
+    from cli_dispatcher.desktop_fixture import create_fixture, fixture_command
+
+    project = create_fixture(tmp_path / 'projects')
+    providers = []
+
+    def factory(p):
+        pair = [FixtureProvider(p, 'coordinator', 0.02), FixtureProvider(p, 'cursor', 0.02)]
+        providers.extend(pair)
+        return pair
+
+    service = DesktopService(tmp_path / 'state', [project], factory, fixture_command())
+    assert service.get_snapshot()['readiness'] == 'fixture'
+    assert service.get_snapshot()['live_send_armed'] is False
+    service.prepare_task(service.get_snapshot()['selected'], 'fixture goal')
+    until(lambda: not service.busy)
+    service.confirm_start(service.preview_id, 'fix-ok')
+    until(lambda: not service.busy)
+    assert service.get_task(service.current_task)['state'] == 'complete'
+    assert [p.calls for p in providers] == [2, 1]
+    service.close()
+
+
+def test_original_legacy_payload_stays_blocked_after_manual_check(sandbox, tmp_path, monkeypatch):
+    import hashlib
+    root, project = sandbox
+    payload = 'offline-regression-payload'
+    legacy = tmp_path / 'legacy.json'
+    legacy.write_text(json.dumps({'chrome_operations': {'test-pin': {
+        'state': 'manually_checked', 'blocked': [hashlib.sha256(payload.encode()).hexdigest()]}}}))
+    before = legacy.read_bytes()
+    arm_for_test()
+    monkeypatch.setattr('cli_dispatcher.desktop_r2.probe_r2_readiness', lambda **kw: ready_probe())
+    provider = HelloOfflineProvider(project, 'coordinator')
+    guarded = LiveSendGuardProvider(provider, readiness_check=ready_probe, pin='test-pin', sessions_path=legacy)
+    with pytest.raises(RuntimeError, match='original payload'):
+        guarded.send(payload)
+    assert provider.calls == 0 and legacy.read_bytes() == before
+
+
+def test_bypassed_service_runner_cannot_send_after_disarm(sandbox):
+    from cli_dispatcher.project_context import prepare_project
+    from cli_dispatcher.project_loop_store import ProjectLoopStore
+    root, project = sandbox
+    raw = [HelloOfflineProvider(project, 'coordinator'), HelloOfflineProvider(project, 'cursor')]
+    pair = [LiveSendGuardProvider(p, readiness_check=ready_probe) for p in raw]
+    preview = prepare_project(project, DEFAULT_GOAL, 'offline-pin', hello_command(), HELLO_ALLOWED_PATHS)
+    disarm_live_send()
+    result = ProjectLoopRunner(ProjectLoopStore(root / 'bypass.json'), *pair).run(preview, approved=True)
+    assert result.state == 'needs_user'
+    assert [p.calls for p in raw] == [0, 0]
+    assert not (project / 'hello_dispatcher.txt').exists()
+
+
+def test_live_arm_does_not_survive_new_process():
+    import subprocess
+    import sys
+    arm_for_test()
+    result = subprocess.run([sys.executable, '-c',
+        'from cli_dispatcher.live_send_auth import is_live_send_armed; print(is_live_send_armed())'],
+        capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == 'False'
+
+
+def test_confirm_uses_fresh_guard_even_when_snapshot_ready(sandbox):
+    root, project = sandbox
+    arm_for_test()
+    calls = []
+    service = DesktopService(root / 'fresh-state', [project], lambda p: calls.append(p), hello_command(),
+        chrome_session_id='test-pin', sandbox_root=root, is_fixture=False,
+        allowed_paths=HELLO_ALLOWED_PATHS, readiness_probe=ready_probe,
+        readiness_guard=lambda: {'status': 'not_ready', 'ready': False, 'blockers': ['cdp_down']})
+    assert service.get_snapshot()['readiness'] == 'ready'
+    service.prepare_task(service.get_snapshot()['selected'], DEFAULT_GOAL)
+    until(lambda: not service.busy)
+    with pytest.raises(RuntimeError, match='cdp_down'):
+        service.confirm_start(service.preview_id, 'fresh-check')
+    assert calls == []
     service.close()

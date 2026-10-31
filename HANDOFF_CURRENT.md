@@ -1,3 +1,11 @@
+## R2 safety closure — 2026-10-31
+
+Актуальная копия: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix`, branch `codex/bridge-react-r1`. См. MAP и part05.
+70 Python + 7 React passed, build passed. Safe real launcher DISARMED; backend/factory/provider gates + legacy digest guards. No product Live Send, no push/merge.
+Native WebView открыт, real/DISARMED + hello подтверждены AX. Только prepare нажата; user Escape остановил UI до наблюдения preview/disabled confirm. Не объявлять этот кусок native приёмки закрытым.
+:9222 connection refused в elevated Windows probe доступной среды; нужен тестовый CDP и read-only preview smoke, затем новое явное разрешение на E2E.
+Cursor Auto один run timeout 600s, координатор завершил правки. Старые uncertain не менялись.
+
 ## Диагностика insert timeout — 2026-10-29
 
 - Task 341aa899: причина исторической задержки 2s **не доказана**. Доказан и исправлен дефект _submit: внутренний TimeoutError ошибочно маркировался внешними 3s; baseline воспроизведён offline за 0.0s с сообщением про 1s.

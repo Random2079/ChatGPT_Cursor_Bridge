@@ -6,18 +6,39 @@ export async function rpc(method:string,...args:any[]){
  const r=await api[method](...args);if(!r.ok)throw Error(r.error?.message||'Ошибка');return r.data;
 }
 const labels:Record<string,string>={complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
-const phases:Record<string,string>={coordinator:'Ожидание тестового GPT',review:'Тестовый GPT проверяет результат',executor:'Тестовый Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
+const phases:Record<string,string>={coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
+const FIXTURE_GOAL='Записать ready в result.txt и проверить результат';
+function modeBadge(snap:any){
+ if(snap.backend_ok===false)return 'Нет связи с backend';
+ if(snap.fixture!==false)return 'Тестовые агенты, без отправки';
+ const r=snap.readiness;
+ if(r==='ready'&&snap.live_send_armed)return 'Реальный режим · Live Send готов';
+ if(r==='blocked')return 'Реальный режим · блокировка (uncertain/pending)';
+ if(r==='disarmed'||!snap.live_send_armed)return 'Реальный режим · Live Send DISARMED';
+ return 'Реальный режим · не готов';
+}
+function consentNote(snap:any){
+ if(snap.fixture!==false)return 'До 60 минут и 6 запусков. Меняется только одноразовый пример. Реальных отправок нет.';
+ if(snap.readiness==='ready'&&snap.live_send_armed)return 'До 60 минут и 6 запусков. Disposable hello. Live Send разрешён отдельным owner arm.';
+ if(snap.readiness==='blocked')return 'Запуск заблокирован legacy uncertain/pending. Preview можно смотреть; Send запрещён.';
+ return 'До 60 минут и 6 запусков. Disposable hello. Live Send DISARMED — подтверждение preview ≠ разрешение на отправку.';
+}
 export function App(){
- const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState('Записать ready в result.txt и проверить результат');
+ const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState(FIXTURE_GOAL);
  const [events,setEvents]=useState<any[]>([]),[error,setError]=useState(''),[task,setTask]=useState<any>(null),[view,setView]=useState<string|null>(null);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
- const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef('');
+ const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
  viewed.current=view;
  useEffect(()=>{let live=true;let timer:ReturnType<typeof setTimeout>;async function poll(){
-  try{if(window.pywebview){const s=await rpc('get_snapshot');const rows=await rpc('get_events',cursor.current);
+  try{if(!window.pywebview)throw Error('Python bridge недоступен.');{const s=await rpc('get_snapshot');const rows=await rpc('get_events',cursor.current);
    const id=viewed.current||s.task_id;const t=id?await rpc('get_task',id).catch(()=>null):null;
-   if(live){setSnap(s);setTask(t);if(rows.length){cursor.current=rows.at(-1).seq;setEvents(old=>[...old,...rows].slice(-2000));}}}}
-  catch(e){if(live)setError(String(e));}finally{if(live)timer=setTimeout(poll,500);}}
+   if(live){setError('');setSnap({...s,backend_ok:true});setTask(t);
+    if(!goalInit.current&&typeof s.default_goal==='string'&&s.default_goal){goalInit.current=true;setGoal(s.default_goal);}
+    if(rows.length){cursor.current=rows.at(-1).seq;setEvents(old=>[...old,...rows].slice(-2000));}}}}
+  catch(e){if(live){setError(String(e));
+   // Backend loss must clear stale ready — do not keep last successful readiness.
+   setSnap((old:any)=>old?{...old,backend_ok:false,readiness:'not_ready',live_send_armed:false,readiness_blockers:['backend_unreachable']}:null);
+  }}finally{if(live)timer=setTimeout(poll,500);}}
   void poll();return()=>{live=false;clearTimeout(timer);};},[]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{await rpc(method,...args);setSnap(await rpc('get_snapshot'));}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
@@ -25,22 +46,26 @@ export function App(){
  const selected=snap.projects.find((p:any)=>p.id===snap.selected);
  const rows=view?task?.history||[]:events.filter(e=>e.operation_id===snap.operation_id);
  const preview=snap.preview;
- return <><header><strong>Bridge</strong><span className="fixture">Тестовые агенты, без отправки</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
- <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><p className="muted">Изолированные примеры R1</p>
+ const real=snap.fixture===false;
+ const canLaunch=!real||(snap.backend_ok!==false&&snap.live_send_armed&&snap.readiness==='ready');
+ const asideHint=real?'Disposable hello R2':'Изолированные примеры R1';
+ return <><header><strong>Bridge</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
+ <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><p className="muted">{asideHint}</p>
  {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}</button>)}
  <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span>{t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
  {!snap.tasks.length&&<p className="muted">Здесь появятся результаты запусков.</p>}</aside>
  <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p></div><button onClick={()=>setLogs(true)}>Логи</button></div>
  {error&&<p className="error" role="alert">{error}</p>}
+ {real&&<p className="muted" role="status">readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>}
  {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';void act('prepare_task',snap.selected,goal);}}>Начать работу</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
- {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} (тестовый)</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>До 60 минут и 6 запусков. Меняется только одноразовый пример. Реальных отправок нет.</p>
+ {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
  <details><summary>Пропуски контекста ({preview.omissions.length})</summary><pre>{preview.omissions.map((o:any)=>`${o.path}: ${o.reason}`).join('\n')||'Нет'}</pre></details><details><summary>Точный контекст</summary><pre>{preview.payload}</pre></details>
- <div className="actions"><button className="primary" disabled={pending} onClick={()=>{confirmId.current ||= crypto.randomUUID();void act('confirm_start',preview.preview_id,confirmId.current);}}>Подтвердить и запустить</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
+ <div className="actions"><button className="primary" disabled={pending||!canLaunch} onClick={()=>{confirmId.current ||= crypto.randomUUID();void act('confirm_start',preview.preview_id,confirmId.current);}}>{canLaunch?'Подтвердить и запустить':'Запуск недоступен (DISARMED / не готов)'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
  <section className="work"><div className="heading"><h2>Ход работы</h2>{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}</div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
  {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.reason||task.error}</p><ul className="stages">{task.stages.map((s:any)=><li key={s.id} data-status={s.status}><span>{s.title}</span><b>{labels[s.status]}</b></li>)}</ul></>}
  <ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
  {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Отчёт</h2>{task.reports.map((r:any,i:number)=><details key={i} open><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section></main></div>
- {logs&&<dialog open aria-label="Технические логи"><div className="heading"><h2>Технические логи</h2><button autoFocus onClick={()=>setLogs(false)}>Закрыть</button></div><input aria-label="Поиск в логах" placeholder="Поиск" value={filter} onChange={e=>setFilter(e.target.value)}/><pre>{events.filter(e=>JSON.stringify(e).toLowerCase().includes(filter.toLowerCase())).map(e=>JSON.stringify(e)).join('\n')}</pre><p className="muted">Последние 2000 событий. Полный журнал сохранён в тестовой папке данных.</p></dialog>}</>;
+ {logs&&<dialog open aria-label="Технические логи"><div className="heading"><h2>Технические логи</h2><button autoFocus onClick={()=>setLogs(false)}>Закрыть</button></div><input aria-label="Поиск в логах" placeholder="Поиск" value={filter} onChange={e=>setFilter(e.target.value)}/><pre>{events.filter(e=>JSON.stringify(e).toLowerCase().includes(filter.toLowerCase())).map(e=>JSON.stringify(e)).join('\n')}</pre><p className="muted">Последние 2000 событий. Полный журнал сохранён в папке данных.</p></dialog>}</>;
 }

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cli_dispatcher.desktop_events import DesktopEvents
 from cli_dispatcher.desktop_lock import InstanceLock
+from cli_dispatcher.live_send_auth import is_live_send_armed, require_live_send_armed
 from cli_dispatcher.project_catalog import ProjectCatalog
 from cli_dispatcher.project_context import prepare_project, verify_preview_unchanged
 from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_test_cmd
@@ -60,7 +61,8 @@ class DesktopService:
     def __init__(self, data_dir: Path, projects: list[Path], provider_factory, test_cmd: str,
                  *, prepare=prepare_project, runner_factory=ProjectLoopRunner,
                  chrome_session_id: str | None = None, sandbox_root: Path | None = None,
-                 is_fixture: bool = True, allowed_paths: list[str] | None = None):
+                 is_fixture: bool = True, allowed_paths: list[str] | None = None,
+                 readiness_probe=None, readiness_guard=None, default_goal: str | None = None):
         self.instance = InstanceLock(data_dir)
         try:
             for filename in ('project_catalog.json', 'project_tasks.json', 'sessions.json'):
@@ -79,6 +81,9 @@ class DesktopService:
         self.sandbox_root = sandbox_root.resolve() if sandbox_root is not None else None
         self.chrome_session_id = (chrome_session_id or '').strip() or None
         self.allowed_paths = list(allowed_paths) if allowed_paths else ['result.txt']
+        self.readiness_probe = readiness_probe
+        self.readiness_guard = readiness_guard or readiness_probe
+        self.default_goal = default_goal
         if self.sandbox_root is not None and self.is_fixture:
             raise ValueError('sandbox_root requires is_fixture=False (R2 disposable mode)')
         if not self.is_fixture and not self.chrome_session_id:
@@ -104,10 +109,66 @@ class DesktopService:
         self.worker = None
         self.cancel = threading.Event()
         self.requests = {}
-        self.message = ('Disposable hello sandbox. Live Send только после отдельного подтверждения.'
+        self.message = ('Disposable hello sandbox. Live Send DISARMED до явного owner arm.'
                         if not self.is_fixture else
                         'Выберите тестовый проект и опишите цель.')
         self.closed = False
+
+    def _readiness_snapshot(self, *, fresh=False) -> dict:
+        """Fixture → fixture status; real → probe (never invent ready)."""
+        if self.is_fixture:
+            return {
+                'status': 'fixture',
+                'ready': True,
+                'live_send_armed': False,
+                'blockers': [],
+                'backend_ok': True,
+            }
+        if self.readiness_probe is None:
+            return {
+                'status': 'not_ready',
+                'ready': False,
+                'live_send_armed': is_live_send_armed(),
+                'blockers': ['readiness_probe_missing'],
+                'backend_ok': True,
+            }
+        try:
+            probe = self.readiness_guard if fresh else self.readiness_probe
+            snap = dict(probe() or {})
+        except Exception as exc:  # noqa: BLE001
+            return {
+                'status': 'not_ready',
+                'ready': False,
+                'live_send_armed': is_live_send_armed(),
+                'blockers': ['readiness_probe_error'],
+                'error': str(exc),
+                'backend_ok': True,
+            }
+        op = (self.sessions._data.get('chrome_operations') or {}).get(self.chrome_session_id) or {}
+        if op.get('state') in ('pending', 'uncertain'):
+            snap.update(status='blocked', ready=False)
+            snap['blockers'] = list(snap.get('blockers') or []) + ['r2_sessions_blocked']
+        snap.setdefault('backend_ok', True)
+        snap['live_send_armed'] = is_live_send_armed()
+        if not snap.get('live_send_armed'):
+            snap['status'] = 'disarmed'
+            snap['ready'] = False
+            blockers = list(snap.get('blockers') or [])
+            if 'live_send_disarmed' not in blockers:
+                blockers.append('live_send_disarmed')
+            snap['blockers'] = blockers
+        return snap
+
+    def _assert_real_launch_allowed(self) -> dict:
+        """Refuse real confirm/run while disarmed or not ready (before providers)."""
+        require_live_send_armed(action='confirm_start')
+        ready = self._readiness_snapshot(fresh=True)
+        if not ready.get('ready') or ready.get('status') != 'ready':
+            raise RuntimeError(
+                f"Live Send отказ: readiness={ready.get('status')} "
+                f"blockers={ready.get('blockers')}"
+            )
+        return ready
 
     def _guard_project_path(self, path: Path) -> Path:
         p = path.resolve()
@@ -202,6 +263,9 @@ class DesktopService:
             self._ensure_idle()
             if not self.preview or preview_id != self.preview_id:
                 raise ValueError('Подготовьте новый запуск: подтверждение недействительно')
+            # Real mode: refuse BEFORE provider construction / runner (preview ≠ live arm).
+            if not self.is_fixture:
+                self._assert_real_launch_allowed()
             preview = self.preview
             binding = self.catalog.binding_for(preview.project)
             if (binding.last_goal != preview.goal or binding.chrome_session_id != preview.chrome_session_id
@@ -227,6 +291,9 @@ class DesktopService:
                 try:
                     if stop_event.is_set():
                         return
+                    if not self.is_fixture:
+                        # Recheck immediately before factory/runner (arm can flip off).
+                        self._assert_real_launch_allowed()
                     providers = [TrackedProvider(p, stop_event) for p in self.factory(Path(preview.project))]
                     def phase(name, details):
                         task_id = details.get('task_id') or self.store.active_id()
@@ -244,6 +311,8 @@ class DesktopService:
                         self.runner = runner
                     if stop_event.is_set():
                         return
+                    if not self.is_fixture:
+                        self._assert_real_launch_allowed()
                     rec = runner.run(preview, approved=True)
                     with self.lock:
                         self.current_task = rec.id
@@ -313,11 +382,21 @@ class DesktopService:
                 preview = self.preview.to_public_dict()
                 preview.update(preview_id=self.preview_id, payload=self.preview.payload,
                                omissions=[asdict(o) for o in self.preview.omissions])
+            readiness = self._readiness_snapshot()
+            armed = False if self.is_fixture else bool(is_live_send_armed())
             return dict(
                 protocol_version=1, fixture=self.is_fixture,
+                mode='fixture' if self.is_fixture else 'real',
                 sandbox=self.sandbox_root is not None,
-                live_send_armed=False,  # Live Send never auto-armed; owner must confirm separately.
+                live_send_armed=armed,
+                readiness=readiness.get('status'),
+                readiness_blockers=list(readiness.get('blockers') or []),
+                readiness_detail=readiness,
+                backend_ok=True,
                 chrome_session_id=self.chrome_session_id,
+                default_goal=(self.default_goal if self.default_goal is not None else
+                              ('Записать ready в result.txt и проверить результат'
+                               if self.is_fixture else '')),
                 busy=self.busy, stopping=self.stopping,
                 message=self.message, operation_id=self.operation, task_id=self.current_task,
                 selected=next((k for k,p in self.projects.items() if str(p)==self.catalog.selected), ''),

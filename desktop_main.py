@@ -2,27 +2,29 @@
 
 Fixture agents stay in desktop_fixture_main.py. This entry wires Chrome GPT +
 Cursor Auto through the EXISTING ProjectLoopRunner via DesktopService only for
-a marked disposable sandbox. Live Send is NOT performed at startup — consent
-stays in Python, and owner must confirm separately after GO.
+a marked disposable sandbox. Live Send stays DISARMED at startup — consent
+preview ≠ live authorization; owner must arm via live_send_auth separately.
 """
 from __future__ import annotations
 
 import argparse
 import os
-import tempfile
 from pathlib import Path
 
-from cli_dispatcher.desktop_r2 import DEFAULT_PIN_HINT, make_r2_service
+from cli_dispatcher.desktop_r2 import DEFAULT_PIN_HINT, default_r2_data_dir, make_r2_service
+from cli_dispatcher.live_send_auth import is_live_send_armed, disarm_live_send, arm_live_send
+from cli_dispatcher.react_win_taskbar_r2 import apply_to_webview_window as apply_r2_taskbar
+from cli_dispatcher.react_win_taskbar_r2 import set_process_aumid as set_r2_aumid
 from desktop_fixture_main import launch
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         '--data-dir',
         type=Path,
-        default=Path(tempfile.gettempdir()) / 'Bridge-React-R2-hello',
-        help='Isolated disposable R2 root (BRIDGE_R2_SANDBOX marker).',
+        default=default_r2_data_dir(),
+        help='Isolated disposable R2 root (BRIDGE_R2_SANDBOX marker). Same as preflight.',
     )
     parser.add_argument(
         '--pin',
@@ -35,22 +37,33 @@ def main():
         action='store_true',
         help='Build service and print snapshot; do not open WebView (no send).',
     )
+    parser.add_argument('--live-send-confirm', default=None,
+                        help='Separate explicit owner approval, process-local; omitted = DISARMED.')
     args = parser.parse_args()
+    disarm_live_send()
+    if args.live_send_confirm is not None:
+        arm_live_send(confirm_phrase=args.live_send_confirm, reason='explicit-owner-cli')
+    # Never auto-arm. Explicit owner CLI only (not invoked here).
+    set_r2_aumid()
     service = make_r2_service(args.data_dir, pin=args.pin, port=args.port)
     snap = service.get_snapshot()
     if args.dry_ui:
         print(
-            f"R2 ready (no Live Send): sandbox={snap.get('sandbox')} "
-            f"fixture={snap.get('fixture')} project={snap['projects'][0]['path']} "
-            f"pin={snap.get('chrome_session_id')}"
+            f"R2 dry-ui: sandbox={snap.get('sandbox')} fixture={snap.get('fixture')} "
+            f"mode={snap.get('mode')} readiness={snap.get('readiness')} "
+            f"live_send_armed={snap.get('live_send_armed')} "
+            f"(process_armed={is_live_send_armed()}) "
+            f"project={snap['projects'][0]['path']} pin={snap.get('chrome_session_id')} "
+            f"data_dir={args.data_dir}"
         )
         service.close()
         return
-    # Window title is honest: real providers are wired, but send needs owner consent.
     launch(
         service,
         args.data_dir,
-        title='Bridge R2 — disposable hello (Live Send только после явного «да»)',
+        title=('Bridge R2 — disposable hello (Live Send разрешён)' if is_live_send_armed()
+               else 'Bridge R2 — disposable hello (Live Send DISARMED)'),
+        taskbar_apply=apply_r2_taskbar,
     )
 
 

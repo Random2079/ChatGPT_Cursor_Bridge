@@ -1,3 +1,12 @@
+## React R2 — безопасный запуск
+
+Рабочая копия: `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix`.
+`python launch_react_r2.py` (или `launch_react_r2.cmd`) открывает **R2 real adapters, Live Send DISARMED**. Существующий R1 launcher остаётся fixture.
+`python tools/r2_preflight_ro.py` и `python desktop_main.py --dry-ui` используют ту же hello-песочницу, ничего агентам не отправляют.
+Preview не разрешает Live Send. Python проверяет разрешение до runner и перед каждой отправкой; restart возвращает DISARMED.
+Отдельный `desktop_main.py --live-send-confirm …` допустим только после нового явного разрешения владельца. В этом этапе не выполнялся.
+При uncertain — остановка без retry. Техника/проверки: [part 05](docs/parts/05-react-desktop-r2.md); очередь: [MAP](MAP.md).
+
 > **Актуальный продукт в этой ветке — CLI Chat Dispatcher.**
 > Начать с [MAP.md](MAP.md) (канон очереди), затем [docs/TZ.md](docs/TZ.md) / [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md), [CLI README](cli_dispatcher/README.md), [передача](HANDOFF_CURRENT.md).
 > Цель `project_loop` (GPT Chrome ↔ Cursor Auto) — в TZ/MAP; engine/UI цикла по стадиям. Ниже — справка старого CDP Bridge; не запускать его вместо Dispatcher.
