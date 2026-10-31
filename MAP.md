@@ -37,6 +37,13 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## R2 desktop launcher UX — 2026-10-31
+
+- Desktop «Bridge R2 — DISARMED» теперь напрямую вызывает Python3.12 pythonw + launch_react_r2.py: без cmd-консоли. Другие ярлыки не менялись.
+- Повторное нажатие для default R2 восстанавливает/поднимает уже открытое окно R2 вместо создания второго backend. Гонка открытия/lock — информационная подсказка, не сообщение о падении. Остальные ошибки сохраняются.
+- 3 launcher regression tests passed (mock Win32/focus, no providers). Shortcut target прочитан после сохранения. Фактический foreground/визуальный результат не подтверждены: UI tools недоступны. Отдельный splash загрузки не добавляли.
+- ARM/Send/цикл/браузеры не затрагивались. Следующий шаг — нажать тот же desktop ярлык и проверить появление R2.
+
 ## R2 window restart — 2026-10-31
 
 - По явной просьбе владельца закрыт только прежний R2 PID12968 штатным taskkill без /F; Bridge Chrome/основной Chrome не закрывались.

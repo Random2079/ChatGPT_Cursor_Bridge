@@ -95,6 +95,25 @@ def _preflight() -> None:
         ) from exc
 
 
+
+def _focus_existing_r2() -> bool:
+    """Product launcher action: restore only a specifically titled R2 window."""
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    for title in ('Bridge R2 — disposable hello (Live Send DISARMED)',
+                  'Bridge R2 — disposable hello (Live Send разрешён)'):
+        hwnd = user32.FindWindowW(None, title)
+        if hwnd:
+            user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+            return bool(user32.SetForegroundWindow(hwnd))
+    return False
+
+
 def main() -> int:
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
@@ -106,12 +125,18 @@ def main() -> int:
     try:
         if any(arg.startswith('--live-send-confirm') for arg in sys.argv[1:]):
             raise ValueError('Safe R2 launcher stays DISARMED; use explicit desktop_main owner approval separately.')
+        if not sys.argv[1:] and _focus_existing_r2():
+            return 0
         _preflight()
         from desktop_main import main as r2_main
 
         r2_main()
         return 0
     except Exception as exc:
+        if str(exc) == 'Эти данные уже открыты другим окном Bridge.':
+            if not _focus_existing_r2():
+                _message('Bridge R2 уже запускается. Подожди несколько секунд и нажми ярлык ещё раз.', error=False)
+            return 0
         detail = traceback.format_exc()
         try:
             _LOG.write_text(detail, encoding="utf-8")
