@@ -169,6 +169,7 @@ def resolve_git_root(project: Path) -> Path | None:
             errors="replace",
             timeout=30,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -246,7 +247,8 @@ def detect_secrets(text: str) -> list[str]:
 
 def git_status_paths(root: Path) -> list[str]:
     proc = subprocess.run(['git', 'status', '--porcelain=v1', '-z', '-uall'],
-                          cwd=str(root), capture_output=True, timeout=60, check=False)
+                          cwd=str(root), capture_output=True, timeout=60, check=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode:
         raise RuntimeError('Cannot inspect git status: ' + proc.stderr.decode('utf-8', 'replace')[:300])
     entries = iter(proc.stdout.decode('utf-8', 'replace').split('\0'))
@@ -298,6 +300,7 @@ def _tracked_files(root: Path) -> list[str]:
             capture_output=True,
             timeout=60,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -674,6 +677,7 @@ def scoped_diff_excerpt(root: Path, *, allowed_paths: Sequence[str], baseline: d
             errors="replace",
             timeout=60,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         diff = proc.stdout or ""
     except (OSError, subprocess.TimeoutExpired) as exc:

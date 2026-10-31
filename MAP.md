@@ -37,6 +37,12 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
 
+## Подготовка задачи без консольных вспышек — 2026-11-01
+
+- При «Начать работу» запускались фоновые git rev-parse/status/ls-files/diff без Windows CREATE_NO_WINDOW. Все четыре вызова project_context.py теперь скрыты; команды, stdout/error и условия безопасности сохранены.
+- 33 existing project_loop offline tests passed. Реальные отправки/ARM/новые циклы не выполнялись. Нужен перезапуск открытого R2 для загрузки изменения; визуальный результат в текущем наборе UI tools не проверен.
+- Скриншот пользователя/лог подтверждают повторный preview уже завершённого hello, не новую поломку: completed task в истории, hello_dispatcher.txt теперь защищён как существующий WIP, DISARMED блокирует новую отправку. Не советовать повторно запускать этот hello.
+
 ## Первый настоящий backend hello E2E — PASS, 2026-11-01
 
 - Владелец явно разрешил один живой hello E2E. Через production DesktopService → ProjectLoopRunner (НЕ визуальный UI click): выбран тот же hello_17c6cdf3, та же GPT /c/ сессия, утверждённый pythonw check_result.py. Настроены hard limits 600s/2 executor, provider ≤240s. Старый DISARMED R2 закрыт штатно для instance lock.
