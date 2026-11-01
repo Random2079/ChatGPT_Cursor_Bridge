@@ -34,7 +34,50 @@ class _AsyncCdp:
         self.ws = None
         self._id = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._event_waiters: dict[str, list[asyncio.Future]] = {}
+        self._event_buffers: dict[str, list[dict]] = {}
         self._reader: asyncio.Task | None = None
+
+    def _dispatch_event(self, method: str, params: dict) -> None:
+        buf = self._event_buffers.setdefault(method, [])
+        buf.append(params)
+        if len(buf) > 32:
+            del buf[:-32]
+        waiters = self._event_waiters.get(method) or []
+        alive: list[asyncio.Future] = []
+        delivered = False
+        for fut in waiters:
+            if fut.done():
+                continue
+            if not delivered:
+                fut.set_result(params)
+                delivered = True
+                # First waiter consumes; keep any extras for later events.
+                continue
+            alive.append(fut)
+        self._event_waiters[method] = alive
+
+    async def wait_event(self, method: str, *, timeout: float = 10.0) -> dict:
+        buf = self._event_buffers.setdefault(method, [])
+        if buf:
+            return buf.pop(0)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._event_waiters.setdefault(method, []).append(fut)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError:
+            waiters = self._event_waiters.get(method) or []
+            self._event_waiters[method] = [w for w in waiters if w is not fut and not w.done()]
+            if not fut.done():
+                fut.cancel()
+            raise TimeoutError(f"CDP event {method} timed out after {timeout:.2f}s") from None
+
+    def clear_event_buffer(self, method: str | None = None) -> None:
+        if method is None:
+            self._event_buffers.clear()
+        else:
+            self._event_buffers.pop(method, None)
 
     async def connect(self) -> None:
         import websockets
@@ -47,6 +90,9 @@ class _AsyncCdp:
                 async for raw in self.ws:
                     msg = json.loads(raw)
                     mid = msg.get("id")
+                    if mid is None and isinstance(msg.get("method"), str):
+                        self._dispatch_event(msg["method"], msg.get("params") or {})
+                        continue
                     fut = self._pending.get(mid) if mid is not None else None
                     if fut is not None and not fut.done():
                         _log.debug("cdp response received id=%s", mid)
@@ -56,6 +102,10 @@ class _AsyncCdp:
                 for mid, fut in list(self._pending.items()):
                     if not fut.done():
                         fut.set_exception(ConnectionError("CDP connection closed"))
+                for waiters in self._event_waiters.values():
+                    for fut in waiters:
+                        if not fut.done():
+                            fut.set_exception(ConnectionError("CDP connection closed"))
 
         self._reader = asyncio.create_task(reader())
         if self.enable_runtime:
@@ -249,6 +299,15 @@ class SyncCdp:
         assert self._cdp is not None
         # Inner asyncio timeout fires first; submit margin covers thread handoff.
         return self._submit(self._cdp.call(method, params, timeout=timeout), timeout=timeout + 1.0)
+
+    def wait_event(self, method: str, *, timeout: float = 10.0) -> dict:
+        """Block until a CDP event (e.g. Page.fileChooserOpened)."""
+        assert self._cdp is not None
+        return self._submit(self._cdp.wait_event(method, timeout=timeout), timeout=timeout + 1.0)
+
+    def clear_event_buffer(self, method: str | None = None) -> None:
+        assert self._cdp is not None
+        self._cdp.clear_event_buffer(method)
 
     def evaluate(self, expression: str, await_promise: bool = True, timeout: float = 30.0) -> Any:
         if self._closed:

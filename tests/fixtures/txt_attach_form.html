@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Bridge TXT attach offline fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 2rem; display: flex; gap: 1rem; }
+    .sidebar { width: 14rem; border-right: 1px solid #ccc; padding-right: 1rem; font-size: 13px; }
+    .composer { border: 1px solid #888; padding: 1rem; max-width: 40rem; }
+    .chip { display: none; margin-top: 0.5rem; padding: 0.35rem 0.6rem; background: #e8f0fe; }
+    .chip.ready { display: inline-block; }
+    #log { white-space: pre-wrap; margin-top: 1rem; font-size: 12px; color: #333; }
+  </style>
+</head>
+<body>
+  <!-- Noise that previously false-positived stem/includes + "Загрузка…" heuristics -->
+  <aside class="sidebar" id="noise">
+    <div>Перейти к контенту</div>
+    <div>Восстановить контекст чата</div>
+    <div>Загрузка более ранних сообщений…</div>
+    <div>Project context</div>
+    <div>bridge demo without real file</div>
+  </aside>
+  <main>
+    <h1>Offline file-input fixture</h1>
+    <p>Synthetic page for CDP file-chooser intercept — not ChatGPT.</p>
+    <div class="composer" data-testid="composer">
+      <textarea id="prompt" rows="4" cols="60" placeholder="short instruction"></textarea>
+      <div>
+        <input id="file-img" type="file" accept="image/*" />
+        <input id="file" type="file" accept=".txt,text/plain" />
+        <button type="button" id="attach-btn" data-testid="attach-button">Attach TXT</button>
+        <span id="chip" class="chip" data-testid="attachment-chip" aria-label="attachment"></span>
+      </div>
+    </div>
+    <div id="log"></div>
+  </main>
+  <script>
+    const input = document.getElementById('file');
+    const chip = document.getElementById('chip');
+    const log = document.getElementById('log');
+    const btn = document.getElementById('attach-btn');
+    function refresh() {
+      const f = input.files && input.files[0];
+      if (!f) {
+        chip.classList.remove('ready');
+        chip.textContent = '';
+        log.textContent = 'no file';
+        return;
+      }
+      chip.textContent = f.name + ' (' + f.size + ' bytes)';
+      chip.classList.add('ready');
+      log.textContent = 'attached:' + f.name + ' size=' + f.size;
+      window.__BRIDGE_ATTACH__ = { name: f.name, size: f.size };
+    }
+    input.addEventListener('change', refresh);
+    btn.addEventListener('click', () => input.click());
+    refresh();
+  </script>
+</body>
+</html>

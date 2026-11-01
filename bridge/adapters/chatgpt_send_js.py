@@ -174,6 +174,22 @@ _COMMON_HELPERS = r"""
     .replace(/```[\w-]*\n?/g, '').replace(/```/g, '').replace(/`/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  // ChatGPT attachment user-turns prefix filename + "Документ/Document" before composer text.
+  // Never require the attached file body in the DOM — only the short instruction.
+  const stripAttachChrome = (s) => String(s || '')
+    .replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    .replace(/^[^\n]+\.(txt|md|pdf|docx?|json|csv)\s*\n(?:Документ|Document|File)?\s*\n?/i, '')
+    .trim();
+  const ackTextMatches = (got, expected) => {
+    const e = forAckText(expected);
+    if (!e) return false;
+    const gRaw = forAckText(got);
+    const gStrip = forAckText(stripAttachChrome(got));
+    if (gRaw === e || gStrip === e) return true;
+    // Attachment turn may keep filename chrome; require the full expected instruction.
+    if (gStrip.includes(e) || gRaw.includes(e)) return true;
+    return false;
+  };
   const ownedComposer = (token, expected) => {
     const op = readOp();
     if (!op || op.token !== token || !textsMatch(op.text, expected))
@@ -292,10 +308,14 @@ ACK_USER_TURN_JS_TMPL = r"""(() => {
   if (document.querySelector('main, [role="main"]') !== op.turnScope) return {ok:false,reason:'transcript_scope_replaced'};
   const current = listUserTurns();
   if (sameTurns(current,baseline)) return {ok:true,confirmed:false,reason:'no_new_user_turn'};
-  if (current.length !== baseline.length + 1 || !sameTurns(current.slice(0,-1),baseline))
-    return {ok:false,reason:'ambiguous_user_turn_delta'};
+  // Virtualization may drop an old prefix; require contiguous overlap with baseline tail.
+  const prefix = current.slice(0,-1);
+  const dropped = baseline.length - prefix.length;
+  if (dropped < 0 || (baseline.length > 0 && prefix.length === 0)
+      || !sameTurns(prefix, baseline.slice(dropped)))
+    return {ok:false,reason:'ambiguous_user_turn_delta',baselineCount:baseline.length,currentCount:current.length};
   const last = current[current.length-1];
-  if (baseline.some(t=>t.id === last.id) || forAckText(last.text) !== forAckText(expected))
+  if (baseline.some(t=>t.id === last.id) || !ackTextMatches(last.text, expected))
     return {ok:false,reason:'new_turn_text_or_id_mismatch'};
   return {ok:true,confirmed:true,turnId:last.id,href:location.href,id:convId()};
 })()"""

@@ -358,10 +358,40 @@ class ChromeGptProvider:
             on_status("1/3 Проверяем закреплённый чат и отправляем один раз")
 
         from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
+        from bridge.adapters.chatgpt_file_attach import materialize_prompt_attachment
+
+        composer_text = prompt
+        attachment = None
+        try:
+            packed = materialize_prompt_attachment(prompt)
+            if packed is not None:
+                attachment = packed.path
+                composer_text = packed.instruction
+                if on_event:
+                    on_event(
+                        CliEvent(
+                            "stage",
+                            "Chrome GPT TXT attach",
+                            f"full={packed.full_chars} instruction={len(composer_text)} file={packed.path.name}",
+                            provider=self.name,
+                        )
+                    )
+        except Exception as exc:  # noqa: BLE001
+            return TurnResult(
+                text="",
+                session_id=self.pin,
+                error=f"TXT attach prepare failed: {exc}",
+                outcome="error",
+                model=self.configured_model(),
+            )
 
         try:
             # Direct adapter call — NEVER durable_submit / send_journal.
-            adapter.paste_and_send(prompt, cancel=stopped)  # type: ignore[attr-defined]
+            adapter.paste_and_send(  # type: ignore[attr-defined]
+                composer_text,
+                cancel=stopped,
+                attachment=attachment,
+            )
         except AdapterSendUncertain as exc:
             msg = ("Не удалось подтвердить отправку. Сообщение могло появиться в браузере. "
                    "Не отправляйте его повторно. Техническая причина: " + str(exc))

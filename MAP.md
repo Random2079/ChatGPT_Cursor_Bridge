@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (backend hello E2E PASS; черновики, история, копирование; текущий UI DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (TXT attach в Chrome GPT adapter + Live ACK PASS; Cursor :9226 DOWN — полный disposable E2E ждёт). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -38,6 +38,17 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ offline + Live prod ACK `op_a0caade858a9`; полный GPT→Cursor→GPT ⬜ (:9226 DOWN) |
+
+## TXT attach → основной цикл — 2026-11-01
+
+- 🎯 `ChromeGptProvider` при prompt ≥2500 символов: `materialize_prompt_attachment` → короткий instruction в composer + TXT через CDP file chooser.
+- 📁 `bridge/adapters/chatgpt_file_attach.py` (production); experiment re-export сохранён. ACK: `stripAttachChrome` / `ackTextMatches` в `chatgpt_send_js.py` — не требовать тело файла в DOM.
+- ✅ Live channel Step 1: `op_a7c68030b740` (TXT→GPT JSON ok, adapter ACK тогда uncertain).
+- ✅ Live prod Step 2: `ChromeGptProvider` → attach → send → ACK **ok** → reply JSON с op/marker (`work/exp_txt_attach/live_prod_ack_smoke.json`).
+- 🐛 Plus-меню ChatGPT: строка «Добавить фото и файлы / Загрузить с компьютера» выше плюса; poll+retry+Escape; не путать с apps/plugins.
+- 🚫 ProjectLoopRunner / journal / pin / Stop / no-retry-on-uncertain — без переделки. Push/merge нет.
+- ⬜ Обычный UI-запуск: Cursor CDP :9226, один disposable E2E через runner, приёмка в окне DISARMED→ARM как раньше.
 
 ## R3 React — disposable local projects — 2026-11-01
 

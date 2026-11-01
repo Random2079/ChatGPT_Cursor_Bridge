@@ -25,12 +25,13 @@ class FakeAdapter:
         self.fail_send: Exception | None = None
         self.fail_read: Exception | None = None
 
-    def paste_and_send(self, text: str, *, cancel=None) -> None:
+    def paste_and_send(self, text: str, *, cancel=None, attachment=None) -> None:
         if self.fail_send:
             raise self.fail_send
         if cancel and cancel():
             raise AdapterSendUncertain("cancelled")
         self.sent.append(text)
+        self.attachment = attachment
         self._generating = False
 
     def is_generating(self) -> bool:
@@ -85,8 +86,23 @@ def test_chrome_gpt_send_ok_with_fake_adapter(tmp_path: Path) -> None:
     assert r.text == "hello from fake chatgpt"
     assert r.session_id == "pin-1"
     assert fake.sent == ["hi"]
+    assert getattr(fake, "attachment", None) is None
     assert "result" in events
     assert r.model == "chatgpt-web"
+
+
+def test_chrome_gpt_large_prompt_uses_txt_attachment(tmp_path: Path) -> None:
+    fake = FakeAdapter()
+    prov = ChromeGptProvider(tmp_path, pin="pin-1", adapter=fake, reply_timeout=5.0)
+    big = "PROTOCOL\n" + ("z" * 3000)
+    r = prov.send(big, session_id="pin-1")
+    assert r.outcome == "ok"
+    assert len(fake.sent) == 1
+    assert len(fake.sent[0]) < len(big)
+    assert "Bridge context file attached" in fake.sent[0]
+    assert fake.attachment is not None
+    assert Path(fake.attachment).is_file()
+    assert Path(fake.attachment).read_text(encoding="utf-8") == big
 
 
 def test_chrome_gpt_uncertain_no_retry(tmp_path: Path) -> None:

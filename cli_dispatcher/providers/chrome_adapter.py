@@ -9,21 +9,21 @@ from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
 from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
 from bridge.adapters import chatgpt_send_js as shared
 
-_OLD_DELTA = '''  if (current.length !== baseline.length + 1 || !sameTurns(current.slice(0,-1),baseline))
-    return {ok:false,reason:'ambiguous_user_turn_delta'};'''
-_NEW_DELTA = '''  const prefix = current.slice(0,-1);
-  // Virtualization may remove only an old prefix. No overlap means no proof.
-  const dropped = baseline.length - prefix.length;
-  if (dropped < 0 || (baseline.length > 0 && prefix.length === 0)
-      || !sameTurns(prefix, baseline.slice(dropped)))
-    return {ok:false,reason:'ambiguous_user_turn_delta',baselineCount:baseline.length,currentCount:current.length};'''
+# Shared chatgpt_send_js ACK now includes virtualization-tolerant delta + attachment
+# text matching. Keep this hook for phase budgets / future patches only.
+_SHARED_ACK_DELTA_MARK = "const prefix = current.slice(0,-1);"
 
 
 def dispatcher_phase(expression: str, phase: str) -> str:
     if phase == 'ack':
-        if expression.count(_OLD_DELTA) != 1:
-            raise AdapterSendUncertain('Dispatcher ACK template changed; refuse retry')
-        expression = expression.replace(_OLD_DELTA, _NEW_DELTA)
+        if _SHARED_ACK_DELTA_MARK not in expression:
+            raise AdapterSendUncertain(
+                'Dispatcher ACK template missing shared virtualization delta; refuse retry'
+            )
+        if 'ackTextMatches' not in expression:
+            raise AdapterSendUncertain(
+                'Dispatcher ACK template missing attachment ackTextMatches; refuse retry'
+            )
     return expression
 
 
@@ -41,7 +41,7 @@ def reply_js(pin, turn_id, text):
       if(!op || !op.submitted || op.turnScope !== main || !textsMatch(op.text, wantedText))
         return {ok:false,reason:'reply_operation_changed'};
       const users=listUserTurns();
-      const index=users.findIndex(t=>t.id===wantedId && forAckText(t.text)===forAckText(wantedText));
+      const index=users.findIndex(t=>t.id===wantedId && ackTextMatches(t.text, wantedText));
       if(index<0) return {ok:false,reason:'acknowledged_user_not_visible'};
       const heads=[...main.querySelectorAll('h4.sr-only, h5.sr-only, h6.sr-only')].filter(h=>
         userLabel(headerLabel(h)) || assistantLabel(headerLabel(h)));

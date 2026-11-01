@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import secrets
 import math
+import secrets
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from bridge.adapters.base import (
     AdapterAmbiguity,
@@ -277,6 +278,7 @@ class ChatGPTCdpAdapter(AgentAdapter):
         self, text: str, *, cancel: Callable[[], bool] | None = None,
         send_button_timeout: float | None = None, ack_timeout: float | None = None,
         poll_interval: float | None = None,
+        attachment: Path | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel)
         if not isinstance(text, str) or not text.strip():
@@ -294,13 +296,49 @@ class ChatGPTCdpAdapter(AgentAdapter):
         if not lock.acquire(blocking=False):
             raise AdapterAmbiguity("ChatGPT send already in progress; refuse concurrent send")
         try:
-            self._send_phases(text, cancel=cancel, btn_timeout=btn_t, ack_timeout=ack_t, poll=poll)
+            self._send_phases(
+                text,
+                cancel=cancel,
+                btn_timeout=btn_t,
+                ack_timeout=ack_t,
+                poll=poll,
+                attachment=attachment,
+            )
         finally:
             lock.release()
+
+    def _attach_file_before_insert(
+        self,
+        path: Path,
+        *,
+        cancel: Callable[[], bool] | None,
+    ) -> None:
+        from bridge.adapters.chatgpt_file_attach import (
+            AmbiguousFileInput,
+            AttachmentTimeout,
+            CdpFileAttach,
+            NoEligibleFileInput,
+        )
+
+        helper = CdpFileAttach(self._cdp)
+        try:
+            helper.attach_via_file_chooser([Path(path)], chooser_timeout_s=10.0)
+            helper.wait_attachment_ready(Path(path).name, timeout_s=45.0, cancel=cancel)
+        except (AmbiguousFileInput, NoEligibleFileInput) as exc:
+            raise AdapterAmbiguity(f"ChatGPT TXT attach blocked: {exc}") from exc
+        except AttachmentTimeout as exc:
+            raise AdapterSendUncertain(
+                f"ChatGPT TXT attach not confirmed; refuse retry ({exc})"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise AdapterSendUncertain(
+                f"ChatGPT TXT attach failed; refuse retry ({type(exc).__name__}: {exc})"
+            ) from exc
 
     def _send_phases(
         self, text: str, *, cancel: Callable[[], bool] | None,
         btn_timeout: float, ack_timeout: float, poll: float,
+        attachment: Path | None = None,
     ) -> None:
         pinned = self.pinned_conversation_id or ""
         token = secrets.token_hex(16)
@@ -312,6 +350,10 @@ class ChatGPTCdpAdapter(AgentAdapter):
             or not isinstance(t.get("text"), str) for t in turns)
             or len({t["id"] for t in turns}) != len(turns)):
             raise AdapterAmbiguity("ChatGPT baseline turn identities invalid")
+        if attachment is not None:
+            self._raise_if_cancelled(cancel)
+            self._attach_file_before_insert(Path(attachment), cancel=cancel)
+            self._raise_if_cancelled(cancel)
         self._evaluate_send_phase(insert_js(text,pinned,token,turns), phase="insert", cancel=cancel)
         deadline = time.monotonic() + btn_timeout
         while True:
