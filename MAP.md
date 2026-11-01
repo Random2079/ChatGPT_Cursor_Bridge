@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (owner-approved v3: UI E2E UNCERTAIN на upload_ready; modern composer scope исправлен offline; DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (TXT readiness подтверждён на настоящей карточке с пустым FileList; новый UI v4 FAIL на activation hidden до Send; DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -38,7 +38,17 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
-| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ menu/chooser/set_file в v3; полный UI E2E **UNCERTAIN upload_ready**, 0 executor; не повторять |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ real READY с очищенным FileList; v4 UI **FAIL activation hidden**, до upload/Send/Cursor; полного E2E нет |
+
+## TXT readiness — реальный composer после f64efd3
+
+- Доказана причина `composer_scope_missing`: реальный editor — `<div class=ProseMirror contenteditable=true role=textbox>` **без id/testid**. Ancestry read сохранён в `work/txt-readiness-dom-20261101.json`. Теперь селектор соответствует semantic textbox send adapter, видимые editor должны быть уникальны.
+- Реальный выбранный TXT `bridge_context_op_e1be90f5bb62.txt` оказался загружен, хотя React очистил `input.files`. Состояние считывается по **реальной composer-attachment карточке**, точному имени, отсутствию progress/error и двум settled samples, не по одному FileList/тексту. Структура карточки и READY сохранены.
+- Найдены две stale synthetic карточки v2/v3. Новый probe правильно отказал `unexpected_attachments`; после удаления только старой v2 (CDP mouseMoved→press→release) оставшийся v3 дал cardCount=1, READY=true, inputHits=[]/fileOk=false. Proof: `work/txt-single-card-proof-20261101.json`. Для нового E2E удалена только эта собственная v3 карточка из draft; файлы/сообщения/journals не удалялись, SHA journals неизменён. Composer затем пуст, cards=0.
+- Защита от ложного PASS: упоминание имени/старая история не считаются карточкой, лишние файлы и upload-error блокируют без polling retry, spinner/progress блокируют готовность. Никакой архитектуры/UI/journal rewrite; CDP mouse path добавлен hover/mouseMoved для hover-only controls.
+- По новому текущему разрешению выполнен один новый v4 UI start→preview→confirm с отдельной пустой sessions и новой песочницей. Task **28cda3cf-8136-40c8-84f8-ac2968ad306c**: **FAIL до upload/insert/Send** — `attachment target remains hidden after Page.bringToFront`. Cursor=0, файла результата нет. ARM=false; old hello/seeds/main history/sessions unchanged. Повторных отправок нет.
+- Новый отдельный блокер полного E2E — активация Chrome из настоящего UI. Readiness реального disposable TXT доказан отдельно; не выдавать это за полный E2E. Evidence v4: `work/txt-ui-e2e-20261101-v4/result.json`. Подробности: [readiness report](docs/reports/2026-11-01-txt-readiness-cdp.md).
+- Проверки финального readiness: **43 offline passed, 2 CDP-fixture deselected**; actual existing TXT stable proof выше. Diff-check чистый.
 
 ## TXT — меню и настоящая UI-приёмка после 39d300c
 

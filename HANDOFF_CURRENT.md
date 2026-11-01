@@ -1,4 +1,9 @@
-## TXT UI acceptance — 2026-11-01 (текущий снимок)
+## TXT readiness — актуальный снимок после f64efd3
+
+Реально доказано: у текущего ProseMirror нет id/testid; probe теперь находит unique semantic textbox. React очистил input.files, но v3 TXT был загружен: actual composer card READY=true/cardCount1/inputHits[] в work/txt-single-card-proof-20261101.json. Две stale карточки теперь fail-closed (ранний риск ложного PASS закрыт). Readiness требует настоящую карточку, точное имя, нет progress/error, 2 settled reads; текст/история не PASS.
+Только собственные синтетические карточки v2/v3 убраны из draft, файлы и журналы сохранены/SHA journals unchanged. По текущему новому разрешению v4 UI прошёл start→preview→confirm, затем FAIL activation hidden **до upload/Send**, task28cda3cf-8136-40c8-84f8-ac2968ad306c, Cursor0, ARMfalse. После никакой повторной отправки. Полного E2E нет; следующий блокер активация Chrome. Техника docs/reports/2026-11-01-txt-readiness-cdp.md; очередь MAP.
+
+## TXT UI acceptance — 2026-11-01 (предыдущий снимок)
 
 Ян явно разрешил новый v3: task4a8ae6a5-e483-4bed-86c4-bf02166c8b12 UNCERTAIN **upload_ready**, не доказанно visibility. Меню/chooser/set_file пройдены, insert/Send/Cursor=0; ARM=false, история/hello/sessions неизменны. После uncertain нет повторов. RO probe показал composer_scope_missing; добавлен modern ComposerLayoutRoot-* root по контракту send adapter и regression без form. Исправление только offline, полного PASS нет. Evidence work/txt-ui-e2e-20261101-v3. Старые 3s ошибки без phase не приписывать visibility как установленный факт.
 

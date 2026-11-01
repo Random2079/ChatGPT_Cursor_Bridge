@@ -37,7 +37,7 @@ def dom_eval(html, expression):
     ('<span>prefix_context.txt</span>', '', '', False),
 ])
 def test_upload_ready_requires_exact_settled_composer_chip(chip, busy, history, ready):
-    html = f'<main>{history}</main><form><textarea id="prompt-textarea"></textarea><input type="file">{chip}{busy}</form>'
+    html = f'<main>{history}</main><form><textarea id="prompt-textarea"></textarea><input type="file"><span data-testid="attachment-chip">{chip}{busy}</span></form>'
     result = dom_eval(html, probe_attachment_ready_js('context.txt'))
     assert result['ready'] is ready
 
@@ -51,10 +51,36 @@ def test_duplicate_upload_controls_remain_ambiguous():
 
 
 def test_modern_composer_without_form_has_upload_scope():
-    html = '<div class="ComposerLayoutRoot-main"><div><p id="prompt-textarea" contenteditable="true"></p></div><span>context.txt</span></div>'
+    html = '<div class="ComposerLayoutRoot-main"><div><p contenteditable="true" role="textbox" class="ProseMirror"></p></div><span data-testid="attachment-chip">context.txt</span></div>'
     result = dom_eval(html, probe_attachment_ready_js('context.txt'))
     assert result['ready'] is True
     assert result['chipOk'] is True
+
+
+def test_multiple_editors_cannot_confirm_attachment():
+    html = '<form><textarea></textarea><div role="textbox" contenteditable="true"></div><span>context.txt</span></form>'
+    result = dom_eval(html, probe_attachment_ready_js('context.txt'))
+    assert result['ready'] is False
+    assert result['reason'] == 'ambiguous_composer'
+
+
+@pytest.mark.parametrize('extra,reason', [
+    ('<span data-testid="attachment-chip">other.txt</span>','unexpected_attachments'),
+    ('','no_exact_file'),
+])
+def test_plain_text_or_foreign_attachment_cannot_pass(extra, reason):
+    card = '<span data-testid="attachment-chip">context.txt</span>' if extra else ''
+    html = '<form><textarea></textarea><span>context.txt</span>'+card+extra+'</form>'
+    result = dom_eval(html, probe_attachment_ready_js('context.txt'))
+    assert not result['ready']
+    assert result['reason'] == reason
+
+
+def test_error_card_cannot_pass():
+    html = '<form><textarea></textarea><span data-testid="attachment-chip"><span>context.txt</span><span role="alert">Ошибка загрузки</span></span></form>'
+    result = dom_eval(html, probe_attachment_ready_js('context.txt'))
+    assert not result['ready']
+    assert result['reason'] == 'upload_failed'
 
 
 def test_failed_activation_never_clicks_hidden_target(monkeypatch):
@@ -126,6 +152,19 @@ def test_wrong_file_size_never_becomes_ready():
     helper.probe_attachment = lambda name: {'ready':True,'inputHits':[{'size':21}]}
     with pytest.raises(AmbiguousFileInput, match='size differs'):
         helper.wait_attachment_ready('context.txt', expected_size=20)
+
+
+@pytest.mark.parametrize('reason',['unexpected_attachments','upload_failed'])
+def test_bad_card_state_stops_without_poll_retry(reason):
+    helper = CdpFileAttach(None)
+    calls = []
+    def probe(name):
+        calls.append(name)
+        return {'ready':False,'reason':reason}
+    helper.probe_attachment = probe
+    with pytest.raises(AmbiguousFileInput,match=reason):
+        helper.wait_attachment_ready('context.txt')
+    assert calls == ['context.txt']
 
 
 def test_adapter_reports_exact_phase_without_retry(tmp_path, monkeypatch):

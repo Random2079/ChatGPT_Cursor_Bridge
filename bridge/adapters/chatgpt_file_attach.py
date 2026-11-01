@@ -76,7 +76,15 @@ ATTACHMENT_READY_JS = r"""
 (() => {
   const want = String(%NAME%);
   const wantLower = want.toLowerCase();
-  const composer = document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"], #prompt');
+  // ChatGPT's current ProseMirror textbox has NO id/testid. Match the same
+  // semantic textbox as the send adapter, and fail closed on multiple editors.
+  const composers = [...new Set(document.querySelectorAll(
+    '#prompt-textarea, [data-testid="prompt-textarea"], #mobile-composer-prompt, [contenteditable="true"][role="textbox"], textarea'
+  ))].filter(e => e.getClientRects().length && !e.disabled && !e.readOnly
+    && e.getAttribute('contenteditable') !== 'false');
+  if (composers.length !== 1) return {ok:true,ready:false,
+    reason:composers.length ? 'ambiguous_composer' : 'composer_missing',inputHits:[],chipHits:[]};
+  const composer = composers[0];
   // Same modern composer roots as composerScopeRoot in chatgpt_send_js.
   const scope = composer && (composer.closest('[data-composer-body]')
     || composer.closest('[class*="ComposerLayoutRoot-"]')
@@ -106,73 +114,36 @@ ATTACHMENT_READY_JS = r"""
     }
   }
 
-  // Short labels only — reject sidebar/page dumps (len > 160).
-  const chipHitsRaw = [];
-  const nodes = scope.querySelectorAll(
-    '[data-testid*="file"], [data-testid*="attachment"], [data-testid="attachment-chip"], span, button, a, label'
-  );
-  for (const el of nodes) {
-    if (!el.getClientRects().length) continue;
-    const t = String(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-    if (!t || t.length > 160) continue;
-    if (!mentionsWant(t)) continue;
-    // Guard: "контекст" must not satisfy want "bridge_context.txt"
-    if (!t.toLowerCase().includes(wantLower)) continue;
-    chipHitsRaw.push({text: t.slice(0, 160), tag: el.tagName});
-  }
-  // Dedup identical labels (ChatGPT duplicates spans).
-  const seenChip = new Set();
-  const chipHits = [];
-  for (const hit of chipHitsRaw) {
-    const k = hit.text.toLowerCase();
-    if (seenChip.has(k)) continue;
-    seenChip.add(k);
-    chipHits.push(hit);
-  }
-
-  let uploading = false;
-  for (const hit of chipHits) {
-    const low = hit.text.toLowerCase();
-    if (
-      /uploading|upload in progress|processing file/i.test(hit.text)
-      || (low.includes('загрузка') && low.includes(wantLower))
-    ) {
-      uploading = true;
-      break;
-    }
-  }
-  if (scope.querySelector('[data-testid*="upload"][aria-busy="true"], [class*="uploading"], [role="progressbar"], [aria-busy="true"], .animate-spin')) {
-    uploading = true;
-  }
-
+  // Only real composer file cards count. Plain "контекст" or a filename mention is not a chip.
+  const foundCards = [...scope.querySelectorAll(
+    '[class~="group/composer-attachment"], [data-testid="attachment-chip"]'
+  )].filter(e => e.getClientRects().length);
+  const cards = foundCards.filter(e => !foundCards.some(p => p !== e && p.contains(e)));
+  const matchesCard = card => {
+    const labels = [...card.querySelectorAll('button[aria-label]')].map(e => e.getAttribute('aria-label'));
+    return labels.some(exactName) || mentionsWant(card.textContent || '')
+      || [...card.querySelectorAll('span, [title]')].some(e =>
+        exactName(String(e.getAttribute('title') || e.textContent || '').trim()));
+  };
+  const matched = cards.filter(matchesCard);
+  const chipHits = matched.map(e => ({text: String(e.textContent || '').trim().slice(0,160), tag:e.tagName}));
+  const uploading = !!scope.querySelector(
+    '[data-testid*="upload"][aria-busy="true"], [class*="uploading"], [role="progressbar"], [aria-busy="true"], [class*="animate-spin"]'
+  ) || matched.some(e => /uploading|upload in progress|processing file|загрузка/i.test(e.textContent || ''));
+  const failed = matched.some(e => e.querySelector('[data-state="error"], [data-status="error"], [role="alert"]')
+    || /upload failed|failed to upload|ошибка загрузки|не удалось загрузить|повторить загрузку/i.test(e.textContent || '')
+    || [...e.querySelectorAll('button')].some(b => /retry upload|повторить загрузку/i.test(b.getAttribute('aria-label') || '')));
   const fileOk = inputHits.length === 1;
-  // ChatGPT often clears input.files after taking the File into its uploader —
-  // exact basename chip(s) are then the credible signal (once not uploading).
-  const settledChips = chipHits.filter(h => {
-    const low = h.text.toLowerCase();
-    return !(low.includes('загрузка') && low.includes(wantLower));
-  });
-  const chipOk = settledChips.length >= 1 && settledChips.length <= 2;
+  const chipOk = matched.length === 1;
   let reason = 'ok';
   if (inputHits.length > 1) reason = 'ambiguous_input_files';
+  else if (cards.length > 1) reason = 'unexpected_attachments';
+  else if (failed) reason = 'upload_failed';
   else if (uploading) reason = 'still_uploading';
-  else if (settledChips.length === 0) reason = 'no_exact_file';
-  else if (settledChips.length > 2) reason = 'ambiguous_chips';
-
-  // input.files means selected, not uploaded. Require the rendered composer chip.
-  const ready = inputHits.length <= 1 && !uploading && chipOk;
-  return {
-    ok: true,
-    ready: !!ready,
-    reason,
-    fileOk,
-    chipOk,
-    uploading,
-    inputHits,
-    chipHits,
-    settledChips,
-    want,
-  };
+  else if (!chipOk) reason = 'no_exact_file';
+  const ready = inputHits.length <= 1 && cards.length === 1 && chipOk && !uploading && !failed;
+  return {ok:true,ready,reason,fileOk,chipOk,uploading,failed,inputHits,chipHits,
+    settledChips:uploading || failed ? [] : chipHits,cardCount:cards.length,want};
 })()
 """
 
@@ -581,7 +552,8 @@ class CdpFileAttach:
             raise RuntimeError(f"no box model for node {node_id}")
         xs, ys = content[0::2], content[1::2]
         x, y = sum(xs) / len(xs), sum(ys) / len(ys)
-        for typ in ("mousePressed", "mouseReleased"):
+        # Hover first: controls such as attachment removal become interactive on hover.
+        for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
             self.cdp.call(
                 "Input.dispatchMouseEvent",
                 {
@@ -967,6 +939,8 @@ class CdpFileAttach:
             if cancel and cancel():
                 raise RuntimeError("attachment wait cancelled")
             last = self.probe_attachment(filename)
+            if last.get('reason') in ('unexpected_attachments', 'upload_failed'):
+                raise AmbiguousFileInput(f"attachment requires attention: {last['reason']}")
             if expected_size is not None and any(h.get('size') != expected_size for h in last.get('inputHits', [])):
                 raise AmbiguousFileInput('attached file size differs from selected TXT')
             if last.get("ready"):
