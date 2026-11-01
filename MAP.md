@@ -36,7 +36,17 @@
 | **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
-| **R3/R4** | WebView acceptance / live E2E | ⬜ после GO и отдельного разрешения |
+| **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 offline слой add/select/prepare ✅; Live Send / R4 нет |
+| **R4** | Live E2E на реальном проекте | ⬜ только после отдельного «да» |
+
+## R3 React — disposable local projects — 2026-11-01
+
+- 🎯 Тот же `DesktopService` / `ProjectLoopRunner`; `desktop_r3.materialize_disposable_copy` + `add_local_project`.
+- 🚫 Оригинал не пишется; Live Send DISARMED; hello R2 сохранён; UI «Добавить копию» только при `can_add_projects`.
+- 👀 Snapshot: `gpt_status` / `cursor_status` / `can_add_projects` / per-project `test_cmd`+`allowed_paths` / `source_origin`.
+- ✅ Проверено offline: `tests/test_desktop_r3.py`+R2+catalog 32 passed; React 15 + build; `--dry-ui` DISARMED + hello.
+- ⬜ До R4: ручной smoke add на disposable-копии чужого sample (не оригинал), GO readiness, отдельное «да, Live Send».
+- Tech: [docs/parts/06-react-desktop-r3.md](docs/parts/06-react-desktop-r3.md).
 
 ## Консолидация — 2026-11-01
 

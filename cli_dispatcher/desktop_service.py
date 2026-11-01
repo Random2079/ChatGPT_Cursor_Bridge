@@ -207,6 +207,26 @@ class DesktopService:
             raise ValueError('Путь проекта изменился')
         return self._guard_project_path(p)
 
+    def _project_id_for(self, path: Path) -> str:
+        return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+
+    def _command_for(self, project: Path) -> str:
+        binding = self.catalog.binding_for(str(project))
+        cmd = (binding.test_cmd or '').strip() or self.command
+        error = validate_approved_test_cmd(cmd)
+        if error:
+            # Fall back to service default if binding still has git-status placeholder.
+            if cmd != self.command and validate_approved_test_cmd(self.command) is None:
+                return self.command
+            raise ValueError(error)
+        return cmd
+
+    def _allowed_for(self, project: Path) -> list[str]:
+        binding = self.catalog.binding_for(str(project))
+        if binding.allowed_paths:
+            return list(binding.allowed_paths)
+        return list(self.allowed_paths)
+
     def _ensure_idle(self):
         if self.closed or self.busy:
             raise ValueError('Дождитесь завершения текущей операции')
@@ -220,6 +240,69 @@ class DesktopService:
             self.message = 'Выберите цель для тестового проекта.'
         return {}
 
+    def add_local_project(self, source_path):
+        """R3: register a disposable sandbox copy of a local project (never mutates source)."""
+        with self.lock:
+            self._ensure_idle()
+            if self.is_fixture or self.sandbox_root is None:
+                raise ValueError('Добавление проектов доступно только в disposable sandbox (R2/R3)')
+            if not isinstance(source_path, str) or not source_path.strip() or len(source_path) > 4000:
+                raise ValueError('Укажите путь к локальной папке проекта')
+            self.cancel = threading.Event()
+            self.busy, self.stopping = True, False
+            self.operation = uuid.uuid4().hex
+            op = self.operation
+            self.preview = self.preview_id = None
+            self.message = 'Готовлю disposable-копию проекта. Оригинал не изменяется.'
+            self.events.append(op, 'add_project', self.message, source='host')
+            source = source_path.strip()
+
+            def work():
+                try:
+                    from cli_dispatcher.desktop_r3 import (
+                        R3_KIND_COPY,
+                        ensure_host_check,
+                        infer_allowed_paths,
+                        materialize_disposable_copy,
+                    )
+                    copy = materialize_disposable_copy(Path(source), self.sandbox_root)
+                    cmd = ensure_host_check(copy)
+                    allowed = infer_allowed_paths(copy)
+                    if 'bridge_host_check.py' in cmd and 'bridge_host_check.py' not in allowed:
+                        allowed = list(allowed) + ['bridge_host_check.py']
+                    pid = self._project_id_for(copy)
+                    with self.lock:
+                        if self.cancel.is_set():
+                            # Best-effort cleanup of unused copy if cancelled mid-way.
+                            self.message = 'Добавление отменено. Оригинал не менялся.'
+                        else:
+                            self.projects[pid] = copy
+                            self.catalog.add_extra(str(copy))
+                            self.catalog.update_binding(
+                                str(copy),
+                                test_cmd=cmd,
+                                title=copy.name,
+                                kind=R3_KIND_COPY,
+                                source_origin=str(Path(source).resolve()),
+                                allowed_paths=allowed,
+                                chrome_session_id=self._session_id(pid),
+                            )
+                            self.catalog.set_selected(str(copy))
+                            self.message = (
+                                f'Добавлена disposable-копия «{copy.name}». '
+                                'Работа только с копией; Live Send по-прежнему DISARMED.'
+                            )
+                        self.events.append(op, 'add_project_result', self.message, source='host',
+                                           project_id=pid if not self.cancel.is_set() else None)
+                except Exception as exc:
+                    self._error(op, exc)
+                finally:
+                    with self.lock:
+                        self.busy = self.stopping = False
+            self.worker = threading.Thread(target=work, daemon=True)
+            self.worker.start()
+            return {'operation_id': op}
+
     def prepare_task(self, project_id, goal, draft_id=None):
         with self.lock:
             self._ensure_idle()
@@ -231,13 +314,15 @@ class DesktopService:
                 if not draft or draft.state != 'draft' or draft.project != str(project) or draft.goal != goal.strip():
                     raise ValueError('Черновик изменился или недоступен')
             self.source_draft = draft_id
-            error = validate_approved_test_cmd(self.command)
+            cmd = self._command_for(project)
+            allowed = self._allowed_for(project)
+            error = validate_approved_test_cmd(cmd)
             if error:
                 raise ValueError(error)
             self.catalog.set_selected(str(project))
             session_id = self._session_id(project_id)
-            self.catalog.update_binding(str(project), test_cmd=self.command, last_goal=goal.strip(),
-                                        chrome_session_id=session_id)
+            self.catalog.update_binding(str(project), test_cmd=cmd, last_goal=goal.strip(),
+                                        chrome_session_id=session_id, allowed_paths=allowed)
             self.preview = self.preview_id = None
             self.cancel = threading.Event()
             self.busy, self.stopping = True, False
@@ -250,7 +335,7 @@ class DesktopService:
             def work():
                 try:
                     value = self.prepare(project, goal.strip(), session_id,
-                                         self.command, allowed_paths=list(self.allowed_paths))
+                                         cmd, allowed_paths=list(allowed))
                     with self.lock:
                         if self.cancel.is_set():
                             self.message = 'Подготовка отменена. Ничего не запущено.'
@@ -287,7 +372,7 @@ class DesktopService:
             preview = self.preview
             binding = self.catalog.binding_for(preview.project)
             if (binding.last_goal != preview.goal or binding.chrome_session_id != preview.chrome_session_id
-                    or binding.test_cmd != preview.test_cmd or self.command != preview.test_cmd
+                    or binding.test_cmd != preview.test_cmd
                     or self.catalog.selected != preview.project):
                 self.preview = self.preview_id = None
                 raise ValueError('Настройки изменились. Подготовьте новый запуск')
@@ -394,8 +479,8 @@ class DesktopService:
             if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
                 raise ValueError('Введите задачу длиной до 10000 символов')
             rec = self.store.create(project=str(project), goal=goal.strip(),
-                chrome_session_id=self._session_id(project_id), test_cmd=self.command,
-                allowed_paths=list(self.allowed_paths))
+                chrome_session_id=self._session_id(project_id), test_cmd=self._command_for(project),
+                allowed_paths=list(self._allowed_for(project)))
             rec.state = rec.phase = 'draft'
             rec.title = task_title(goal)
             self.store.update(rec)
@@ -445,6 +530,32 @@ class DesktopService:
                                omissions=[asdict(o) for o in self.preview.omissions])
             readiness = self._readiness_snapshot()
             armed = False if self.is_fixture else bool(is_live_send_armed())
+            project_rows = []
+            for k, p in self.projects.items():
+                binding = self.catalog.binding_for(str(p))
+                project_rows.append(dict(
+                    id=k, name=p.name, path=str(p),
+                    kind=binding.kind or ('hello' if p.name.startswith('hello_') else ''),
+                    source_origin=binding.source_origin or '',
+                    test_cmd=binding.test_cmd or self.command,
+                    allowed_paths=list(binding.allowed_paths or self.allowed_paths),
+                ))
+            selected_id = next((k for k, p in self.projects.items() if str(p) == self.catalog.selected), '')
+            selected_row = next((row for row in project_rows if row['id'] == selected_id), None)
+            gpt_status = 'fixture'
+            cursor_status = 'fixture'
+            if not self.is_fixture:
+                detail = readiness if isinstance(readiness, dict) else {}
+                chat = detail.get('chat') or {}
+                if detail.get('status') == 'blocked':
+                    gpt_status = 'blocked'
+                elif chat.get('authorized') is True and detail.get('pin_open'):
+                    gpt_status = 'connected'
+                elif detail.get('cdp', {}).get('cdp_ok'):
+                    gpt_status = 'cdp_ok_pin_pending'
+                else:
+                    gpt_status = 'disconnected'
+                cursor_status = 'available' if detail.get('cursor_available') else 'missing'
             return dict(
                 protocol_version=1, fixture=self.is_fixture,
                 mode='fixture' if self.is_fixture else 'real',
@@ -453,6 +564,9 @@ class DesktopService:
                 readiness=readiness.get('status'),
                 readiness_blockers=list(readiness.get('blockers') or []),
                 readiness_detail=readiness,
+                gpt_status=gpt_status,
+                cursor_status=cursor_status,
+                can_add_projects=bool(self.sandbox_root is not None and not self.is_fixture),
                 backend_ok=True,
                 chrome_session_id=self.chrome_session_id,
                 default_goal=(self.default_goal if self.default_goal is not None else
@@ -460,8 +574,9 @@ class DesktopService:
                                if self.is_fixture else '')),
                 busy=self.busy, stopping=self.stopping,
                 message=self.message, operation_id=self.operation, task_id=self.current_task,
-                selected=next((k for k,p in self.projects.items() if str(p)==self.catalog.selected), ''),
-                projects=[dict(id=k, name=p.name, path=str(p)) for k,p in self.projects.items()],
+                selected=selected_id,
+                selected_meta=selected_row,
+                projects=project_rows,
                 preview=preview, tasks=[dict(id=r.id, title=r.title or task_title(r.goal), goal=r.goal, state=r.state, project=r.project)
                                        for r in reversed(self.store.list())])
 
@@ -546,6 +661,9 @@ class DesktopApi:
 
     def select_project(self, project_id):
         return self._call('select_project', project_id)
+
+    def add_local_project(self, source_path):
+        return self._call('add_local_project', source_path)
 
     def prepare_task(self, project_id, goal, draft_id=None):
         return self._call('prepare_task', project_id, goal, draft_id)

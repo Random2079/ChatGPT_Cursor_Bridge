@@ -11,7 +11,8 @@ import argparse
 import os
 from pathlib import Path
 
-from cli_dispatcher.desktop_r2 import DEFAULT_PIN_HINT, default_r2_data_dir, make_r2_service
+from cli_dispatcher.desktop_r2 import DEFAULT_PIN_HINT, default_r2_data_dir
+from cli_dispatcher.desktop_r3 import make_r3_service
 from cli_dispatcher.live_send_auth import is_live_send_armed, disarm_live_send, arm_live_send
 from cli_dispatcher.react_win_taskbar_r2 import apply_to_webview_window as apply_r2_taskbar
 from cli_dispatcher.react_win_taskbar_r2 import set_process_aumid as set_r2_aumid
@@ -45,14 +46,17 @@ def main():
         arm_live_send(confirm_phrase=args.live_send_confirm, reason='explicit-owner-cli')
     # Never auto-arm. Explicit owner CLI only (not invoked here).
     set_r2_aumid()
-    service = make_r2_service(args.data_dir, pin=args.pin, port=args.port)
+    # R3 wraps R2 hello + disposable local copies; same runner / DISARMED default.
+    service = make_r3_service(args.data_dir, pin=args.pin, port=args.port)
     snap = service.get_snapshot()
     if args.dry_ui:
         print(
-            f"R2 dry-ui: sandbox={snap.get('sandbox')} fixture={snap.get('fixture')} "
+            f"R3 dry-ui: sandbox={snap.get('sandbox')} fixture={snap.get('fixture')} "
             f"mode={snap.get('mode')} readiness={snap.get('readiness')} "
             f"live_send_armed={snap.get('live_send_armed')} "
             f"(process_armed={is_live_send_armed()}) "
+            f"gpt={snap.get('gpt_status')} cursor={snap.get('cursor_status')} "
+            f"can_add={snap.get('can_add_projects')} projects={len(snap.get('projects') or [])} "
             f"project={snap['projects'][0]['path']} pin={snap.get('chrome_session_id')} "
             f"data_dir={args.data_dir}"
         )

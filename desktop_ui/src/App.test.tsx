@@ -90,9 +90,12 @@ test('missing bridge object clears previously ready status',async()=>{
 
 test('real disarmed displays verified Chrome and Stop only cancels current preparation',async()=>{
  const s={...state(),fixture:false,mode:'real',busy:true,readiness:'disarmed',live_send_armed:false,
+   gpt_status:'connected',cursor_status:'available',can_add_projects:true,
    readiness_detail:{chat:{authorized:true,draft_chars:0}},message:'Собираю контекст. Отправок нет.'};
  const calls=bridge(s);render(<App/>);
- expect(await screen.findByText(/Chrome GPT: подключён/)).toBeTruthy();
+ expect(await screen.findByText(/GPT: подключён/)).toBeTruthy();
+ expect(screen.getByText(/Cursor: доступен/)).toBeTruthy();
+ expect(screen.getByText('Добавить копию')).toBeTruthy();
  expect(screen.getByText('Реальный режим · Live Send DISARMED')).toBeTruthy();
  fireEvent.click(screen.getByText('Остановить'));
  await waitFor(()=>expect(calls.filter(x=>x[0]==='stop_task')).toHaveLength(1));

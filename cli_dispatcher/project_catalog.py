@@ -34,6 +34,10 @@ class ProjectBinding:
     test_cmd: str = "git status --short"
     last_goal: str = ""
     title: str = ""
+    # R3: disposable copy metadata (empty for plain/hello entries).
+    kind: str = ""
+    source_origin: str = ""
+    allowed_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -112,12 +116,18 @@ class ProjectCatalog:
     def binding_for(self, path: str) -> ProjectBinding:
         key = str(Path(path).resolve()) if path else ""
         raw = self._data.bindings.get(key) or self._data.bindings.get(path) or {}
+        allowed = raw.get("allowed_paths") or []
+        if not isinstance(allowed, list):
+            allowed = []
         return ProjectBinding(
             path=key or path,
             chrome_session_id=raw.get("chrome_session_id") or None,
             test_cmd=str(raw.get("test_cmd") or "git status --short"),
             last_goal=str(raw.get("last_goal") or ""),
             title=str(raw.get("title") or Path(path).name if path else ""),
+            kind=str(raw.get("kind") or ""),
+            source_origin=str(raw.get("source_origin") or ""),
+            allowed_paths=[str(x) for x in allowed if str(x).strip()],
         )
 
     def update_binding(
@@ -128,6 +138,9 @@ class ProjectCatalog:
         test_cmd: str | None = None,
         last_goal: str | None = None,
         title: str | None = None,
+        kind: str | None = None,
+        source_origin: str | None = None,
+        allowed_paths: list[str] | None = None,
         clear_chrome: bool = False,
     ) -> ProjectBinding:
         key = str(Path(path).resolve())
@@ -142,9 +155,17 @@ class ProjectCatalog:
             cur.last_goal = last_goal
         if title is not None:
             cur.title = title
-        self._data.bindings[key] = {
-            k: v for k, v in asdict(cur).items() if k != "path" and v not in (None, "")
-        }
+        if kind is not None:
+            cur.kind = kind
+        if source_origin is not None:
+            cur.source_origin = source_origin
+        if allowed_paths is not None:
+            cur.allowed_paths = [str(x) for x in allowed_paths if str(x).strip()]
+        payload = {k: v for k, v in asdict(cur).items() if k != "path" and v not in (None, "", [])}
+        # Keep empty list omitted unless explicitly set with values.
+        if cur.allowed_paths:
+            payload["allowed_paths"] = list(cur.allowed_paths)
+        self._data.bindings[key] = payload
         # Keep empty chrome_session_id omitted; path stored as key.
         self.save()
         return cur

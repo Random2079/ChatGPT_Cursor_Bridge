@@ -17,6 +17,18 @@ function modeBadge(snap:any){
  if(r==='disarmed'||!snap.live_send_armed)return 'Реальный режим · Live Send DISARMED';
  return 'Реальный режим · не готов';
 }
+function gptLabel(snap:any){
+ if(snap.fixture!==false)return 'GPT: тестовый';
+ const s=snap.gpt_status;
+ if(s==='connected')return 'GPT: подключён';
+ if(s==='blocked')return 'GPT: блокировка';
+ if(s==='cdp_ok_pin_pending')return 'GPT: CDP есть, pin не готов';
+ return 'GPT: не подключён';
+}
+function cursorLabel(snap:any){
+ if(snap.fixture!==false)return 'Cursor: тестовый';
+ return snap.cursor_status==='available'?'Cursor: доступен':'Cursor: не найден';
+}
 function consentNote(snap:any){
  if(snap.fixture!==false)return 'До 60 минут и 6 запусков. Меняется только одноразовый пример. Реальных отправок нет.';
  if(snap.readiness==='ready'&&snap.live_send_armed)return 'До 60 минут и 6 запусков. Disposable hello. Live Send разрешён отдельным owner arm.';
@@ -37,6 +49,7 @@ export function App(){
  const [draftMode,setDraftMode]=useState(false);
  const [copied,setCopied]=useState(''),[copying,setCopying]=useState(false);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
+ const [addPath,setAddPath]=useState('');
  const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
  viewed.current=view;
  useEffect(()=>{
@@ -89,16 +102,18 @@ export function App(){
  const preview=snap.preview;
  const real=snap.fixture===false;
  const canLaunch=!real||(snap.backend_ok!==false&&snap.live_send_armed&&snap.readiness==='ready');
- const asideHint=real?'Disposable hello R2':'Изолированные примеры R1';
+ const asideHint=real?'Hello + disposable-копии (оригинал не трогаем)':'Изолированные примеры R1';
  return <><header><strong>Bridge</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
  <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><button disabled={snap.busy||pending||!!preview} onClick={newTask}>+ Новая задача</button><p className="muted">{asideHint}</p>
- {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}</button>)}
+ {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}{p.kind==='disposable_copy'?' · копия':p.kind==='hello'?' · hello':''}</button>)}
+ {snap.can_add_projects&&<section className="add-project"><label htmlFor="add-path">Добавить локальный проект</label><input id="add-path" value={addPath} disabled={snap.busy||pending} placeholder="C:\\path\\to\\project" onChange={e=>setAddPath(e.target.value)}/><button disabled={snap.busy||pending||!addPath.trim()||!!preview} onClick={()=>{const path=addPath.trim();setAddPath('');void act('add_local_project',path);}}>Добавить копию</button><p className="muted">Создаётся disposable-копия в sandbox. Рабочий оригинал не изменяется. Live Send не включается.</p></section>}
  <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
  {!snap.tasks.length&&<p className="muted">Здесь появятся результаты запусков.</p>}</aside>
- <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p></div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
+ <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p>{selected?.source_origin&&<p className="muted">Оригинал (только чтение): {selected.source_origin}</p>}</div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
  {error&&<p className="error" role="alert">{error}</p>}
  {copied&&<p role="status">{copied}</p>}
- {real&&<p className="muted" role="status">Chrome GPT: {snap.readiness_detail?.chat?.authorized===true?'подключён':'не подтверждён'} · readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>}
+ <p className="muted" role="status">{gptLabel(snap)} · {cursorLabel(snap)} · readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>
+ {selected&&<p className="muted">Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p>}
  {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void act('prepare_task',snap.selected,goal);}}}>{draftMode?'Добавить задачу':'Начать работу'}</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
  <details><summary>Пропуски контекста ({preview.omissions.length})</summary><pre>{preview.omissions.map((o:any)=>`${o.path}: ${o.reason}`).join('\n')||'Нет'}</pre></details><details><summary>Точный контекст</summary><pre>{preview.payload}</pre></details>
