@@ -39,7 +39,7 @@ class DelayedReply:
     def __init__(self):
         self.submits = 0
         self.reads = 0
-    def paste_and_send(self, text, *, cancel):
+    def paste_and_send(self, text, *, cancel, attachment=None):
         self.submits += 1
     def is_generating(self):
         return False

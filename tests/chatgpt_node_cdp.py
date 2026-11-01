@@ -30,6 +30,9 @@ class NodeCdp:
         if self.after_phase: self.after_phase(name,result)
         return result
     def stats(self): return self.request(cmd="stats")
+    def call(self, method, params=None, **kwargs):
+        assert method == 'Emulation.setFocusEmulationEnabled'
+        return {}
     def close(self):
         if self.proc.poll() is None:
             self.request(cmd="quit");self.proc.wait(timeout=3)

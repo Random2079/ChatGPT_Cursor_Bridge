@@ -29,13 +29,16 @@ def conversation_id(url: str) -> str | None:
 
 
 def create_tab(port: int, url: str) -> dict:
-    # PUT creates a fresh tab. Never navigate an existing user tab.
-    req = urllib.request.Request(f'http://127.0.0.1:{port}/json/new?{url}', method='PUT')
-    with urllib.request.urlopen(req, timeout=8) as response:
-        result = json.load(response)
-    if not isinstance(result, dict) or not result.get('id'):
+    # Fresh target in the background; never activate/navigate a user's tab/window.
+    from bridge.cdp.client import SyncCdp, browser_ws_url
+    cdp = SyncCdp(browser_ws_url(port), enable_runtime=False)
+    try:
+        result = cdp.call('Target.createTarget', {'url': url, 'background': True}, timeout=8)
+    finally:
+        cdp.close()
+    if not isinstance(result, dict) or not result.get('targetId'):
         raise SetupError('Не удалось получить новое окно. Сообщения не отправлялись.')
-    return result
+    return {'id': result['targetId'], 'url': url}
 
 
 class ChromeSetup:

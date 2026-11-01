@@ -34,6 +34,10 @@ def _adapter(*, generating=False) -> DispatcherChatGPTAdapter:
 
 
 class SeqCdp:
+    def call(self, method, params=None, **kwargs):
+        assert method == 'Emulation.setFocusEmulationEnabled'
+        return {}
+
     def __init__(self, sequence):
         self.sequence = list(sequence)
         self.i = 0
@@ -153,7 +157,7 @@ def test_provider_waits_through_partial_without_second_submit():
             self.reads = 0
             self.pinned_conversation_id = PIN
 
-        def paste_and_send(self, text, *, cancel=None):
+        def paste_and_send(self, text, *, cancel=None, attachment=None):
             self.submits += 1
 
         def is_generating(self):
@@ -180,7 +184,7 @@ def test_hard_pin_error_does_not_retry_submit():
         def __init__(self):
             self.submits = 0
 
-        def paste_and_send(self, text, *, cancel=None):
+        def paste_and_send(self, text, *, cancel=None, attachment=None):
             self.submits += 1
 
         def is_generating(self):
@@ -209,7 +213,7 @@ def test_send_uncertain_still_not_retried_on_click_loss(monkeypatch):
     calls = {"n": 0}
 
     class Boom(DispatcherChatGPTAdapter):
-        def paste_and_send(self, text, *, cancel=None):
+        def paste_and_send(self, text, *, cancel=None, attachment=None):
             calls["n"] += 1
             raise AdapterSendUncertain("ChatGPT phase=click_send: CDP result lost; refuse retry")
 

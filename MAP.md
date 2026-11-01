@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (TXT readiness подтверждён на настоящей карточке с пустым FileList; новый UI v4 FAIL на activation hidden до Send; DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (**полный фоновый TXT E2E через React UI PASS**, Chrome остался minimized, foreground неизменён; default DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -35,10 +35,23 @@
 | **UX Project return** | Connect Chrome из «Проектной задачи» не сбрасывает сценарий в Single/Queue | ✅ snapshot/restore; abort/reconnect/tab hops; без Live Send |
 | **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
-| **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
+| **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | ✅ один контролируемый background TXT UI E2E PASS; default DISARMED; новый live требует разрешения |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
-| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ real READY с очищенным FileList; v4 UI **FAIL activation hidden**, до upload/Send/Cursor; полного E2E нет |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
+
+## Фоновый путь — полный UI E2E PASS
+
+- Причина блокировки была в backend, не в новом действии пользователя: `ensure_upload_from_computer_trigger` искусственно требовал native visible, восстанавливал окно и вызывал Page.bringToFront. UI корректно показывал отказ backend. Этот gate и команды foreground/window restore удалены.
+- `background_page` scoped/reentrant CDP focus-emulation поддерживает активность **renderer**, не Windows-фокус: readiness/connection, полный send→attach→ACK и коррелированное чтение ответа. Reset в finally, включая Stop/uncertain. Native/tab activation fallback отсутствует. Pin/Stop/journal/один submit без изменений. При необходимости новая pin-вкладка создаётся `Target.createTarget(background=true)`, не foreground PUT /json/new.
+- В существующем статусе подключения добавлена одна подсказка: «Подключение фоновое — Chrome открывать не нужно». Другого шага активации в UI нет; браузер должен быть запущен/авторизован, pin выбран. Preview/ARM остаются отдельными safeguards.
+- По текущему новому разрешению **один** свежий disposable UI цикл: task **b8f0fdf4-8904-4811-81d6-71c7c3629a90**, complete, Cursor **Auto1**, scope_valid=true, host exit0/skipped=false/**TXT_UI_CHECK_OK**, GPT complete. Обе новые coordinator операции outcome=ok; обе uploads READY с inputHits=[]; target bytes отдельно прочитаны и сверены. Не запускать этот тест/старый hello повторно.
+- Реальный production React bundle в настоящем WebView2: DOM-кнопки start→preview→confirm, затем UI «Работа завершена». Само тестовое окно создано minimized/focus=false, OS mouse/keyboard не использовались. Native Chrome **minimized до и после**, bounds/windowId неизменны; forbidden activation calls=[] (runtime audit), foreground sample HWND один и тот же весь цикл.
+- ARM выключен finally. Old hello, seed files, main history и прежние sessions неизменны. Все старые uncertain сохранены. Evidence: `work/txt-ui-background-e2e-20261101/result.json`, sandbox/state, артефакт task; SHA256 результата 915bd8883f47bb6e91147437a7f531b6b5124dd58450c882a7c891d401f16dc1.
+- Проверки: **125 offline passed /1 skipped /2 CDP-fixture deselected**, отдельно **40 connection/background tests passed** (наборы пересекаются); **18 React tests + build passed**. Stale fakes обновлены только под уже существующий attachment keyword. Нативный screenshot/физические клики не заявлять. Старое основное окно автоматически не переоткрывали, чтобы не трогать фокус; новый код подхватится при обычном перезапуске Bridge. Без push/merge.
+- Финальное сохранение concurrency: context входит после исходного nonblocking send-lock (base default nullcontext, Dispatcher background). Вторая одновременная отправка сразу отклоняется, не ждёт background-lock. После этой перестановки **89 offline passed /1 skipped**; новый live не повторяли, обычная последовательность send/ACK та же.
+- Приёмка только одного synthetic disposable, не всех пользовательских проектов/мультиагентов/длительного soak. Будущая задача требует обычного нового consent; launcher default DISARMED. Очередь дальше отдельно согласовать.
+- Подробности: [background E2E](docs/reports/2026-11-01-background-ui-e2e.md).
 
 ## TXT readiness — реальный composer после f64efd3
 

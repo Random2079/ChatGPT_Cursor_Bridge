@@ -580,6 +580,9 @@ def test_chat_probe_blocks_draft_or_unreadable_state(monkeypatch, draft, compose
         'type': 'page', 'url': 'https://chatgpt.com/c/offline-pin', 'webSocketDebuggerUrl': 'fake'}])
     class ReadOnlyCdp:
         def __init__(self, *a, **k): pass
+        def call(self, method, params=None, **kwargs):
+            assert method == 'Emulation.setFocusEmulationEnabled'
+            return {}
         def evaluate(self, expression, **kw):
             commands.append(expression)
             return dict(href=href, conversationId='offline-pin', isConversation='/c/' in href,

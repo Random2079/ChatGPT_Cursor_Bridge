@@ -705,38 +705,13 @@ class CdpFileAttach:
 
     def ensure_upload_from_computer_trigger(self, *, guard=None) -> dict[str, Any]:
         """Open plus menu if needed, then click unique upload-from-computer item."""
-        self.last_phase = 'activate_window'
+        self.last_phase = 'attach_dom'
         self.cdp.call("DOM.enable", {})
         if guard:
             guard()
-        # Keep the proven chooser behaviour: CDP mouse dispatch may not open a
-        # popover in a background/minimized target. Never use OS input as fallback.
-        # Page.bringToFront activates a tab, but restoring a minimized native
-        # window is a separate operation (not reliable when called from WebView).
-        # This CDP session's window only; never enumerate/restore other browsers.
-        window = self.cdp.call("Browser.getWindowForTarget", {})
-        if (window.get('bounds') or {}).get('windowState') == 'minimized':
-            self.cdp.call("Browser.setWindowBounds", {
-                'windowId': window['windowId'], 'bounds': {'windowState': 'normal'}})
-        self.cdp.call("Page.bringToFront", {})
-        visible_until = time.monotonic() + 3.0
-        previous_viewport = None
-        while True:
-            if guard:
-                guard()
-            self.last_phase = 'activation_visibility'
-            visible = self.cdp.evaluate("({attachPageVisible:document.visibilityState === 'visible',width:innerWidth,height:innerHeight})",
-                                        await_promise=False, timeout=3)
-            if isinstance(visible, dict) and visible.get('attachPageVisible') is True:
-                viewport = (visible.get('width'), visible.get('height'))
-                if viewport == previous_viewport:
-                    break
-                previous_viewport = viewport
-            else:
-                previous_viewport = None
-            if time.monotonic() >= visible_until:
-                raise NoEligibleFileInput('attachment target remains hidden after Page.bringToFront')
-            time.sleep(0.1)
+        # Native visibility/foreground is not a connection requirement. The
+        # Dispatcher holds background_page for the complete send/ACK operation.
+        # Never bring Chrome forward, restore its window, or click an app button.
         self.last_phase = 'upload_menu'
         self._dismiss_open_menus()
         cands = self._query_attach_candidates()

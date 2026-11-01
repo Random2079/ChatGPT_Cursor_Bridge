@@ -83,56 +83,16 @@ def test_error_card_cannot_pass():
     assert result['reason'] == 'upload_failed'
 
 
-def test_failed_activation_never_clicks_hidden_target(monkeypatch):
-    class Cdp:
-        calls = []
-        def call(self, method, params):
-            self.calls.append(method)
-            return {'windowId': 1, 'bounds': {'windowState': 'normal'}}
-        def evaluate(self, *args, **kwargs):
-            return {'attachPageVisible': False}
-    cdp = Cdp()
-    clock = iter([0, 4])
-    monkeypatch.setattr('bridge.adapters.chatgpt_file_attach.time.monotonic', lambda: next(clock))
-    with pytest.raises(NoEligibleFileInput, match='remains hidden'):
-        CdpFileAttach(cdp).ensure_upload_from_computer_trigger()
-    assert cdp.calls == ['DOM.enable', 'Browser.getWindowForTarget', 'Page.bringToFront']
-
-
-def test_minimized_window_is_restored_before_activation(monkeypatch):
+def test_attach_menu_never_brings_native_window_forward():
     from test_chatgpt_txt_attach_experiment import _FakeChooserCdp
     cdp = _FakeChooserCdp()
     original = cdp.call
     def call(method, params):
-        if method == 'Browser.getWindowForTarget':
-            cdp.calls.append((method,params))
-            return {'windowId': 42, 'bounds': {'windowState': 'minimized'}}
-        if method == 'Browser.setWindowBounds':
-            cdp.calls.append((method,params))
-            assert params == {'windowId':42,'bounds':{'windowState':'normal'}}
-            return {}
+        assert method not in ('Page.bringToFront','Browser.setWindowBounds','Browser.getWindowForTarget')
         return original(method,params)
     cdp.call = call
     CdpFileAttach(cdp).ensure_upload_from_computer_trigger()
-    names = [m for m,_ in cdp.calls]
-    assert names.index('Browser.setWindowBounds') < names.index('Page.bringToFront')
-
-
-def test_activation_waits_for_stable_viewport():
-    from test_chatgpt_txt_attach_experiment import _FakeChooserCdp
-    cdp = _FakeChooserCdp()
-    original = cdp.evaluate
-    widths = iter([100, 120, 120])
-    samples = []
-    def evaluate(expression, **kwargs):
-        if 'attachPageVisible' in expression:
-            width = next(widths)
-            samples.append(width)
-            return {'attachPageVisible':True,'width':width,'height':100}
-        return original(expression, **kwargs)
-    cdp.evaluate = evaluate
-    CdpFileAttach(cdp).ensure_upload_from_computer_trigger()
-    assert samples == [100,120,120]
+    assert any(m == 'DOM.enable' for m,_ in cdp.calls)
 
 
 def test_ready_must_settle_across_two_probes():

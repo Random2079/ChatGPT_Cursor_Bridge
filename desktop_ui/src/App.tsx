@@ -47,6 +47,7 @@ function ConnectionStatus({snap}:{snap:any}){
    <span className={'pill tone-'+connectionTone(gpt)} role="status">{gpt}</span>
    <span className={'pill tone-'+connectionTone(cursor)} role="status">{cursor}</span>
   </div>
+  {snap.fixture===false&&snap.backend_ok!==false&&snap.gpt_status==='connected'&&<p className="muted">Подключение фоновое — Chrome открывать не нужно.</p>}
   <details className="connection-tech">
    <summary>Технические детали подключения</summary>
    <pre>{[

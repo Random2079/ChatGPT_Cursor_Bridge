@@ -1,13 +1,14 @@
-"""Dispatcher-only ACK/reply handling for a virtualized ChatGPT transcript.
+"""Dispatcher background CDP + ACK/reply handling for a virtualized transcript.
 
-The Bridge adapter and its journal stay unchanged. Pre-submit guards and the
-one-click latch remain inherited; only the post-submit evidence rule changes.
+Pre-submit guards, journal and one-click latch remain inherited. The renderer
+can stay active without activating a native browser window or a tab.
 """
 import json
 import time
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
 from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain
 from bridge.adapters import chatgpt_send_js as shared
+from bridge.cdp.background import background_page
 
 # Shared chatgpt_send_js ACK now includes virtualization-tolerant delta + attachment
 # text matching. Keep this hook for phase budgets / future patches only.
@@ -109,6 +110,13 @@ def dispatcher_phase_budget(phase: str, timeout: float, expression: str = "") ->
 
 
 class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
+    def _page_state(self):
+        with background_page(self._cdp):
+            return super()._page_state()
+
+    def _send_context(self):
+        return background_page(self._cdp)
+
     def _evaluate_send_phase(self, expression, *, phase, cancel=None, timeout=2.0):
         expression = dispatcher_phase(expression, phase)
         budget = dispatcher_phase_budget(phase, timeout, expression)
@@ -135,6 +143,12 @@ class DispatcherChatGPTAdapter(ChatGPTCdpAdapter):
         return result
 
     def copy_last_response(self):
+        if not getattr(self, '_dispatcher_ack', None) or not self._pending_outbound:
+            raise AdapterAmbiguity('Dispatcher: no acknowledged outbound; refuse stale reply')
+        with background_page(self._cdp):
+            return self._copy_last_response_background()
+
+    def _copy_last_response_background(self):
         """Return the assistant reply paired to the ACK'd outbound, only when settled.
 
         Fail closed: no ack/outbound, pin/op mismatch, or settle budget exhausted

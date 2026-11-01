@@ -266,7 +266,9 @@ def _probe_chat_readonly(pin: str, port: int) -> dict:
                 !!e.getClientRects().length && /^(log in|login|sign in|войти|вход)$/i.test((e.innerText||'').trim()));
             return s; })()
         """
-        state = client.evaluate(expression, await_promise=False, timeout=5)
+        from bridge.cdp.background import background_page
+        with background_page(client):
+            state = client.evaluate(expression, await_promise=False, timeout=5)
         if not isinstance(state, dict):
             raise ValueError('invalid page state')
         actual = urlsplit(state.get('href') or '')

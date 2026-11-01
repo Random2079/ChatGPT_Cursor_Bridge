@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 import secrets
 import threading
 import time
@@ -296,16 +297,22 @@ class ChatGPTCdpAdapter(AgentAdapter):
         if not lock.acquire(blocking=False):
             raise AdapterAmbiguity("ChatGPT send already in progress; refuse concurrent send")
         try:
-            self._send_phases(
-                text,
-                cancel=cancel,
-                btn_timeout=btn_t,
-                ack_timeout=ack_t,
-                poll=poll,
-                attachment=attachment,
-            )
+            # Context starts AFTER the nonblocking send lock: concurrent sends
+            # must be refused immediately, never queued by background emulation.
+            with self._send_context():
+                self._send_phases(
+                    text,
+                    cancel=cancel,
+                    btn_timeout=btn_t,
+                    ack_timeout=ack_t,
+                    poll=poll,
+                    attachment=attachment,
+                )
         finally:
             lock.release()
+
+    def _send_context(self):
+        return nullcontext()
 
     def _attach_file_before_insert(
         self,
