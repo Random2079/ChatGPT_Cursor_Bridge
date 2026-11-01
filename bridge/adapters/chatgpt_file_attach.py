@@ -77,8 +77,11 @@ ATTACHMENT_READY_JS = r"""
   const want = String(%NAME%);
   const wantLower = want.toLowerCase();
   const composer = document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"], #prompt');
-  const scope = composer && (composer.closest('form')
-    || composer.closest('[data-composer-body], [data-testid*="composer"], .composer'));
+  // Same modern composer roots as composerScopeRoot in chatgpt_send_js.
+  const scope = composer && (composer.closest('[data-composer-body]')
+    || composer.closest('[class*="ComposerLayoutRoot-"]')
+    || composer.closest('[data-testid="composer"], [data-testid="composer-container"]')
+    || composer.closest('form') || composer.closest('.composer'));
   if (!scope) return {ok:true,ready:false,reason:'composer_scope_missing',inputHits:[],chipHits:[]};
   const exactName = (n) => String(n) === want || String(n).toLowerCase() === wantLower;
   const mentionsWant = (t) => {

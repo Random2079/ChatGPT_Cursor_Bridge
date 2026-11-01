@@ -50,6 +50,13 @@ def test_duplicate_upload_controls_remain_ambiguous():
     assert len(candidates) == 2
 
 
+def test_modern_composer_without_form_has_upload_scope():
+    html = '<div class="ComposerLayoutRoot-main"><div><p id="prompt-textarea" contenteditable="true"></p></div><span>context.txt</span></div>'
+    result = dom_eval(html, probe_attachment_ready_js('context.txt'))
+    assert result['ready'] is True
+    assert result['chipOk'] is True
+
+
 def test_failed_activation_never_clicks_hidden_target(monkeypatch):
     class Cdp:
         calls = []

@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (TXT menu fix; настоящий React UI start/confirm проверен, полный E2E UNCERTAIN на CDP visibility read; DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (owner-approved v3: UI E2E UNCERTAIN на upload_ready; modern composer scope исправлен offline; DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -38,9 +38,18 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
-| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ menu-only WebView/CDP smoke; полный UI E2E **UNCERTAIN** (CDP visibility probe timeout), 0 executor; не повторять |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ menu/chooser/set_file в v3; полный UI E2E **UNCERTAIN upload_ready**, 0 executor; не повторять |
 
 ## TXT — меню и настоящая UI-приёмка после 39d300c
+
+### Новый owner-approved v3 (после явного «да да давай»)
+
+- Реальный React/WebView start→preview→confirm выполнен один раз. Read-only preflight сначала отказал до attempt/ARM; после активации выделенного Chrome preflight прошёл, затем начался разрешённый v3.
+- Task **4a8ae6a5-e483-4bed-86c4-bf02166c8b12**, op **055947d1-35ab-4751-9d06-b18b29321329**: **UNCERTAIN на `upload_ready`**, Runtime.evaluate timeout3.02s. Меню/chooser/setFileInputFiles пройдены, завершение upload не подтверждено, insert/Send и Cursor не начались. ARM=false finally, seed/old hello/main history/sessions unchanged. **После uncertain никаких повторов**.
+- Важное уточнение: прежние 3s ошибки v2 нельзя доказанно относить к visibility — у attachment probe тоже timeout3s. Новые phase breadcrumbs впервые однозначно локализовали именно v3 в upload_ready. Причина самого CDP timeout пока не доказана.
+- RO postflight v3: composerChars0, затем attachment probe вернул `composer_scope_missing`. Исправлена недоработка проверки: теперь она поддерживает тот же современный `ComposerLayoutRoot-*` без form, что send adapter. Regression modern/no-form passed; живой прогон после этой правки не выполнялся. Это доказанное несоответствие кода, не доказанная единственная причина timeout.
+- Проверки после scope-правки: **31 offline passed** (upload-ready, ACK, Chrome provider); diff-check чистый.
+- Evidence: `work/txt-ui-e2e-20261101-v3/{result,postflight}.json` и sandbox/state. Новое правило/разрешение не требуется для offline; новый live — только по отдельному согласованию, старые single-shot не запускать.
 
 ### Продолжение после повторного запроса
 

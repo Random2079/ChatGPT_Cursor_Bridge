@@ -1,5 +1,7 @@
 ## TXT UI acceptance — 2026-11-01 (текущий снимок)
 
+Ян явно разрешил новый v3: task4a8ae6a5-e483-4bed-86c4-bf02166c8b12 UNCERTAIN **upload_ready**, не доказанно visibility. Меню/chooser/set_file пройдены, insert/Send/Cursor=0; ARM=false, история/hello/sessions неизменны. После uncertain нет повторов. RO probe показал composer_scope_missing; добавлен modern ComposerLayoutRoot-* root по контракту send adapter и regression без form. Исправление только offline, полного PASS нет. Evidence work/txt-ui-e2e-20261101-v3. Старые 3s ошибки без phase не приписывать visibility как установленный факт.
+
 Продолжение: guarded menu-only WebView smoke PASS, 3s timeout не воспроизведён. Добавлена точная фаза ошибки TXT (last_phase), 32 offline +13 targeted checks (перекрывающиеся наборы) passed. Новый v3 live процесс отклонил auto-review до старта: нужен новый прямой owner consent после старого UNCERTAIN. v3 не запускался, старые журналы не снимались. Не запускать live по повтору прежнего промпта без разрешения. MAP — канон.
 
 После 39d300c: устранена доказанная причина неотрисованного меню в minimized/hidden Chrome (restore текущего CDP window + visible/stable viewport); выбор upload item точный, без substring fallback. Upload-ready теперь требует settled chip в composer, а не просто input.files, проверяет имя/размер/progress. Menu-only smoke из настоящего WebView прошёл; реальный GPT upload этими правками ещё не подтверждён.
