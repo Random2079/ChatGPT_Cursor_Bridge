@@ -89,7 +89,8 @@ def test_preview_drift_rejected(setup,change):
     if change=='file':p.joinpath('result.txt').write_text('changed')
     elif change=='goal':s.catalog.update_binding(str(p),last_goal='different')
     elif change=='pin':s.catalog.update_binding(str(p),chrome_session_id='other')
-    else:s.command='git status --short'
+    # R3 stores the effective command per project, rather than in the fallback.
+    else:s.catalog.update_binding(str(p),test_cmd='git status --short')
     with pytest.raises(ValueError):s.confirm_start(pid,'r')
     assert not providers
 

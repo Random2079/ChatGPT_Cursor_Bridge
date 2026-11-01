@@ -7,6 +7,10 @@
 
 ## React R2 — безопасный запуск
 
+Большие запросы (от 2500 символов) передаются GPT как TXT с короткой инструкцией.
+ACK проверяет новый user-turn и полное совпадение инструкции; неопределённость запрещает повтор.
+Последняя независимая приёмка и ограничения: [TXT audit](docs/reports/2026-11-01-txt-integration-audit.md).
+
 Рабочая копия: **`C:/Dev/DS/ChatGPT_Cursor_Bridge`**. Основной ярлык на рабочем столе: **Bridge**.
 Старые worktree/ярлыки пока сохранены для отката; не использовать их как основной запуск.
 `python launch_react_r2.py` (или `launch_react_r2.cmd`) открывает **R2 real adapters, Live Send DISARMED**. Существующий R1 launcher остаётся fixture.

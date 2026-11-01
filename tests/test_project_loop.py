@@ -288,6 +288,57 @@ def test_happy_execute_host_check_complete(repo: Path, tmp_path: Path) -> None:
     assert art and "payload" in art
 
 
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_runner_real_chrome_provider_txt_transport_and_journal(repo, tmp_path, monkeypatch, uncertain):
+    """Real runner/provider/packer, offline adapter only; journal precedes upload."""
+    from bridge.adapters.base import AdapterSendUncertain
+    from bridge.adapters import chatgpt_file_attach as attach
+    from cli_dispatcher.providers.chrome_gpt import ChromeGptProvider
+
+    store = ProjectLoopStore(tmp_path / "tasks.json")
+    sessions = SessionStore(tmp_path / "sessions.json")
+    pack = attach.materialize_prompt_attachment
+    monkeypatch.setattr(attach, "materialize_prompt_attachment",
+                        lambda prompt: pack(prompt, dest_dir=tmp_path / "attachments"))
+    uploads = []
+
+    class Transport:
+        def paste_and_send(self, text, *, attachment=None, cancel=None):
+            persisted = json.loads((tmp_path / "sessions.json").read_text(encoding="utf-8"))
+            assert persisted["chrome_operations"]["chrome-pin-test"]["state"] == "pending"
+            assert attachment and Path(attachment).is_file()
+            body = Path(attachment).read_text(encoding="utf-8")
+            assert len(body) > len(text) and len(text) < 500
+            assert "SECRET=1" not in body
+            uploads.append(body)
+            if uncertain:
+                raise AdapterSendUncertain("attachment ACK lost; refuse retry")
+
+        def is_generating(self):
+            return False
+
+        def copy_last_response(self):
+            return json.dumps({"action": "execute" if len(uploads) == 1 else "complete",
+                               "instruction": "set VALUE=2 in app.py", "reason": "offline"})
+
+        def stop(self):
+            pass
+
+    chrome = ChromeGptProvider(repo, pin="chrome-pin-test", adapter=Transport())
+    cursor = FakeCursor()
+    prev = _preview(repo, goal="Set VALUE=2. " + ("Synthetic context. " * 180))
+    rec = ProjectLoopRunner(store, chrome, cursor, session_store=sessions).run(prev, approved=True)
+    if uncertain:
+        assert rec.state == "needs_user" and rec.executor_count == 0
+        assert len(uploads) == 1 and not cursor.calls
+        with pytest.raises(RuntimeError, match="SEND_UNCERTAIN"):
+            sessions.chrome_begin("chrome-pin-test", "a different prompt must also remain blocked")
+    else:
+        assert rec.state == "complete", rec.error or rec.reason
+        assert rec.last_checks_passed and rec.executor_count == 1
+        assert len(uploads) == 2
+
+
 def test_revise_after_failed_check(repo: Path, tmp_path: Path) -> None:
     store = ProjectLoopStore(tmp_path / "project_tasks.json")
     fail_cmd = "python check_fail.py"

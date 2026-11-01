@@ -255,6 +255,29 @@ def test_live_gate_and_uncertain():
         LIVE_GATE.require_armed()
 
 
+def test_cancel_or_pin_change_during_chooser_never_uploads(tmp_path):
+    """Stop/navigation after chooser opens must prevent DOM.setFileInputFiles."""
+    bundle = build_context_txt(tmp_path)
+    fake = _FakeChooserCdp()
+    opened = False
+    original_wait = fake.wait_event
+
+    def wait(*args, **kwargs):
+        nonlocal opened
+        opened = True
+        return original_wait(*args, **kwargs)
+
+    def guard():
+        if opened:
+            raise RuntimeError("cancelled or pin changed")
+
+    fake.wait_event = wait
+    with pytest.raises(RuntimeError, match="cancelled or pin changed"):
+        CdpFileAttach(fake).attach_via_file_chooser([bundle.context_path], guard=guard)
+    assert not fake._files_set
+    assert ("Page.setInterceptFileChooserDialog", {"enabled": False}) in fake.calls
+
+
 def _chrome_up(port: int = 9222) -> bool:
     try:
         import urllib.request

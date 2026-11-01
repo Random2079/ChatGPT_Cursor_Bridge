@@ -176,18 +176,19 @@ _COMMON_HELPERS = r"""
     .trim();
   // ChatGPT attachment user-turns prefix filename + "Документ/Document" before composer text.
   // Never require the attached file body in the DOM — only the short instruction.
-  const stripAttachChrome = (s) => String(s || '')
-    .replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-    .replace(/^[^\n]+\.(txt|md|pdf|docx?|json|csv)\s*\n(?:Документ|Document|File)?\s*\n?/i, '')
-    .trim();
+  const stripAttachChrome = (s, expected) => {
+    const raw = String(s || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const prefix = raw.match(/^([^\n]+\.(?:txt|md|pdf|docx?|json|csv))\s*\n(?:Документ|Document|File)?\s*\n?/i);
+    // Only a file named in this instruction can be discarded as attachment chrome.
+    if (!prefix || !String(expected).includes(prefix[1])) return raw.trim();
+    return raw.slice(prefix[0].length).trim();
+  };
   const ackTextMatches = (got, expected) => {
     const e = forAckText(expected);
     if (!e) return false;
     const gRaw = forAckText(got);
-    const gStrip = forAckText(stripAttachChrome(got));
+    const gStrip = forAckText(stripAttachChrome(got, expected));
     if (gRaw === e || gStrip === e) return true;
-    // Attachment turn may keep filename chrome; require the full expected instruction.
-    if (gStrip.includes(e) || gRaw.includes(e)) return true;
     return false;
   };
   const ownedComposer = (token, expected) => {

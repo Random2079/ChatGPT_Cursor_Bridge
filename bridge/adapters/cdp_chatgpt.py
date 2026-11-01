@@ -321,8 +321,13 @@ class ChatGPTCdpAdapter(AgentAdapter):
         )
 
         helper = CdpFileAttach(self._cdp)
+        def guard():
+            # Revalidate cancellation and pin before upload side effects, not just insert.
+            self._evaluate_send_phase(baseline_js(self.pinned_conversation_id or ""),
+                                      phase="baseline", cancel=cancel)
         try:
-            helper.attach_via_file_chooser([Path(path)], chooser_timeout_s=10.0)
+            helper.attach_via_file_chooser([Path(path)], chooser_timeout_s=10.0,
+                                           guard=guard)
             helper.wait_attachment_ready(Path(path).name, timeout_s=45.0, cancel=cancel)
         except (AmbiguousFileInput, NoEligibleFileInput) as exc:
             raise AdapterAmbiguity(f"ChatGPT TXT attach blocked: {exc}") from exc

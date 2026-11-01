@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (TXT attach в Chrome GPT adapter + Live ACK PASS; Cursor :9226 DOWN — полный disposable E2E ждёт). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (независимая проверка TXT/ACK; новый disposable E2E остановлен до upload/Send на меню файлов; DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -38,7 +38,17 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
-| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ offline + Live prod ACK `op_a0caade858a9`; полный GPT→Cursor→GPT ⬜ (:9226 DOWN) |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ прежний Live prod ACK; строгий ACK + Stop/pin guards проверены offline; новый полный E2E ⬜ (меню upload, не Cursor CDP) |
+
+## TXT — независимая проверка и новая disposable приёмка
+
+- Проверен существующий `a5fade3`, не переписывался runner: production `ChromeGptProvider` уже автоматически упаковывает prompt ≥2500 символов в TXT, в composer — короткая инструкция. `ProjectLoopRunner` сохраняет исходный digest/pending до вызова provider. Cursor в R2/R3 — **CLI Auto**, порт :9226 для этого пути не требуется.
+- Исправлен риск ложного ACK: убрано произвольное includes(instruction); допустим полный нормализованный текст или тот же текст после известного filename/Document-префикса. Добавлены проверки против обёрток/лишних инструкций и другого filename; тест выполняет production JS, а не копию реализации.
+- Добавлены guard Stop/pin/пустого composer перед chooser, в ожидании меню и до setFileInputFiles. Intercept отключается в finally. Старые uncertain/pin/journal/submit-latch не снимались.
+- Новый единственный live task `242ec5d4-ba0c-4b4a-8c71-7fe2f1d03256` через production DesktopService→ProjectLoopRunner: полный prompt 8638 символов → TXT, инструкция 297 символов; **FAIL до upload/insert/Send**: меню upload-from-computer не появилось. Executor=0, нового результата нет. Нет auto-repeat. ARM выключен finally; защищённые файлы и прежний hello неизменны.
+- При ревью координатор убрал прежний Page.bringToFront; неудача произошла с этим изменением, postflight visibility=hidden. Прежняя активация вкладки восстановлена. Это правдоподобная причина сбоя меню, но исправленный вариант заново live не запускался; не объявлять полный PASS. Evidence: `work/txt-runner-acceptance-20261101/{result,postflight,preview}.json` и отдельный sandbox/state.
+- Основной ярлык `Bridge.lnk` реально запустил main root: после финального перезапуска PID23792, React→Python handshake seq106; SHA истории задач неизменён. Native клики/визуальная приёмка недоступны. Старый `Bridge R2 — DISARMED.lnk` ведёт в detached старую копию; SHA256 backups обоих ярлыков в `work/shortcut-backup-20261101`. Первый запрос удаления отклонил auto-review. После дополнительной проверки запуска и уточнения актуального разрешения второй прямой запрос одобрен: удалён только устаревший .lnk, на Desktop оставлен Bridge.lnk; резервная копия и все папки сохранены.
+- Следующее: отдельно подтверждённая новая live-приёмка с восстановленной активацией вкладки; старый остановленный task и завершённый hello не повторять.
 
 ## TXT attach → основной цикл — 2026-11-01
 
@@ -48,7 +58,7 @@
 - ✅ Live prod Step 2: `ChromeGptProvider` → attach → send → ACK **ok** → reply JSON с op/marker (`work/exp_txt_attach/live_prod_ack_smoke.json`).
 - 🐛 Plus-меню ChatGPT: строка «Добавить фото и файлы / Загрузить с компьютера» выше плюса; poll+retry+Escape; не путать с apps/plugins.
 - 🚫 ProjectLoopRunner / journal / pin / Stop / no-retry-on-uncertain — без переделки. Push/merge нет.
-- ⬜ Обычный UI-запуск: Cursor CDP :9226, один disposable E2E через runner, приёмка в окне DISARMED→ARM как раньше.
+- ⬜ Обычный UI-запуск: один disposable E2E через runner с **Cursor CLI Auto**, приёмка в окне DISARMED→ARM как раньше. Состояние :9226 относится к отдельному эксперименту и не блокирует этот CLI workflow.
 
 ## R3 React — disposable local projects — 2026-11-01
 

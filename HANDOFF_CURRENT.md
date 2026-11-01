@@ -1,3 +1,10 @@
+## TXT review — 2026-11-01 (текущий снимок)
+
+Main root тот же. TXT integration `a5fade3` уже была выполнена Auto; дополнительно закрыты permissive substring ACK и Stop/pin guards chooser. Production runner/provider проверены с offline transport, pending journal пишется до upload; uncertain блокирует следующий prompt.
+Новый task 242ec5d4-ba0c-4b4a-8c71-7fe2f1d03256 — FAIL до upload/insert/Send (меню файлов), executor=0. Прежний Page.bringToFront восстановлен после неудачного изменения при ревью; исправленный вариант live НЕ повторялся. ARM=false, старый hello сохранён. Не запускать single-shot script повторно.
+Основной Bridge.lnk реально запустил main root, финальный startup seq106/PID23792; SHA истории задач неизменён. После дополнительной проверки и одобрения второго прямого запроса удалён только старый .lnk; обе резервные копии и все папки сохранены. На Desktop один Bridge.lnk.
+Проверки: широкая серия 210 passed + 1 устаревший test_preview_drift_rejected[check] (менял fallback вместо per-project binding); тест исправлен, повторная серия 36 passed. Ранее отдельно 2 новых TXT runner tests passed; 18 React tests/build passed. Native GUI click не проверен. Подробности: docs/reports/2026-11-01-txt-integration-audit.md; очередь только MAP.
+
 ## Основная версия после консолидации — 2026-11-01
 
 Канон: C:/Dev/DS/ChatGPT_Cursor_Bridge, branch codex/bridge-react-r1. Desktop Bridge.lnk, Python3.12 pythonw + launch_react_r2.py, DISARMED. Кодовая база 4d9f9fb; только docs о консолидации добавлены локально, без push/merge.

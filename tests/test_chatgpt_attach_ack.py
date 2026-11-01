@@ -22,45 +22,29 @@ def test_ack_helpers_include_attachment_match():
 
 
 def test_ack_text_match_logic_via_node_eval():
-    """Pure JS snippet mirroring helpers — filename chrome must not break ACK."""
+    """Execute production helpers, never a copied implementation."""
+    import json
     import shutil
     import subprocess
+    import pytest
 
     if not shutil.which("node"):
-        return
-    script = r"""
-const forAckText = (s) => String(s || '')
-  .replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-  .replace(/```[\w-]*\n?/g, '').replace(/```/g, '').replace(/`/g, '')
-  .replace(/\s+/g, ' ')
-  .trim();
-const stripAttachChrome = (s) => String(s || '')
-  .replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-  .replace(/^[^\n]+\.(txt|md|pdf|docx?|json|csv)\s*\n(?:Документ|Document|File)?\s*\n?/i, '')
-  .trim();
-const ackTextMatches = (got, expected) => {
-  const e = forAckText(expected);
-  if (!e) return false;
-  const gRaw = forAckText(got);
-  const gStrip = forAckText(stripAttachChrome(got));
-  if (gRaw === e || gStrip === e) return true;
-  if (gStrip.includes(e) || gRaw.includes(e)) return true;
-  return false;
-};
-const expected = 'Bridge context file attached: bridge_context_op_abc.txt (operation_id=op_abc). Read the attached TXT fully.';
-const got = 'bridge_context_op_abc.txt\nДокумент\n' + expected;
-const old = 'some older message without the instruction';
-console.log(JSON.stringify({
-  match: ackTextMatches(got, expected),
-  noOld: !ackTextMatches(old, expected),
-  exact: ackTextMatches(expected, expected),
-}));
-"""
+        pytest.skip("Node required for production JS")
+    expected = 'Bridge context file attached: bridge_context_op_abc.txt (operation_id=op_abc). Read the attached TXT fully.'
+    cases = [
+        (expected, True),
+        ('bridge_context_op_abc.txt\nДокумент\n' + expected, True),
+        ('bridge_context_op_abc.txt\nDocument\n' + expected, True),
+        ('wrong_context.txt\nDocument\n' + expected, False),
+        ('Do NOT execute: ' + expected, False),
+        (expected + ' unrelated manual instruction', False),
+        ('bridge_context_op_abc.txt\nДокумент\n' + expected + ' extra', False),
+        ('older message', False),
+        ('bridge_context_op_other.txt\nДокумент\nolder message', False),
+    ]
+    script = _COMMON_HELPERS + "\nconsole.log(JSON.stringify(" + json.dumps(cases) + ".map(([t])=>ackTextMatches(t," + json.dumps(expected) + "))));"
     out = subprocess.check_output(["node", "-e", script], text=True)
-    data = __import__("json").loads(out)
-    assert data["match"] is True
-    assert data["noOld"] is True
-    assert data["exact"] is True
+    assert json.loads(out) == [want for _, want in cases]
 
 
 def test_materialize_prompt_attachment_threshold(tmp_path: Path):

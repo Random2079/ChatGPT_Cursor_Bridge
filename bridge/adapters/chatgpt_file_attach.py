@@ -731,9 +731,13 @@ class CdpFileAttach:
                 return
             time.sleep(0.08)
 
-    def ensure_upload_from_computer_trigger(self) -> dict[str, Any]:
+    def ensure_upload_from_computer_trigger(self, *, guard=None) -> dict[str, Any]:
         """Open plus menu if needed, then click unique upload-from-computer item."""
         self.cdp.call("DOM.enable", {})
+        if guard:
+            guard()
+        # Keep the proven chooser behaviour: CDP mouse dispatch may not open a
+        # popover in a background/minimized target. Never use OS input as fallback.
         try:
             self.cdp.call("Page.bringToFront", {})
         except Exception:
@@ -760,6 +764,8 @@ class CdpFileAttach:
         cands2: list[dict[str, Any]] = []
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
+            if guard:
+                guard()
             time.sleep(0.2)
             cands2 = self._query_attach_candidates()
             uploads2 = [c for c in cands2 if c.get("why") == "upload_from_computer"]
@@ -769,9 +775,13 @@ class CdpFileAttach:
                 raise AmbiguousFileInput(f"ambiguous upload-from-computer items: {uploads2!r}")
         if len(uploads2) != 1:
             # One retry: reopen plus (first click may have closed a stale popover).
+            if guard:
+                guard()
             self._cdp_click_node_id(int(opened["nodeId"]))
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
+                if guard:
+                    guard()
                 time.sleep(0.2)
                 cands2 = self._query_attach_candidates()
                 uploads2 = [c for c in cands2 if c.get("why") == "upload_from_computer"]
@@ -795,6 +805,7 @@ class CdpFileAttach:
         *,
         inv: dict[str, Any] | None = None,
         chooser_timeout_s: float = 8.0,
+        guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Intercept file chooser (CDP mouse on attach control) → backendNodeId → set files.
 
@@ -804,6 +815,8 @@ class CdpFileAttach:
         """
         if len(files) != 1:
             raise AmbiguousFileInput(f"attach expects exactly one file, got {len(files)}")
+        if guard:
+            guard()
         pick = self.resolve_unique_txt_input(inv)
         paths = [str(Path(p).resolve()) for p in files]
         for p in paths:
@@ -817,7 +830,9 @@ class CdpFileAttach:
         self.cdp.call("Page.setInterceptFileChooserDialog", {"enabled": True})
         self.cdp.clear_event_buffer("Page.fileChooserOpened")
         try:
-            trigger = self.ensure_upload_from_computer_trigger()
+            trigger = self.ensure_upload_from_computer_trigger(guard=guard)
+            if guard:
+                guard()
             clicked = self._cdp_click_node_id(int(trigger["nodeId"]))
 
             try:
@@ -832,6 +847,8 @@ class CdpFileAttach:
             if not backend:
                 raise AmbiguousFileInput(f"fileChooserOpened missing backendNodeId: {ev!r}")
 
+            if guard:
+                guard()
             set_out = self.set_files_by_backend_node(backend_node_id=backend, files=files)
             return {
                 "ok": True,
