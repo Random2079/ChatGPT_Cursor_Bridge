@@ -76,17 +76,20 @@ ATTACHMENT_READY_JS = r"""
 (() => {
   const want = String(%NAME%);
   const wantLower = want.toLowerCase();
+  const composer = document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"], #prompt');
+  const scope = composer && (composer.closest('form')
+    || composer.closest('[data-composer-body], [data-testid*="composer"], .composer'));
+  if (!scope) return {ok:true,ready:false,reason:'composer_scope_missing',inputHits:[],chipHits:[]};
   const exactName = (n) => String(n) === want || String(n).toLowerCase() === wantLower;
   const mentionsWant = (t) => {
-    const low = String(t).toLowerCase();
+    const low = String(t).toLowerCase().replace(/\s+/g, ' ').trim();
     return low === wantLower
       || low.startsWith(wantLower + ' ')
-      || low.startsWith(wantLower + '(')
-      || low.includes(wantLower);
+      || low.startsWith(wantLower + '(');
   };
 
   const inputHits = [];
-  for (const el of document.querySelectorAll('input[type="file"]')) {
+  for (const el of scope.querySelectorAll('input[type="file"]')) {
     const files = el.files ? Array.from(el.files) : [];
     for (const f of files) {
       if (exactName(f.name)) {
@@ -102,7 +105,7 @@ ATTACHMENT_READY_JS = r"""
 
   // Short labels only — reject sidebar/page dumps (len > 160).
   const chipHitsRaw = [];
-  const nodes = document.querySelectorAll(
+  const nodes = scope.querySelectorAll(
     '[data-testid*="file"], [data-testid*="attachment"], [data-testid="attachment-chip"], span, button, a, label'
   );
   for (const el of nodes) {
@@ -135,7 +138,7 @@ ATTACHMENT_READY_JS = r"""
       break;
     }
   }
-  if (document.querySelector('[data-testid*="upload"][aria-busy="true"], [class*="uploading"]')) {
+  if (scope.querySelector('[data-testid*="upload"][aria-busy="true"], [class*="uploading"], [role="progressbar"], [aria-busy="true"], .animate-spin')) {
     uploading = true;
   }
 
@@ -150,11 +153,11 @@ ATTACHMENT_READY_JS = r"""
   let reason = 'ok';
   if (inputHits.length > 1) reason = 'ambiguous_input_files';
   else if (uploading) reason = 'still_uploading';
-  else if (!fileOk && settledChips.length === 0) reason = 'no_exact_file';
-  else if (!fileOk && settledChips.length > 2) reason = 'ambiguous_chips';
+  else if (settledChips.length === 0) reason = 'no_exact_file';
+  else if (settledChips.length > 2) reason = 'ambiguous_chips';
 
-  const ready = !uploading && (fileOk || (settledChips.length >= 1 && settledChips.length <= 2
-    && settledChips.every(h => mentionsWant(h.text))));
+  // input.files means selected, not uploaded. Require the rendered composer chip.
+  const ready = inputHits.length <= 1 && !uploading && chipOk;
   return {
     ok: true,
     ready: !!ready,
@@ -591,10 +594,13 @@ class CdpFileAttach:
         found = self.cdp.evaluate(
             r"""(() => {
               const out = [];
+              const seenNodes = new Set();
               const push = (el, why, rank) => {
                 if (!el || !el.getClientRects().length) return;
+                if (seenNodes.has(el)) return;
                 const r = el.getBoundingClientRect();
                 if (!(r.width && r.height)) return;
+                seenNodes.add(el);
                 out.push({
                   why,
                   rank,
@@ -626,16 +632,8 @@ class CdpFileAttach:
                   push(b, 'aria_or_text', 50);
                 }
               }
-              // Dedup same DOM control found via multiple why-hooks (fixture id + testid).
-              const seen = new Set();
-              const uniq = [];
-              for (const c of out) {
-                const k = [c.id, c.testid, c.aria, c.text].join('|');
-                if (seen.has(k)) continue;
-                seen.add(k);
-                uniq.push(c);
-              }
-              return {ok: true, candidates: uniq};
+              // Dedup nodes, never identical labels on two distinct controls.
+              return {ok: true, candidates: out};
             })()""",
             await_promise=False,
             timeout=5,
@@ -664,14 +662,12 @@ class CdpFileAttach:
                     "expression": (
                         "(() => {"
                         f" const want = {json.dumps(text)};"
-                        " for (const el of document.querySelectorAll("
+                        " const matches = []; for (const el of document.querySelectorAll("
                         "  'button, [role=\"menuitem\"], div[role=\"button\"]')) {"
                         "  const t = ((el.innerText||el.getAttribute('aria-label')||'')+'')"
                         "    .trim().replace(/\\s+/g,' ');"
-                        "  if (t === want || t.includes('Загрузить с компьютера')"
-                        "      || t.includes('Добавить фото и файлы')"
-                        "      || /upload from computer|add photos and files/i.test(t)) return el;"
-                        " } return null;"
+                        "  if (el.getClientRects().length && t === want) matches.push(el);"
+                        " } return matches.length === 1 ? matches[0] : null;"
                         "})()"
                     ),
                     "returnByValue": False,
@@ -738,10 +734,31 @@ class CdpFileAttach:
             guard()
         # Keep the proven chooser behaviour: CDP mouse dispatch may not open a
         # popover in a background/minimized target. Never use OS input as fallback.
-        try:
-            self.cdp.call("Page.bringToFront", {})
-        except Exception:
-            pass
+        # Page.bringToFront activates a tab, but restoring a minimized native
+        # window is a separate operation (not reliable when called from WebView).
+        # This CDP session's window only; never enumerate/restore other browsers.
+        window = self.cdp.call("Browser.getWindowForTarget", {})
+        if (window.get('bounds') or {}).get('windowState') == 'minimized':
+            self.cdp.call("Browser.setWindowBounds", {
+                'windowId': window['windowId'], 'bounds': {'windowState': 'normal'}})
+        self.cdp.call("Page.bringToFront", {})
+        visible_until = time.monotonic() + 3.0
+        previous_viewport = None
+        while True:
+            if guard:
+                guard()
+            visible = self.cdp.evaluate("({attachPageVisible:document.visibilityState === 'visible',width:innerWidth,height:innerHeight})",
+                                        await_promise=False, timeout=3)
+            if isinstance(visible, dict) and visible.get('attachPageVisible') is True:
+                viewport = (visible.get('width'), visible.get('height'))
+                if viewport == previous_viewport:
+                    break
+                previous_viewport = viewport
+            else:
+                previous_viewport = None
+            if time.monotonic() >= visible_until:
+                raise NoEligibleFileInput('attachment target remains hidden after Page.bringToFront')
+            time.sleep(0.1)
         self._dismiss_open_menus()
         cands = self._query_attach_candidates()
         fixtures = [c for c in cands if c.get("why") in ("fixture_attach_btn", "testid_attach")]
@@ -928,16 +945,24 @@ class CdpFileAttach:
         timeout_s: float = 20.0,
         poll_s: float = 0.25,
         cancel: Callable[[], bool] | None = None,
+        expected_size: int | None = None,
     ) -> dict[str, Any]:
-        """Wait until exactly one input holds this basename. Timeout → stop."""
+        """Require a stable settled composer chip, not just a selected input."""
         deadline = time.monotonic() + timeout_s
         last: dict[str, Any] = {}
+        settled = 0
         while time.monotonic() < deadline:
             if cancel and cancel():
                 raise RuntimeError("attachment wait cancelled")
             last = self.probe_attachment(filename)
+            if expected_size is not None and any(h.get('size') != expected_size for h in last.get('inputHits', [])):
+                raise AmbiguousFileInput('attached file size differs from selected TXT')
             if last.get("ready"):
-                return last
+                settled += 1
+                if settled >= 2:
+                    return last
+            else:
+                settled = 0
             if last.get("reason") == "ambiguous_input_files":
                 raise AmbiguousFileInput(f"attachment ambiguous: {last!r}")
             if last.get("reason") == "ambiguous_chips" and not last.get("uploading"):

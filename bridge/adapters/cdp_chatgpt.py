@@ -328,7 +328,8 @@ class ChatGPTCdpAdapter(AgentAdapter):
         try:
             helper.attach_via_file_chooser([Path(path)], chooser_timeout_s=10.0,
                                            guard=guard)
-            helper.wait_attachment_ready(Path(path).name, timeout_s=45.0, cancel=cancel)
+            helper.wait_attachment_ready(Path(path).name, timeout_s=45.0, cancel=cancel,
+                                         expected_size=Path(path).stat().st_size)
         except (AmbiguousFileInput, NoEligibleFileInput) as exc:
             raise AdapterAmbiguity(f"ChatGPT TXT attach blocked: {exc}") from exc
         except AttachmentTimeout as exc:

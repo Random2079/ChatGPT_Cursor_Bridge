@@ -1,4 +1,11 @@
-## TXT review — 2026-11-01 (текущий снимок)
+## TXT UI acceptance — 2026-11-01 (текущий снимок)
+
+После 39d300c: устранена доказанная причина неотрисованного меню в minimized/hidden Chrome (restore текущего CDP window + visible/stable viewport); выбор upload item точный, без substring fallback. Upload-ready теперь требует settled chip в composer, а не просто input.files, проверяет имя/размер/progress. Menu-only smoke из настоящего WebView прошёл; реальный GPT upload этими правками ещё не подтверждён.
+Реальные React DOM-кнопки start→preview→confirm отработали с real providers. Первый task dec06be2… FAIL до Send (hidden); финальный 689c1587-114b-4a2d-98ba-b1b80d7a45e6 UNCERTAIN: Runtime.evaluate visibility read timeout 3.02s, 0 executor/нет файла. После uncertain остановка, ARM=false, никаких повторов. Старый hello/история/sessions сохранены. UI helper — настоящий WebView/React, не OS mouse, screenshot не получен.
+Одноразовые scripts `work/txt_ui_e2e_once_20261101*.py` НЕ перезапускать. Новый uncertain в work/txt-ui-e2e-20261101-v2/sandbox/state. Канон очереди MAP, детали docs/reports/2026-11-01-txt-ui-e2e.md.
+Финальные проверки: 120 offline passed / 2 CDP-fixture deselected; отдельно 2 CDP local-HTML chooser checks passed ранее. React/архитектура без правок.
+
+## TXT review — 2026-11-01 (предыдущий снимок)
 
 Main root тот же. TXT integration `a5fade3` уже была выполнена Auto; дополнительно закрыты permissive substring ACK и Stop/pin guards chooser. Production runner/provider проверены с offline transport, pending journal пишется до upload; uncertain блокирует следующий prompt.
 Новый task 242ec5d4-ba0c-4b4a-8c71-7fe2f1d03256 — FAIL до upload/insert/Send (меню файлов), executor=0. Прежний Page.bringToFront восстановлен после неудачного изменения при ревью; исправленный вариант live НЕ повторялся. ARM=false, старый hello сохранён. Не запускать single-shot script повторно.

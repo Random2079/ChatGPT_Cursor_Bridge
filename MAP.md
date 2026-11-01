@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (независимая проверка TXT/ACK; новый disposable E2E остановлен до upload/Send на меню файлов; DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (TXT menu fix; настоящий React UI start/confirm проверен, полный E2E UNCERTAIN на CDP visibility read; DISARMED). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -38,7 +38,20 @@
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
-| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ прежний Live prod ACK; строгий ACK + Stop/pin guards проверены offline; новый полный E2E ⬜ (меню upload, не Cursor CDP) |
+| **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ menu-only WebView/CDP smoke; полный UI E2E **UNCERTAIN** (CDP visibility probe timeout), 0 executor; не повторять |
+
+## TXT — меню и настоящая UI-приёмка после 39d300c
+
+- Причина прежнего меню доказана A/B: в minimized/hidden CDP mouse меняет `aria-expanded`, но upload row отсутствует в DOM; после активации без второго клика row появляется. Evidence: `work/txt-menu-ab-labels-20261101.json`. Прежнего Page.bringToFront недостаточно для стабильного запуска из WebView.
+- Минимальные правки: восстановление **только окна текущего CDP target**, ожидание visible и двух одинаковых размеров viewport; точный уникальный текст upload item вместо substring-fallback; одинаковые подписи разных DOM-контролов не склеиваются. CDP mouse + intercepted chooser сохранены.
+- Ready TXT: только внутри composer, точное имя, готовая карточка без progress/spinner, два последовательных settled probe; input.files сам по себе не PASS, при доступном File.size проверяется размер. Stop/pin/journal/один submit не отключались.
+- Menu-only smoke из настоящего WebView с принудительно свёрнутым Bridge Chrome прошёл с trace и затем без trace: restore→visible→точный upload item. Никаких upload/Send в этих smoke. Evidence: `work/txt-menu-webview-smoke/{trace-pass,result}.json`.
+- Настоящий React/WebView запуск (production bundle + real provider factory), управление DOM-кнопками, не OS mouse и не прямой вызов confirm_start. Первая попытка `dec06be2-b2dc-4998-a065-bdf89ff8aa0b`: FAIL до upload/Send, hidden после bringToFront, 0 executor. После отдельного menu-only smoke новая песочница/новый payload (старый task не повторялся).
+- Финальный UI task **689c1587-114b-4a2d-98ba-b1b80d7a45e6**: **UNCERTAIN**, `CDP Runtime.evaluate response timed out after 3.02s` на activation/visibility probe, до chooser/upload/insert/Send. Cursor=0, target-файл отсутствует; upload-ready не подтверждён. UI показал «Нужно решение». ARM=false finally. **Никаких новых попыток после uncertain**.
+- Старый hello, seed-файлы, SHA основной истории и обеих прежних sessions неизменны. Новый uncertain сохранён в отдельном `work/txt-ui-e2e-20261101-v2/sandbox/state/`; не снимать и не перезапускать одноразовые scripts.
+- Проверки финального кода: **120 offline passed, 2 CDP-fixture cases deselected**; отдельно ранее 2 настоящих CDP chooser tests на локальном HTML прошли. `git diff --check` чистый. React исходники/архитектура не менялись.
+- Следующий единственный блокер: нестабильный CDP Runtime.evaluate при восстановлении Chrome из реального WebView. Причина именно этого timeout пока не доказана; не лечить просто увеличением всех таймаутов. Новая live-попытка — только после отдельного согласия.
+- Техника/факты: [TXT UI report](docs/reports/2026-11-01-txt-ui-e2e.md). Push/merge нет; UI/архитектура не переделывались.
 
 ## TXT — независимая проверка и новая disposable приёмка
 

@@ -110,8 +110,10 @@ class _FakeChooserCdp:
     def call(self, method: str, params: dict | None = None, timeout: float | None = None):
         params = params or {}
         self.calls.append((method, params))
-        if method in ("Page.enable", "DOM.enable"):
+        if method in ("Page.enable", "DOM.enable", "Page.bringToFront"):
             return {}
+        if method == 'Browser.getWindowForTarget':
+            return {'windowId': 1, 'bounds': {'windowState': 'normal'}}
         if method == "Page.setInterceptFileChooserDialog":
             return {}
         if method == "DOM.setFileInputFiles":
@@ -141,6 +143,8 @@ class _FakeChooserCdp:
         return {"backendNodeId": self._backend, "mode": "selectSingle"}
 
     def evaluate(self, expression: str, *, await_promise: bool = False, timeout: float | None = None):
+        if 'attachPageVisible' in expression:
+            return {'attachPageVisible': True}
         if "candidates" in expression and "fixture_attach_btn" in expression:
             return {
                 "ok": True,
