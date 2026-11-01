@@ -536,6 +536,7 @@ class CdpFileAttach:
 
     def __init__(self, cdp: Any):
         self.cdp = cdp
+        self.last_phase = 'init'
 
     def inventory_file_inputs(self) -> dict[str, Any]:
         out = self.cdp.evaluate(INVENTORY_FILE_INPUTS_JS, await_promise=False, timeout=5)
@@ -729,6 +730,7 @@ class CdpFileAttach:
 
     def ensure_upload_from_computer_trigger(self, *, guard=None) -> dict[str, Any]:
         """Open plus menu if needed, then click unique upload-from-computer item."""
+        self.last_phase = 'activate_window'
         self.cdp.call("DOM.enable", {})
         if guard:
             guard()
@@ -747,6 +749,7 @@ class CdpFileAttach:
         while True:
             if guard:
                 guard()
+            self.last_phase = 'activation_visibility'
             visible = self.cdp.evaluate("({attachPageVisible:document.visibilityState === 'visible',width:innerWidth,height:innerHeight})",
                                         await_promise=False, timeout=3)
             if isinstance(visible, dict) and visible.get('attachPageVisible') is True:
@@ -759,6 +762,7 @@ class CdpFileAttach:
             if time.monotonic() >= visible_until:
                 raise NoEligibleFileInput('attachment target remains hidden after Page.bringToFront')
             time.sleep(0.1)
+        self.last_phase = 'upload_menu'
         self._dismiss_open_menus()
         cands = self._query_attach_candidates()
         fixtures = [c for c in cands if c.get("why") in ("fixture_attach_btn", "testid_attach")]
@@ -834,6 +838,7 @@ class CdpFileAttach:
             raise AmbiguousFileInput(f"attach expects exactly one file, got {len(files)}")
         if guard:
             guard()
+        self.last_phase = 'file_input_inventory'
         pick = self.resolve_unique_txt_input(inv)
         paths = [str(Path(p).resolve()) for p in files]
         for p in paths:
@@ -850,9 +855,11 @@ class CdpFileAttach:
             trigger = self.ensure_upload_from_computer_trigger(guard=guard)
             if guard:
                 guard()
+            self.last_phase = 'chooser_click'
             clicked = self._cdp_click_node_id(int(trigger["nodeId"]))
 
             try:
+                self.last_phase = 'chooser_event'
                 ev = self.cdp.wait_event("Page.fileChooserOpened", timeout=chooser_timeout_s)
             except TimeoutError as exc:
                 raise AttachmentTimeout(
@@ -866,6 +873,7 @@ class CdpFileAttach:
 
             if guard:
                 guard()
+            self.last_phase = 'set_file'
             set_out = self.set_files_by_backend_node(backend_node_id=backend, files=files)
             return {
                 "ok": True,
@@ -949,6 +957,7 @@ class CdpFileAttach:
     ) -> dict[str, Any]:
         """Require a stable settled composer chip, not just a selected input."""
         deadline = time.monotonic() + timeout_s
+        self.last_phase = 'upload_ready'
         last: dict[str, Any] = {}
         settled = 0
         while time.monotonic() < deadline:

@@ -119,3 +119,22 @@ def test_wrong_file_size_never_becomes_ready():
     helper.probe_attachment = lambda name: {'ready':True,'inputHits':[{'size':21}]}
     with pytest.raises(AmbiguousFileInput, match='size differs'):
         helper.wait_attachment_ready('context.txt', expected_size=20)
+
+
+def test_adapter_reports_exact_phase_without_retry(tmp_path, monkeypatch):
+    from bridge.adapters.base import AdapterSendUncertain
+    from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+    calls = []
+    class Helper:
+        last_phase = 'activation_visibility'
+        def __init__(self, cdp):
+            pass
+        def attach_via_file_chooser(self, *args, **kwargs):
+            calls.append('attach')
+            raise TimeoutError('read response lost')
+    monkeypatch.setattr('bridge.adapters.chatgpt_file_attach.CdpFileAttach', Helper)
+    adapter = ChatGPTCdpAdapter.__new__(ChatGPTCdpAdapter)
+    adapter._cdp = None
+    with pytest.raises(AdapterSendUncertain, match='phase=activation_visibility.*TimeoutError'):
+        adapter._attach_file_before_insert(tmp_path/'context.txt', cancel=None)
+    assert calls == ['attach']

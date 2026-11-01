@@ -42,6 +42,12 @@
 
 ## TXT — меню и настоящая UI-приёмка после 39d300c
 
+### Продолжение после повторного запроса
+
+- Актуальный код `3724067` проверен, готовое меню не переписывалось. Menu-only smoke из реального WebView теперь дополнительно использовал настоящий `DispatcherChatGPTAdapter` и baseline pin/Stop guard: PASS. Прежний 3s timeout **не воспроизведён**, его причина по-прежнему не доказана. CDP timings без payload: `work/txt-menu-guarded-smoke/cdp-timing.log`, результат рядом.
+- Добавлены диагностические метки `last_phase` (activation_visibility/upload_menu/chooser_event/set_file/upload_ready и т.д.); generic attach-ошибка сохраняет фазу и исходный exception. Бюджеты, journal и no-retry не менялись. Проверки: 32 offline passed (2 CDP fixtures deselected), после нового regression — 13 readiness/phase tests passed.
+- Новый single-shot v3 UI driver подготовлен, **не запускался**: auto-review отклонил процесс до старта, поскольку повтор старого задания не засчитан как новое явное согласие после UNCERTAIN. Ни ARM, ни нового проекта/задачи/отправки от v3 не было. Старые uncertain не снимались. Для любого нового live нужен прямой ответ владельца «Да, один новый Live E2E в новой песочнице; старый uncertain не повторять».
+
 - Причина прежнего меню доказана A/B: в minimized/hidden CDP mouse меняет `aria-expanded`, но upload row отсутствует в DOM; после активации без второго клика row появляется. Evidence: `work/txt-menu-ab-labels-20261101.json`. Прежнего Page.bringToFront недостаточно для стабильного запуска из WebView.
 - Минимальные правки: восстановление **только окна текущего CDP target**, ожидание visible и двух одинаковых размеров viewport; точный уникальный текст upload item вместо substring-fallback; одинаковые подписи разных DOM-контролов не склеиваются. CDP mouse + intercepted chooser сохранены.
 - Ready TXT: только внутри composer, точное имя, готовая карточка без progress/spinner, два последовательных settled probe; input.files сам по себе не PASS, при доступном File.size проверяется размер. Stop/pin/journal/один submit не отключались.

@@ -338,7 +338,8 @@ class ChatGPTCdpAdapter(AgentAdapter):
             ) from exc
         except Exception as exc:  # noqa: BLE001
             raise AdapterSendUncertain(
-                f"ChatGPT TXT attach failed; refuse retry ({type(exc).__name__}: {exc})"
+                f"ChatGPT TXT attach phase={helper.last_phase} failed; refuse retry "
+                f"({type(exc).__name__}: {exc})"
             ) from exc
 
     def _send_phases(
