@@ -36,8 +36,8 @@
 | **UX Мои проекты** | Главный экран: каталог проектов, ход работы, история, логи отдельно | 🟡 Tk path; catalog+stages+history ops; native/offline green; Settings/React не трогали |
 | **R1 React Desktop** | Offline fixture: DesktopService + React shell + Stop/consent/stages | ✅ checkpoint `c42796b` + launcher AUMID `fd9530b` |
 | **R2 React wiring** | Real Chrome/Cursor via same runner; default DISARMED + readiness | 🟡 offline NO-GO fixes; Live Send **запрещён**; UI/CDP live — координатор |
-| **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke на sample-копии ✅; Live Send / R4 нет |
-| **R4** | Live E2E на реальном проекте | ⬜ только после отдельного «да» |
+| **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
+| **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 
 ## R3 React — disposable local projects — 2026-11-01
 
@@ -46,7 +46,8 @@
 - 👀 Snapshot: `gpt_status` / `cursor_status` / `can_add_projects` / per-project `test_cmd`+`allowed_paths` / `source_origin`.
 - ✅ Offline + live UI smoke 2026-11-01: add→prepare→preview→Отмена; origin SHA неизменен; copy+hello в `projects.json` после рестарта; hello complete history в store. CDP/Cursor RO: cdp_ok, pin authorized draft=0, cursor available. Confirm DISARMED.
 - 🔧 Фикс: `persist_projects_index` / `attach_sandbox_projects` — копии переживают рестарт.
-- ⬜ R4: отдельное «да, Live Send» на **копии** (не оригинал); hello complete не перезапускать.
+- ✅ Live 2026-11-01 (owner ды=да): slim allowlist (без auto-MAP вне scope); insert ок; GPT `execute` получен; ACK `new_turn_text_or_id_mismatch` → UNCERTAIN (digest blocked). Правки статусов GPT/Cursor + `<details>` применены на копии и портированы в origin; host `npm test` 18 passed. Hello не трогали.
+- ⬜ Полный auto complete через ACK на длинных user-turn; hello complete не перезапускать.
 - Tech: [docs/parts/06-react-desktop-r3.md](docs/parts/06-react-desktop-r3.md).
 
 ## Консолидация — 2026-11-01

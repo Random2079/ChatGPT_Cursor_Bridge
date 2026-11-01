@@ -95,6 +95,7 @@ test('real disarmed displays verified Chrome and Stop only cancels current prepa
  const calls=bridge(s);render(<App/>);
  expect(await screen.findByText(/GPT: подключён/)).toBeTruthy();
  expect(screen.getByText(/Cursor: доступен/)).toBeTruthy();
+ expect(screen.getByText('Технические детали подключения')).toBeTruthy();
  expect(screen.getByText('Добавить копию')).toBeTruthy();
  expect(screen.getByText('Реальный режим · Live Send DISARMED')).toBeTruthy();
  fireEvent.click(screen.getByText('Остановить'));
@@ -184,4 +185,57 @@ test('host window is notified only after the first real backend snapshot',async(
  await waitFor(()=>expect(calls.filter(x=>x[0]==='ui_ready')).toHaveLength(1));
  expect(calls.findIndex(x=>x[0]==='ui_ready')).toBeGreaterThan(calls.findIndex(x=>x[0]==='get_snapshot'));
  expect(calls.some(x=>x[0]==='confirm_start')).toBe(false);
+});
+
+
+test('connection statuses are human-readable and tech details stay collapsed',async()=>{
+ const cases=[
+  {gpt_status:'connected',cursor_status:'available',gpt:/GPT: подключён/,cursor:/Cursor: доступен/},
+  {gpt_status:'cdp_ok_pin_pending',cursor_status:'missing',gpt:/GPT: CDP есть, pin не готов/,cursor:/Cursor: не найден/},
+  {gpt_status:'blocked',cursor_status:'missing',gpt:/GPT: блокировка/,cursor:/Cursor: не найден/},
+  {gpt_status:'disconnected',cursor_status:'missing',gpt:/GPT: не подключён/,cursor:/Cursor: не найден/},
+ ];
+ for(const c of cases){
+  cleanup();
+  const s={...state(),fixture:false,mode:'real',live_send_armed:false,readiness:'disarmed',
+   gpt_status:c.gpt_status,cursor_status:c.cursor_status,readiness_blockers:['live_send_disarmed'],
+   readiness_detail:{chat:{authorized:true,draft_chars:0},cdp:{cdp_ok:true},pin_open:false}};
+  bridge(s);render(<App/>);
+  expect(await screen.findByText(c.gpt)).toBeTruthy();
+  expect(screen.getByText(c.cursor)).toBeTruthy();
+  const row=document.querySelector('.connection-row');
+  expect(row?.textContent||'').not.toMatch(/readiness|blockers|cdp_ok|gpt_status/);
+  const details=screen.getByText('Технические детали подключения').closest('details') as HTMLDetailsElement;
+  expect(details.open).toBe(false);
+  fireEvent.click(screen.getByText('Технические детали подключения'));
+  expect(details.open).toBe(true);
+  expect(screen.getByText(/live_send_armed:/)).toBeTruthy();
+ }
+});
+
+test('fixture mode labels statuses as test mode',async()=>{
+ bridge(state());render(<App/>);
+ expect(await screen.findByText(/GPT: тестовый режим/)).toBeTruthy();
+ expect(screen.getByText(/Cursor: тестовый режим/)).toBeTruthy();
+});
+
+test('backend loss clears connected labels',async()=>{
+ const s={...state(),fixture:false,mode:'real',live_send_armed:true,readiness:'ready',
+  gpt_status:'connected',cursor_status:'available',backend_ok:true,default_goal:'hi'};
+ let fail=false;
+ const api:any=new Proxy({}, {get:(_,key:string)=>vi.fn(async()=>{
+  if(key==='get_snapshot'){
+   if(fail)throw Error('backend down');
+   return {ok:true,data:s};
+  }
+  if(key==='get_events')return {ok:true,data:[]};
+  return {ok:true,data:{}};
+ })});
+ window.pywebview={api};
+ render(<App/>);
+ expect(await screen.findByText(/GPT: подключён/)).toBeTruthy();
+ fail=true;
+ await waitFor(()=>expect(screen.getByText(/GPT: нет связи/)).toBeTruthy(),{timeout:2000});
+ expect(screen.getByText(/Cursor: нет связи/)).toBeTruthy();
+ expect(screen.queryByText(/GPT: подключён/)).toBeNull();
 });

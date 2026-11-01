@@ -175,13 +175,20 @@ def test_prepare_project_utf8_cyrillic_docs_not_binary(repo: Path) -> None:
     )
     subprocess.run(["git", "commit", "-m", "unicode docs"], cwd=repo, check=True, capture_output=True)
 
-    # Mirror live preflight allowlist; keep binary fixtures in scope for rejection asserts.
+    # Explicit allowlist is strict (no auto MAP dump outside scope — CDP insert budgets).
+    # Include UTF-8 docs in allowlist to prove Cyrillic packing; binaries stay for rejection.
     prev = prepare_project(
         repo,
         "goal",
         "cid-utf8",
         "python check_ok.py",
-        allowed_paths=["HANDOFF_CURRENT.md", "nul_blob.txt", "high_blob.txt"],
+        allowed_paths=[
+            "MAP.md",
+            "docs/TZ.md",
+            "HANDOFF_CURRENT.md",
+            "nul_blob.txt",
+            "high_blob.txt",
+        ],
         char_budget=20_000,
     )
     assert prev.error is None

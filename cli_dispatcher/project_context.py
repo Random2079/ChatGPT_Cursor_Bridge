@@ -341,10 +341,10 @@ def _collect_candidate_rels(root: Path, allowed_paths: Sequence[str] | None) -> 
     # Stable: priority first, then alphabetical tracked text-ish
     ordered = priority + sorted(rest)
     if allowed_paths:
-        # Always keep priority docs + allowed + dirty will be handled separately
-        filtered = [r for r in ordered if _path_in_allowlist(r, allowed_paths) or Path(r).name in _PRIORITY_BASENAMES]
-        # If allowlist empty after filter, still keep priority
-        return filtered or priority
+        # Explicit allowlist wins: do NOT auto-pull MAP/README outside scope
+        # (large priority dumps break CDP insert budgets on tight UI tasks).
+        filtered = [r for r in ordered if _path_in_allowlist(r, allowed_paths)]
+        return filtered
     return ordered
 
 

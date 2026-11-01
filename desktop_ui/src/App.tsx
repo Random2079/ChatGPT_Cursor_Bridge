@@ -18,7 +18,8 @@ function modeBadge(snap:any){
  return 'Реальный режим · не готов';
 }
 function gptLabel(snap:any){
- if(snap.fixture!==false)return 'GPT: тестовый';
+ if(snap.backend_ok===false)return 'GPT: нет связи';
+ if(snap.fixture!==false)return 'GPT: тестовый режим';
  const s=snap.gpt_status;
  if(s==='connected')return 'GPT: подключён';
  if(s==='blocked')return 'GPT: блокировка';
@@ -26,8 +27,41 @@ function gptLabel(snap:any){
  return 'GPT: не подключён';
 }
 function cursorLabel(snap:any){
- if(snap.fixture!==false)return 'Cursor: тестовый';
+ if(snap.backend_ok===false)return 'Cursor: нет связи';
+ if(snap.fixture!==false)return 'Cursor: тестовый режим';
  return snap.cursor_status==='available'?'Cursor: доступен':'Cursor: не найден';
+}
+function connectionTone(label:string){
+ if(label.includes('подключён')||label.includes('доступен'))return 'ok';
+ if(label.includes('блокировка')||label.includes('нет связи'))return 'bad';
+ if(label.includes('тестовый'))return 'test';
+ return 'warn';
+}
+function ConnectionStatus({snap}:{snap:any}){
+ const gpt=gptLabel(snap), cursor=cursorLabel(snap);
+ const detail=snap.readiness_detail||{};
+ const chat=detail.chat||{};
+ const cdp=detail.cdp||{};
+ return <section className="connection-status" aria-label="Статус подключения">
+  <div className="connection-row">
+   <span className={'pill tone-'+connectionTone(gpt)} role="status">{gpt}</span>
+   <span className={'pill tone-'+connectionTone(cursor)} role="status">{cursor}</span>
+  </div>
+  <details className="connection-tech">
+   <summary>Технические детали подключения</summary>
+   <pre>{[
+    'readiness: '+(snap.readiness||'—'),
+    'live_send_armed: '+String(snap.live_send_armed),
+    'blockers: '+((snap.readiness_blockers||[]).join(', ')||'—'),
+    'gpt_status: '+(snap.gpt_status||'—'),
+    'cursor_status: '+(snap.cursor_status||'—'),
+    'cdp_ok: '+String(cdp.cdp_ok ?? '—'),
+    'pin_open: '+String(detail.pin_open ?? '—'),
+    'chat.authorized: '+String(chat.authorized ?? '—'),
+    'draft_chars: '+String(chat.draft_chars ?? '—'),
+   ].join('\n')}</pre>
+  </details>
+ </section>;
 }
 function consentNote(snap:any){
  if(snap.fixture!==false)return 'До 60 минут и 6 запусков. Меняется только одноразовый пример. Реальных отправок нет.';
@@ -112,7 +146,7 @@ export function App(){
  <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1><p className="path">{selected?.path}</p>{selected?.source_origin&&<p className="muted">Оригинал (только чтение): {selected.source_origin}</p>}</div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
  {error&&<p className="error" role="alert">{error}</p>}
  {copied&&<p role="status">{copied}</p>}
- <p className="muted" role="status">{gptLabel(snap)} · {cursorLabel(snap)} · readiness: {snap.readiness||'—'}{snap.readiness_blockers?.length?` · ${snap.readiness_blockers.join(', ')}`:''}</p>
+ <ConnectionStatus snap={snap}/>
  {selected&&<p className="muted">Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p>}
  {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void act('prepare_task',snap.selected,goal);}}}>{draftMode?'Добавить задачу':'Начать работу'}</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
