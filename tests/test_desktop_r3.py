@@ -138,3 +138,24 @@ def test_make_r3_keeps_hello(tmp_path):
     assert snap['live_send_armed'] is False
     assert any(p['name'].startswith('hello_') for p in snap['projects'])
     service.close()
+
+
+def test_added_copy_and_draft_survive_restart(tmp_path):
+    src = _make_source(tmp_path / 'origin')
+    root = ensure_sandbox_root(tmp_path / 'r3-restart')
+    service = make_r3_service(root, pin='pin-r3-restart')
+    service.add_local_project(str(src))
+    until(lambda: not service.busy)
+    snap = service.get_snapshot()
+    copies = [p for p in snap['projects'] if p.get('kind') == R3_KIND_COPY]
+    assert len(copies) == 1
+    copy_path = copies[0]['path']
+    service.add_task(copies[0]['id'], 'R3 restart history draft')
+    service.close()
+
+    again = make_r3_service(root, pin='pin-r3-restart')
+    snap2 = again.get_snapshot()
+    assert any(p['path'] == copy_path for p in snap2['projects'])
+    assert any(t.get('state') == 'draft' and 'restart history' in (t.get('goal') or '') for t in snap2['tasks'])
+    again.close()
+    assert (src / 'README.md').read_text(encoding='utf-8') == '# sample\n'

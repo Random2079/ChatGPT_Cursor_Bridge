@@ -180,12 +180,56 @@ def register_hello_binding(service) -> None:
             )
 
 
+def persist_projects_index(sandbox_root: Path, projects) -> None:
+    """Write sandbox projects.json (hello first). Never touches originals outside sandbox."""
+    root = ensure_sandbox_root(sandbox_root)
+    ordered: list[Path] = []
+    for path in projects:
+        p = assert_in_sandbox(Path(path), root)
+        if p not in ordered:
+            ordered.append(p)
+    ordered.sort(key=lambda p: (0 if p.name.startswith("hello_") else 1, p.name))
+    (root / "projects.json").write_text(
+        json.dumps([str(p) for p in ordered], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def load_sandbox_projects(sandbox_root: Path) -> list[Path]:
+    """Hello + previously registered disposable copies from projects.json."""
+    root = ensure_sandbox_root(sandbox_root)
+    hello = load_or_create_hello(root)
+    index = root / "projects.json"
+    raw = json.loads(index.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("R3 projects.json повреждён")
+    paths: list[Path] = []
+    for item in raw:
+        p = assert_in_sandbox(Path(item), root)
+        if p not in paths:
+            paths.append(p)
+    if hello not in paths:
+        paths.insert(0, hello)
+    return paths
+
+
+def attach_sandbox_projects(service) -> None:
+    """Ensure DesktopService.projects includes every sandbox index entry."""
+    if service.sandbox_root is None:
+        return
+    for path in load_sandbox_projects(service.sandbox_root):
+        pid = service._project_id_for(path)
+        if pid not in service.projects:
+            service._guard_project_path(path)
+            service.projects[pid] = path
+            service.catalog.add_extra(str(path))
+    persist_projects_index(service.sandbox_root, service.projects.values())
+
+
 def make_r3_service(sandbox_root: Path, *, pin: str = DEFAULT_PIN_HINT, port: int = 9222, **kwargs):
-    """Same R2 service + hello, with catalog tags for R3 UI."""
+    """Same R2 service + hello, with catalog tags for R3 UI and persisted copies."""
     service = make_r2_service(sandbox_root, pin=pin, port=port, **kwargs)
+    attach_sandbox_projects(service)
     register_hello_binding(service)
-    # Persist projects index including hello (and later copies).
-    index = sandbox_root / "projects.json"
-    paths = [str(p) for p in service.projects.values()]
-    index.write_text(json.dumps(paths, ensure_ascii=False, indent=2), encoding="utf-8")
+    persist_projects_index(sandbox_root, service.projects.values())
     return service

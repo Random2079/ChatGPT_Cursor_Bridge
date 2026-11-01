@@ -288,6 +288,9 @@ class DesktopService:
                                 chrome_session_id=self._session_id(pid),
                             )
                             self.catalog.set_selected(str(copy))
+                            if self.sandbox_root is not None:
+                                from cli_dispatcher.desktop_r3 import persist_projects_index
+                                persist_projects_index(self.sandbox_root, self.projects.values())
                             self.message = (
                                 f'Добавлена disposable-копия «{copy.name}». '
                                 'Работа только с копией; Live Send по-прежнему DISARMED.'
