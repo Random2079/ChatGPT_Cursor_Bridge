@@ -28,12 +28,15 @@ def conversation_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
-def create_tab(port: int, url: str) -> dict:
+def create_tab(port: int, url: str, *, minimized: bool = False) -> dict:
     # Fresh target in the background; never activate/navigate a user's tab/window.
     from bridge.cdp.client import SyncCdp, browser_ws_url
     cdp = SyncCdp(browser_ws_url(port), enable_runtime=False)
     try:
-        result = cdp.call('Target.createTarget', {'url': url, 'background': True}, timeout=8)
+        params = {'url': url, 'background': True}
+        if minimized:
+            params.update(focus=False, newWindow=True, windowState='minimized')
+        result = cdp.call('Target.createTarget', params, timeout=8)
     finally:
         cdp.close()
     if not isinstance(result, dict) or not result.get('targetId'):

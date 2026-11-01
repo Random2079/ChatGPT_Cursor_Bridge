@@ -42,6 +42,7 @@ class CoordinatorDecision:
     reason: str
     raw_text: str = ""
     error: str | None = None
+    plan: dict[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -123,6 +124,7 @@ def parse_coordinator_response(text: str) -> CoordinatorDecision:
         reason=reason,
         raw_text=raw,
         error=None,
+        plan=data.get('plan') if isinstance(data.get('plan'), dict) else None,
     )
 
 

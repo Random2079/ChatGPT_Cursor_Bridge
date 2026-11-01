@@ -156,6 +156,8 @@ def test_added_copy_and_draft_survive_restart(tmp_path):
     again = make_r3_service(root, pin='pin-r3-restart')
     snap2 = again.get_snapshot()
     assert any(p['path'] == copy_path for p in snap2['projects'])
+    assert snap2['selected'] == copies[0]['id']
+    assert 'hello' not in (snap2.get('default_goal') or '').lower()
     assert any(t.get('state') == 'draft' and 'restart history' in (t.get('goal') or '') for t in snap2['tasks'])
     again.close()
     assert (src / 'README.md').read_text(encoding='utf-8') == '# sample\n'

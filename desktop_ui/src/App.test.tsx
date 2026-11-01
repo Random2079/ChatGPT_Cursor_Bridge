@@ -41,12 +41,12 @@ test('text is escaped, not executable HTML',async()=>{
 test('real disarmed: no fixture slogans; launch disabled',async()=>{
  const s={...state(),fixture:false,mode:'real',live_send_armed:false,readiness:'disarmed',readiness_blockers:['live_send_disarmed'],default_goal:'Disposable hello only.',sandbox:true};
  bridge(s);render(<App/>);
- expect(await screen.findByText('Реальный режим · Live Send DISARMED')).toBeTruthy();
+ expect(await screen.findByText('Отправка агентам не разрешена')).toBeTruthy();
  expect(screen.queryByText('Тестовые агенты, без отправки')).toBeNull();
  fireEvent.click(await screen.findByText('Начать работу'));
  expect(await screen.findByText(/Live Send DISARMED/)).toBeTruthy();
  expect(screen.queryByText('Реальных отправок нет')).toBeNull();
- expect((screen.getByText('Запуск недоступен (DISARMED / не готов)') as HTMLButtonElement).disabled).toBe(true);
+ expect((screen.getByText('Нет разрешения на отправку') as HTMLButtonElement).disabled).toBe(true);
 });
 test('real ready: confirm enabled only when armed+ready',async()=>{
  const s={...state(),fixture:false,mode:'real',live_send_armed:true,readiness:'ready',readiness_blockers:[],default_goal:'Disposable hello only.',sandbox:true};
@@ -97,7 +97,7 @@ test('real disarmed displays verified Chrome and Stop only cancels current prepa
  expect(screen.getByText(/Cursor: доступен/)).toBeTruthy();
  expect(screen.getByText('Технические детали подключения')).toBeTruthy();
  expect(screen.getByText('Добавить копию')).toBeTruthy();
- expect(screen.getByText('Реальный режим · Live Send DISARMED')).toBeTruthy();
+ expect(screen.getByText('Отправка агентам не разрешена')).toBeTruthy();
  fireEvent.click(screen.getByText('Остановить'));
  await waitFor(()=>expect(calls.filter(x=>x[0]==='stop_task')).toHaveLength(1));
  expect(calls.filter(x=>x[0]==='confirm_start')).toHaveLength(0);
@@ -238,4 +238,65 @@ test('backend loss clears connected labels',async()=>{
  await waitFor(()=>expect(screen.getByText(/GPT: нет связи/)).toBeTruthy(),{timeout:2000});
  expect(screen.getByText(/Cursor: нет связи/)).toBeTruthy();
  expect(screen.queryByText(/GPT: подключён/)).toBeNull();
+});
+
+
+test('blocked preview explains permission and refresh never authorizes or sends',async()=>{
+ const s={...state(),fixture:false,readiness:'disarmed',live_send_armed:false,readiness_blockers:['live_send_disarmed']};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Начать работу'));
+ expect(await screen.findByText(/Просмотр контекста сам по себе/)).toBeTruthy();
+ fireEvent.click(screen.getByText('Проверить условия запуска'));
+ await waitFor(()=>expect(calls.filter(x=>x[0]==='get_snapshot').length).toBeGreaterThan(1));
+ expect(calls.some(x=>['confirm_start','arm_live_send','authorize_task'].includes(x[0]))).toBe(false);
+});
+
+test('wrong-project preview cannot start even when armed',async()=>{
+ const s={...state(),fixture:false,readiness:'ready',live_send_armed:true,
+ preview:{preview_id:'old-hello',project:'old-hello',goal:'old',allowed_paths:[],dirty_paths:[],omissions:[],payload:'',test_cmd:'python check.py'}};
+ const calls=bridge(s);render(<App/>);
+ expect(await screen.findByText(/Выбран другой проект/)).toBeTruthy();
+ expect((screen.getByText('Устраните причины блокировки') as HTMLButtonElement).disabled).toBe(true);
+ expect(calls.some(x=>x[0]==='confirm_start')).toBe(false);
+});
+
+test('uncertain shows real journal action instead of only disarmed',async()=>{
+ const s={...state(),fixture:false,readiness:'blocked',live_send_armed:false,readiness_blockers:['legacy_sessions_blocked','live_send_disarmed']};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Начать работу'));
+ expect(await screen.findByText(/Результат предыдущей отправки/)).toBeTruthy();
+ fireEvent.click(screen.getByText('Открыть журнал'));
+ expect(await screen.findByText('Скопировать все логи')).toBeTruthy();
+ expect(calls.some(x=>x[0]==='confirm_start')).toBe(false);
+});
+
+
+test('task consent separates planning from Cursor approval',async()=>{
+ const s:any={...state(),fixture:false,can_request_plan:true,planning_ready:true,readiness:'disarmed',readiness_blockers:['live_send_disarmed']};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Подготовить контекст'));
+ const plan=await screen.findByText('Разрешить GPT составить план');
+ expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
+ fireEvent.click(plan);
+ await waitFor(()=>expect(calls.filter(x=>x[0]==='request_plan')).toHaveLength(1));
+ expect(calls.find(x=>x[0]==='request_plan')[3]).toBe(true);
+ expect(calls.some(x=>x[0]==='confirm_start'||x[0]==='approve_plan')).toBe(false);
+});
+
+test('received plan requires explicit approval, targeted to operation',async()=>{
+ const s:any={...state(),fixture:false,can_request_plan:true,busy:true,
+ task_permission:{stage:'awaiting_plan'},execution_plan:{id:'plan1',project:'fixture',summary:'Исправить файл',steps:['Изменить','Проверить'],files:['result.txt'],test_cmd:'python check.py'}};
+ const calls=bridge(s);render(<App/>);
+ expect(await screen.findByText('Исправить файл')).toBeTruthy();
+ expect(calls.some(x=>x[0]==='approve_plan')).toBe(false);
+ fireEvent.click(screen.getByText('Одобрить план и запустить'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='approve_plan'&&x[1]==='plan1'&&x[2]==='op'&&x[3]===true)).toBe(true));
+});
+
+test('connection retry is read-only, no planning consent',async()=>{
+ const s:any={...state(),fixture:false,connection:{state:'failed',message:'CDP недоступен'}};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Подключить GPT'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='ensure_connection')).toBe(true));
+ expect(calls.some(x=>['request_plan','approve_plan','confirm_start'].includes(x[0]))).toBe(false);
 });

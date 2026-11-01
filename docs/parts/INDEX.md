@@ -12,3 +12,5 @@
 | [06-react-desktop-r3.md](06-react-desktop-r3.md) | React Desktop R3: local projects as disposable sandbox copies | `desktop_r3` / catalog / UI add path |
 
 Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/`; `project_loop` — новый workflow рядом, не замена без миграции. React R1/R2/R3 — отдельный shell рядом с Tk, не удаляет Tk; Live Send только по явному разрешению.
+
+- [07-task-consent-and-background-start.md](07-task-consent-and-background-start.md) — новый штатный consent и read-only cold bootstrap; дополняет part05/06.

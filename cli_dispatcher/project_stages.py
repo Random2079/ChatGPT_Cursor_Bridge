@@ -7,7 +7,7 @@ STAGE_DEFS = [
     {'id': 'done', 'title': 'Завершено или нужно действие'},
 ]
 _PHASE_TO_STAGE = {'coordinator': 'gpt_plan', 'executor': 'cursor_exec',
-                   'host_tests': 'host_check', 'review': 'gpt_review'}
+                   'host_tests': 'host_check', 'review': 'gpt_review', 'awaiting_plan':'gpt_plan'}
 
 
 def stage_id_for_phase(phase):

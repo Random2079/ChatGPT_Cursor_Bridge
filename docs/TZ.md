@@ -22,7 +22,11 @@
 - **Windows:** не передавать `--sandbox enabled`. Платные API не использовать.
 - Модель в Chrome выбирает пользователь; Dispatcher **не** переключает модель через UI ChatGPT.
 
-## Initial consent (один preview + confirm)
+## Актуальный React consent
+
+Для обычного R2/R3 действуют раздельные разрешения: подготовка контекста без sends → разрешение GPT составить план → одобрение плана перед Cursor. Контракт [part07](parts/07-task-consent-and-background-start.md). Глобальный ARM не включается; legacy протокол ниже сохранён для совместимости.
+
+## Initial consent (legacy preview + confirm)
 
 Перед стартом цикла пользователь явно подтверждает:
 

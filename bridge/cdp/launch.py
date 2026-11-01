@@ -384,22 +384,27 @@ def start_bridge_chrome(
     url: str = "https://chatgpt.com/",
     log: Callable[[str], None] | None = None,
     background: bool = False,
+    windowless: bool = False,
 ) -> dict[str, Any]:
     """
     Start a separate Chrome with dedicated Bridge profile + remote debugging.
     Does not touch the user's default Chrome profile. Does not kill processes.
 
-    ``background=True``: start minimized (after CDP up). Prefer visible start for
-    first-time /c/ setup, then Hide via ``minimize_bridge_chrome_windows``.
+    ``windowless=True``: start without a native startup window, then create a
+    minimized window via CDP with explicit focus=False. Fail closed if unsupported.
+    Existing CDP windows are never minimized, activated or navigated here.
+    ``background=True`` alone retains the legacy minimized launch.
     Not full headless — ChatGPT needs a real browser for login/composer.
     """
     _log = log or (lambda _m: None)
     if cdp_json_version(port):
         _log(f"Chrome CDP already up on :{port} — not starting another")
         out: dict[str, Any] = {"started": False, "already": True, "port": port}
-        if background:
-            out["minimize"] = minimize_bridge_chrome_windows(port, log=_log)
         return out
+
+    if port_open("127.0.0.1", port):
+        return {"started": False, "port": port,
+                "error": f"Port :{port} occupied by a non-CDP endpoint"}
 
     exe = find_chrome_exe()
     if not exe:
@@ -422,26 +427,47 @@ def start_bridge_chrome(
         "--window-position=80,80",
     ]
     # Do not start minimized when background=False — user must see setup UI.
-    if background:
+    if windowless:
+        args.append("--no-startup-window")
+    elif background:
         args.append("--start-minimized")
-    args.append(url)
+    if not windowless:
+        args.append(url)
     _log(
         f"Starting Bridge Chrome profile={profile} port={port}"
         + (" background" if background else " visible-setup")
     )
+    startup = None
+    if background and os.name == "nt":
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = 7  # SW_SHOWMINNOACTIVE: do not steal the user's focus.
     subprocess.Popen(  # noqa: S603
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
         creationflags=_DETACHED,
+        startupinfo=startup,
         close_fds=True,
     )
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if cdp_json_version(port):
             out = {"started": True, "already": False, "port": port, "background": background}
-            if background:
+            if windowless:
+                from bridge.cdp.client import SyncCdp, browser_ws_url
+                client = SyncCdp(browser_ws_url(port), enable_runtime=False)
+                try:
+                    target = client.call('Target.createTarget', {
+                        'url': url, 'background': True, 'focus': False,
+                        'newWindow': True, 'windowState': 'minimized'}, timeout=8)
+                    if not target.get('targetId'):
+                        raise RuntimeError('background target was not created')
+                finally:
+                    client.close()  # No visible/activation fallback.
+                out['background_target'] = target['targetId']
+            elif background:
                 time.sleep(0.6)
                 out["minimize"] = minimize_bridge_chrome_windows(port, log=_log)
             else:

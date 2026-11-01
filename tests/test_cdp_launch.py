@@ -87,6 +87,7 @@ def test_start_cursor_launches_when_idle(monkeypatch):
             return None
         return {"webSocketDebuggerUrl": "ws://x"}
 
+    monkeypatch.setattr(launch, "port_open", lambda *a: False)
     monkeypatch.setattr(launch, "cdp_json_version", version_seq)
     monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
@@ -167,6 +168,7 @@ def test_start_bridge_chrome_background_flags(monkeypatch):
             return None
         return {"webSocketDebuggerUrl": "ws://x"}
 
+    monkeypatch.setattr(launch, "port_open", lambda *a: False)
     monkeypatch.setattr(launch, "cdp_json_version", version_seq)
     monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
     monkeypatch.setattr(
@@ -207,6 +209,7 @@ def test_start_bridge_chrome_visible_setup_no_minimize(monkeypatch):
             return None
         return {"webSocketDebuggerUrl": "ws://x"}
 
+    monkeypatch.setattr(launch, "port_open", lambda *a: False)
     monkeypatch.setattr(launch, "cdp_json_version", version_seq)
     monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
     monkeypatch.setattr(

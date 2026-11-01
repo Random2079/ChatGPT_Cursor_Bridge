@@ -228,7 +228,10 @@ def attach_sandbox_projects(service) -> None:
 
 def make_r3_service(sandbox_root: Path, *, pin: str = DEFAULT_PIN_HINT, port: int = 9222, **kwargs):
     """Same R2 service + hello, with catalog tags for R3 UI and persisted copies."""
-    service = make_r2_service(sandbox_root, pin=pin, port=port, **kwargs)
+    # Include persisted copies before DesktopService validates selection, otherwise
+    # its one-hello constructor silently resets the selected project on restart.
+    projects = load_sandbox_projects(sandbox_root)
+    service = make_r2_service(sandbox_root, pin=pin, port=port, extra_projects=projects, **kwargs)
     attach_sandbox_projects(service)
     register_hello_binding(service)
     persist_projects_index(sandbox_root, service.projects.values())

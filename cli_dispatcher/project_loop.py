@@ -143,6 +143,7 @@ class ProjectLoopRunner:
         max_executor: int = MAX_EXECUTOR_ROUNDS,
         wall_seconds: int = MAX_WALL_CLOCK_S,
         provider_timeout_s: float = MAX_PROVIDER_S,
+        execution_gate=None,
     ) -> None:
         self.store = store
         self.chrome = chrome
@@ -153,6 +154,7 @@ class ProjectLoopRunner:
         self.on_delta = on_delta
         self.on_status = on_status
         self.on_event = on_event
+        self.execution_gate = execution_gate
         self.max_executor = max(1, min(int(max_executor), MAX_EXECUTOR_ROUNDS))
         self.wall_seconds = max(1, min(int(wall_seconds), MAX_WALL_CLOCK_S))
         self.provider_timeout_s = min(float(provider_timeout_s), float(MAX_PROVIDER_S))
@@ -387,6 +389,16 @@ class ProjectLoopRunner:
                 )
 
             safe_prompt, sec_err = filter_secrets_for_send(prompt)
+            if self.execution_gate:
+                safe_prompt += ('\n## Human plan approval contract\n'
+                    'Before every execute/revise include a plan object in the SAME JSON: '
+                    '{"summary":"short plain-language plan","steps":["step"],'
+                    '"files":["relative/file"],"change_size":"small|large","requires_approval":true}. '
+                    'First execution ALWAYS waits for human plan approval. '
+                    'For small fixes INSIDE the approved plan set change_size=small and requires_approval=false. '
+                    'Major refactoring, new objectives, or scope expansion MUST set requires_approval=true '
+                    'and change_size=large. Do not request new host commands; approved test_cmd is fixed. '
+                    'The instruction is proposed work, not work already done.\n')
             if sec_err:
                 return self._finish(rec, state="needs_user", reason=sec_err)
 
@@ -403,7 +415,7 @@ class ProjectLoopRunner:
                 )
 
             if decision.action == "complete":
-                drift = check_scope_after_execute(root, baseline=preview.baseline, allowed_paths=preview.allowed_paths)
+                drift = check_scope_after_execute(root, baseline=preview.baseline, allowed_paths=rec.allowed_paths)
                 if drift:
                     return self._finish(rec, state='needs_user', reason=drift)
                 gate = validate_complete_gate(
@@ -427,6 +439,20 @@ class ProjectLoopRunner:
                 if budget < 5.0:
                     return self._finish(rec, state="needs_user", reason="insufficient budget for executor")
 
+                if self.execution_gate:
+                    try:
+                        allowed = self.execution_gate(rec, decision)
+                    except Exception as exc:
+                        return self._finish(rec, state='needs_user', reason=str(exc))
+                    if not allowed:
+                        return self._finish(rec, state='stopped' if self._stopped() else 'needs_user',
+                                            reason='Plan not approved or task stopped')
+                    if self._stopped():
+                        return self._finish(rec, state='stopped', reason='stopped before executor')
+                    rec = self.store.get(rec.id) or rec
+                budget = self._op_budget_s()
+                if budget < 5.0:
+                    return self._finish(rec, state="needs_user", reason="insufficient budget after plan approval")
                 exec_turn, rec = self._executor_turn(rec, decision.instruction, budget, cursor_session)
                 if rec.state in ("needs_user", "stopped", "failed"):
                     return rec
@@ -445,7 +471,7 @@ class ProjectLoopRunner:
                 scope_err = check_scope_after_execute(
                     root,
                     baseline=preview.baseline,
-                    allowed_paths=preview.allowed_paths,
+                    allowed_paths=rec.allowed_paths,
                 )
                 if scope_err:
                     rec.scope_valid = False
@@ -472,7 +498,7 @@ class ProjectLoopRunner:
                         reason=f"host check skipped: {check.skip_reason}",
                     )
 
-                diff, om = scoped_diff_excerpt(root, allowed_paths=preview.allowed_paths, baseline=preview.baseline)
+                diff, om = scoped_diff_excerpt(root, allowed_paths=rec.allowed_paths, baseline=preview.baseline)
                 last_diff = diff
                 self.store.add_report(rec.id, 'Changes', self._filter_report(diff))
                 last_omissions = list(om)

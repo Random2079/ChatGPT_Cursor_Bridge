@@ -325,7 +325,8 @@ def probe_r2_readiness(
                 cached["cached"] = True
                 cached["live_send_armed"] = armed
                 if not armed:
-                    cached["status"] = "disarmed"
+                    if cached.get('status') != 'blocked':
+                        cached["status"] = "disarmed"
                     cached["ready"] = False
                     blockers = list(cached.get("blockers") or [])
                     if "live_send_disarmed" not in blockers:
@@ -358,10 +359,10 @@ def probe_r2_readiness(
         blockers.append("legacy_sessions_blocked")
 
     infra_blockers = [b for b in blockers if b != "live_send_disarmed"]
-    if not armed:
-        status = "disarmed"
-    elif "legacy_sessions_blocked" in blockers:
+    if "legacy_sessions_blocked" in blockers:
         status = "blocked"
+    elif not armed:
+        status = "disarmed"
     elif infra_blockers:
         status = "not_ready"
     else:
@@ -396,7 +397,10 @@ def clear_readiness_cache() -> None:
 class LiveSendGuardProvider:
     """Wrap real R2 providers: re-check arm+readiness before every send/execute."""
 
-    def __init__(self, provider, *, readiness_check, pin=None, sessions_path=None):
+    def __init__(self, provider, *, readiness_check, pin=None, sessions_path=None,
+                 authorization=None, project=None):
+        self.authorization = authorization
+        self.project = project
         self.pin = pin
         self.sessions_path = sessions_path
         self.provider = provider
@@ -404,7 +408,10 @@ class LiveSendGuardProvider:
         self.reply_timeout = getattr(provider, "reply_timeout", 600)
 
     def _gate(self, action: str, prompt=None) -> None:
-        require_live_send_armed(action=action)
+        if self.authorization is not None:
+            self.authorization.require(action, project=self.project, pin=self.pin)
+        else:
+            require_live_send_armed(action=action)
         snap = self.readiness_check()
         if not snap.get("ready"):
             raise RuntimeError(
@@ -414,7 +421,12 @@ class LiveSendGuardProvider:
 
     def send(self, *args, **kwargs):
         prompt = args[0] if args else kwargs.get("prompt")
-        self._gate("send", prompt)
+        self._gate('send' if self.pin else 'execute', prompt)
+        if self.authorization is not None:
+            if self.pin:
+                self.authorization.require('send', project=self.project, pin=kwargs.get('session_id') or self.pin)
+            elif kwargs.get('workspace') is not None:
+                self.authorization.require('execute', project=kwargs['workspace'])
         if self.pin:
             path = self.sessions_path or LEGACY_SESSIONS
             guard = inspect_legacy_chrome_guard(self.pin, sessions_path=path)
@@ -426,11 +438,15 @@ class LiveSendGuardProvider:
                 digest = hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
                 if digest in blocked:
                     raise RuntimeError("SEND_UNCERTAIN: original payload remains blocked")
+        if self.authorization is not None and self.pin:
+            self.authorization.consume_send(project=self.project, pin=self.pin)
         self.provider.reply_timeout = self.reply_timeout
         return self.provider.send(*args, **kwargs)
 
     def execute(self, *args, **kwargs):
         self._gate("execute")
+        if self.authorization is not None and kwargs.get('workspace') is not None:
+            self.authorization.require('execute', project=kwargs['workspace'], pin=self.pin)
         self.provider.reply_timeout = self.reply_timeout
         return self.provider.execute(*args, **kwargs)
 
@@ -453,10 +469,20 @@ def live_provider_factory(*, pin: str, sandbox_root: Path, port: int = 9222,
     def readiness_check():
         return probe_r2_readiness(pin=pin, port=port, use_cache=False, sessions_path=sessions_path)
 
-    def factory(project: Path):
+    def factory(project: Path, *, authorization=None):
         # Refuse constructing real adapters while disarmed / not ready (bypass guard).
-        require_live_send_armed(action="provider_factory")
-        snap = readiness_check()
+        project = assert_in_sandbox(Path(project), root)
+        if authorization is None:
+            require_live_send_armed(action="provider_factory")
+            check = readiness_check
+        else:
+            from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness
+            if not isinstance(authorization, TaskAuthorization):
+                raise RuntimeError('Invalid task permission')
+            authorization.require('factory', project=project, pin=pin)
+            def check():
+                return scoped_readiness(readiness_check(), authorization, project=project, pin=pin)
+        snap = check()
         if not snap.get("ready"):
             raise RuntimeError(
                 f"R2 provider factory refused: readiness={snap.get('status')} "
@@ -466,8 +492,9 @@ def live_provider_factory(*, pin: str, sandbox_root: Path, port: int = 9222,
         chrome = ChromeGptProvider(project, port=port, pin=pin)
         cursor = CursorCliProvider(project, model="auto")
         return (
-            LiveSendGuardProvider(chrome, readiness_check=readiness_check, pin=pin, sessions_path=sessions_path),
-            LiveSendGuardProvider(cursor, readiness_check=readiness_check),
+            LiveSendGuardProvider(chrome, readiness_check=check, pin=pin, sessions_path=sessions_path,
+                                  authorization=authorization, project=project),
+            LiveSendGuardProvider(cursor, readiness_check=check, authorization=authorization, project=project),
         )
 
     return factory
@@ -481,6 +508,7 @@ def make_r2_service(
     provider_factory=None,
     readiness_probe=None,
     sessions_path: Path | None = None,
+    extra_projects=(),
 ) -> DesktopService:
     """DesktopService bound to one disposable hello project + isolated state.
 
@@ -506,7 +534,7 @@ def make_r2_service(
         )
     return DesktopService(
         root / "state",
-        [project],
+        [project] + [assert_in_sandbox(Path(p), root) for p in extra_projects],
         factory,
         hello_command(),
         chrome_session_id=pin,
@@ -516,4 +544,5 @@ def make_r2_service(
         readiness_probe=readiness_probe,
         readiness_guard=(launch_guard if provider_factory is None else readiness_probe),
         default_goal=DEFAULT_GOAL,
+        supports_task_permissions=provider_factory is None,
     )

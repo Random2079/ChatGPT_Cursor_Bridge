@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (**полный фоновый TXT E2E через React UI PASS**, Chrome остался minimized, foreground неизменён; default DISARMED). **Канон статуса/очереди.**
+Обновлено: 2026-11-01 (**раздельное согласие на план/исполнение; cold bootstrap GPT без смены фокуса PASS**; новый workflow проверен offline, без Live Send). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -10,11 +10,11 @@
 - Fixture R1: `python desktop_fixture_main.py` / `launch_react_gui.py` (AUMID R1). R2 safe: `python launch_react_r2.py` / `desktop_main.py --dry-ui` (DISARMED, AUMID R2). Tk: `python launch_gui.py`.
 - Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · React R1 [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md) · R2 [docs/parts/05-react-desktop-r2.md](docs/parts/05-react-desktop-r2.md).
 - GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [HANDOFF_CURRENT.md](HANDOFF_CURRENT.md) — не второй план.
-- Старый CDP Bridge / корневой `C:/Dev/DS/ChatGPT_Cursor_Bridge` — **архив справки, не рабочая очередь**.
+- Старые реализации CDP Bridge сохранены для справки. Рабочая React R2 — именно основная папка выше.
 
 ## 🎯 Цель
 
-Один GPT в Chrome руководит; Cursor Auto реально правит выбранный проект (edit/default agent, model auto); мост собирает context/tests/diff и возвращает GPT. Без копирования руками, без платного API / force / yolo / push / merge. Один consent ≤60 мин / ≤6 executor. Live Chrome sends — только с отдельного подтверждения.
+Один GPT в Chrome руководит; Cursor Auto реально правит выбранный проект (edit/default agent, model auto); мост собирает context/tests/diff и возвращает GPT. Без копирования руками, без платного API / force / yolo / push / merge. Разрешение GPT составить план → отдельное одобрение плана перед Cursor. Один проект/pin, ≤60 мин / ≤6 executor; расширение плана снова требует одобрения. Startup DISARMED; preview не разрешает отправку.
 
 ## ✅ Что есть сейчас
 
@@ -39,6 +39,18 @@
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 | **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
+
+## Текущий слой — разрешение задачи и холодное подключение
+
+- Новый штатный React путь: «Подготовить контекст» (0 sends) → «Разрешить GPT составить план» (только GPT) → показать краткий план/файлы/проверку/проект → «Одобрить план и запустить» (Cursor Auto). Process ARM не включается; in-memory разрешение привязано к preview/project/pin/check/путям, отзывается при Stop/завершении/истечении. Рестарт не возобновляет цикл.
+- Невалидный план, чужой путь/WIP, недостаток readiness и uncertain блокируют исполнение. Первая инструкция всегда ждёт человека; небольшая доработка внутри одобренных файлов автоматическая; large/requires_approval/новые файлы требуют нового решения. Это не OS sandbox: исполнитель по-прежнему ограничен disposable-копией, итоговый scope проверяется host.
+- Устранён сброс выбранной копии на hello при рестарте. При смене проекта текст задачи берётся из его binding; выполненный hello не запускается новым сценарием. UI показывает конкретные причины блокировки и действие, без просьбы вводить технический ARM.
+- GUI startup запускает single-flight read-only bootstrap отдельного `.chrome-bridge`; `--dry-ui` ничего не запускает. При чужом профиле на :9222 — отказ, его вкладки не читаются/не меняются. Существующие Bridge Chrome окна не активируются/не сворачиваются.
+- **Реальный cold bootstrap PASS:** :9222 изначально закрыт → Chrome156 нужного профиля → точный авторизованный pin, пустой composer; Chrome minimized. **755 foreground samples / один HWND**, sends0. Warm postflight: профиль подтверждён, 5 ответов прочитаны, ARM=false. Это проверка production bootstrap, а не ручная приёмка всего нового UI. Evidence `work/cold-start-final-readonly-20261101/{result,postflight}.json`.
+- Обычный `--start-minimized` действительно кратко забирал фокус; заменён в startup на `--no-startup-window`, затем CDP `Target.createTarget(background=true,focus=false,newWindow=true,windowState=minimized)`. Неподдерживаемый протокол — отказ без foreground fallback. Login требует ручного входа, не автоматической активации окна.
+- **Снимки:** Cursor IDE Browser документирует screenshot веб-страниц. Текущий Bridge вызывает Cursor CLI, отдельный браузерный screenshot-tool в нём не подтверждён. Windows desktop computer-use этим не доказан; официально self-hosted computer-use описан для macOS/Linux. Реальная попытка CDP снимка собственной data-страницы в minimized Chrome дала timeout20s; игры/рабочий стол не снимали. Для гарантированной визуальной проверки нужен отдельный изолированный browser-renderer либо механизм захвата конкретного Windows-окна; пока не внедрён.
+- Новый workflow не гоняли live: в этом слое **никаких GPT/Cursor отправок**. Предыдущий TXT UI PASS ниже не считается проверкой нового consent. Offline: 38 bootstrap/permissions/R3, 24 React + build; отдельные legacy regression результаты — в отчёте слоя.
+- Техника: [part07](docs/parts/07-task-consent-and-background-start.md). Факты и ограничения: [отчёт](docs/reports/2026-11-01-task-consent-cold-start.md). Без push/merge. Следующий шаг: ручной smoke нового экрана без отправок; новый Live — только по явному разрешению.
 
 ## Фоновый путь — полный UI E2E PASS
 

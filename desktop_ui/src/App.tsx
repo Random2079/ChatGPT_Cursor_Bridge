@@ -8,13 +8,33 @@ export async function rpc(method:string,...args:any[]){
 const labels:Record<string,string>={draft:'Черновик',complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
 const phases:Record<string,string>={coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
 const FIXTURE_GOAL='Записать ready в result.txt и проверить результат';
+function launchIssues(snap:any,selected:any,preview:any){
+ const problems:{text:string,action:string}[]=[];
+ if(preview&&preview.project!==selected?.path)problems.push({text:'Выбран другой проект. Отмените этот запуск и подготовьте контекст для выбранного проекта.',action:'check'});
+ if(snap.backend_ok===false)problems.push({text:'Нет связи с приложением. Проверьте подключение; если оно не восстановится, переоткройте Bridge.',action:'check'});
+ const codes=new Set<string>(snap.readiness_blockers||[]);
+ if(snap.readiness==='blocked'||codes.has('r2_sessions_blocked')||codes.has('legacy_sessions_blocked'))problems.push({text:'Результат предыдущей отправки не подтверждён. Проверьте журнал; повтор заблокирован.',action:'logs'});
+ if([...codes].some(c=>/cdp_down|pin_missing|pin_not_open|chat_not_open|chat_probe_failed|chat_not_authorized/.test(c)))problems.push({text:'Выбранный чат GPT не проверен. Нажмите «Подключить GPT»: Bridge запустит отдельный Chrome в фоне. Если потребуется вход, сообщит об этом.',action:'check'});
+ if(codes.has('composer_not_empty'))problems.push({text:'В чате GPT есть черновик. Сохраните или уберите его самостоятельно, затем проверьте подключение.',action:'check'});
+ if(codes.has('chat_generating'))problems.push({text:'GPT ещё отвечает. Дождитесь окончания ответа и проверьте подключение.',action:'check'});
+ if(codes.has('draft_unreadable'))problems.push({text:'Не удалось проверить поле ввода GPT. Проверьте выбранный чат и подключение.',action:'check'});
+ if(codes.has('readiness_probe_error')||codes.has('readiness_probe_missing'))problems.push({text:'Не удалось проверить готовность приложения. Повторите проверку и посмотрите журнал.',action:'logs'});
+ if(codes.has('cursor_agent_missing'))problems.push({text:'Исполнитель Cursor не найден. Проверьте установку и вход в Cursor, затем повторите проверку.',action:'check'});
+ if(snap.launch_target_error)problems.unshift({text:snap.launch_target_error,action:'check'});
+ if(snap.fixture===false&&!snap.live_send_armed&&!snap.can_request_plan)problems.push({text:'Отправка агентам ещё не разрешена. Просмотр контекста сам по себе не даёт разрешения на отправку.',action:'check'});
+ if(!problems.length&&snap.fixture===false&&snap.readiness!=='ready'&&!snap.planning_ready)problems.push({text:'Готовность запуска ещё не подтверждена. Проверьте подключение и журнал.',action:'check'});
+ return problems;
+}
 function modeBadge(snap:any){
  if(snap.backend_ok===false)return 'Нет связи с backend';
  if(snap.fixture!==false)return 'Тестовые агенты, без отправки';
  const r=snap.readiness;
+ if(snap.task_permission?.stage==='planning')return 'GPT готовит план · Cursor ещё не запущен';
+ if(snap.task_permission?.stage==='awaiting_plan')return 'План готов · нужно ваше одобрение';
+ if(snap.task_permission?.stage==='execution')return 'Выполняется согласованная задача';
  if(r==='ready'&&snap.live_send_armed)return 'Реальный режим · Live Send готов';
  if(r==='blocked')return 'Реальный режим · блокировка (uncertain/pending)';
- if(r==='disarmed'||!snap.live_send_armed)return 'Реальный режим · Live Send DISARMED';
+ if(r==='disarmed'||!snap.live_send_armed)return 'Отправка агентам не разрешена';
  return 'Реальный режим · не готов';
 }
 function gptLabel(snap:any){
@@ -65,6 +85,7 @@ function ConnectionStatus({snap}:{snap:any}){
  </section>;
 }
 function consentNote(snap:any){
+ if(snap.can_request_plan)return 'Разрешение ниже относится только к выбранной задаче и чату. Сначала GPT составит план; Cursor дождётся отдельного одобрения. До 60 минут и 6 запусков исполнителя.';
  if(snap.fixture!==false)return 'До 60 минут и 6 запусков. Меняется только одноразовый пример. Реальных отправок нет.';
  if(snap.readiness==='ready'&&snap.live_send_armed)return 'До 60 минут и 6 запусков. Disposable hello. Live Send разрешён отдельным owner arm.';
  if(snap.readiness==='blocked')return 'Запуск заблокирован legacy uncertain/pending. Preview можно смотреть; Send запрещён.';
@@ -121,7 +142,7 @@ export function App(){
  useEffect(()=>{if(snap?.backend_ok===true)void rpc('ui_ready').catch(()=>{});},[snap?.backend_ok]);
  useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{const result=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return result;}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
- function newTask(){setView(null);setTask(null);setGoal('');setDraftMode(true);setCopied('');setMenu(false);}
+ function newTask(){goalInit.current=true;setView(null);setTask(null);setGoal('');setDraftMode(true);setCopied('');setMenu(false);}
  async function addDraft(){const result=await act('add_task',snap.selected,goal);if(result?.task_id){setView(result.task_id);setDraftMode(false);}}
  async function removeTask(){if(!task||!window.confirm('Удалить эту задачу из истории? Файлы проекта останутся.'))return;
   const result=await act('delete_task',task.id,true);if(result){setView(null);setTask(null);}}
@@ -136,11 +157,15 @@ export function App(){
  const rows=view?task?.history||[]:events.filter(e=>e.operation_id===snap.operation_id);
  const preview=snap.preview;
  const real=snap.fixture===false;
- const canLaunch=!real||(snap.backend_ok!==false&&snap.live_send_armed&&snap.readiness==='ready');
+ const issues=launchIssues(snap,selected,preview);
+ const canLaunch=(!preview||preview.project===selected?.path)&&(!real||(snap.backend_ok!==false&&snap.live_send_armed&&snap.readiness==='ready'));
+ const scopedFlow=real&&snap.can_request_plan;
+ const canPlan=scopedFlow&&snap.planning_ready&&!snap.launch_target_error&&preview?.project===selected?.path&&snap.backend_ok!==false;
+ const canProceed=scopedFlow?canPlan:canLaunch;
  const asideHint=real?'Hello + disposable-копии (оригинал не трогаем)':'Изолированные примеры R1';
  return <><header><strong>Bridge</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
  <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><button disabled={snap.busy||pending||!!preview} onClick={newTask}>+ Новая задача</button><p className="muted">{asideHint}</p>
- {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}{p.kind==='disposable_copy'?' · копия':p.kind==='hello'?' · hello':''}</button>)}
+ {snap.projects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>{goalInit.current=true;setGoal(p.last_goal||'');setDraftMode(false);setView(null);void act('select_project',p.id);setMenu(false);}}>{p.name}{p.kind==='disposable_copy'?' · копия':p.kind==='hello'?' · hello':''}</button>)}
  {snap.can_add_projects&&<section className="add-project"><label htmlFor="add-path">Добавить локальный проект</label><input id="add-path" value={addPath} disabled={snap.busy||pending} placeholder="C:\\path\\to\\project" onChange={e=>setAddPath(e.target.value)}/><button disabled={snap.busy||pending||!addPath.trim()||!!preview} onClick={()=>{const path=addPath.trim();setAddPath('');void act('add_local_project',path);}}>Добавить копию</button><p className="muted">Создаётся disposable-копия в sandbox. Рабочий оригинал не изменяется. Live Send не включается.</p></section>}
  <h2 className="history-title">История задач</h2>{snap.tasks.filter((t:any)=>t.project===selected?.path).map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>{setView(t.id);setMenu(false);}}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
  {!snap.tasks.length&&<p className="muted">Здесь появятся результаты запусков.</p>}</aside>
@@ -148,11 +173,14 @@ export function App(){
  {error&&<p className="error" role="alert">{error}</p>}
  {copied&&<p role="status">{copied}</p>}
  <ConnectionStatus snap={snap}/>
+ {snap.connection&&<div className="actions"><p role="status">{snap.connection.message}</p><button disabled={pending||snap.busy||snap.connection.state==='connecting'} onClick={()=>void act('ensure_connection')}>{snap.connection.state==='connecting'?'Подключаю GPT…':'Подключить GPT'}</button></div>}
  {selected&&<p className="muted">Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p>}
- {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>setGoal(e.target.value)}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void act('prepare_task',snap.selected,goal);}}}>{draftMode?'Добавить задачу':'Начать работу'}</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
- {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>Проверьте запуск</h2><p>{preview.goal}</p><p><b>Проект:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
+ {!snap.busy&&!preview&&!view&&<section><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" value={goal} maxLength={10000} onChange={e=>{goalInit.current=true;setGoal(e.target.value);}}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void act('prepare_task',snap.selected,goal);}}}>{draftMode?'Добавить задачу':scopedFlow?'Подготовить контекст':'Начать работу'}</button><span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
+ {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>{canProceed?scopedFlow?'Контекст готов — разрешите GPT составить план':'Проверьте запуск':'Контекст готов — запуск пока заблокирован'}</h2><p>{preview.goal}</p><p><b>Проект запуска:</b> {preview.project}</p><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p><p>{consentNote(snap)}</p>
+ {!canProceed&&<div aria-label="Причины блокировки запуска"><ul>{issues.map((i,n)=><li key={n}>{i.text}</li>)}</ul><div className="actions"><button disabled={pending} onClick={()=>void act(snap.connection?'ensure_connection':'get_snapshot')}>Проверить условия запуска</button>{issues.some(i=>i.action==='logs')&&<button onClick={()=>setLogs(true)}>Открыть журнал</button>}</div></div>}
  <details><summary>Пропуски контекста ({preview.omissions.length})</summary><pre>{preview.omissions.map((o:any)=>`${o.path}: ${o.reason}`).join('\n')||'Нет'}</pre></details><details><summary>Точный контекст</summary><pre>{preview.payload}</pre></details>
- <div className="actions"><button className="primary" disabled={pending||!canLaunch} onClick={()=>{confirmId.current ||= crypto.randomUUID();void act('confirm_start',preview.preview_id,confirmId.current);}}>{canLaunch?'Подтвердить и запустить':'Запуск недоступен (DISARMED / не готов)'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
+ <div className="actions"><button className="primary" disabled={pending||!canProceed} onClick={()=>{confirmId.current ||= crypto.randomUUID();if(scopedFlow){void act('request_plan',preview.preview_id,confirmId.current,true);}else{void act('confirm_start',preview.preview_id,confirmId.current);}}}>{scopedFlow?'Разрешить GPT составить план':canLaunch?'Подтвердить и запустить':!snap.live_send_armed?'Нет разрешения на отправку':'Устраните причины блокировки'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
+ {snap.execution_plan&&<section className="consent" aria-label="План GPT"><h2>План GPT</h2><p><b>Проект:</b> {snap.execution_plan.project}</p><p>{snap.execution_plan.summary}</p><ol>{snap.execution_plan.steps.map((s:string,i:number)=><li key={i}>{s}</li>)}</ol><p><b>Изменяемые файлы:</b> {snap.execution_plan.files.join(', ')}</p><p><b>Проверка:</b> <code>{snap.execution_plan.test_cmd}</code></p><p>После одобрения небольшие действия в этих пределах выполняются автоматически. Крупное изменение плана потребует нового решения.</p><div className="actions"><button className="primary" disabled={pending||snap.stopping} onClick={()=>void act('approve_plan',snap.execution_plan.id,snap.operation_id,true)}>Одобрить план и запустить</button><button disabled={pending||snap.stopping} onClick={()=>void act('stop_task',snap.operation_id)}>Отклонить и остановить</button></div></section>}
  <section className="work"><div className="heading"><h2>Ход работы</h2>{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}</div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
  {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.title}</p>{view&&<p>{task.goal}</p>}

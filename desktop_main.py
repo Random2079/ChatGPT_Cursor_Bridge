@@ -2,8 +2,8 @@
 
 Fixture agents stay in desktop_fixture_main.py. This entry wires Chrome GPT +
 Cursor Auto through the EXISTING ProjectLoopRunner via DesktopService only for
-a marked disposable sandbox. Live Send stays DISARMED at startup — consent
-preview ≠ live authorization; owner must arm via live_send_auth separately.
+a marked disposable sandbox. Startup is DISARMED. Preview never authorizes sends;
+the user explicitly permits GPT planning, then separately approves execution.
 """
 from __future__ import annotations
 
@@ -62,11 +62,13 @@ def main():
         )
         service.close()
         return
+    from cli_dispatcher.chrome_connection import ChromeConnection
+    service.connection = ChromeConnection(args.pin, args.port)
+    service.ensure_connection()  # Read-only bootstrap; never grants task/send permission.
     launch(
         service,
         args.data_dir,
-        title=('Bridge R2 — disposable hello (Live Send разрешён)' if is_live_send_armed()
-               else 'Bridge R2 — disposable hello (Live Send DISARMED)'),
+        title='Bridge R2 — проекты и задачи',
         taskbar_apply=apply_r2_taskbar,
         show_when_ready=True,
     )

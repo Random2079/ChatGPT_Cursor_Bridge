@@ -1,3 +1,9 @@
+## Текущий слой — consent и cold start (без новых live sends)
+
+Канон очереди MAP. Штатный R2: read-only Chrome bootstrap при GUI startup, task-scoped GPT planning consent, отдельное одобрение плана перед Cursor; process ARM=false. Новый код проверен offline, НЕ Live E2E. Не выдавать прежний TXT PASS за приёмку нового workflow. Выбранная R3-копия сохраняется при рестарте; старый выполненный hello заблокирован.
+Реальный cold bootstrap: :9222 down → отдельный .chrome-bridge → точный авторизованный pin, composer0, minimized, foreground755 samples / один HWND. Warm postflight5 ответов, no sends/ARM. `work/cold-start-final-readonly-20261101/result.json` содержит также последующий screenshot timeout; это НЕ ошибка GPT connection. Postflight рядом. Снимок собственной minimized data-страницы timeout20s; Windows/game capture не делали. Не обещать Cursor CLI native desktop screenshot: IDE Browser и self-hosted computer-use — другие возможности.
+Отчёт: docs/reports/2026-11-01-task-consent-cold-start.md. Техника: part07. Старые uncertain и single-shot hello НЕ повторять. Без push/merge. UI вручную на экране в этом слое не проверен, React тесты отдельно.
+
 ## Background TXT UI E2E — актуальный PASS
 
 Один новый owner-approved synthetic disposable цикл действительно завершён через production React/WebView DOM-кнопки: task b8f0fdf4-8904-4811-81d6-71c7c3629a90 complete; обе TXT READY/ACK ok; настоящий Cursor Auto1 создал только txt_ui_result.txt; host exit0/TXT_UI_CHECK_OK; GPT complete; UI показал завершение. Native Chrome весь тест minimized, bounds не менялись, foreground HWND не менялся, запрещённых activation calls0. Сам тестовый WebView minimized/focus=false. ARM=false finally, old hello/main history/sessions/seeds unchanged. Evidence work/txt-ui-background-e2e-20261101/result.json. **НЕ ПЕРЕЗАПУСКАТЬ single-shot или hello**.

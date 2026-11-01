@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +18,8 @@ from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_tes
 from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.project_stages import build_stage_rows
 from cli_dispatcher.session_store import SessionStore
+from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness, infrastructure_ready
+from cli_dispatcher.task_plan import validate_plan
 
 
 def task_title(goal: str) -> str:
@@ -74,7 +77,8 @@ class DesktopService:
                  *, prepare=prepare_project, runner_factory=ProjectLoopRunner,
                  chrome_session_id: str | None = None, sandbox_root: Path | None = None,
                  is_fixture: bool = True, allowed_paths: list[str] | None = None,
-                 readiness_probe=None, readiness_guard=None, default_goal: str | None = None):
+                 readiness_probe=None, readiness_guard=None, default_goal: str | None = None,
+                 supports_task_permissions=False):
         self.instance = InstanceLock(data_dir)
         try:
             for filename in ('project_catalog.json', 'project_tasks.json', 'sessions.json'):
@@ -96,6 +100,12 @@ class DesktopService:
         self.readiness_probe = readiness_probe
         self.readiness_guard = readiness_guard or readiness_probe
         self.default_goal = default_goal
+        self.supports_task_permissions = bool(supports_task_permissions and not is_fixture)
+        self.task_authorization = None
+        self.authorized_preview = None
+        self.execution_plan = None
+        self.approved_files = set()
+        self.plan_event = threading.Event()
         if self.sandbox_root is not None and self.is_fixture:
             raise ValueError('sandbox_root requires is_fixture=False (R2 disposable mode)')
         if not self.is_fixture and not self.chrome_session_id:
@@ -122,10 +132,18 @@ class DesktopService:
         self.worker = None
         self.cancel = threading.Event()
         self.requests = {}
-        self.message = ('Disposable hello sandbox. Live Send DISARMED до явного owner arm.'
+        self.message = ('Выберите проект и опишите задачу. Отправка только после вашего разрешения.'
                         if not self.is_fixture else
                         'Выберите тестовый проект и опишите цель.')
         self.closed = False
+        self.connection = None
+
+    def ensure_connection(self):
+        with self.lock:
+            self._ensure_idle()
+            if self.closed or self.connection is None:
+                raise RuntimeError('Фоновое подключение недоступно')
+            return self.connection.start()
 
     def _readiness_snapshot(self, *, fresh=False) -> dict:
         """Fixture → fixture status; real → probe (never invent ready)."""
@@ -164,17 +182,28 @@ class DesktopService:
         snap.setdefault('backend_ok', True)
         snap['live_send_armed'] = is_live_send_armed()
         if not snap.get('live_send_armed'):
-            snap['status'] = 'disarmed'
+            # Keep the stronger journal block visible even when permission is absent.
+            if snap.get('status') != 'blocked':
+                snap['status'] = 'disarmed'
             snap['ready'] = False
             blockers = list(snap.get('blockers') or [])
             if 'live_send_disarmed' not in blockers:
                 blockers.append('live_send_disarmed')
             snap['blockers'] = blockers
+        if self.task_authorization is not None:
+            try:
+                snap = scoped_readiness(snap, self.task_authorization,
+                                        project=self.catalog.selected, pin=self.chrome_session_id)
+            except RuntimeError:
+                pass  # Revoked permission never becomes READY.
         return snap
 
     def _assert_real_launch_allowed(self) -> dict:
         """Refuse real confirm/run while disarmed or not ready (before providers)."""
-        require_live_send_armed(action='confirm_start')
+        if self.task_authorization is not None:
+            self.task_authorization.require('factory', project=self.catalog.selected, pin=self.chrome_session_id)
+        else:
+            require_live_send_armed(action='confirm_start')
         ready = self._readiness_snapshot(fresh=True)
         if not ready.get('ready') or ready.get('status') != 'ready':
             raise RuntimeError(
@@ -182,6 +211,108 @@ class DesktopService:
                 f"blockers={ready.get('blockers')}"
             )
         return ready
+
+    def _clear_permission(self):
+        if self.task_authorization is not None:
+            self.task_authorization.revoke()
+        self.task_authorization = None
+        self.authorized_preview = None
+        self.execution_plan = None
+        self.approved_files = set()
+        self.plan_event.set()
+
+    def _validate_binding(self, preview):
+        binding = self.catalog.binding_for(preview.project)
+        if (binding.last_goal != preview.goal or binding.chrome_session_id != preview.chrome_session_id
+                or binding.test_cmd != preview.test_cmd or self.catalog.selected != preview.project):
+            raise ValueError('Проект или условия изменились. Подготовьте новый контекст.')
+        self._project(self._project_id_for(Path(preview.project)))
+
+    def request_plan(self, preview_id, request_id, consent=False):
+        """Explicit UI consent for ONE coordinator planning send, never global ARM."""
+        with self.lock:
+            if not self.supports_task_permissions or consent is not True:
+                raise ValueError('Нужно явно разрешить GPT составить план')
+            if not isinstance(request_id,str) or not 1<=len(request_id)<=128:
+                raise ValueError('Invalid request ID')
+            if request_id in self.requests:
+                previous = self.requests[request_id]
+                if previous['preview_id'] != preview_id:
+                    raise ValueError('Подтверждение относится к другому контексту')
+                return previous.copy()
+            self._ensure_idle()
+            if not self.preview or self.preview_id != preview_id:
+                raise ValueError('Подготовьте новый контекст')
+            preview = self.preview
+            self._validate_binding(preview)
+            if Path(preview.project).name.startswith('hello_') and (Path(preview.project)/'hello_dispatcher.txt').exists():
+                raise ValueError('Этот тестовый hello уже завершён. Выберите другой проект или новую копию.')
+            drift = verify_preview_unchanged(preview)
+            if drift:
+                raise ValueError(drift)
+            self._clear_permission()
+            self.task_authorization = TaskAuthorization(preview, preview_id)
+            self.authorized_preview = preview
+            self.plan_event = threading.Event()
+            try:
+                return self.confirm_start(preview_id, request_id)
+            except Exception:
+                self._clear_permission()
+                raise
+
+    def _wait_for_plan(self, rec, decision):
+        with self.lock:
+            auth = self.task_authorization
+            if auth is None:
+                raise RuntimeError('Разрешение задачи отсутствует')
+            auth.require('status', project=rec.project, pin=rec.chrome_session_id)
+            self._validate_binding(self.authorized_preview)
+            plan = validate_plan(decision.plan, allowed_paths=self.authorized_preview.allowed_paths,
+                                 dirty_paths=self.authorized_preview.dirty_paths)
+            if (self.approved_files and set(plan['files']).issubset(self.approved_files)
+                    and plan['change_size']=='small' and not plan['requires_approval']):
+                return True
+            auth.pause_for_plan()
+            self.plan_event.clear()
+            self.execution_plan = dict(plan, id=uuid.uuid4().hex, project=rec.project,
+                                       task_id=rec.id, operation_id=self.operation, test_cmd=rec.test_cmd)
+            self.message = 'План GPT готов. Одобрите его перед изменениями.'
+            rec.phase = 'awaiting_plan'
+            self.store.update(rec)
+            self.store.add_report(rec.id, 'Plan', json.dumps(self.execution_plan,ensure_ascii=False))
+            self.events.append(self.operation,'phase','awaiting_plan',source='host',task_id=rec.id)
+        while not self.plan_event.wait(.1):
+            if self.cancel.is_set() or time.monotonic() >= auth.deadline:
+                return False
+        return not self.cancel.is_set() and not auth.revoked and auth.stage=='execution'
+
+    def approve_plan(self, plan_id, operation_id, consent=False):
+        with self.lock:
+            if consent is not True or not self.busy or self.stopping or self.cancel.is_set():
+                raise ValueError('Задача остановлена или одобрение не дано')
+            plan = self.execution_plan
+            if not plan or plan['id'] != plan_id or self.operation != operation_id:
+                raise ValueError('План устарел или относится к другой задаче')
+            auth = self.task_authorization
+            if auth is None:
+                raise ValueError('Разрешение задачи отозвано')
+            self._validate_binding(self.authorized_preview)
+            rec = self.store.get(plan['task_id'])
+            if rec is None:
+                raise ValueError('Задача не найдена')
+            if rec.executor_count == 0:
+                drift = verify_preview_unchanged(self.authorized_preview)
+                if drift:
+                    raise ValueError(drift)
+            auth.approve_execution()
+            self.approved_files.update(plan['files'])
+            rec.allowed_paths = sorted(self.approved_files)
+            rec.history.append(dict(event='plan_approved',plan_id=plan_id))
+            self.store.update(rec)
+            self.execution_plan = None
+            self.message = 'План одобрен. Cursor выполняет задачу.'
+            self.plan_event.set()
+            return {}
 
     def _guard_project_path(self, path: Path) -> Path:
         p = path.resolve()
@@ -234,6 +365,7 @@ class DesktopService:
     def select_project(self, project_id):
         with self.lock:
             self._ensure_idle()
+            self._clear_permission()
             self.catalog.set_selected(str(self._project(project_id)))
             self.preview = self.preview_id = None
             self.current_task = self.operation = None
@@ -309,6 +441,7 @@ class DesktopService:
     def prepare_task(self, project_id, goal, draft_id=None):
         with self.lock:
             self._ensure_idle()
+            self._clear_permission()
             project = self._project(project_id)
             if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
                 raise ValueError('Введите цель длиной до 10000 символов')
@@ -346,7 +479,9 @@ class DesktopService:
                             raise ValueError(value.error or 'Контекст содержит секреты')
                         else:
                             self.preview, self.preview_id = value, uuid.uuid4().hex
-                            self.message = 'Контекст готов. Нужно подтверждение.'
+                            self.message = ('Контекст готов. Нужно подтверждение.'
+                                if self.is_fixture or is_live_send_armed() else
+                                'Контекст готов. Отправка агентам ещё не разрешена.')
                         self.events.append(op, 'prepare_result', self.message, source='host')
                 except Exception as exc:
                     self._error(op, exc)
@@ -369,10 +504,13 @@ class DesktopService:
             self._ensure_idle()
             if not self.preview or preview_id != self.preview_id:
                 raise ValueError('Подготовьте новый запуск: подтверждение недействительно')
+            if self.task_authorization is not None and self.task_authorization.preview_id != preview_id:
+                raise ValueError('Разрешение относится к другому контексту')
             # Real mode: refuse BEFORE provider construction / runner (preview ≠ live arm).
             if not self.is_fixture:
                 self._assert_real_launch_allowed()
             preview = self.preview
+            authorization = self.task_authorization
             binding = self.catalog.binding_for(preview.project)
             if (binding.last_goal != preview.goal or binding.chrome_session_id != preview.chrome_session_id
                     or binding.test_cmd != preview.test_cmd
@@ -400,7 +538,9 @@ class DesktopService:
                     if not self.is_fixture:
                         # Recheck immediately before factory/runner (arm can flip off).
                         self._assert_real_launch_allowed()
-                    providers = [TrackedProvider(p, stop_event) for p in self.factory(Path(preview.project))]
+                    pair = (self.factory(Path(preview.project), authorization=authorization)
+                            if authorization is not None else self.factory(Path(preview.project)))
+                    providers = [TrackedProvider(p, stop_event) for p in pair]
                     def phase(name, details):
                         task_id = details.get('task_id') or self.store.active_id()
                         rec = self.store.get(task_id) if task_id else None
@@ -416,10 +556,11 @@ class DesktopService:
                             self.current_task = task_id or self.current_task
                         self.events.append(op, 'phase', display, phase=name, source='runner',
                                            task_id=task_id, details=details)
+                    plan_options = {'execution_gate':self._wait_for_plan} if authorization is not None else {}
                     runner = self.runner_factory(self.store, *providers, session_store=self.sessions,
                         should_stop=stop_event.is_set, on_phase=phase,
                         on_event=lambda ev: self.events.append(op, ev.kind, ev.summary,
-                                                             source=ev.provider, detail=ev.detail))
+                                                             source=ev.provider, detail=ev.detail), **plan_options)
                     with self.lock:
                         self.runner = runner
                     if stop_event.is_set():
@@ -445,10 +586,14 @@ class DesktopService:
                         rec.error = 'Worker interrupted; no automatic retry'
                         self.store.update(rec)  # pending evidence is deliberately retained
                 finally:
+                    if authorization is not None:
+                        authorization.revoke()
                     for provider in providers:
                         provider.wait()
                     with self.lock:
                         self.runner = None
+                        if self.task_authorization is authorization:
+                            self._clear_permission()
                         self.busy = self.stopping = False
                         if stop_event.is_set():
                             self.message = 'Остановлено. Автоматического повтора нет.'
@@ -466,6 +611,7 @@ class DesktopService:
             if operation_id != self.operation:
                 raise ValueError('Неизвестная операция')
             self.cancel.set()
+            self._clear_permission()
             self.preview = self.preview_id = None
             self.stopping = self.busy
             self.message = 'Останавливаю…' if self.busy else 'Подготовка отменена.'
@@ -532,7 +678,12 @@ class DesktopService:
                 preview.update(preview_id=self.preview_id, payload=self.preview.payload,
                                omissions=[asdict(o) for o in self.preview.omissions])
             readiness = self._readiness_snapshot()
-            armed = False if self.is_fixture else bool(is_live_send_armed())
+            armed = False if self.is_fixture else bool(readiness.get('live_send_armed'))
+            planning_ready = (self.supports_task_permissions and infrastructure_ready(readiness)
+                              and not [b for b in readiness.get('blockers',[]) if b!='live_send_disarmed'])
+            target_error = None
+            if self.preview and Path(self.preview.project).name.startswith('hello_') and (Path(self.preview.project)/'hello_dispatcher.txt').exists():
+                target_error = 'Этот тестовый hello уже завершён. Выберите другой проект или новую копию.'
             project_rows = []
             for k, p in self.projects.items():
                 binding = self.catalog.binding_for(str(p))
@@ -542,9 +693,13 @@ class DesktopService:
                     source_origin=binding.source_origin or '',
                     test_cmd=binding.test_cmd or self.command,
                     allowed_paths=list(binding.allowed_paths or self.allowed_paths),
+                    last_goal=binding.last_goal or '',
                 ))
             selected_id = next((k for k, p in self.projects.items() if str(p) == self.catalog.selected), '')
             selected_row = next((row for row in project_rows if row['id'] == selected_id), None)
+            selected_goal = self.default_goal
+            if selected_row and selected_row['kind']=='disposable_copy':
+                selected_goal = selected_row['last_goal']
             gpt_status = 'fixture'
             cursor_status = 'fixture'
             if not self.is_fixture:
@@ -564,6 +719,12 @@ class DesktopService:
                 mode='fixture' if self.is_fixture else 'real',
                 sandbox=self.sandbox_root is not None,
                 live_send_armed=armed,
+                can_request_plan=self.supports_task_permissions,
+                planning_ready=bool(planning_ready),
+                launch_target_error=target_error,
+                execution_plan=dict(self.execution_plan) if self.execution_plan else None,
+                task_permission=(dict(stage=self.task_authorization.stage,project=self.task_authorization.project)
+                                 if self.task_authorization and not self.task_authorization.revoked else None),
                 readiness=readiness.get('status'),
                 readiness_blockers=list(readiness.get('blockers') or []),
                 readiness_detail=readiness,
@@ -571,8 +732,9 @@ class DesktopService:
                 cursor_status=cursor_status,
                 can_add_projects=bool(self.sandbox_root is not None and not self.is_fixture),
                 backend_ok=True,
+                connection=self.connection.snapshot() if self.connection else None,
                 chrome_session_id=self.chrome_session_id,
-                default_goal=(self.default_goal if self.default_goal is not None else
+                default_goal=(selected_goal if selected_goal is not None else
                               ('Записать ready в result.txt и проверить результат'
                                if self.is_fixture else '')),
                 busy=self.busy, stopping=self.stopping,
@@ -634,6 +796,8 @@ class DesktopService:
             if self.busy:
                 raise RuntimeError('Сначала остановите текущую задачу')
             self.closed = True
+            if self.connection:
+                self.connection.close()
             self.instance.close()
 
 
@@ -662,6 +826,9 @@ class DesktopApi:
     def get_snapshot(self):
         return self._call('get_snapshot')
 
+    def ensure_connection(self):
+        return self._call('ensure_connection')
+
     def select_project(self, project_id):
         return self._call('select_project', project_id)
 
@@ -679,6 +846,12 @@ class DesktopApi:
 
     def confirm_start(self, preview_id, request_id):
         return self._call('confirm_start', preview_id, request_id)
+
+    def request_plan(self, preview_id, request_id, consent=False):
+        return self._call('request_plan', preview_id, request_id, consent)
+
+    def approve_plan(self, plan_id, operation_id, consent=False):
+        return self._call('approve_plan', plan_id, operation_id, consent)
 
     def stop_task(self, operation_id):
         return self._call('stop_task', operation_id)
