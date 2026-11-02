@@ -32,5 +32,15 @@ def validate_plan(plan, *, allowed_paths, dirty_paths):
         clean.append(f)
     if plan.get('change_size') not in ('small','large') or not isinstance(plan.get('requires_approval'),bool):
         raise ValueError('GPT не указал необходимость одобрения плана')
-    return dict(summary=summary.strip(),steps=[s.strip() for s in steps],files=sorted(set(clean)),
+    extra={}
+    for key in ('purpose','expected_result'):
+        value=plan.get(key)
+        if value is not None:
+            if not isinstance(value,str) or len(value)>2000:raise ValueError('Некорректное пояснение плана')
+            extra[key]=value
+    risks=plan.get('risks',[])
+    if not isinstance(risks,list) or len(risks)>10 or any(not isinstance(v,str) or len(v)>1000 for v in risks):
+        raise ValueError('Некорректные риски плана')
+    extra['risks']=risks
+    return dict(**extra,summary=summary.strip(),steps=[s.strip() for s in steps],files=sorted(set(clean)),
                 change_size=plan['change_size'],requires_approval=plan['requires_approval'])

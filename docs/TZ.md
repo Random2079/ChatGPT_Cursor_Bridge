@@ -24,7 +24,7 @@
 
 ## Актуальный React consent
 
-Для обычного R2/R3 действуют раздельные разрешения: подготовка контекста без sends → разрешение GPT составить план → одобрение плана перед Cursor. Контракт [part07](parts/07-task-consent-and-background-start.md). Глобальный ARM не включается; legacy протокол ниже сохранён для совместимости.
+Для обычного R2/R3 действуют раздельные разрешения: подготовка контекста без sends → разрешение GPT составить план → одобрение плана перед Cursor. Контракт [part07](parts/07-task-consent-and-background-start.md), пользовательский сценарий проектов [part08](parts/08-user-project-workflow.md). Глобальный ARM не включается; legacy протокол ниже сохранён для совместимости.
 
 ## Initial consent (legacy preview + confirm)
 

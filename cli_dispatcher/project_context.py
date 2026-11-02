@@ -18,6 +18,8 @@ CONTEXT_CHAR_BUDGET = 120_000
 
 # Priority filenames for context packing (basename match, then tracked text).
 _PRIORITY_BASENAMES = (
+    "AGENTS.md",
+    "CLAUDE.md",
     "MAP.md",
     "README.md",
     "TZ.md",
@@ -65,6 +67,7 @@ _TEXT_SUFFIXES = {
     ".py",
     ".pyi",
     ".md",
+    ".mdc",
     ".txt",
     ".toml",
     ".json",
@@ -329,12 +332,21 @@ def _read_text_file(path: Path, *, max_bytes: int = 400_000) -> tuple[str | None
 
 def _collect_candidate_rels(root: Path, allowed_paths: Sequence[str] | None) -> list[str]:
     tracked = _tracked_files(root)
+    for name in ('AGENTS.md', 'CLAUDE.md'):
+        if name not in tracked and (root / name).is_file():
+            tracked.insert(0, name)
+    rules = root / '.cursor/rules'
+    if rules.is_dir():
+        for file in sorted(rules.iterdir()):
+            rel = file.relative_to(root).as_posix()
+            if file.is_file() and file.suffix in ('.mdc', '.md') and rel not in tracked:
+                tracked.insert(0, rel)
     # Prefer priority docs even if under docs/
     priority: list[str] = []
     rest: list[str] = []
     for rel in tracked:
         name = Path(rel).name
-        if name in _PRIORITY_BASENAMES:
+        if name in _PRIORITY_BASENAMES or rel.startswith('.cursor/rules/'):
             priority.append(rel)
         else:
             rest.append(rel)

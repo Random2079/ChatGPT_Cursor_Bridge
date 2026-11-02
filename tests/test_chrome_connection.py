@@ -124,3 +124,15 @@ def test_failed_background_transition_does_not_claim_ready(monkeypatch):
     setup_ready(monkeypatch,already=True)
     monkeypatch.setattr(c,'minimize_bridge_chrome_windows',lambda port:dict(ok=False))
     assert c.connect_chrome_readonly('test-pin')['state']=='failed'
+
+
+def test_login_window_only_opens_after_explicit_call_for_owned_profile(monkeypatch):
+    calls=[]
+    monkeypatch.setattr(c,'owns_bridge_endpoint',lambda *a:True)
+    monkeypatch.setattr(c,'show_bridge_chrome_windows',lambda port:calls.append(port) or dict(ok=True))
+    connection=c.ChromeConnection('test-pin')
+    assert not calls
+    connection.show_login();assert calls==[9222]
+    monkeypatch.setattr(c,'owns_bridge_endpoint',lambda *a:False)
+    with pytest.raises(ValueError):connection.show_login()
+    assert calls==[9222]

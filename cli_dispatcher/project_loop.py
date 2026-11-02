@@ -394,6 +394,8 @@ class ProjectLoopRunner:
                     'Before every execute/revise include a plan object in the SAME JSON: '
                     '{"summary":"short plain-language plan","steps":["step"],'
                     '"files":["relative/file"],"change_size":"small|large","requires_approval":true}. '
+                    'Write the human summary, reason, purpose (why), expected_result and risks in Russian. '
+                    'Include purpose, expected_result and risks (array of plain-language strings). '
                     'First execution ALWAYS waits for human plan approval. '
                     'For small fixes INSIDE the approved plan set change_size=small and requires_approval=false. '
                     'Major refactoring, new objectives, or scope expansion MUST set requires_approval=true '

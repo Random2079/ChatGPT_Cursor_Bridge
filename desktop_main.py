@@ -68,7 +68,7 @@ def main():
     launch(
         service,
         args.data_dir,
-        title='Bridge R2 — проекты и задачи',
+        title='Bridge — проекты и задачи',
         taskbar_apply=apply_r2_taskbar,
         show_when_ready=True,
     )

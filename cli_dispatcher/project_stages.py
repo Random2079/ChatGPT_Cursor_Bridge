@@ -2,7 +2,7 @@
 STAGE_DEFS = [
     {'id': 'gpt_plan', 'title': 'GPT изучает и планирует'},
     {'id': 'cursor_exec', 'title': 'Cursor выполняет изменения'},
-    {'id': 'host_check', 'title': 'Host проверяет результат'},
+    {'id': 'host_check', 'title': 'Проверки на компьютере'},
     {'id': 'gpt_review', 'title': 'GPT принимает решение'},
     {'id': 'done', 'title': 'Завершено или нужно действие'},
 ]

@@ -44,6 +44,7 @@ class ProjectLoopRecord:
     project: str = ""
     goal: str = ""
     title: str = ""  # optional display name in history (not a project path)
+    archived: bool = False
     chrome_session_id: str = ""
     test_cmd: str = ""
     sort_order: int | None = None  # lower = higher in waiting list; None = natural

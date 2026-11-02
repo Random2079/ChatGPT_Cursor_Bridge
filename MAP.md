@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-01 (**раздельное согласие на план/исполнение; cold bootstrap GPT без смены фокуса PASS**; новый workflow проверен offline, без Live Send). **Канон статуса/очереди.**
+Обновлено: 2026-11-02 (**продуктовый UI существующих проектов, явная привязка задач, архив/restore/restart offline PASS**; без новых live sends). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -39,6 +39,19 @@
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 | **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
+
+## Продуктовый сценарий проектов — 2026-11-02
+
+- Обычный R3 старт больше не выбирает hello. Демо и его история сохранены отдельно readonly; backend блокирует select/prepare/add_task для hello в product mode. Без выбранного проекта — нет поля рабочей задачи и disabled «Новая задача». Тестовый fixture path сохранён для legacy tests.
+- Исправлен реальный constructor bug: add_extra при регистрации каждого проекта менял selected на последний. Теперь registration select=False, выбранный ранее рабочий проект сохраняется даже при нескольких копиях. Черновики/task identity привязаны к абсолютному пути проекта; backend отвергает неправильный selected project или чужой draft. Новый task editor чистый; текст сохраняется draft перед switch/new/preview. Чистый begin_task не продолжает старую задачу. Несохранённые keystrokes при аварийном закрытии не объявлять сохранёнными.
+- Подключение существующей папки: folder chooser или путь → отдельная копия. Git copy=commit, не WIP; original dirty предупреждение явно показано. Profile README/MAP/AGENTS/config/stack; untracked AGENTS/CLAUDE/Cursor rules безопасно перенесены и защищены как WIP. Cursor history не обещается: новая сессия на задачу, resume только внутри неё. Original не меняется.
+- Убрана случайная обрезка scope/context по первым24 файлам. Новый preview в project copy имеет scope '.', secret/runtime exclusions/char budget сохранены, реальный approved plan сужает files. Root instructions приоритетны. Старые рабочие копии получают новый scope только при новом prepare/consent, старые records не переписываются.
+- Новые host checks не являются no-op: существующие scripts/pytest/npm test или честная static Python/JSON проверка; статический PASS не означает проверку поведения. Legacy no-op сохранён на диске, но больше не используется при подготовке normal R3 задачи. Original code/checks не правятся.
+- При ручном входе доступна явная кнопка «Открыть GPT для входа»: только verified dedicated profile, без Send/ARM, автоматический startup остаётся background. Ошибки пользовательских действий больше не исчезают через один healthy poll.
+- Native title «Bridge — проекты и задачи», header Main, компактные status, спокойные цвета/контраст, крупное название проекта в preview. Команды/pin/codes/full agents output/timeline убраны в details; краткий итог отдельно (что/проверки/проблемы/где). Scoped permission/первый план/auto minor/Stop/journal/pin/uncertain без ослабления; Chrome connection part07 не переделывался.
+- Архив/restore проектов и задач реализованы в прежнем хранилище; records/folders сохранены. Task deletion только запись, project-record deletion отложено (архив уже убирает из active list). Файлового удаления нет.
+- Проверки: 135 backend regression passed; отдельно 13 catalog/context и 34 targeted login/consent/workflow passed (наборы пересекаются); 33 React tests + build PASS. Real WebView2 DOM smoke с fake transport/new Git fixture PASS: project registration → clean draft → exact preview/instructions → GPT plan(fake1) → Stop(Cursor0) → task/project archive → restore → restart. Evidence `work/user-projects-ui-a73d4883/result.json`, source_unchanged=true, restart_preserved=true. Real sends0, ARMfalse. Первые smoke выявили ожидание раскрытия архива в test driver и затем настоящую гонку поздней очистки new-task editor. Driver waits и UI race исправлены; добавлен regression, промежуточные артефакты сохранены. При teardown одного smoke logged disposed WebView from late JS poll; активный сценарий и reopen успешны. Физические клики/снимок/новый live E2E не заявляются.
+- Следующий шаг: обычный restart основного Bridge и пользовательская визуальная приёмка нового сценария. Любой будущий Live — только явное согласие, старый hello/uncertain не повторять. Без push/merge. Контракт [part08](docs/parts/08-user-project-workflow.md), факты [report](docs/reports/2026-11-02-user-project-workflow.md).
 
 ## Устранение путаницы версий и сворачивание — 2026-11-02
 

@@ -38,6 +38,8 @@ class ProjectBinding:
     kind: str = ""
     source_origin: str = ""
     allowed_paths: list[str] = field(default_factory=list)
+    archived: bool = False
+    profile: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -100,12 +102,13 @@ class ProjectCatalog:
         self._data.root = str(Path(root)).rstrip("\\/") if root else ""
         self.save()
 
-    def add_extra(self, path: str) -> str:
+    def add_extra(self, path: str, *, select: bool = True) -> str:
         resolved = str(Path(path).resolve())
         extras = [x for x in self._data.extras if Path(x).resolve() != Path(resolved)]
         extras.append(resolved)
         self._data.extras = extras
-        self._data.selected = resolved
+        if select:
+            self._data.selected = resolved
         self.save()
         return resolved
 
@@ -128,6 +131,8 @@ class ProjectCatalog:
             kind=str(raw.get("kind") or ""),
             source_origin=str(raw.get("source_origin") or ""),
             allowed_paths=[str(x) for x in allowed if str(x).strip()],
+            archived=raw.get('archived') is True,
+            profile=dict(raw.get('profile') or {}),
         )
 
     def update_binding(
@@ -142,9 +147,15 @@ class ProjectCatalog:
         source_origin: str | None = None,
         allowed_paths: list[str] | None = None,
         clear_chrome: bool = False,
+        archived: bool | None = None,
+        profile: dict | None = None,
     ) -> ProjectBinding:
         key = str(Path(path).resolve())
         cur = self.binding_for(key)
+        if archived is not None:
+            cur.archived = archived
+        if profile is not None:
+            cur.profile = profile
         if clear_chrome:
             cur.chrome_session_id = None
         elif chrome_session_id is not None:

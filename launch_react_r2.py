@@ -17,7 +17,7 @@ from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent
 _LOG = _ROOT / "_react_r2_launch_error.log"
-_TITLE = "Bridge — React R2 (hello, DISARMED)"
+_TITLE = "Bridge"
 _WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 
@@ -143,7 +143,7 @@ def _focus_existing_r2() -> bool:
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    titles = {'Bridge R2 — проекты и задачи',
+    titles = {'Bridge — проекты и задачи', 'Bridge R2 — проекты и задачи',
               'Bridge R2 — disposable hello (Live Send DISARMED)',
               'Bridge R2 — disposable hello (Live Send разрешён)'}
     windows = []

@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from bridge.cdp.launch import (BRIDGE_CHROME_PROFILE, cdp_json_version,
-                               start_bridge_chrome, minimize_bridge_chrome_windows)
+                               start_bridge_chrome, minimize_bridge_chrome_windows,
+                               show_bridge_chrome_windows)
 from bridge.cdp.client import list_targets
 from cli_dispatcher.chrome_setup import conversation_id, create_tab
 
@@ -120,6 +121,15 @@ class ChromeConnection:
     def snapshot(self):
         with self.lock:
             return dict(self.result)
+
+    def show_login(self):
+        """Explicit owner action only; never called by background bootstrap."""
+        if not owns_bridge_endpoint(self.port, BRIDGE_CHROME_PROFILE):
+            raise ValueError('Не удалось подтвердить браузер Bridge. Другой браузер не открывался.')
+        result = show_bridge_chrome_windows(self.port)
+        if not result.get('ok'):
+            raise ValueError('Не удалось показать браузер GPT. Повторите подключение.')
+        return {}
 
     def close(self):
         self.cancel.set()

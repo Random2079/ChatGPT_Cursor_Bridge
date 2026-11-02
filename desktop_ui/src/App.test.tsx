@@ -10,6 +10,12 @@ function bridge(snapshot:any){
    calls.push([key,...args]);
    if(key==='get_snapshot')return {ok:true,data:snapshot};
    if(key==='get_events')return {ok:true,data:[]};
+   if(key==='select_project'){snapshot.selected=args[0];snapshot.preview=null;}
+   if(key==='choose_project_folder')return {ok:true,data:{path:'C:\\ExistingProject'}};
+   if(key==='add_task')return {ok:true,data:{task_id:'saved-draft'}};
+   if(key==='get_task')return {ok:true,data:{id:args[0],state:'draft',goal:'Saved task',project:'fixture',stages:[],reports:[]}};
+   if(key==='archive_project'){const p=snapshot.projects.find((p:any)=>p.id===args[0]);p.archived=args[1];if(args[1])snapshot.selected='';}
+
    if(key==='export_text')return {ok:true,data:{text:'FULL_REPORT_AND_LOGS'}};
    if(key==='prepare_task')snapshot.preview={preview_id:'p',goal:args[1],project:'fixture',chrome_session_id:'fake',test_cmd:'python check.py',allowed_paths:['result.txt'],dirty_paths:[],omissions:[],payload:'context'};
    if(key==='confirm_start'){snapshot.preview=null;snapshot.busy=true;}
@@ -311,4 +317,109 @@ test('disarmed alone allows explicit consent; an additional blocker does not',as
  expect(screen.getByText(/Результат предыдущей отправки не подтверждён/)).toBeTruthy();
  expect(screen.getByText('Открыть журнал')).toBeTruthy();
  expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
+});
+
+
+test('product home does not silently select or edit a demo hello',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,selected:'',default_goal:'',
+ projects:[{id:'hello',name:'hello_old',path:'hello',demo:true}],tasks:[],can_add_projects:true};
+ const calls=bridge(s);render(<App/>);
+ expect(await screen.findByText('Сначала выберите проект')).toBeTruthy();
+ expect((screen.getByText('+ Новая задача') as HTMLButtonElement).disabled).toBe(true);
+ expect(screen.queryByLabelText('Что нужно сделать?')).toBeNull();
+ expect(screen.getByText('Демонстрационные тесты')).toBeTruthy();
+ fireEvent.click(screen.getByText('Выбрать папку'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='choose_project_folder')).toBe(true));
+ expect(calls.some(x=>['prepare_task','request_plan'].includes(x[0]))).toBe(false);
+});
+
+test('switching projects saves typed draft to original project and clears new editor',async()=>{
+ const s:any={...state(),user_projects_only:true,default_goal:'',projects:[
+ {id:'demo',name:'Project A',path:'fixture'},{id:'B',name:'Project B',path:'second'}]};
+ const calls=bridge(s);render(<App/>);
+ const field=await screen.findByLabelText('Что нужно сделать?');
+ fireEvent.change(field,{target:{value:'Task only for A'}});
+ fireEvent.click(screen.getByRole('button',{name:/Project B/}));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='select_project'&&x[1]==='B')).toBe(true));
+ expect(calls.some(x=>x[0]==='add_task'&&x[1]==='demo'&&x[2]==='Task only for A')).toBe(true);
+ await waitFor(()=>expect((screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement).value).toBe(''));
+ expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
+});
+
+test('archive projects hides only the entry and offers restore',async()=>{
+ const s:any={...state(),user_projects_only:true,default_goal:''};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Убрать проект в архив'));
+ expect(await screen.findByText('Восстановить проект')).toBeTruthy();
+ expect(calls.some(x=>x[0]==='archive_project'&&x[1]==='demo'&&x[2]===true)).toBe(true);
+ expect(calls.some(x=>x[0]==='delete_project')).toBe(false);
+});
+
+test('product preview names exact project and preserves saved task before preparation',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,can_request_plan:true,planning_ready:true,
+ default_goal:'',readiness:'disarmed',readiness_blockers:['live_send_disarmed']};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.change(await screen.findByLabelText('Что нужно сделать?'),{target:{value:'Fix selected project'}});
+ fireEvent.click(screen.getByText('Подготовить контекст'));
+ expect(await screen.findByText('Изменения будут в проекте')).toBeTruthy();
+ expect(calls.find(x=>x[0]==='prepare_task').slice(1)).toEqual(['demo','Fix selected project','saved-draft']);
+ expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
+});
+
+
+test('new product task stays clean and can prepare without a forced save step',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,can_request_plan:true,planning_ready:true,default_goal:''};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('+ Новая задача'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='begin_task'&&x[1]==='demo')).toBe(true));
+ expect(await screen.findByText('Подготовить контекст')).toBeTruthy();
+ expect(screen.getByText('Сохранить черновик')).toBeTruthy();
+ expect((screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement).value).toBe('');
+ expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
+});
+
+
+test('action error stays readable across healthy background polls',async()=>{
+ const s:any={...state(),can_add_projects:true};
+ const api:any=new Proxy({}, {get:(_,key:string)=>vi.fn(async()=>{
+  if(key==='get_snapshot')return {ok:true,data:s};
+  if(key==='get_events')return {ok:true,data:[]};
+  if(key==='choose_project_folder')return {ok:false,error:{message:'Папка недоступна'}};
+  return {ok:true,data:{}};
+ })});window.pywebview={api};render(<App/>);
+ fireEvent.click(await screen.findByText('Выбрать папку'));
+ expect(await screen.findByRole('alert')).toBeTruthy();
+ await new Promise(resolve=>setTimeout(resolve,650));
+ expect(screen.getByRole('alert').textContent).toContain('Папка недоступна');
+});
+
+
+test('editor waits for new-task RPC and keeps text entered afterwards',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,can_request_plan:true,planning_ready:true,default_goal:''};
+ let finish:any;
+ const api:any=new Proxy({}, {get:(_,key:string)=>vi.fn(async()=>{
+  if(key==='get_snapshot')return {ok:true,data:s};
+  if(key==='get_events')return {ok:true,data:[]};
+  if(key==='begin_task')return await new Promise(resolve=>{finish=()=>resolve({ok:true,data:{}});});
+  return {ok:true,data:{}};
+ })});window.pywebview={api};render(<App/>);
+ fireEvent.click(await screen.findByText('+ Новая задача'));
+ await waitFor(()=>expect(finish).toBeTruthy());
+ expect((screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement).disabled).toBe(true);
+ finish();
+ await waitFor(()=>expect((screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement).disabled).toBe(false));
+ fireEvent.change(screen.getByLabelText('Что нужно сделать?'),{target:{value:'Keep this new task'}});
+ await new Promise(resolve=>setTimeout(resolve,650));
+ expect((screen.getByLabelText('Что нужно сделать?') as HTMLTextAreaElement).value).toBe('Keep this new task');
+});
+
+
+test('login window is an explicit user action without task permission',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,connection:{state:'login_required',message:'Войдите в GPT'}};
+ const calls=bridge(s);render(<App/>);
+ const open=await screen.findByText('Открыть GPT для входа');
+ expect(calls.some(x=>x[0]==='open_gpt_login')).toBe(false);
+ fireEvent.click(open);
+ await waitFor(()=>expect(calls.some(x=>x[0]==='open_gpt_login')).toBe(true));
+ expect(calls.some(x=>x[0]==='request_plan'||x[0]==='confirm_start')).toBe(false);
 });

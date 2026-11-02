@@ -93,6 +93,7 @@ def test_preview_and_planning_consent_are_not_cursor_permission(setup):
     first=s.request_plan(preview,'r',True)
     plan=until(lambda:s.execution_plan)
     assert len(c.calls)==1 and not x.calls
+    assert plan['instruction']=='Set result.txt to ready'
     assert s.request_plan(preview,'r',True)==first
     assert not is_live_send_armed()
     with pytest.raises(ValueError):s.approve_plan('stale',s.operation,True)

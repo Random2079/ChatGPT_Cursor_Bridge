@@ -1,3 +1,10 @@
+## Продуктовый UI проектов — 2026-11-02
+
+Main root/branch прежние. Normal R3: user_projects_only, без выбранного hello; demos/history отдельно readonly. Catalog register больше не сбрасывает selection. New task editor чистый + begin_task, тексты сохраняются drafts перед switch/preview, project/draft/preview binding проверяется backend. Рабочие копии originals не меняют; Git WIP не копируется (warning), root/local instruction files учитываются отдельно. Нет first24 scope; bounded context/instruction priority, plan narrows actual files.
+Архив/restore проектов/tasks persistence; только task record delete, project delete отложен. Folder picker+path, friendly name/profile, штатный title/frame, компактный UI, details/logs отдельно. Human plan purpose/result/risks/TZ instruction; results short. Static checks честные, legacy noop не используется/не затирается. Cursor IDE history не восстановлена — новая сессия/task, внутри task resume сохранён.
+Backend135 regression,13 additional catalog/context (перекрытие),34 targeted login/consent/workflow (перекрытие); React33/build. Real WebView DOM smoke fake models/new fixtures, no sends/ARM, original bytes preserved + restart tested; финальный evidence в MAP. Не считать Live E2E/мышью/скриншотом. Несохранённые keystrokes после аварии не обещать; drafts сохранённые проверены. show_login только явная кнопка и verified profile, startup всё ещё background. Stop/journal/pin/uncertain не снимались. Старый hello не повторять. Без push/merge.
+Дальше пользовательский визуальный review после обычного restart. Канон MAP; part08; docs/reports/2026-11-02-user-project-workflow.md.
+
 ## Main identity + Chrome background — 2026-11-02
 
 Старый экземпляр снова открывался: PID8600 sandbox, main/old имели общий AUMID. Main ID теперь Yan.DS.BridgeMain, header «Bridge · основной». Desktop Bridge.lnk property обновлена и прочитана обратно, .lnk backup сохранён work/shortcut-main-identity-1793610471536302300. Старый процесс не закрывали, старую папку/ярлыки не удаляли.
