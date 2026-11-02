@@ -65,3 +65,11 @@ def test_foreign_window_is_not_activated_and_new_title_is_recognized(monkeypatch
     monkeypatch.setattr(launcher,'_window_belongs_to_current_root',lambda hwnd:hwnd==22)
     assert launcher._focus_existing_r2()
     assert calls==[('show',22,5),('foreground',22)]
+
+
+def test_main_taskbar_identity_is_separate_from_archived_r2_and_fixture():
+    from cli_dispatcher import react_win_taskbar_r2 as main
+    from cli_dispatcher import react_win_taskbar as fixture
+    assert main.AUMID != 'Yan.DS.BridgeReactR2Hello'
+    assert main.AUMID != fixture.AUMID
+    assert str(launcher._ROOT/'launch_react_r2.py') in main.relaunch_command(launcher._ROOT)

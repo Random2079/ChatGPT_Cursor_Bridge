@@ -11,6 +11,7 @@ from bridge.cdp import launch
 def setup_ready(monkeypatch, *, already=False, pages=None):
     calls=[]
     monkeypatch.setattr(c,'owns_bridge_endpoint',lambda *a:True)
+    monkeypatch.setattr(c,'minimize_bridge_chrome_windows',lambda *a:dict(ok=True))
     monkeypatch.setattr(c,'start_bridge_chrome',lambda **kw: calls.append(kw) or dict(started=not already,already=already))
     monkeypatch.setattr(c,'cdp_json_version',lambda p: {'webSocketDebuggerUrl':'ws://local'})
     monkeypatch.setattr(c,'list_targets',lambda p: pages if pages is not None else [dict(type='page',url='https://chatgpt.com/c/test-pin')])
@@ -107,4 +108,19 @@ def test_foreign_profile_no_tab_access_or_start(monkeypatch):
     def forbidden(*a,**kw):raise AssertionError('foreign browser must be untouched')
     monkeypatch.setattr(c,'list_targets',forbidden)
     monkeypatch.setattr(c,'start_bridge_chrome',forbidden)
+    monkeypatch.setattr(c,'minimize_bridge_chrome_windows',forbidden)
+    assert c.connect_chrome_readonly('test-pin')['state']=='failed'
+
+
+def test_existing_verified_bridge_is_minimized_on_reconnect(monkeypatch):
+    setup_ready(monkeypatch,already=True)
+    calls=[]
+    monkeypatch.setattr(c,'minimize_bridge_chrome_windows',lambda port:calls.append(port) or dict(ok=True))
+    assert c.connect_chrome_readonly('test-pin')['state']=='connected'
+    assert calls==[9222]
+
+
+def test_failed_background_transition_does_not_claim_ready(monkeypatch):
+    setup_ready(monkeypatch,already=True)
+    monkeypatch.setattr(c,'minimize_bridge_chrome_windows',lambda port:dict(ok=False))
     assert c.connect_chrome_readonly('test-pin')['state']=='failed'

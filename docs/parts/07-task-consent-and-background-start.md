@@ -34,3 +34,9 @@ Runner проверяет Stop/бюджет до и после ожидания 
 Повторный запуск подхватывает только окно процесса с абсолютным путём текущего `launch_react_r2.py`; title без process/root проверки недостаточен. Чужой checkout не активируется. При занятой общей БД старым окном — понятное сообщение, без force-close/сброса истории.
 
 `python tools/smoke_launch_consent_ui.py` создаёт новый disposable Git и настоящий WebView2 с production bundle/service/guards, но исключительно подставными transport. Проверяет preview DISARMED enabled, scoped consent, отдельное отображение плана, Stop revoke и другой blocker disabled. Никаких Chrome/Cursor/Live Send. Результат — в новой `work/launch-consent-ui-*/result.json`. Не подменяет live E2E/физические клики/визуальную приёмку.
+
+## Уточнение 2026-11-02: existing Chrome и main identity
+
+По запросу владельца `connect_chrome_readonly` после проверки профиля сворачивает выделенный Chrome при startup/reconnect. При ошибке minimize — failed, не connected. Чужой/неподтверждённый endpoint отвергается до сворачивания. Lower-level start_bridge_chrome по-прежнему не меняет existing окна; политика применяется только проверенным connector. Не используется restore/activation. Нет фонового периодического принуждения, пользователь может открыть Chrome вручную.
+
+Main AUMID `Yan.DS.BridgeMain` отделён от архивного `Yan.DS.BridgeReactR2Hello` и fixture. Desktop .lnk и window property должны использовать main ID; RelaunchCommand ведёт в main root. Пользовательский header «Bridge · основной» позволяет определить версию. Старые pin/окна не удаляются. Если общий data lock у старого процесса — закрыть его вручную; preview/hello не пересылать.

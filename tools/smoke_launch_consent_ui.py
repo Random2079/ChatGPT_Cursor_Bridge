@@ -85,6 +85,8 @@ def drive(window):
  global blocked
  try:
   wait(lambda:button(window,'Подготовить контекст')['count']==1)
+  assert window.evaluate_js("document.querySelector('header strong').innerText") == 'Bridge · основной'
+  report['main_version_label']=True
   assert s.task_authorization is None and not is_live_send_armed()
   click(window,'Подготовить контекст')
   wait(lambda:button(window,'Разрешить и запустить')==dict(count=1,disabled=False))

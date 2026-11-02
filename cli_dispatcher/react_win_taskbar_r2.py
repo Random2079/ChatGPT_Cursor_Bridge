@@ -7,8 +7,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-AUMID = "Yan.DS.BridgeReactR2Hello"
-DISPLAY_NAME = "Bridge — React R2 (hello, DISARMED)"
+AUMID = "Yan.DS.BridgeMain"
+DISPLAY_NAME = "Bridge — основной"
 
 
 def repo_root() -> Path:

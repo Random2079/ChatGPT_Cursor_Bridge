@@ -40,6 +40,14 @@
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 | **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
 
+## Устранение путаницы версий и сворачивание — 2026-11-02
+
+- Повторный screenshot снова соответствовал старому R2; actual PID8600 — sandbox `DS/_ai_sandboxes/.../bridge-react-r2-fix`. Main и старый R2 использовали одинаковый AUMID `Yan.DS.BridgeReactR2Hello`, что смешивало taskbar-группу и relaunch. Main теперь `Yan.DS.BridgeMain`, отображаемое имя «Bridge — основной», в header **«Bridge · основной»**. Desktop Bridge.lnk сохранён с текущим target и обновлённой AppUserModel_ID; readback `GetValue()` подтвердил новый ID. Бэкап .lnk — `work/shortcut-main-identity-1793610471536302300/Bridge.lnk`. Старую копию/процесс/ярлыки не удаляли.
+- По явной просьбе теперь startup/reconnect сворачивает существующий **проверенный** Bridge Chrome после проверки ownership; ранее сохранял положение existing window. Чужой Chrome не сворачивается. Запрет foreground/activation сохранён, при ошибке minimize не показывается connected. Новая вкладка в пустом endpoint тоже minimized. Это заменяет прежнюю политику сохранения окон только для dedicated Bridge-profile; общего фонового watchdog нет.
+- Реальный RO reconnect: Chrome before=minimized/after=minimized, GPT authorized/draft0/5 replies, sends0, ARMfalse. Evidence `work/chrome-reconnect-background-20261102/result.json`. Перевод visible→minimized проверен только offline; живое окно уже было свёрнуто, обратного утверждения нет.
+- 30 offline bootstrap/launcher/permissions passed; затем 6 launcher passed с новым noncollision case (наборы пересекаются); 25 React + build. Native WebView DOM smoke с fake transport PASS, проверена надпись «Bridge · основной» и работа consent/Stop/другой блокировки; `work/launch-consent-ui-7bb7038d/result.json`. Real sends0. Старое окно main-данных не закрывали автоматически.
+- Задача из screenshot про YouTube Translator назначена hello — неправильная цель. Для неё выбрать/добавить disposable-копию `C:/Dev/DS/YouTube_Translator`, не менять hello и не отправлять этот preview. Следующее действие: закрыть старое окно, открыть Desktop Bridge и убедиться в header «Bridge · основной», затем выбрать нужный проект. Ни старый hello, ни YouTube-задачу не запускали. Без push/merge.
+
 ## UI разрешения запуска — 2026-11-02
 
 - Главная причина воспроизведения старого DISARMED-тупика: реальный процесс PID15696 запущен из `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix/launch_react_r2.py`, где React по-прежнему вызывает только legacy confirm_start. Desktop `Bridge.lnk` указывает правильно на основной root, но прежний launcher подхватывал любое окно с таким же title, без проверки checkout.

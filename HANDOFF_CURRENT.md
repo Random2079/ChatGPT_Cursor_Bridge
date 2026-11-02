@@ -1,3 +1,9 @@
+## Main identity + Chrome background — 2026-11-02
+
+Старый экземпляр снова открывался: PID8600 sandbox, main/old имели общий AUMID. Main ID теперь Yan.DS.BridgeMain, header «Bridge · основной». Desktop Bridge.lnk property обновлена и прочитана обратно, .lnk backup сохранён work/shortcut-main-identity-1793610471536302300. Старый процесс не закрывали, старую папку/ярлыки не удаляли.
+Startup/reconnect теперь сворачивает только verified .chrome-bridge; при ошибке не connected. Real RO reconnect before/after minimized, GPT auth/draft0/replies5, no sends/ARM. Evidence work/chrome-reconnect-background-20261102/result.json. Visible→minimized доказано offline, живой Chrome уже был minimized. 30 offline +6 launcher (пересекаются),25 React/build. Native WebView DOM smoke fake transport PASS: work/launch-consent-ui-7bb7038d/result.json, main header/consent/Stop/blocker. Не live и не физическая мышь.
+Screenshot-задача пользователя про YouTube Translator ошибочно назначена hello. Не отправлять и не запускать old hello. Нужна disposable-копия C:/Dev/DS/YouTube_Translator через актуальный UI. Без push/merge. Канон MAP.
+
 ## UI разрешения — 2026-11-02
 
 Причина старого экрана доказана: открытый Bridge PID15696 из старой sandbox, тогда как Desktop Bridge.lnk правильный. Launcher раньше подхватывал любое одноимённое окно. Теперь проверяет PID/точный launcher path и знает новый title. Старую копию не изменяли/не закрывали.

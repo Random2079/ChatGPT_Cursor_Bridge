@@ -9,7 +9,8 @@ import threading
 import time
 from pathlib import Path
 
-from bridge.cdp.launch import BRIDGE_CHROME_PROFILE, cdp_json_version, start_bridge_chrome
+from bridge.cdp.launch import (BRIDGE_CHROME_PROFILE, cdp_json_version,
+                               start_bridge_chrome, minimize_bridge_chrome_windows)
 from bridge.cdp.client import list_targets
 from cli_dispatcher.chrome_setup import conversation_id, create_tab
 
@@ -52,6 +53,11 @@ def connect_chrome_readonly(pin: str, port=9222, *, profile: Path = BRIDGE_CHROM
         return dict(state='failed', message=launch['error'])
     if not owns_bridge_endpoint(port,profile):
         return dict(state='failed', message='Не удалось подтвердить отдельный профиль Chrome Bridge. Вкладки не изменялись.')
+    # The owner explicitly wants the dedicated Chrome kept in the background,
+    # including when it already exists. Never minimize an unverified profile.
+    hidden = minimize_bridge_chrome_windows(port)
+    if not hidden.get('ok'):
+        return dict(state='failed', message='Не удалось свернуть Chrome Bridge. Подключение не готово.')
     deadline = time.monotonic() + timeout
     created = False
     last = {}
@@ -72,6 +78,9 @@ def connect_chrome_readonly(pin: str, port=9222, *, profile: Path = BRIDGE_CHROM
         elif launch.get('already') and not created:
             create_tab(port, 'https://chatgpt.com/c/' + pin, minimized=not pages)
             created = True
+            hidden = minimize_bridge_chrome_windows(port)
+            if not hidden.get('ok'):
+                return dict(state='failed', message='Не удалось свернуть новое окно Chrome Bridge.')
         if any('/auth/' in t.get('url','') or '/log-in' in t.get('url','')
                or '/uc/' in t.get('url','') for t in pages):
             return dict(state='login_required', message='Войдите в ChatGPT в отдельном Chrome Bridge, затем нажмите «Подключить GPT».')
