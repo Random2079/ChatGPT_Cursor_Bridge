@@ -202,3 +202,17 @@ def test_plan_rejects_uppercase_secret_paths_and_protected_wip():
             validate_plan(decision(files=[name])['plan'],allowed_paths=['.'],dirty_paths=[])
     with pytest.raises(ValueError):
         validate_plan(decision(files=['result.txt'])['plan'],allowed_paths=['.'],dirty_paths=['result.txt'])
+
+
+def test_additional_blocker_prevents_task_permission_and_model_calls(setup):
+    s,p,c,x,grants=setup
+    preview=prepare(s)
+    def blocked():
+        snap=evidence();snap.update(status='blocked',blockers=['live_send_disarmed','legacy_sessions_blocked'])
+        snap['legacy_guard']={'ok':True,'blocked':True}
+        return snap
+    s.readiness_probe=s.readiness_guard=blocked
+    assert not s.get_snapshot()['planning_ready']
+    with pytest.raises(RuntimeError):s.request_plan(preview,'blocked-start',True)
+    assert not c.calls and not x.calls and not grants
+    assert s.task_authorization is None and not is_live_send_armed()

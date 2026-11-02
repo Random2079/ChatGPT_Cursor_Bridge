@@ -4,6 +4,8 @@
 
 ## Разрешения
 
+UI preview: **«Разрешить и запустить»** вызывает `request_plan(..., consent=true)` без отдельного технического ARM. Это разрешение на отправку конкретной задачи и подготовку плана, а не одобрение плана изменений. Следующее существующее согласование плана не выдаёт второго отдельного согласия на Send.
+
 `prepare_task` не создаёт permission/provider. `request_plan(preview_id, request_id, consent=true)` проверяет выбранный project/binding/pin/test_cmd/preview hash, fresh readiness и journal, выдаёт только одно in-memory coordinator planning send. Неверный/повторный request_id не создаёт повторной отправки. Process ARM остаётся false.
 
 `TaskAuthorization` связан с одним preview/project/pin, deadline≤3600s, отзывается на Stop/finally. `LiveSendGuardProvider` проверяет grant до каждого send/execute, workspace/session_id и прежний legacy digest. Нельзя использовать плановое согласие как Cursor.send/execute. Без grant действует прежний process-ARM gate. Backend API не предоставляет global arm.
@@ -26,3 +28,9 @@ Runner проверяет Stop/бюджет до и после ожидания 
 `cd desktop_ui; npm test; npm run build`
 
 Офлайн transport подставной; host Git/check настоящий во временной папке. Реальная read-only приёмка cold bootstrap — отдельно от UI и Live E2E. Не повторять single-shot скрипты предыдущих sends.
+
+## Launcher и проверка UI
+
+Повторный запуск подхватывает только окно процесса с абсолютным путём текущего `launch_react_r2.py`; title без process/root проверки недостаточен. Чужой checkout не активируется. При занятой общей БД старым окном — понятное сообщение, без force-close/сброса истории.
+
+`python tools/smoke_launch_consent_ui.py` создаёт новый disposable Git и настоящий WebView2 с production bundle/service/guards, но исключительно подставными transport. Проверяет preview DISARMED enabled, scoped consent, отдельное отображение плана, Stop revoke и другой blocker disabled. Никаких Chrome/Cursor/Live Send. Результат — в новой `work/launch-consent-ui-*/result.json`. Не подменяет live E2E/физические клики/визуальную приёмку.

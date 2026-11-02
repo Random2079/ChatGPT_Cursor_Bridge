@@ -1,3 +1,9 @@
+## UI разрешения — 2026-11-02
+
+Причина старого экрана доказана: открытый Bridge PID15696 из старой sandbox, тогда как Desktop Bridge.lnk правильный. Launcher раньше подхватывал любое одноимённое окно. Теперь проверяет PID/точный launcher path и знает новый title. Старую копию не изменяли/не закрывали.
+Preview в main: «Разрешить и запустить» → существующее task-scoped request_plan; процессный ARM не включается, Cursor ждёт отдельного одобрения плана. No extra send-confirm. Real WebView2 DOM smoke с fake transport PASS, production service/guards, sends0, Stop revoke, additional blocker visible/disabled. Evidence work/launch-consent-ui-c605d843/result.json. 40 backend +5 launcher (пересекаются),25 React/build passed. Физические клики/скриншот/live не заявлять.
+Пользователю: закрыть старое окно Bridge, открыть Desktop Bridge, preview → «Разрешить и запустить». Старые hello/uncertain не повторять. No push/merge. Report docs/reports/2026-11-02-ui-live-permission.md; очередь MAP.
+
 ## Текущий слой — consent и cold start (без новых live sends)
 
 Канон очереди MAP. Штатный R2: read-only Chrome bootstrap при GUI startup, task-scoped GPT planning consent, отдельное одобрение плана перед Cursor; process ARM=false. Новый код проверен offline, НЕ Live E2E. Не выдавать прежний TXT PASS за приёмку нового workflow. Выбранная R3-копия сохраняется при рестарте; старый выполненный hello заблокирован.

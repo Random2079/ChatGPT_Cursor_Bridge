@@ -35,3 +35,33 @@ def test_real_startup_error_remains_visible(isolated_launcher, monkeypatch):
     monkeypatch.setattr(launcher, '_preflight', broken)
     assert launcher.main() == 1
     assert 'missing WebView' in launcher._LOG.read_text(encoding='utf-8')
+
+
+def test_window_command_must_use_current_checkout(monkeypatch,tmp_path):
+    monkeypatch.setattr(launcher,'_ROOT',tmp_path/'main bridge')
+    current=tmp_path/'main bridge'/'launch_react_r2.py'
+    old=tmp_path/'old bridge'/'launch_react_r2.py'
+    assert launcher._command_uses_current_launcher(f'"pythonw.exe" "{current}"')
+    assert not launcher._command_uses_current_launcher(f'"pythonw.exe" "{old}"')
+    assert not launcher._command_uses_current_launcher(f'"pythonw.exe" "{old}" --argument "{current}"')
+    assert not launcher._command_uses_current_launcher('pythonw.exe launch_react_r2.py')
+    assert not launcher._command_uses_current_launcher(f'"pythonw.exe" "{current}.bak"')
+
+
+def test_foreign_window_is_not_activated_and_new_title_is_recognized(monkeypatch):
+    from types import SimpleNamespace
+    calls=[]
+    def find(*a):return 0
+    def iconic(hwnd):return False
+    def visible(hwnd):return True
+    def show(hwnd,state):calls.append(('show',hwnd,state))
+    def foreground(hwnd):calls.append(('foreground',hwnd));return True
+    def text(hwnd,buffer,size):buffer.value='Bridge R2 — проекты и задачи'
+    def enum(callback,data):
+        callback(11,0);callback(22,0)
+    user=SimpleNamespace(FindWindowW=find,IsIconic=iconic,IsWindowVisible=visible,
+                         ShowWindow=show,SetForegroundWindow=foreground,GetWindowTextW=text,EnumWindows=enum)
+    monkeypatch.setattr(launcher.ctypes.windll,'user32',user)
+    monkeypatch.setattr(launcher,'_window_belongs_to_current_root',lambda hwnd:hwnd==22)
+    assert launcher._focus_existing_r2()
+    assert calls==[('show',22,5),('foreground',22)]

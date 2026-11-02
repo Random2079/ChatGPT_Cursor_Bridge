@@ -40,6 +40,15 @@
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 | **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
 
+## UI разрешения запуска — 2026-11-02
+
+- Главная причина воспроизведения старого DISARMED-тупика: реальный процесс PID15696 запущен из `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/bridge-react-r2-fix/launch_react_r2.py`, где React по-прежнему вызывает только legacy confirm_start. Desktop `Bridge.lnk` указывает правильно на основной root, но прежний launcher подхватывал любое окно с таким же title, без проверки checkout.
+- В основной версии существующее task-scoped разрешение не переписано и global ARM не добавлен. Preview показывает «Разрешить и запустить»; это разрешает отправку конкретной подготовленной задачи и запуск подготовки GPT-плана в том же service process. План изменений согласуется отдельно существующей кнопкой; нового дополнительного подтверждения отправки нет. Stop/finally/restart отзывают grant; journal/pin/uncertain/scope без изменений.
+- Launcher признаёт только окно процесса с точным абсолютным путём текущего launch_react_r2.py; поддерживает новый title «Bridge R2 — проекты и задачи». Старую копию не активирует. Если данные заняты старой копией — предлагает закрыть только старое окно, без удаления данных/автоматической остановки пользователя.
+- **Настоящий React/WebView2 smoke PASS**: DOM-кнопки prepare → «Разрешить и запустить» → отображение плана → Stop → новый preview с дополнительной блокировкой. DISARMED сам по себе не отключает кнопку; uncertain-блокировка отключает и показывает журнал. Подставной transport, production service/guards; real model sends0, Cursor0, process ARMfalse, grant после Stop null. Это не live E2E и не проверка физической мышью/снимком экрана. Evidence `work/launch-consent-ui-c605d843/result.json`.
+- Проверки: 40 backend/launcher tests + после отдельного launcher regression 5 launcher tests (наборы пересекаются); 25 React tests + production build PASS. Старый hello/личные проекты/Chrome не запускали/не меняли. Без push/merge.
+- Чтобы увидеть новый интерфейс: закрыть только старое окно Bridge и открыть Desktop **Bridge**. Открытый старый экземпляр намеренно не перезапускали. Техника/приёмка: [отчёт](docs/reports/2026-11-02-ui-live-permission.md).
+
 ## Текущий слой — разрешение задачи и холодное подключение
 
 - Новый штатный React путь: «Подготовить контекст» (0 sends) → «Разрешить GPT составить план» (только GPT) → показать краткий план/файлы/проверку/проект → «Одобрить план и запустить» (Cursor Auto). Process ARM не включается; in-memory разрешение привязано к preview/project/pin/check/путям, отзывается при Stop/завершении/истечении. Рестарт не возобновляет цикл.

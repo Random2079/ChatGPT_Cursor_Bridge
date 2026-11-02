@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import json
+import re
+import subprocess
 import sys
 import traceback
 import winreg
@@ -96,6 +99,40 @@ def _preflight() -> None:
 
 
 
+def _command_uses_current_launcher(command: str) -> bool:
+    expected = (_ROOT / 'launch_react_r2.py').resolve()
+    for quoted, plain in re.findall(r'"([^\"]*)"|(\S+)', command):
+        arg = quoted or plain
+        if arg.lower().endswith('.py'):
+            try:
+                return Path(arg).is_absolute() and Path(arg).resolve() == expected
+            except (OSError, ValueError):
+                return False
+    return False
+
+
+def _window_belongs_to_current_root(hwnd: int) -> bool:
+    from ctypes import wintypes
+    pid = wintypes.DWORD()
+    get_pid = ctypes.windll.user32.GetWindowThreadProcessId
+    get_pid.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    get_pid.restype = wintypes.DWORD
+    get_pid(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return False
+    try:
+        result = subprocess.run([
+            'powershell', '-NoProfile', '-NonInteractive', '-Command',
+            f'Get-CimInstance Win32_Process -Filter "ProcessId = {pid.value}" | '
+            'Select-Object -ExpandProperty CommandLine | ConvertTo-Json -Compress'],
+            capture_output=True, text=True, timeout=8,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        command = json.loads(result.stdout or 'null')
+        return isinstance(command, str) and _command_uses_current_launcher(command)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _focus_existing_r2() -> bool:
     """Product launcher action: restore only a specifically titled R2 window."""
     from ctypes import wintypes
@@ -106,10 +143,21 @@ def _focus_existing_r2() -> bool:
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    for title in ('Bridge R2 — disposable hello (Live Send DISARMED)',
-                  'Bridge R2 — disposable hello (Live Send разрешён)'):
-        hwnd = user32.FindWindowW(None, title)
-        if hwnd:
+    titles = {'Bridge R2 — проекты и задачи',
+              'Bridge R2 — disposable hello (Live Send DISARMED)',
+              'Bridge R2 — disposable hello (Live Send разрешён)'}
+    windows = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def collect(hwnd, _):
+        text = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, text, len(text))
+        if text.value in titles:
+            windows.append(hwnd)
+        return True
+    callback = callback_type(collect)
+    user32.EnumWindows(callback, 0)
+    for hwnd in windows:
+        if _window_belongs_to_current_root(hwnd):
             if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
                 return True  # R2 is preparing its first frame; do not expose the loader.
             user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
@@ -138,7 +186,9 @@ def main() -> int:
     except Exception as exc:
         if str(exc) == 'Эти данные уже открыты другим окном Bridge.':
             if not _focus_existing_r2():
-                _message('Bridge R2 уже запускается. Подожди несколько секунд и нажми ярлык ещё раз.', error=False)
+                _message('Данные использует другое окно Bridge. Если открыта старая версия, '
+                         'закройте только её и откройте Bridge ярлыком с рабочего стола. '
+                         'История и данные сохранятся.', error=False)
             return 0
         detail = traceback.format_exc()
         try:

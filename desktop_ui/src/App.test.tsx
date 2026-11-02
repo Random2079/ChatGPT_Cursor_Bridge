@@ -275,7 +275,7 @@ test('task consent separates planning from Cursor approval',async()=>{
  const s:any={...state(),fixture:false,can_request_plan:true,planning_ready:true,readiness:'disarmed',readiness_blockers:['live_send_disarmed']};
  const calls=bridge(s);render(<App/>);
  fireEvent.click(await screen.findByText('Подготовить контекст'));
- const plan=await screen.findByText('Разрешить GPT составить план');
+ const plan=await screen.findByText('Разрешить и запустить');
  expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
  fireEvent.click(plan);
  await waitFor(()=>expect(calls.filter(x=>x[0]==='request_plan')).toHaveLength(1));
@@ -299,4 +299,16 @@ test('connection retry is read-only, no planning consent',async()=>{
  fireEvent.click(await screen.findByText('Подключить GPT'));
  await waitFor(()=>expect(calls.some(x=>x[0]==='ensure_connection')).toBe(true));
  expect(calls.some(x=>['request_plan','approve_plan','confirm_start'].includes(x[0]))).toBe(false);
+});
+
+
+test('disarmed alone allows explicit consent; an additional blocker does not',async()=>{
+ const s:any={...state(),fixture:false,can_request_plan:true,planning_ready:false,readiness:'blocked',readiness_blockers:['live_send_disarmed','legacy_sessions_blocked']};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Подготовить контекст'));
+ const start=await screen.findByText('Разрешить и запустить') as HTMLButtonElement;
+ expect(start.disabled).toBe(true);
+ expect(screen.getByText(/Результат предыдущей отправки не подтверждён/)).toBeTruthy();
+ expect(screen.getByText('Открыть журнал')).toBeTruthy();
+ expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
 });
