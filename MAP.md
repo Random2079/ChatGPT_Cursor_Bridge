@@ -1,6 +1,6 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-02 (**продуктовый UI существующих проектов, явная привязка задач, архив/restore/restart offline PASS**; без новых live sends). **Канон статуса/очереди.**
+Обновлено: 2026-11-03 (**GPT/Cursor статусы: connection≠journal; кнопка «Подключить GPT» только когда нужно; hidden Chrome отвергнут в пользу minimized**; без live/hello/push). **Канон статуса/очереди.**
 
 ## 📍 Актуальный проект
 
@@ -21,6 +21,14 @@
 - Legacy: Чат / Задачи (Queue + Safe-task) / Настройки; Chrome connect flow; ACK virtualized + floor **0.35s** в `chrome_adapter` (проверено: 14 passed, 1 native skipped).
 - Docs IDEA-020: `docs/TZ.md` + parts 01–03 под `project_loop` (core и UI реализованы; живой цикл не подтверждён).
 - Pending/uncertain не auto-clear; `проверка-2` не трогать. Live Send этой сессией не гонять без отдельного «да».
+
+## Статусы подключения — 2026-11-03
+
+- 🐛 UI «GPT: блокировка» шла из `readiness=blocked` (uncertain journal / ARM), хотя CDP+pin были живы и TXT уже уходил. `gpt_status` теперь только connection/CDP/pin; journal остаётся в readiness_blockers / modeBadge.
+- ✅ Кнопка «Подключить GPT» только если подключение реально нужно; при connected — текст «GPT подключён», без лишней кнопки.
+- 🔎 Полностью скрытый Chrome (без окна/taskbar): CDP нет `hidden`, `--headless` ломает composer/TXT, OS-hide ранее прятал upload-row. Остаётся проверенный `--no-startup-window` + minimized / no-focus.
+- ✅ Cursor Agent CLI (`agent`/`cursor-agent`) отвечает `--version` без окна редактора; UI: доступен / работает / требуется внимание / не найден.
+- 🚫 Hello не запускали; journal/uncertain не снимали; push/merge нет.
 
 ## 🟡 Очередь
 

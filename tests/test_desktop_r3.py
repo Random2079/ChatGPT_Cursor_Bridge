@@ -99,8 +99,8 @@ def test_add_local_project_prepare_preview_and_stop(tmp_path):
     )
     snap = service.get_snapshot()
     assert snap['can_add_projects'] is True
-    assert snap['gpt_status'] in ('disconnected', 'cdp_ok_pin_pending', 'blocked')
-    assert snap['cursor_status'] == 'available'
+    assert snap['gpt_status'] in ('disconnected', 'cdp_ok_pin_pending')
+    assert snap['cursor_status'] in ('available', 'working', 'needs_attention', 'missing')
     assert any(p['name'].startswith('hello_') for p in snap['projects'])
 
     service.add_local_project(str(src))

@@ -18,7 +18,8 @@ function launchIssues(snap:any,selected:any,preview:any){
  if(codes.has('chat_generating'))problems.push({text:'GPT ещё отвечает. Дождитесь окончания ответа и проверьте подключение.',action:'check'});
  if(codes.has('draft_unreadable'))problems.push({text:'Не удалось проверить поле ввода GPT. Проверьте выбранный чат и подключение.',action:'check'});
  if(codes.has('readiness_probe_error')||codes.has('readiness_probe_missing'))problems.push({text:'Не удалось проверить готовность приложения. Повторите проверку и посмотрите журнал.',action:'logs'});
- if(codes.has('cursor_agent_missing'))problems.push({text:'Исполнитель Cursor не найден. Проверьте установку и вход в Cursor, затем повторите проверку.',action:'check'});
+ if(codes.has('cursor_agent_missing'))problems.push({text:'Исполнитель Cursor Agent CLI не найден. Установите Cursor Agent; окно редактора Cursor для этого не требуется.',action:'check'});
+ if(codes.has('cursor_agent_unhealthy'))problems.push({text:'Cursor Agent CLI найден, но не отвечает. Проверьте установку agent / вход; окно редактора открывать не обязательно.',action:'check'});
  if(snap.launch_target_error)problems.unshift({text:snap.launch_target_error,action:'check'});
  if(snap.fixture===false&&!snap.live_send_armed&&!snap.can_request_plan)problems.push({text:'Отправка агентам ещё не разрешена. Просмотр контекста сам по себе не даёт разрешения на отправку.',action:'check'});
  if(!problems.length&&snap.fixture===false&&snap.readiness!=='ready'&&!snap.planning_ready)problems.push({text:'Готовность запуска ещё не подтверждена. Проверьте подключение и журнал.',action:'check'});
@@ -41,21 +42,29 @@ function gptLabel(snap:any){
  if(snap.backend_ok===false)return 'GPT: нет связи';
  if(snap.fixture!==false)return 'GPT: тестовый режим';
  const s=snap.gpt_status;
- if(s==='connected')return 'GPT: подключён';
- if(s==='blocked')return 'GPT: блокировка';
+ if(s==='connected'||snap.connection?.state==='connected')return 'GPT: подключён';
  if(s==='cdp_ok_pin_pending')return snap.user_projects_only?'GPT: нужно подключение':'GPT: CDP есть, pin не готов';
  return 'GPT: не подключён';
 }
 function cursorLabel(snap:any){
  if(snap.backend_ok===false)return 'Cursor: нет связи';
  if(snap.fixture!==false)return 'Cursor: тестовый режим';
- return snap.cursor_status==='available'?'Cursor: доступен':'Cursor: не найден';
+ const s=snap.cursor_status;
+ if(s==='working')return 'Cursor: работает';
+ if(s==='needs_attention')return 'Cursor: требуется внимание';
+ if(s==='available')return 'Cursor: доступен';
+ return 'Cursor: не найден';
 }
 function connectionTone(label:string){
- if(label.includes('подключён')||label.includes('доступен'))return 'ok';
- if(label.includes('блокировка')||label.includes('нет связи'))return 'bad';
+ if(label.includes('подключён')||label.includes('доступен')||label.includes('работает'))return 'ok';
+ if(label.includes('нет связи')||label.includes('требуется внимание'))return 'bad';
  if(label.includes('тестовый'))return 'test';
  return 'warn';
+}
+function needsGptConnect(snap:any){
+ if(snap.fixture!==false||!snap.connection)return false;
+ if(snap.gpt_status==='connected'||snap.connection.state==='connected')return false;
+ return true;
 }
 function ConnectionStatus({snap}:{snap:any}){
  const gpt=gptLabel(snap), cursor=cursorLabel(snap);
@@ -209,7 +218,7 @@ export function App(){
  {copied&&<p role="status">{copied}</p>}
  {selected&&<div className="project-tools"><button disabled={pending||snap.busy||!!preview} onClick={()=>void act('archive_project',selected.id,true)}>Убрать проект в архив</button></div>}
  <ConnectionStatus snap={snap}/>
- {snap.connection&&<div className="actions"><p role="status">{snap.user_projects_only?(snap.connection.state==='connected'?'Браузер GPT работает в фоне.':snap.connection.state==='failed'?'Не удалось подключить браузер GPT. Повторите подключение; подробности доступны в журнале.':snap.connection.message):snap.connection.message}</p><button disabled={pending||snap.busy||snap.connection.state==='connecting'} onClick={()=>void act('ensure_connection')}>{snap.connection.state==='connecting'?'Подключаю GPT…':'Подключить GPT'}</button>{['login_required','not_ready'].includes(snap.connection.state)&&<button disabled={pending||snap.busy} onClick={()=>void act('open_gpt_login')}>Открыть GPT для входа</button>}</div>}
+ {snap.connection&&<div className="actions"><p role="status">{snap.connection.state==='connected'||snap.gpt_status==='connected'?(snap.user_projects_only?'GPT подключён. Браузер работает в фоне.':'GPT подключён.'):snap.user_projects_only?(snap.connection.state==='failed'?'Не удалось подключить браузер GPT. Повторите подключение; подробности доступны в журнале.':snap.connection.message):snap.connection.message}</p>{needsGptConnect(snap)&&<button disabled={pending||snap.busy||snap.connection.state==='connecting'} onClick={()=>void act('ensure_connection')}>{snap.connection.state==='connecting'?'Подключаю GPT…':'Подключить GPT'}</button>}{['login_required','not_ready'].includes(snap.connection.state)&&<button disabled={pending||snap.busy} onClick={()=>void act('open_gpt_login')}>Открыть GPT для входа</button>}</div>}
  {selected&&<details><summary>Проверки и область изменений</summary><p className="muted">Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p></details>}
  {!selected&&<section className="empty-state"><h2>Сначала выберите проект</h2><p>Подключите папку существующего проекта слева. Затем создайте задачу внутри него.</p></section>}
  {selected&&!snap.busy&&!preview&&!view&&<section><p className="task-project">Новая задача для <b>{selected.name}</b></p><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" disabled={pending} value={goal} maxLength={10000} onChange={e=>{goalInit.current=true;setGoal(e.target.value);dirtyGoal.current=true;}}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void prepareCurrent();}}}>{draftMode?'Добавить задачу':scopedFlow?'Подготовить контекст':'Начать работу'}</button>{snap.user_projects_only&&<button disabled={pending||!goal.trim()} onClick={()=>void addDraft()}>Сохранить черновик</button>}<span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}

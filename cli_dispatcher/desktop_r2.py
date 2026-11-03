@@ -143,6 +143,47 @@ def cursor_agent_available() -> bool:
     return find_agent_cmd() is not None
 
 
+_cursor_status_cache: tuple[float, str] | None = None
+_CURSOR_STATUS_TTL_S = 20.0
+
+
+def probe_cursor_agent_status(*, busy: bool = False, phase: str = "") -> str:
+    """Cursor Agent CLI status without requiring the Cursor editor window.
+
+    available — CLI found and answers --version
+    working — Bridge currently running an executor phase
+    needs_attention — CLI path present but broken / no reply
+    missing — CLI not installed
+    """
+    global _cursor_status_cache
+    phase = (phase or "").strip().lower()
+    if busy and phase in {"executor", "host_tests", "awaiting_plan"}:
+        # awaiting_plan is GPT-side; executor/host_tests mean CLI work or next step.
+        if phase in {"executor", "host_tests"}:
+            return "working"
+    cmd = find_agent_cmd()
+    if not cmd:
+        return "missing"
+    now = time.monotonic()
+    if _cursor_status_cache and now - _cursor_status_cache[0] < _CURSOR_STATUS_TTL_S:
+        return _cursor_status_cache[1]
+    status = "available"
+    try:
+        result = subprocess.run(
+            list(cmd) + ["--version"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0 or not ((result.stdout or result.stderr) or "").strip():
+            status = "needs_attention"
+    except (OSError, subprocess.SubprocessError, TimeoutError):
+        status = "needs_attention"
+    _cursor_status_cache = (now, status)
+    return status
+
+
 def inspect_legacy_chrome_guard(pin: str, *, sessions_path: Path | None = None) -> dict:
     """Read-only consult of global Tk sessions. Never clear/copy/write shared file.
 
@@ -350,9 +391,12 @@ def probe_r2_readiness(
     chat = _probe_chat_readonly(pin, int(port)) if pin_open else {
         'ok': False, 'authorized': False, 'draft_chars': None, 'blockers': ['chat_not_open']}
     blockers.extend(chat.get('blockers') or [])
-    cursor_ok = cursor_agent_available()
-    if not cursor_ok:
+    cursor_status = probe_cursor_agent_status()
+    cursor_ok = cursor_status in ("available", "working")
+    if cursor_status == "missing":
         blockers.append("cursor_agent_missing")
+    elif cursor_status == "needs_attention":
+        blockers.append("cursor_agent_unhealthy")
 
     legacy = inspect_legacy_chrome_guard(pin, sessions_path=sessions_path)
     if not legacy.get("ok") or legacy.get("blocked"):
@@ -380,6 +424,7 @@ def probe_r2_readiness(
         "chat": chat,
         "pin_title": (cdp.get("titles") or {}).get(pin),
         "cursor_available": cursor_ok,
+        "cursor_agent_status": cursor_status,
         "legacy_guard": legacy,
         "cached": False,
         "backend_ok": True,

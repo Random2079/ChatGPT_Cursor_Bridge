@@ -198,7 +198,8 @@ test('connection statuses are human-readable and tech details stay collapsed',as
  const cases=[
   {gpt_status:'connected',cursor_status:'available',gpt:/GPT: подключён/,cursor:/Cursor: доступен/},
   {gpt_status:'cdp_ok_pin_pending',cursor_status:'missing',gpt:/GPT: CDP есть, pin не готов/,cursor:/Cursor: не найден/},
-  {gpt_status:'blocked',cursor_status:'missing',gpt:/GPT: блокировка/,cursor:/Cursor: не найден/},
+  {gpt_status:'disconnected',cursor_status:'needs_attention',gpt:/GPT: не подключён/,cursor:/Cursor: требуется внимание/},
+  {gpt_status:'disconnected',cursor_status:'working',gpt:/GPT: не подключён/,cursor:/Cursor: работает/},
   {gpt_status:'disconnected',cursor_status:'missing',gpt:/GPT: не подключён/,cursor:/Cursor: не найден/},
  ];
  for(const c of cases){
@@ -300,11 +301,23 @@ test('received plan requires explicit approval, targeted to operation',async()=>
 });
 
 test('connection retry is read-only, no planning consent',async()=>{
- const s:any={...state(),fixture:false,connection:{state:'failed',message:'CDP недоступен'}};
+ const s:any={...state(),fixture:false,gpt_status:'disconnected',connection:{state:'failed',message:'CDP недоступен'}};
  const calls=bridge(s);render(<App/>);
  fireEvent.click(await screen.findByText('Подключить GPT'));
  await waitFor(()=>expect(calls.some(x=>x[0]==='ensure_connection')).toBe(true));
  expect(calls.some(x=>['request_plan','approve_plan','confirm_start'].includes(x[0]))).toBe(false);
+});
+
+test('connected GPT hides connect button and keeps journal block separate',async()=>{
+ const s:any={...state(),fixture:false,gpt_status:'connected',cursor_status:'available',
+  readiness:'blocked',live_send_armed:false,
+  readiness_blockers:['legacy_sessions_blocked','live_send_disarmed'],
+  connection:{state:'connected',message:'GPT подключён в фоне. Отправок не было.'}};
+ bridge(s);render(<App/>);
+ expect(await screen.findByText('GPT: подключён')).toBeTruthy();
+ expect(screen.getByText('GPT подключён.')).toBeTruthy();
+ expect(screen.queryByText('Подключить GPT')).toBeNull();
+ expect(screen.getByText(/блокировка \(uncertain\/pending\)/)).toBeTruthy();
 });
 
 

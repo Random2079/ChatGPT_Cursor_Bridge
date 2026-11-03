@@ -394,7 +394,9 @@ def start_bridge_chrome(
     minimized window via CDP with explicit focus=False. Fail closed if unsupported.
     Existing CDP windows are never minimized, activated or navigated here.
     ``background=True`` alone retains the legacy minimized launch.
-    Not full headless — ChatGPT needs a real browser for login/composer.
+    Not full headless / not taskbar-free: CDP ``windowState`` has no hidden mode,
+    ``--headless`` breaks ChatGPT composer/TXT attach, and OS-hide experiments
+    previously dropped upload-menu rows. Keep verified minimized + no-focus.
     """
     _log = log or (lambda _m: None)
     if cdp_json_version(port):

@@ -802,15 +802,29 @@ class DesktopService:
             if not self.is_fixture:
                 detail = readiness if isinstance(readiness, dict) else {}
                 chat = detail.get('chat') or {}
-                if detail.get('status') == 'blocked':
-                    gpt_status = 'blocked'
-                elif chat.get('authorized') is True and detail.get('pin_open'):
+                conn = self.connection.snapshot() if self.connection else {}
+                # GPT connection ≠ send-journal / Live ARM. Journal blockers stay in readiness.
+                if conn.get('state') == 'connected' or (
+                    chat.get('authorized') is True and detail.get('pin_open')
+                ):
                     gpt_status = 'connected'
-                elif detail.get('cdp', {}).get('cdp_ok'):
+                elif detail.get('cdp', {}).get('cdp_ok') or conn.get('state') in (
+                    'connecting', 'not_ready', 'login_required',
+                ):
                     gpt_status = 'cdp_ok_pin_pending'
                 else:
                     gpt_status = 'disconnected'
-                cursor_status = 'available' if detail.get('cursor_available') else 'missing'
+                phase = ''
+                tid = self.current_task
+                if tid:
+                    rec = self.store.get(tid)
+                    if rec is not None:
+                        phase = getattr(rec, 'phase', '') or ''
+                cursor_status = detail.get('cursor_agent_status') or (
+                    'available' if detail.get('cursor_available') else 'missing'
+                )
+                if self.busy and phase in ('executor', 'host_tests'):
+                    cursor_status = 'working'
             return dict(
                 protocol_version=1, fixture=self.is_fixture,
                 mode='fixture' if self.is_fixture else 'real',
