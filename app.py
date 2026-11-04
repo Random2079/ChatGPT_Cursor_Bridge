@@ -652,6 +652,15 @@ class BridgeApp:
         self.hotkey.stop()
         self._cleanup_mocks()
         self._close_live()
+        try:
+            from bridge.cdp.launch import stop_owned_bridge_chrome
+
+            stop_owned_bridge_chrome(log=self._append_log)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self._append_log(f"SYS | chrome teardown diagnostic: {exc}")
+            except Exception:  # noqa: BLE001
+                pass
         self.root.destroy()
 
     def run(self) -> None:

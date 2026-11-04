@@ -123,11 +123,25 @@ def launch(service, root, *, ready_callback=None,
         if startup_failed.is_set():
             raise RuntimeError('Интерфейс Bridge не подготовился за 30 секунд. Переоткройте приложение.')
     finally:
+        # Stop active work + flush events before any Chrome teardown.
         host_closed.set()
         if service.busy:
             service.stop_task(service.operation)
-            service.worker.join()
-        service.close()
+            if service.worker is not None:
+                service.worker.join()
+        try:
+            service.close()
+        finally:
+            # Belt-and-suspenders: ownership-aware; no-op if attach/foreign/not launched.
+            try:
+                from bridge.cdp.launch import stop_owned_bridge_chrome
+                stop_owned_bridge_chrome(
+                    log=lambda m: service.events.append(
+                        service.operation or '', 'chrome_teardown', m, source='host'
+                    )
+                )
+            except Exception:
+                pass
 
 
 def main():

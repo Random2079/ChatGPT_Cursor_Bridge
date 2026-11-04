@@ -74,7 +74,7 @@ def test_start_cursor_launches_when_idle(monkeypatch):
         calls.append(list(args))
 
         class _P:
-            pass
+            pid = 9001
 
         return _P()
 
@@ -181,14 +181,18 @@ def test_start_bridge_chrome_background_flags(monkeypatch):
         calls.append(list(args))
 
         class _P:
-            pass
+            pid = 4242
 
         return _P()
 
     monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    launch._clear_chrome_ownership()
     r = launch.start_bridge_chrome(background=True)
     assert r["started"] is True
+    assert r["owned"] is True
+    assert r["pid"] == 4242
+    assert launch.chrome_ownership_snapshot().owned is True
     assert calls
     joined = " ".join(calls[0])
     assert "--user-data-dir=" in joined
@@ -227,14 +231,16 @@ def test_start_bridge_chrome_visible_setup_no_minimize(monkeypatch):
         calls.append(list(args))
 
         class _P:
-            pass
+            pid = 5252
 
         return _P()
 
     monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    launch._clear_chrome_ownership()
     r = launch.start_bridge_chrome(background=False)
     assert r["started"] is True
+    assert r["owned"] is True
     assert show_calls
     joined = " ".join(calls[0])
     assert "--start-minimized" not in joined
@@ -296,3 +302,243 @@ def test_set_bridge_chrome_window_state_normal_and_minimized(monkeypatch):
         m == "Browser.setWindowBounds" and p["bounds"].get("windowState") == "minimized"
         for m, p in calls
     )
+
+
+def test_attach_existing_chrome_is_not_owned(monkeypatch):
+    """Scenario: attach to pre-existing CDP — close must not kill it."""
+    launch._clear_chrome_ownership()
+    monkeypatch.setattr(
+        launch,
+        "cdp_json_version",
+        lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://x"},
+    )
+
+    def boom(*_a, **_k):
+        raise AssertionError("must not Popen when CDP already up")
+
+    monkeypatch.setattr(launch.subprocess, "Popen", boom)
+    r = launch.start_bridge_chrome(background=True)
+    assert r["already"] is True
+    assert r["owned"] is False
+    assert launch.chrome_ownership_snapshot().owned is False
+    logs: list[str] = []
+    stop = launch.stop_owned_bridge_chrome(log=logs.append)
+    assert stop["stopped"] is False
+    assert stop["reason"] == "not_owned"
+    assert any("not Bridge-owned" in m for m in logs)
+
+
+def test_stop_owned_skips_when_not_owned(monkeypatch):
+    launch._clear_chrome_ownership()
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", lambda *_a, **_k: [{"pid": 1}])
+    monkeypatch.setattr(
+        launch,
+        "_terminate_process_tree",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not kill")),
+    )
+    monkeypatch.setattr(
+        launch,
+        "_cdp_browser_close",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not close")),
+    )
+    r = launch.stop_owned_bridge_chrome()
+    assert r["reason"] == "not_owned"
+    assert r["stopped"] is False
+
+
+def test_cold_start_close_stops_owned_chrome(monkeypatch, tmp_path):
+    """Scenario: Bridge launches Chrome → close terminates owned endpoint only."""
+    launch._clear_chrome_ownership()
+    profile = tmp_path / "bridge-profile"
+    states = {"n": 0}
+
+    def version_seq(*_a, **_k):
+        states["n"] += 1
+        # start: first None then up; stop: Browser.close path sees up once then down
+        if states["n"] == 1:
+            return None
+        if states["n"] <= 3:
+            return {"webSocketDebuggerUrl": "ws://x"}
+        return None
+
+    monkeypatch.setattr(launch, "port_open", lambda *a: False)
+    monkeypatch.setattr(launch, "cdp_json_version", version_seq)
+    monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
+    monkeypatch.setattr(
+        launch,
+        "minimize_bridge_chrome_windows",
+        lambda *_a, **_k: {"ok": True, "minimized": 1, "changed": 1},
+    )
+
+    class _P:
+        pid = 6060
+
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *_a, **_k: _P())
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    started = launch.start_bridge_chrome(port=9222, profile=profile, background=True)
+    assert started["started"] and started["owned"] and started["pid"] == 6060
+
+    procs = {
+        "alive": [
+            {
+                "pid": 6060,
+                "commandline": (
+                    f'chrome.exe --remote-debugging-port=9222 --user-data-dir="{profile}"'
+                ),
+            }
+        ]
+    }
+
+    def list_procs(*_a, **_k):
+        return list(procs["alive"])
+
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", list_procs)
+    monkeypatch.setattr(launch, "_cdp_browser_close", lambda _p: {"ok": True})
+
+    def after_close_empty(*_a, **_k):
+        procs["alive"] = []
+        return []
+
+    # First list in stop sees procs; after Browser.close wait loop uses list again.
+    calls = {"n": 0}
+
+    def list_seq(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return list(procs["alive"])
+        procs["alive"] = []
+        return []
+
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", list_seq)
+    kill_calls: list[dict] = []
+
+    def no_kill(*_a, **_k):
+        kill_calls.append({"bad": True})
+        raise AssertionError("graceful close should not need taskkill")
+
+    monkeypatch.setattr(launch, "_terminate_process_tree", no_kill)
+    logs: list[str] = []
+    stopped = launch.stop_owned_bridge_chrome(port=9222, profile=profile, wait_s=2, log=logs.append)
+    assert stopped["stopped"] is True
+    assert stopped["reason"] == "graceful"
+    assert stopped["port_free"] is True
+    assert launch.chrome_ownership_snapshot().owned is False
+    assert not kill_calls
+    assert any("stopped" in m.lower() or "Browser.close" in m for m in logs)
+
+
+def test_relaunch_after_teardown_can_start_again(monkeypatch, tmp_path):
+    """Scenario: after owned teardown, a new start may launch Chrome again."""
+    launch._clear_chrome_ownership()
+    profile = tmp_path / "p"
+    up = {"v": False}
+    procs: list[dict] = []
+
+    monkeypatch.setattr(launch, "port_open", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        launch,
+        "cdp_json_version",
+        lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://x"} if up["v"] else None,
+    )
+    monkeypatch.setattr(launch, "find_chrome_exe", lambda: launch.Path(r"C:\fake\chrome.exe"))
+    monkeypatch.setattr(
+        launch,
+        "minimize_bridge_chrome_windows",
+        lambda *_a, **_k: {"ok": True, "changed": 1, "minimized": 1},
+    )
+    pids = {"n": 0}
+
+    def fake_popen(*_a, **_k):
+        pids["n"] += 1
+        up["v"] = True
+        procs[:] = [{"pid": 7000 + pids["n"], "commandline": "bridge-chrome"}]
+
+        class _P:
+            pid = 7000 + pids["n"]
+
+        return _P()
+
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", lambda *_a, **_k: list(procs))
+
+    def browser_close(_port):
+        up["v"] = False
+        procs.clear()
+        return {"ok": True}
+
+    monkeypatch.setattr(launch, "_cdp_browser_close", browser_close)
+
+    r1 = launch.start_bridge_chrome(port=9333, profile=profile, background=True)
+    assert r1["owned"] and r1["pid"] == 7001
+
+    stop = launch.stop_owned_bridge_chrome(port=9333, profile=profile, wait_s=2)
+    assert stop["stopped"] is True
+    assert launch.chrome_ownership_snapshot().owned is False
+
+    r2 = launch.start_bridge_chrome(port=9333, profile=profile, background=True)
+    assert r2["started"] is True
+    assert r2["owned"] is True
+    assert r2["pid"] == 7002
+
+
+def test_stop_owned_refuses_foreign_endpoint(monkeypatch, tmp_path):
+    """Owned flag set but live endpoint is not Bridge profile — never kill."""
+    launch._clear_chrome_ownership()
+    launch._record_launched_chrome(pid=9999, port=9222, profile=tmp_path / "bridge")
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        launch,
+        "cdp_json_version",
+        lambda *_a, **_k: {"webSocketDebuggerUrl": "ws://foreign"},
+    )
+    monkeypatch.setattr(launch, "port_open", lambda *_a, **_k: True)
+
+    def boom(*_a, **_k):
+        raise AssertionError("must not kill foreign chrome")
+
+    monkeypatch.setattr(launch, "_terminate_process_tree", boom)
+    monkeypatch.setattr(launch, "_cdp_browser_close", boom)
+    logs: list[str] = []
+    r = launch.stop_owned_bridge_chrome(port=9222, profile=tmp_path / "bridge", log=logs.append)
+    assert r["stopped"] is False
+    assert r["reason"] == "foreign_or_mismatch"
+    assert any("refusing kill" in m for m in logs)
+    assert launch.chrome_ownership_snapshot().owned is False
+
+
+def test_stop_owned_terminates_only_verified_pids(monkeypatch, tmp_path):
+    """If Browser.close fails, terminate only Bridge-profile PIDs — never image name."""
+    launch._clear_chrome_ownership()
+    profile = tmp_path / "bridge"
+    launch._record_launched_chrome(pid=111, port=9222, profile=profile)
+    alive = [
+        {
+            "pid": 111,
+            "commandline": f'chrome.exe --remote-debugging-port=9222 --user-data-dir="{profile}"',
+        }
+    ]
+    monkeypatch.setattr(launch, "list_bridge_chrome_processes", lambda *_a, **_k: list(alive))
+    monkeypatch.setattr(
+        launch,
+        "cdp_json_version",
+        lambda *_a, **_k: {"webSocketDebuggerUrl": "ws"} if alive else None,
+    )
+    monkeypatch.setattr(launch, "port_open", lambda *_a, **_k: bool(alive))
+    monkeypatch.setattr(launch, "_cdp_browser_close", lambda _p: {"ok": False, "error": "boom"})
+    monkeypatch.setattr(launch.time, "sleep", lambda _s: None)
+    kills: list[tuple[int, bool]] = []
+
+    def term(pid, *, force=False):
+        kills.append((pid, force))
+        if force:
+            alive.clear()
+        return {"ok": True, "pid": pid, "forced": force}
+
+    monkeypatch.setattr(launch, "_terminate_process_tree", term)
+    monkeypatch.setattr(launch, "_pid_alive", lambda _pid: bool(alive))
+    r = launch.stop_owned_bridge_chrome(port=9222, profile=profile, wait_s=0.01)
+    assert r["stopped"] is True
+    assert r["reason"] == "terminated"
+    assert kills and all(pid == 111 for pid, _ in kills)
+    assert any(force for _, force in kills)

@@ -3433,6 +3433,16 @@ class CliChatApp:
             self.store.save()
         except OSError:
             pass
+        # After stop + store save: only Chrome this session launched.
+        try:
+            from bridge.cdp.launch import stop_owned_bridge_chrome
+
+            stop_owned_bridge_chrome(
+                port=int(getattr(self.budget.prefs, "chrome_port", 9222) or 9222),
+                log=lambda m: self.status_var.set(m) if hasattr(self, "status_var") else None,
+            )
+        except Exception:
+            pass
         self.root.destroy()
 
 

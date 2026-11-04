@@ -74,9 +74,16 @@ def test_hidden_chrome_policy_keeps_minimized_not_headless(monkeypatch, tmp_path
     monkeypatch.setattr(launch_mod, 'port_open', lambda *a: False)
     monkeypatch.setattr(launch_mod, 'find_chrome_exe', lambda: Path('fake-chrome.exe'))
     calls = []
-    monkeypatch.setattr(
-        launch_mod.subprocess, 'Popen', lambda args, **kw: calls.append(args)
-    )
+
+    class _Proc:
+        pid = 4242
+
+    def fake_popen(args, **kw):
+        calls.append(args)
+        return _Proc()
+
+    monkeypatch.setattr(launch_mod.subprocess, 'Popen', fake_popen)
+    launch_mod._clear_chrome_ownership()
     from bridge.cdp import client
 
     class Cdp:

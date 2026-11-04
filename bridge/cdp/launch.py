@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,334 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
     subprocess, "CREATE_NEW_PROCESS_GROUP", 0
 )
+
+
+@dataclass
+class ChromeOwnership:
+    """Session ownership of a Chrome instance Bridge itself launched."""
+
+    owned: bool = False
+    pid: int | None = None
+    port: int | None = None
+    profile: str | None = None
+
+
+_chrome_ownership = ChromeOwnership()
+_chrome_ownership_lock = threading.Lock()
+
+
+def chrome_ownership_snapshot() -> ChromeOwnership:
+    """Copy of current session ownership (owned only if this process launched Chrome)."""
+    with _chrome_ownership_lock:
+        return ChromeOwnership(
+            owned=_chrome_ownership.owned,
+            pid=_chrome_ownership.pid,
+            port=_chrome_ownership.port,
+            profile=_chrome_ownership.profile,
+        )
+
+
+def _clear_chrome_ownership() -> None:
+    with _chrome_ownership_lock:
+        _chrome_ownership.owned = False
+        _chrome_ownership.pid = None
+        _chrome_ownership.port = None
+        _chrome_ownership.profile = None
+
+
+def _record_launched_chrome(*, pid: int, port: int, profile: Path) -> None:
+    with _chrome_ownership_lock:
+        _chrome_ownership.owned = True
+        _chrome_ownership.pid = int(pid)
+        _chrome_ownership.port = int(port)
+        _chrome_ownership.profile = str(Path(profile).resolve())
+
+
+def _cmdline_matches_bridge_endpoint(cmd: str, port: int, profile: Path) -> bool:
+    if not cmd or "--type=" in cmd:
+        return False
+    if not re.search(
+        rf"--remote-debugging-port[= ]{int(port)}(?:\s|$)",
+        cmd,
+        re.I,
+    ):
+        return False
+    match = re.search(r'--user-data-dir=(?:"([^"]+)"|([^\s"]+))', cmd, re.I)
+    if not match:
+        return False
+    raw = match.group(1) or match.group(2)
+    try:
+        return Path(raw).resolve() == Path(profile).resolve()
+    except OSError:
+        return False
+
+
+def list_bridge_chrome_processes(
+    port: int = CHROME_PORT,
+    profile: Path = BRIDGE_CHROME_PROFILE,
+) -> list[dict[str, Any]]:
+    """
+    Browser chrome.exe rows for Bridge profile + debugging port.
+    Excludes utility/renderer (--type=). Never kills.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        command = (
+            "Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | "
+            "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
+        )
+        result = subprocess.run(  # noqa: S603
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                command,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        raw = (result.stdout or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        rows = data if isinstance(data, list) else [data]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cmd = str(row.get("CommandLine") or "")
+            if not _cmdline_matches_bridge_endpoint(cmd, port, profile):
+                continue
+            try:
+                pid_i = int(row.get("ProcessId"))
+            except (TypeError, ValueError):
+                continue
+            out.append({"pid": pid_i, "commandline": cmd})
+        return out
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def owns_bridge_chrome_endpoint(
+    port: int = CHROME_PORT,
+    profile: Path = BRIDGE_CHROME_PROFILE,
+) -> bool:
+    """True when a Bridge-profile Chrome is listening with the given CDP port."""
+    return bool(list_bridge_chrome_processes(port, profile))
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            result = subprocess.run(  # noqa: S603
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue | "
+                    "Select-Object -ExpandProperty Id",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            return bool((result.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_process_tree(pid: int, *, force: bool = False) -> dict[str, Any]:
+    """Terminate one PID tree. Never uses image-name kill (no /IM chrome.exe)."""
+    if pid <= 0:
+        return {"ok": False, "error": "invalid pid"}
+    if os.name != "nt":
+        try:
+            os.kill(pid, 15)
+            return {"ok": True, "pid": pid, "forced": False}
+        except OSError as exc:
+            return {"ok": False, "pid": pid, "error": str(exc)}
+    args = ["taskkill", "/PID", str(int(pid)), "/T"]
+    if force:
+        args.append("/F")
+    try:
+        result = subprocess.run(  # noqa: S603
+            args,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return {
+            "ok": result.returncode == 0,
+            "pid": pid,
+            "forced": force,
+            "returncode": result.returncode,
+            "stdout": (result.stdout or "").strip(),
+            "stderr": (result.stderr or "").strip(),
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "pid": pid, "forced": force, "error": str(exc)}
+
+
+def _cdp_browser_close(port: int) -> dict[str, Any]:
+    """Best-effort Browser.close on the CDP endpoint Bridge owns."""
+    try:
+        from bridge.cdp.client import SyncCdp, browser_ws_url
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    try:
+        client = SyncCdp(browser_ws_url(port), enable_runtime=False)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"browser ws: {exc}"}
+    try:
+        client.call("Browser.close", {})
+        return {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def stop_owned_bridge_chrome(
+    *,
+    port: int = CHROME_PORT,
+    profile: Path = BRIDGE_CHROME_PROFILE,
+    wait_s: float = 12.0,
+    log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Stop Chrome only if this Bridge process launched it.
+
+    Attach-to-existing → no-op. Never kills by image name. Foreign profile on
+    the same port is refused. On failure logs a diagnostic and leaves processes alone.
+    """
+    _log = log or (lambda _m: None)
+    snap = chrome_ownership_snapshot()
+    if not snap.owned:
+        _log("Chrome teardown: skip (not Bridge-owned this session)")
+        return {
+            "stopped": False,
+            "reason": "not_owned",
+            "port": port,
+            "port_free": not port_open("127.0.0.1", port),
+        }
+
+    owned_procs = list_bridge_chrome_processes(port, profile)
+    if not owned_procs:
+        # Owned flag set but Bridge profile not on this port — refuse foreign kill.
+        if cdp_json_version(port) or port_open("127.0.0.1", port):
+            msg = (
+                f"Chrome teardown diagnostic: session marked owned (pid={snap.pid}) "
+                f"but :{port} is not the Bridge profile {Path(profile).resolve()} — "
+                "refusing kill of foreign/unknown process"
+            )
+            _log(msg)
+            _clear_chrome_ownership()
+            return {
+                "stopped": False,
+                "reason": "foreign_or_mismatch",
+                "port": port,
+                "message": msg,
+                "port_free": False,
+            }
+        _log("Chrome teardown: owned Chrome already exited; port free")
+        _clear_chrome_ownership()
+        return {
+            "stopped": False,
+            "reason": "already_exited",
+            "port": port,
+            "port_free": True,
+        }
+
+    target_pids = sorted({int(p["pid"]) for p in owned_procs})
+    # Prefer the recorded launch PID when it is still one of the Bridge browsers.
+    if snap.pid and snap.pid in target_pids:
+        kill_order = [snap.pid] + [p for p in target_pids if p != snap.pid]
+    else:
+        kill_order = target_pids
+
+    graceful = _cdp_browser_close(port)
+    if graceful.get("ok"):
+        _log(f"Chrome teardown: Browser.close sent on :{port}")
+    else:
+        _log(
+            "Chrome teardown diagnostic: Browser.close failed "
+            f"({graceful.get('error') or 'unknown'}); will try owned PID tree only"
+        )
+
+    deadline = time.monotonic() + max(0.5, float(wait_s))
+    while time.monotonic() < deadline:
+        if not list_bridge_chrome_processes(port, profile) and not cdp_json_version(port):
+            _clear_chrome_ownership()
+            _log(f"Chrome teardown: owned Chrome stopped; :{port} free")
+            return {
+                "stopped": True,
+                "reason": "graceful",
+                "port": port,
+                "pids": kill_order,
+                "port_free": True,
+            }
+        time.sleep(0.25)
+
+    # Still alive — terminate only verified Bridge-profile PIDs (never /IM).
+    kill_results: list[dict[str, Any]] = []
+    still = list_bridge_chrome_processes(port, profile)
+    for pid in [p["pid"] for p in still]:
+        soft = _terminate_process_tree(int(pid), force=False)
+        kill_results.append(soft)
+        if _pid_alive(int(pid)):
+            hard = _terminate_process_tree(int(pid), force=True)
+            kill_results.append(hard)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not list_bridge_chrome_processes(port, profile) and not cdp_json_version(port):
+            _clear_chrome_ownership()
+            _log(f"Chrome teardown: owned PID tree stopped; :{port} free")
+            return {
+                "stopped": True,
+                "reason": "terminated",
+                "port": port,
+                "pids": kill_order,
+                "kills": kill_results,
+                "port_free": True,
+            }
+        time.sleep(0.25)
+
+    leftover = list_bridge_chrome_processes(port, profile)
+    msg = (
+        f"Chrome teardown diagnostic: owned Chrome did not exit cleanly "
+        f"(pids left={[p['pid'] for p in leftover]}, port_open="
+        f"{port_open('127.0.0.1', port)}); foreign processes were not targeted"
+    )
+    _log(msg)
+    # Keep ownership cleared so a later retry does not thrash foreign PIDs.
+    _clear_chrome_ownership()
+    return {
+        "stopped": False,
+        "reason": "timeout",
+        "port": port,
+        "pids": kill_order,
+        "kills": kill_results,
+        "message": msg,
+        "port_free": not port_open("127.0.0.1", port),
+    }
 
 
 def port_open(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -400,19 +731,32 @@ def start_bridge_chrome(
     """
     _log = log or (lambda _m: None)
     if cdp_json_version(port):
-        _log(f"Chrome CDP already up on :{port} — not starting another")
-        out: dict[str, Any] = {"started": False, "already": True, "port": port}
+        # Attach to existing — do not claim ownership (close must not kill it).
+        _clear_chrome_ownership()
+        _log(f"Chrome CDP already up on :{port} — not starting another (attach, not owned)")
+        out: dict[str, Any] = {
+            "started": False,
+            "already": True,
+            "owned": False,
+            "port": port,
+        }
         return out
 
     if port_open("127.0.0.1", port):
-        return {"started": False, "port": port,
-                "error": f"Port :{port} occupied by a non-CDP endpoint"}
+        _clear_chrome_ownership()
+        return {
+            "started": False,
+            "owned": False,
+            "port": port,
+            "error": f"Port :{port} occupied by a non-CDP endpoint",
+        }
 
     exe = find_chrome_exe()
     if not exe:
         return {
             "started": False,
             "already": False,
+            "owned": False,
             "port": port,
             "error": "chrome.exe not found (set CHROME_PATH)",
         }
@@ -444,7 +788,7 @@ def start_bridge_chrome(
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 7  # SW_SHOWMINNOACTIVE: do not steal the user's focus.
-    subprocess.Popen(  # noqa: S603
+    proc = subprocess.Popen(  # noqa: S603
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -453,10 +797,29 @@ def start_bridge_chrome(
         startupinfo=startup,
         close_fds=True,
     )
+    launch_pid = int(getattr(proc, "pid", 0) or 0)
+    if launch_pid > 0:
+        _record_launched_chrome(pid=launch_pid, port=port, profile=profile)
+    else:
+        _clear_chrome_ownership()
+        return {
+            "started": False,
+            "already": False,
+            "owned": False,
+            "port": port,
+            "error": "Chrome Popen returned no PID — refusing ownership claim",
+        }
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if cdp_json_version(port):
-            out = {"started": True, "already": False, "port": port, "background": background}
+            out = {
+                "started": True,
+                "already": False,
+                "owned": True,
+                "pid": launch_pid,
+                "port": port,
+                "background": background,
+            }
             if windowless:
                 from bridge.cdp.client import SyncCdp, browser_ws_url
                 client = SyncCdp(browser_ws_url(port), enable_runtime=False)
@@ -477,9 +840,13 @@ def start_bridge_chrome(
                 out["show"] = show_bridge_chrome_windows(port, log=_log)
             return out
         time.sleep(0.4)
+    # Launch attempted but CDP never came up — keep ownership so close can still
+    # reap the orphaned Bridge-profile process tree if it matches.
     return {
         "started": False,
         "already": False,
+        "owned": True,
+        "pid": launch_pid,
         "port": port,
         "error": f"Chrome started but CDP :{port} not ready in 20s",
     }

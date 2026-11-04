@@ -909,6 +909,16 @@ class DesktopService:
                 raise RuntimeError('Сначала остановите текущую задачу')
             self.closed = True
             if self.connection:
+                # Events already flush per append; record teardown before Chrome stop.
+                try:
+                    self.events.append(
+                        self.operation or '',
+                        'chrome_teardown',
+                        'closing: stop Bridge-owned Chrome only',
+                        source='host',
+                    )
+                except Exception:
+                    pass
                 self.connection.close()
             self.instance.close()
 

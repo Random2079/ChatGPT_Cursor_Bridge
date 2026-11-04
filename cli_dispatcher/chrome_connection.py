@@ -2,43 +2,21 @@
 from __future__ import annotations
 
 import re
-import json
-import os
-import subprocess
 import threading
 import time
 from pathlib import Path
 
 from bridge.cdp.launch import (BRIDGE_CHROME_PROFILE, cdp_json_version,
-                               start_bridge_chrome, minimize_bridge_chrome_windows,
-                               show_bridge_chrome_windows)
+                               owns_bridge_chrome_endpoint, start_bridge_chrome,
+                               minimize_bridge_chrome_windows,
+                               show_bridge_chrome_windows, stop_owned_bridge_chrome)
 from bridge.cdp.client import list_targets
 from cli_dispatcher.chrome_setup import conversation_id, create_tab
 
 
 def owns_bridge_endpoint(port, profile):
     """Refuse a foreign Chrome on the configured port; do not inspect its tabs."""
-    if os.name != 'nt':
-        return False  # This launcher is the Windows R2 path.
-    try:
-        command = ("Get-CimInstance Win32_Process -Filter \"Name = 'chrome.exe'\" | "
-                   "Select-Object -ExpandProperty CommandLine | ConvertTo-Json -Compress")
-        result = subprocess.run(['powershell','-NoProfile','-NonInteractive','-Command',command],
-                                capture_output=True,text=True,timeout=8,
-                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        rows = json.loads(result.stdout or '[]')
-        if isinstance(rows,str):rows=[rows]
-        for cmd in rows:
-            if not isinstance(cmd,str) or '--type=' in cmd:
-                continue
-            if not re.search(r'--remote-debugging-port[= ]'+str(int(port))+r'(?:\s|$)',cmd):
-                continue
-            match = re.search(r'--user-data-dir=(?:"([^"]+)"|([^\s"]+))',cmd)
-            if match and Path(match.group(1) or match.group(2)).resolve()==Path(profile).resolve():
-                return True
-    except (OSError,ValueError,subprocess.SubprocessError):
-        pass
-    return False
+    return owns_bridge_chrome_endpoint(port, profile)
 
 
 def connect_chrome_readonly(pin: str, port=9222, *, profile: Path = BRIDGE_CHROME_PROFILE,
@@ -132,4 +110,10 @@ class ChromeConnection:
         return {}
 
     def close(self):
+        """Cancel bootstrap, then stop only Chrome this Bridge session launched."""
         self.cancel.set()
+        worker = self.worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=8)
+        # Ownership-aware: attach-to-existing is a no-op; never kills foreign Chrome.
+        stop_owned_bridge_chrome(port=self.port, profile=BRIDGE_CHROME_PROFILE)

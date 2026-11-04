@@ -1,6 +1,15 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-03 (**GPT/Cursor статусы: connection≠journal; кнопка «Подключить GPT» только когда нужно; hidden Chrome отвергнут в пользу minimized**; без live/hello/push). **Канон статуса/очереди.**
+Обновлено: 2026-11-04 (**Chrome teardown on Bridge close: только session-owned; attach/foreign не трогаем**; без live/hello/push). **Канон статуса/очереди.**
+
+## Chrome lifecycle / teardown — 2026-11-04
+
+- 🎯 При закрытии Bridge (окно / Exit path) останавливается только Chrome, который **этот** процесс Bridge сам запустил для CDP ChatGPT.
+- 📁 Ownership: `bridge/cdp/launch.py` — session flag + launch PID + port + `.chrome-bridge` user-data-dir. Attach к уже живому CDP → `owned=False`.
+- ✅ Stop: сначала `Browser.close` по CDP; иначе `taskkill /PID … /T` только для PID с совпадением port+profile (никогда `/IM chrome.exe`).
+- 🔗 Wire: `ChromeConnection.close` · `DesktopService.close` · `desktop_fixture_main` finally · Tk `app.py` / `cli_dispatcher/app.py` `_on_close` (после stop задачи / flush логов).
+- 🧪 Offline: cold start / normal close / relaunch / attach-foreign — в `tests/test_cdp_launch.py` (+ смежные). Live ручная приёмка окна не заявляется.
+- 🚫 Relay/send/markers/journal не менялись. Push нет.
 
 ## 📍 Актуальный проект
 

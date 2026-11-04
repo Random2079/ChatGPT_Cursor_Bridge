@@ -85,7 +85,11 @@ def test_cold_launcher_creates_minimized_unfocused_cdp_window(monkeypatch,tmp_pa
     monkeypatch.setattr(launch,'port_open',lambda *a:False)
     monkeypatch.setattr(launch,'find_chrome_exe',lambda:Path('fake-chrome.exe'))
     calls=[]
-    monkeypatch.setattr(launch.subprocess,'Popen',lambda args,**kw:calls.append(('process',args,kw)))
+    class _Proc:
+        pid=7777
+    def fake_popen(args,**kw):
+        calls.append(('process',args,kw));return _Proc()
+    monkeypatch.setattr(launch.subprocess,'Popen',fake_popen)
     from bridge.cdp import client
     class Cdp:
         def __init__(self,*a,**kw):pass
@@ -94,8 +98,10 @@ def test_cold_launcher_creates_minimized_unfocused_cdp_window(monkeypatch,tmp_pa
         def close(self):pass
     monkeypatch.setattr(client,'SyncCdp',Cdp)
     monkeypatch.setattr(client,'browser_ws_url',lambda p:'ws://local')
+    launch._clear_chrome_ownership()
     result=launch.start_bridge_chrome(profile=tmp_path/'profile',background=True,windowless=True,url='https://chatgpt.com/c/test-pin')
     assert result['background_target']=='new-pin'
+    assert result['owned'] is True and result['pid']==7777
     assert '--no-startup-window' in calls[0][1]
     assert not any(x.startswith('https://') for x in calls[0][1])
     assert calls[1]==('Target.createTarget',dict(url='https://chatgpt.com/c/test-pin',background=True,focus=False,newWindow=True,windowState='minimized'))
