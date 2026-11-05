@@ -444,3 +444,17 @@ test('tasks from another work copy stay under one logical project and focus is r
  fireEvent.click(await screen.findByText('Задача из второй копии'));
  await waitFor(()=>expect(calls.some(x=>x[0]==='focus_task'&&x[1]==='task-b')).toBe(true));
 });
+
+test('manual review retires only old attempt and never starts or sends',async()=>{
+ const s:any={...state(),fixture:false,can_request_plan:true,planning_ready:false,readiness:'blocked',
+ readiness_blockers:['r2_sessions_blocked'],blocked_send:{state:'uncertain',digest:'old',detail:'TXT attach not confirmed'},
+ preview:{preview_id:'p',project:'fixture',goal:'New task',test_cmd:'python check.py',allowed_paths:[],dirty_paths:[],omissions:[],payload:'context'}};
+ const calls=bridge(s);vi.spyOn(window,'confirm').mockReturnValue(false);render(<App/>);
+ const button=await screen.findByText('Чат проверен — завершить старую попытку');
+ fireEvent.click(button);
+ expect(calls.some(x=>x[0]==='finish_checked_send')).toBe(false);
+ vi.mocked(window.confirm).mockReturnValue(true);fireEvent.click(button);
+ await waitFor(()=>expect(calls.some(x=>x[0]==='finish_checked_send'&&x[1]==='old'&&x[2]===true)).toBe(true));
+ expect(calls.some(x=>['request_plan','confirm_start'].includes(x[0]))).toBe(false);
+ vi.mocked(window.confirm).mockRestore();
+});

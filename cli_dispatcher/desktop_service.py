@@ -412,6 +412,22 @@ class DesktopService:
                     if self._same_project(path, rec.project):
                         self.catalog.update_binding(str(path), last_task_id=rec.id)
 
+    def finish_checked_send(self, digest, confirm=False):
+        """Retire a manually inspected uncertain attempt; NEVER replay or mark delivered."""
+        with self.lock:
+            self._ensure_idle()
+            if confirm is not True or not self.chrome_session_id:
+                raise ValueError('Подтвердите, что лично проверили выбранный чат')
+            op = (self.sessions._data.get('chrome_operations') or {}).get(self.chrome_session_id) or {}
+            if op.get('state') != 'uncertain' or not digest or op.get('digest') != digest:
+                raise ValueError('Состояние отправки изменилось. Обновите проверку.')
+            self.sessions.chrome_checked(self.chrome_session_id)
+            self.events.append(self.operation or '', 'manual_send_review',
+                               'Пользователь проверил чат. Старая попытка завершена без повтора и без подтверждения доставки.',
+                               source='host', digest=digest)
+            self.message = 'Старая попытка завершена после проверки чата. Повтор старого сообщения запрещён. Проверьте условия нового запуска.'
+        return {}
+
     def focus_task(self, task_id):
         with self.lock:
             self._ensure_idle()
@@ -1037,6 +1053,7 @@ class DesktopService:
                 execution_plan=dict(self.execution_plan) if self.execution_plan else None,
                 task_permission=(dict(stage=self.task_authorization.stage,project=self.task_authorization.project)
                                  if self.task_authorization and not self.task_authorization.revoked else None),
+                blocked_send=dict((self.sessions._data.get('chrome_operations') or {}).get(self.chrome_session_id) or {}),
                 readiness=readiness.get('status'),
                 readiness_blockers=list(readiness.get('blockers') or []),
                 readiness_detail=readiness,
@@ -1099,6 +1116,10 @@ class DesktopService:
             if self.preview:
                 lines += ['Задача: ' + self.preview.goal, 'Запуск требует отдельного подтверждения.']
             lines += ['Статус: ' + self.message]
+            blocked = (self.sessions._data.get('chrome_operations') or {}).get(self.chrome_session_id) or {}
+            if blocked.get('state') in ('pending', 'uncertain'):
+                lines += ['Запуск заблокирован: результат прежней отправки в выбранный чат не подтверждён.',
+                          'Техническая причина: ' + str(blocked.get('detail') or '')]
             events = [row for row in events if row.get('operation_id') == self.operation] if self.operation else []
         lines += ['', '--- Журнал задачи (' + str(len(events)) + ' событий) ---']
         lines.extend(json.dumps(row, ensure_ascii=False) for row in events)
@@ -1144,6 +1165,9 @@ class DesktopApi:
 
     def archive_task(self, task_id, archived=True):
         return self._call('archive_task', task_id, archived)
+
+    def finish_checked_send(self, digest, confirm=False):
+        return self._call('finish_checked_send', digest, confirm)
 
     def focus_task(self, task_id):
         return self._call('focus_task', task_id)

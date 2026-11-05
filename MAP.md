@@ -1,29 +1,44 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-05 (**Autonomous ProjectLoop Phase1–3 offline**: baseline vs new checks, safe rematerialize, ≤3 task fixes, final report; без push/live). **Канон статуса/очереди.**
+Обновлено: 2026-11-05 (**Chrome ownership teardown + Autonomous ProjectLoop offline green**; Live/SubRipper — только с явным Live Send). **Канон статуса/очереди.**
+
+## 📍 Текущая готовность — 2026-11-05
+
+| Слой | Статус |
+|------|--------|
+| Offline supervisor (prep→plan→Cursor→checks→judge→≤3 fixes→report) | ✅ зелёный (pytest + fixture e2e) |
+| Chrome teardown on Bridge close (owned only) | ✅ offline; live UI close не заявляется |
+| Live Send / полный auto ACK на реальном проекте | 🟡 нужен explicit permission |
+| SubRipper live | 🟡 условно: disposable copy + Live Send «да» + structured pytest |
+| Promote в оригинал | ⬜ вручную; Bridge originals не пишет |
+
+`needs_user` — только когда реально нужно решение человека (WIP без безопасной копии, Live/uncertain, Stop, неоднозначность). Не из‑за baseline shared red и не из‑за dirty disposable при известном `source_origin`.
+
+Рабочая ветка с обоими пластами: **`cursor/autonomous-project-loop-f69a`** (включает `d6ab698` Chrome teardown). База foregone: `codex/bridge-react-r1`.
 
 ## Autonomous ProjectLoop supervisor — 2026-11-05
 
-- 🎯 Цель: user task → GPT plan → Cursor → host checks → GPT judge → ≤3 task-related fixes → ясный отчёт (не ранний `needs_user` на baseline red / dirty copy).
-- ✅ Audit: `needs_user` paths — dirty protected WIP + complete gate on any red suite (см. agent-store `internal/project-loop-audit.md`).
-- ✅ Safe prep: dirty disposable + `source_origin` → новая `materialize_disposable_copy`; старое дерево не перезаписывается; иначе `needs_user` + конкретные пути.
-- ✅ Checks: pre-execute baseline; structured (pytest) baseline-only failures не блокируют `complete`; opaque single-script failures по-прежнему требуют green exit.
-- ✅ Cap: `MAX_TASK_RELATED_FIX_ATTEMPTS=3`; `final_report` + `ready_to_promote` в artifact / result_summary.
-- 🧪 Offline: `tests/test_check_baseline.py`, `tests/test_supervisor_e2e_offline.py` + project_loop/desktop regressions **90 passed**. Live/SubRipper не гоняли; push нет.
-- 🚫 Relay/markers/Live Send / original mutation без изменений политики.
+- 🎯 Цель: user task → GPT plan → Cursor → host checks → GPT judge → ≤3 task-related fixes → ясный отчёт.
+- ✅ Safe prep: dirty disposable + `source_origin` → новая `materialize_disposable_copy`; старое дерево **не** перезаписывается; иначе `needs_user` + конкретные пути.
+- ✅ Checks: pre-execute baseline; **structured** (pytest) baseline-only failures не блокируют `complete`; **opaque** single-script failures по-прежнему требуют green exit.
+- ✅ Cap: `MAX_TASK_RELATED_FIX_ATTEMPTS=3`; artifact `final_report` + `ready_to_promote` / promote_note в result_summary + UI.
+- ✅ `needs_user` сужен: не каждый technical red / не каждый dirty copy.
+- ⬜ Остаётся: Live path без permission; promote в оригинал ручной; opaque checks без baseline-waiver; uncertain/journal по-прежнему human gate.
+- 🧪 Offline: `tests/test_check_baseline.py`, `tests/test_supervisor_e2e_offline.py` + project_loop/desktop regressions. Live/SubRipper в этой сессии не гоняли.
+- 🚫 Relay/markers / original mutation / auto-push originals — без ослабления политики.
 
 ## Chrome lifecycle / teardown — 2026-11-04
 
 - 🎯 При закрытии Bridge (окно / Exit path) останавливается только Chrome, который **этот** процесс Bridge сам запустил для CDP ChatGPT.
-- 📁 Ownership: `bridge/cdp/launch.py` — session flag + launch PID + port + `.chrome-bridge` user-data-dir. Attach к уже живому CDP → `owned=False`.
-- ✅ Stop: сначала `Browser.close` по CDP; иначе `taskkill /PID … /T` только для PID с совпадением port+profile (никогда `/IM chrome.exe`).
+- 📁 Ownership: `bridge/cdp/launch.py` — session flag + launch PID + port + `.chrome-bridge` user-data-dir. Attach к уже живому CDP → `owned=False` (**foreign не убиваем**).
+- ✅ Stop: сначала `Browser.close` по CDP; иначе `taskkill /PID … /T` только для PID с совпадением **port+profile** (никогда `/IM chrome.exe`).
 - 🔗 Wire: `ChromeConnection.close` · `DesktopService.close` · `desktop_fixture_main` finally · Tk `app.py` / `cli_dispatcher/app.py` `_on_close` (после stop задачи / flush логов).
 - 🧪 Offline: cold start / normal close / relaunch / attach-foreign — в `tests/test_cdp_launch.py` (+ смежные). Live ручная приёмка окна не заявляется.
-- 🚫 Relay/send/markers/journal не менялись. Push нет.
+- 🚫 Relay/send/markers/journal не менялись этим пластом.
 
 ## 📍 Актуальный проект
 
-- **Основная рабочая папка Bridge R2:** `C:/Dev/DS/ChatGPT_Cursor_Bridge` · ветка `codex/bridge-react-r1`. Ярлык Desktop **Bridge** → Python3.12 pythonw → `launch_react_r2.py`, default DISARMED.
+- **Основная рабочая папка Bridge R2:** `C:/Dev/DS/ChatGPT_Cursor_Bridge` · актуальная feature-ветка `cursor/autonomous-project-loop-f69a` (поверх линии `codex/bridge-react-r1`). Ярлык Desktop **Bridge** → Python3.12 pythonw → `launch_react_r2.py`, default DISARMED.
 - Прежний `bridge-react-r2-fix` сохранён без удаления, detached на опубликованном `4d9f9fb`; не рабочий launcher.
 - Tk sandbox (прежний канон GUI): `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · `ai/cli-chat-dispatcher`.
 - Fixture R1: `python desktop_fixture_main.py` / `launch_react_gui.py` (AUMID R1). R2 safe: `python launch_react_r2.py` / `desktop_main.py --dry-ui` (DISARMED, AUMID R2). Tk: `python launch_gui.py`.
@@ -66,6 +81,9 @@
 | **R3 user projects** | Local project → disposable sandbox copy; hello сохранён | 🟡 UI smoke ✅; Live copy cycle: GPT execute + host PASS (ACK uncertain) |
 | **R4** | Live E2E на реальном проекте | ⬜ полный auto ACK/complete ещё не зелёный |
 | **TXT Step 2** | Большой контекст → TXT attach; короткий composer; ACK с вложением | ✅ **background UI E2E PASS**, обе TXT uploads/ACK ok, Cursor Auto1, host PASS, GPT complete |
+| **Chrome teardown** | Close Bridge → stop only owned CDP Chrome (PID/port/profile) | ✅ offline (`d6ab698`+); attach/foreign не трогаем |
+| **Supervisor loop** | Baseline vs new checks; rematerialize dirty copy; ≤3 fixes; final_report | ✅ offline green; SubRipper live условно + Live Send permission |
+| **Manual uncertain retire** | UI «чат проверен» → chrome_checked без resend/delivery claim | ✅ offline + React test; Live Send не проверялся |
 
 ## Продуктовый сценарий проектов — 2026-11-02
 
@@ -583,3 +601,7 @@ Read-only исследование сохранённой CDP-операции: 
 - Ошибки в главном статусе объясняют причину/этап/безопасную проверку. Исходные технические подробности доступны в раскрываемом отчёте и журнале.
 - Новая реальная загрузка и Live Send НЕ проверялись; нужны отдельное разрешение владельца и проверка актуальной страницы Chrome. Оригинальные пользовательские проекты не менялись. Без push.
 - Проверки: 162 offline PASS на изолированной копии (runner/supervisor/baseline/consent/pin/send journal); 33 изменённых сценария PASS на основном Bridge; 35 React PASS + production build PASS. Наборы пересекаются; это не Live E2E.
+
+## Восстановление после ручной проверки чата — 2026-11-05
+
+React предлагает явно завершить только старую uncertain-попытку: подтверждение пользователя + совпадение digest + idle. Используется существующий `chrome_checked`; blocked digests/ошибка/история сохраняются, Send не вызывается, доставка не объявляется. Pending/активная/изменившаяся операция не снимается. В экспорт отчёта добавлена причина старой блокировки. Live Send не проверялся.
