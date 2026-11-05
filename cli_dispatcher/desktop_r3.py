@@ -148,6 +148,93 @@ def ensure_host_check(project: Path) -> str:
     return cmd
 
 
+def list_dirty_paths(project: Path, *, limit: int = 40) -> list[str]:
+    """Return porcelain dirty paths (concrete names for needs_user messages)."""
+    project = Path(project)
+    if not (project / ".git").exists():
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=_no_window_flags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ["(git status unavailable)"]
+    paths: list[str] = []
+    for line in (proc.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        # XY PATH or XY ORIG -> PATH
+        body = line[3:] if len(line) >= 3 else line.strip()
+        if " -> " in body:
+            body = body.split(" -> ", 1)[1]
+        paths.append(body.strip().replace("\\", "/"))
+        if len(paths) >= limit:
+            break
+    return paths
+
+
+class NeedsUserWorkingCopy(ValueError):
+    """Human decision required: cannot safely prepare a clean working copy."""
+
+    def __init__(self, message: str, *, dirty_paths: list[str] | None = None):
+        super().__init__(message)
+        self.dirty_paths = list(dirty_paths or [])
+
+
+def resolve_safe_working_copy(
+    project: Path,
+    *,
+    source_origin: str | None,
+    sandbox_root: Path,
+) -> tuple[Path, dict]:
+    """Ensure a clean disposable tree for the task without overwriting dirty files.
+
+    - Clean project → reuse.
+    - Dirty project + known ``source_origin`` → materialize a **new** copy from HEAD;
+      leave the dirty tree untouched.
+    - Dirty project without source → raise ``NeedsUserWorkingCopy`` with concrete paths.
+    Never deletes/mutates uncommitted content.
+    """
+    project = Path(project).resolve()
+    dirty = list_dirty_paths(project)
+    meta = {
+        "reused": True,
+        "rematerialized": False,
+        "previous_project": str(project),
+        "dirty_paths": dirty,
+        "source_origin": source_origin or "",
+    }
+    if not dirty:
+        return project, meta
+
+    origin = (source_origin or "").strip()
+    if not origin:
+        raise NeedsUserWorkingCopy(
+            "Рабочая копия содержит незакоммиченные файлы, а оригинал не известен. "
+            "Не перезаписываю их. Укажите исходный проект или закоммитьте/разберите WIP. "
+            f"Пути: {', '.join(dirty)}",
+            dirty_paths=dirty,
+        )
+    origin_path = reject_dangerous_source(Path(origin))
+    # Do not overwrite the dirty tree — spawn a sibling disposable copy.
+    fresh = materialize_disposable_copy(origin_path, sandbox_root)
+    meta.update(
+        reused=False,
+        rematerialized=True,
+        previous_project=str(project),
+        new_project=str(fresh),
+        preserved_dirty_paths=dirty,
+    )
+    return fresh, meta
+
+
 def materialize_disposable_copy(source: Path, sandbox_root: Path) -> Path:
     """Clone/copy source into sandbox/projects. Never writes into the original tree."""
     source = reject_dangerous_source(source)

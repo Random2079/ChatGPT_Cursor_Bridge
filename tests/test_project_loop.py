@@ -379,21 +379,74 @@ def test_immediate_false_complete(repo: Path, tmp_path: Path) -> None:
     assert "executor" in (rec.error or "").lower() or "complete" in (rec.error or "").lower()
 
 
-def test_complete_with_failed_tests_needs_user(repo: Path, tmp_path: Path) -> None:
+def test_complete_with_only_baseline_failures_allowed(repo: Path, tmp_path: Path) -> None:
+    """Pre-existing structured (pytest) failures must not alone block complete."""
+    tests = repo / "tests"
+    tests.mkdir(exist_ok=True)
+    (tests / "test_shared.py").write_text(
+        "def test_shared_a():\n    assert False\n"
+        "def test_shared_b():\n    assert False\n"
+        "def test_shared_c():\n    assert False\n",
+        encoding="utf-8",
+    )
+    (tests / "test_task.py").write_text(
+        "from app import VALUE\ndef test_value():\n    assert VALUE == 2\n",
+        encoding="utf-8",
+    )
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n.pytest_cache/\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "baseline suite"], cwd=repo, check=True, capture_output=True)
+
     store = ProjectLoopStore(tmp_path / "project_tasks.json")
+    chrome = FakeChrome(
+        [
+            {"action": "execute", "instruction": "set VALUE=2", "reason": "x"},
+            {"action": "complete", "instruction": "", "reason": "task done; baseline noise remains"},
+        ]
+    )
+    cursor = FakeCursor()
+    prev = prepare_project(
+        repo,
+        "bump VALUE",
+        chrome_session_id="chrome-pin-test",
+        test_cmd="python -m pytest -q tests",
+        allowed_paths=["app.py", "tests/test_task.py"],
+    )
+    runner = ProjectLoopRunner(store, chrome, cursor, session_store=SessionStore(tmp_path / "s.json"))
+    rec = runner.run(prev, approved=True)
+    assert rec.state == "complete", rec.error
+    assert rec.last_checks_passed is False
+    assert rec.last_task_related_passed is True
+    assert rec.ready_to_promote is True
+    art = store.read_artifact(rec.id) or {}
+    assert art.get("final_report", {}).get("ready_to_promote") is True
+    assert art.get("check_baseline", {}).get("keys")
+
+
+def test_complete_with_new_failures_needs_user(repo: Path, tmp_path: Path) -> None:
+    """New failures introduced by the change still block complete."""
+    store = ProjectLoopStore(tmp_path / "project_tasks.json")
+    # Baseline green (check_ok); after Cursor edit, switch suite to always-fail.
+    def break_tests(prompt: str, **kwargs):
+        ws = kwargs.get("workspace")
+        if ws:
+            Path(ws, "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            Path(ws, "check_ok.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+        return TurnResult(text="broke checks", session_id="cur-1", outcome="ok", model="auto")
+
     chrome = FakeChrome(
         [
             {"action": "execute", "instruction": "edit", "reason": "x"},
             {"action": "complete", "instruction": "", "reason": "trust me"},
         ]
     )
-    cursor = FakeCursor()
-    prev = _preview(repo, test_cmd="python check_fail.py")
+    cursor = FakeCursor(handler=break_tests)
+    prev = _preview(repo, test_cmd="python check_ok.py")
     runner = ProjectLoopRunner(store, chrome, cursor, session_store=SessionStore(tmp_path / "s.json"))
     rec = runner.run(prev, approved=True)
     assert rec.state == "needs_user"
-    assert rec.state != "complete"
-    assert "check" in (rec.error or "").lower() or "pass" in (rec.error or "").lower()
+    assert rec.last_task_related_passed is False
+    assert "new task-related" in (rec.error or "").lower() or "check" in (rec.error or "").lower()
 
 
 def test_malformed_json_needs_user(repo: Path, tmp_path: Path) -> None:
@@ -529,7 +582,19 @@ def test_stop_before_run_entry_is_not_cleared(repo: Path, tmp_path: Path) -> Non
 
 def test_stop_during_host_test(repo: Path, tmp_path: Path) -> None:
     store = ProjectLoopStore(tmp_path / "project_tasks.json")
-    sleep_cmd = 'python -c "import time; time.sleep(30)"'
+    # Baseline must stay fast; sleep only after executor edits VALUE (post-change check).
+    (repo / "check_sleep_after_edit.py").write_text(
+        "from pathlib import Path\n"
+        "import time\n"
+        "text = Path('app.py').read_text(encoding='utf-8')\n"
+        "if 'VALUE = 2' in text:\n"
+        "    time.sleep(30)\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "check_sleep_after_edit.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "sleep check"], cwd=repo, check=True, capture_output=True)
+    sleep_cmd = "python check_sleep_after_edit.py"
     chrome = FakeChrome([{"action": "execute", "instruction": "edit", "reason": "x"}])
     cursor = FakeCursor()
     stop_flag = {"n": 0}
@@ -685,6 +750,24 @@ def test_complete_gate_helper() -> None:
             executor_rounds=1, last_checks_passed=True, last_checks_skipped=False, scope_valid=True
         )
         is None
+    )
+    # Baseline-only red is OK when task_related_passed=True.
+    assert (
+        validate_complete_gate(
+            executor_rounds=1,
+            last_checks_passed=False,
+            last_checks_skipped=False,
+            scope_valid=True,
+            task_related_passed=True,
+        )
+        is None
+    )
+    assert validate_complete_gate(
+        executor_rounds=1,
+        last_checks_passed=False,
+        last_checks_skipped=False,
+        scope_valid=True,
+        task_related_passed=False,
     )
 
 

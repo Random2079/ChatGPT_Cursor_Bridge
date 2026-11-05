@@ -64,7 +64,10 @@ class ProjectLoopRecord:
     reason: str | None = None
     last_checks_passed: bool | None = None
     last_checks_skipped: bool = False
+    last_task_related_passed: bool | None = None
+    task_related_fix_attempts: int = 0
     scope_valid: bool = True
+    ready_to_promote: bool = False
     history: list[dict[str, Any]] = field(default_factory=list)
     artifact_path: str | None = None
     created_at: str = field(default_factory=_utc_now)
@@ -430,6 +433,17 @@ class ProjectLoopStore:
                 return False
             ids[i], ids[j] = ids[j], ids[i]
             return self.reorder_tasks(ids)
+
+    def merge_artifact(self, task_id: str, patch: dict[str, Any]) -> None:
+        """Shallow-merge keys into the durable per-task artifact (no secrets)."""
+        with self._lock:
+            artifact = self.read_artifact(task_id) or {}
+            artifact.update(patch or {})
+            path = self._write_artifact(task_id, artifact)
+            rec = self.get(task_id)
+            if rec is not None and not rec.artifact_path:
+                rec.artifact_path = str(path)
+                self.update(rec)
 
     def add_report(self, task_id: str, kind: str, text: str) -> None:
         """Bounded, filtered run details for the final GUI report (not public status)."""

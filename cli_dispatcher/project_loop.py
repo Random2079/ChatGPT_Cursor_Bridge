@@ -25,6 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from cli_dispatcher.check_baseline import (
+    FailureSet,
+    build_failure_set,
+    classify_failures,
+    format_failure_report,
+)
 from cli_dispatcher.project_context import (
     ProjectPreview,
     check_scope_after_execute,
@@ -44,6 +50,7 @@ from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
 from cli_dispatcher.safe_task import is_command_denied
 
 MAX_EXECUTOR_ROUNDS = 6
+MAX_TASK_RELATED_FIX_ATTEMPTS = 3
 MAX_WALL_CLOCK_S = 3600
 MAX_PROVIDER_S = 600
 
@@ -356,6 +363,43 @@ class ProjectLoopRunner:
         last_diff = ""
         last_omissions: list[str] = []
         cursor_session: str | None = None
+        baseline_failures = FailureSet()
+        last_classification_summary = ""
+
+        # Capture pre-change host-check baseline so shared red tests do not block complete.
+        # Use a raw check (no pending history) so stage rows stay evidence-based.
+        self._emit("host_tests_baseline", cmd=preview.test_cmd)
+        baseline_check = self._run_host_check_raw(preview.test_cmd, root)
+        if baseline_check.stopped or self._stopped():
+            return self._finish(rec, state="stopped", reason="stopped during baseline host test")
+        if baseline_check.skipped:
+            return self._finish(
+                rec,
+                state="needs_user",
+                reason=f"baseline host check skipped: {baseline_check.skip_reason}",
+            )
+        baseline_failures = build_failure_set(
+            baseline_check.stdout, baseline_check.stderr, baseline_check.exit_code
+        )
+        self.store.merge_artifact(
+            rec.id,
+            {
+                "check_baseline": {
+                    "keys": sorted(baseline_failures.keys),
+                    "exit_code": baseline_failures.exit_code,
+                    "fingerprint": baseline_failures.fingerprint,
+                }
+            },
+        )
+        self.store.add_report(
+            rec.id,
+            "BaselineChecks",
+            self._filter_report(
+                f"exit={baseline_check.exit_code}\n"
+                f"failures={sorted(baseline_failures.keys)}\n"
+                f"stdout:\n{baseline_check.stdout[:3000]}\nstderr:\n{baseline_check.stderr[:1500]}"
+            ),
+        )
 
         while True:
             if self._stopped():
@@ -371,13 +415,20 @@ class ProjectLoopRunner:
                 return self._finish(rec, state="needs_user", reason="insufficient residual budget for next step")
 
             if first:
+                baseline_note = (
+                    f"\n## Pre-change host-check baseline\n"
+                    f"exit={baseline_failures.exit_code}; "
+                    f"failures={sorted(baseline_failures.keys) or ['(none)']}\n"
+                    "Complete is allowed when no NEW failures appear vs this baseline.\n"
+                )
                 prompt = build_first_coordinator_prompt(
                     goal=preview.goal,
-                    payload=payload,
+                    payload=payload + baseline_note,
                     test_cmd=preview.test_cmd,
                 )
                 first = False
             else:
+                left = max(0, MAX_TASK_RELATED_FIX_ATTEMPTS - int(rec.task_related_fix_attempts or 0))
                 prompt = build_round_report_prompt(
                     goal=preview.goal,
                     round_no=rec.round,
@@ -386,6 +437,8 @@ class ProjectLoopRunner:
                     diff_excerpt=last_diff,
                     omissions=last_omissions,
                     last_checks_passed=rec.last_checks_passed,
+                    task_related_passed=rec.last_task_related_passed,
+                    fix_attempts_left=left,
                 )
 
             safe_prompt, sec_err = filter_secrets_for_send(prompt)
@@ -425,6 +478,7 @@ class ProjectLoopRunner:
                     last_checks_passed=bool(rec.last_checks_passed),
                     last_checks_skipped=bool(rec.last_checks_skipped),
                     scope_valid=bool(rec.scope_valid),
+                    task_related_passed=rec.last_task_related_passed,
                 )
                 if gate:
                     return self._finish(rec, state="needs_user", reason=gate)
@@ -436,6 +490,20 @@ class ProjectLoopRunner:
                         rec,
                         state="needs_user",
                         reason=f"max executor rounds ({self.max_executor})",
+                    )
+                # Cap task-related fix attempts (after at least one execute that left new failures).
+                if (
+                    rec.executor_count >= 1
+                    and rec.last_task_related_passed is False
+                    and int(rec.task_related_fix_attempts or 0) >= MAX_TASK_RELATED_FIX_ATTEMPTS
+                ):
+                    return self._finish(
+                        rec,
+                        state="needs_user",
+                        reason=(
+                            f"task-related fix attempts exhausted ({MAX_TASK_RELATED_FIX_ATTEMPTS}); "
+                            f"{last_classification_summary or 'new host failures remain'}"
+                        ),
                     )
                 budget = self._op_budget_s()
                 if budget < 5.0:
@@ -482,13 +550,6 @@ class ProjectLoopRunner:
 
                 check = self._run_host_check(rec, preview.test_cmd, root)
                 rec = self.store.get(rec.id) or rec
-                last_test_report = (
-                    f"cmd={check.command}\nexit={check.exit_code}\n"
-                    f"skipped={check.skipped} {check.skip_reason or ''}\n"
-                    f"stdout:\n{check.stdout[:4000]}\nstderr:\n{check.stderr[:2000]}"
-                    f"\n[omitted stdout chars={max(0,len(check.stdout)-4000)}, stderr chars={max(0,len(check.stderr)-2000)}]"
-                )
-                self.store.add_report(rec.id, 'Checks', self._filter_report(last_test_report))
                 if check.stopped or self._stopped():
                     return self._finish(rec, state="stopped", reason="stopped during host test")
                 rec.last_checks_skipped = bool(check.skipped)
@@ -499,6 +560,35 @@ class ProjectLoopRunner:
                         state="needs_user",
                         reason=f"host check skipped: {check.skip_reason}",
                     )
+
+                current_failures = build_failure_set(check.stdout, check.stderr, check.exit_code)
+                classification = classify_failures(baseline_failures, current_failures)
+                last_classification_summary = classification.summary
+                rec.last_task_related_passed = bool(classification.task_related_passed)
+                # First execute is implementation; later failing rounds count as fix attempts.
+                if not classification.task_related_passed and int(rec.executor_count or 0) > 1:
+                    rec.task_related_fix_attempts = int(rec.task_related_fix_attempts or 0) + 1
+                self.store.merge_artifact(
+                    rec.id,
+                    {
+                        "last_check_classification": {
+                            "summary": classification.summary,
+                            "new": sorted(classification.new),
+                            "baseline_still": sorted(classification.still_baseline),
+                            "resolved": sorted(classification.resolved),
+                            "task_related_passed": classification.task_related_passed,
+                            "fix_attempts": rec.task_related_fix_attempts,
+                        }
+                    },
+                )
+                last_test_report = (
+                    f"cmd={check.command}\nexit={check.exit_code}\n"
+                    f"skipped={check.skipped} {check.skip_reason or ''}\n"
+                    f"{format_failure_report(classification)}\n"
+                    f"stdout:\n{check.stdout[:4000]}\nstderr:\n{check.stderr[:2000]}"
+                    f"\n[omitted stdout chars={max(0,len(check.stdout)-4000)}, stderr chars={max(0,len(check.stderr)-2000)}]"
+                )
+                self.store.add_report(rec.id, 'Checks', self._filter_report(last_test_report))
 
                 diff, om = scoped_diff_excerpt(root, allowed_paths=rec.allowed_paths, baseline=preview.baseline)
                 last_diff = diff
@@ -527,6 +617,45 @@ class ProjectLoopRunner:
             rec.error = reason
         else:
             rec.error = None
+        # Ready to promote only when the loop completed successfully in a working copy.
+        rec.ready_to_promote = state == "complete" and bool(rec.last_task_related_passed)
+        artifact = self.store.read_artifact(rec.id) or {}
+        classification = artifact.get("last_check_classification") or {}
+        baseline = artifact.get("check_baseline") or {}
+        final_report = {
+            "done": reason if state == "complete" else (rec.reason or reason),
+            "checked": {
+                "exit_ok": rec.last_checks_passed,
+                "task_related_passed": rec.last_task_related_passed,
+                "skipped": rec.last_checks_skipped,
+                "baseline_failures": baseline.get("keys") or [],
+                "new_failures": classification.get("new") or [],
+                "baseline_still_failing": classification.get("baseline_still") or [],
+            },
+            "failed": reason if state != "complete" else "",
+            "result_path": rec.project,
+            "ready_to_promote": rec.ready_to_promote,
+            "state": state,
+            "executor_count": rec.executor_count,
+            "task_related_fix_attempts": rec.task_related_fix_attempts,
+        }
+        self.store.merge_artifact(rec.id, {"final_report": final_report})
+        self.store.add_report(
+            rec.id,
+            "Final",
+            self._filter_report(
+                "\n".join(
+                    [
+                        f"state={state}",
+                        f"done={final_report['done']}",
+                        f"checked={final_report['checked']}",
+                        f"failed={final_report['failed'] or '(none)'}",
+                        f"where={final_report['result_path']}",
+                        f"ready_to_promote={final_report['ready_to_promote']}",
+                    ]
+                )
+            ),
+        )
         rec.history.append({"ts": _utc_now(), "event": "finish", "state": state, "reason": reason})
         self._emit(state, reason=reason, task_id=rec.id)
         return self.store.update(rec)
@@ -864,6 +993,78 @@ class ProjectLoopRunner:
         ) or rec
         return result
 
+    def _run_host_check_raw(self, cmd: str, root: Path) -> HostCheckResult:
+        """Run approved test_cmd without pending/history (baseline capture only)."""
+        reason = validate_approved_test_cmd(cmd)
+        if reason:
+            return HostCheckResult(
+                command=cmd,
+                exit_code=1,
+                stdout="",
+                stderr="",
+                skipped=True,
+                skip_reason=reason,
+            )
+        budget = self._op_budget_s()
+        timeout = max(1.0, min(budget, self.provider_timeout_s))
+        stop_check = self._make_op_should_stop(time.monotonic() + timeout)
+        if stop_check():
+            return HostCheckResult(command=cmd, exit_code=1, stdout="", stderr="", stopped=True)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(root),
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            return HostCheckResult(
+                command=cmd,
+                exit_code=1,
+                stdout="",
+                stderr=str(exc),
+                skipped=True,
+                skip_reason=str(exc),
+            )
+        self._test_proc = proc
+        stdout = ""
+        stderr = ""
+        stopped = False
+        try:
+            while True:
+                if stop_check():
+                    stopped = True
+                    _kill_process_tree(proc)
+                    stdout, stderr = proc.communicate(timeout=2)
+                    break
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            code = proc.returncode if proc.returncode is not None else 1
+        finally:
+            self._test_proc = None
+        if stopped:
+            return HostCheckResult(
+                command=cmd,
+                exit_code=code if proc.returncode is not None else 1,
+                stdout=stdout,
+                stderr=stderr,
+                stopped=True,
+            )
+        return HostCheckResult(
+            command=cmd,
+            exit_code=int(code or 0),
+            stdout=stdout,
+            stderr=stderr,
+        )
+
 
 # Re-export for GUI integration convenience
 __all__ = [
@@ -874,6 +1075,7 @@ __all__ = [
     "ProjectPreview",
     "validate_approved_test_cmd",
     "MAX_EXECUTOR_ROUNDS",
+    "MAX_TASK_RELATED_FIX_ATTEMPTS",
     "MAX_WALL_CLOCK_S",
     "MAX_PROVIDER_S",
 ]

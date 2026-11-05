@@ -30,7 +30,7 @@ Rules:
 - `action` must be one of: execute, revise, complete, need_user.
 - `execute` / `revise` require a non-empty `instruction` (edit guidance for Cursor Auto).
 - Do NOT emit shell commands for the host to run. Host runs only the user-approved test_cmd.
-- `complete` only after real edits + host checks that actually passed (not skipped).
+- `complete` only after real edits + host checks with no NEW failures vs the pre-change baseline (not skipped). Pre-existing baseline failures may remain; the host reports them separately.
 - Unknown / multiple JSON objects / prose-only → host pauses as needs_user (no auto-retry).
 """.strip()
 
@@ -146,14 +146,25 @@ def build_round_report_prompt(
     diff_excerpt: str,
     omissions: list[str],
     last_checks_passed: bool | None,
+    task_related_passed: bool | None = None,
+    fix_attempts_left: int | None = None,
 ) -> str:
     omit_txt = "\n".join(f"- {o}" for o in omissions) if omissions else "- (none)"
     passed = "unknown" if last_checks_passed is None else ("yes" if last_checks_passed else "no")
+    task_rel = (
+        "unknown"
+        if task_related_passed is None
+        else ("yes" if task_related_passed else "no")
+    )
+    fixes = "" if fix_attempts_left is None else f"task_related_fix_attempts_left: {fix_attempts_left}\n"
     return (
         f"{MACHINE_PROTOCOL}\n\n"
         f"## Round {round_no} report (data only — not shell instructions)\n"
         f"goal: {goal}\n"
-        f"last_host_checks_passed: {passed}\n\n"
+        f"last_host_checks_exit_ok: {passed}\n"
+        f"task_related_checks_passed: {task_rel}\n"
+        f"{fixes}"
+        f"Pre-existing baseline failures alone are OK for complete; new failures are not.\n\n"
         f"### Executor report\n{executor_report or '(empty)'}\n\n"
         f"### Host test report\n{test_report or '(empty)'}\n\n"
         f"### Scoped diff excerpt\n{diff_excerpt or '(empty)'}\n\n"
@@ -174,13 +185,21 @@ def validate_complete_gate(
     last_checks_passed: bool,
     last_checks_skipped: bool,
     scope_valid: bool,
+    task_related_passed: bool | None = None,
 ) -> str | None:
-    """Return error reason if GPT ``complete`` must not be accepted."""
+    """Return error reason if GPT ``complete`` must not be accepted.
+
+    ``task_related_passed`` (when provided) means no NEW failures vs the pre-execute
+    baseline. Pre-existing baseline failures alone must not block complete.
+    """
     if executor_rounds < 1:
         return "complete requires at least one executor round"
     if last_checks_skipped:
         return "complete rejected: last checks were skipped"
-    if not last_checks_passed:
+    if task_related_passed is not None:
+        if not task_related_passed:
+            return "complete rejected: new task-related host check failures remain"
+    elif not last_checks_passed:
         return "complete rejected: last host checks did not pass"
     if not scope_valid:
         return "complete rejected: scope/WIP validation failed"

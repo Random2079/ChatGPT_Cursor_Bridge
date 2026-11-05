@@ -539,8 +539,63 @@ class DesktopService:
 
             def work():
                 try:
-                    value = self.prepare(project, goal.strip(), session_id,
-                                         cmd, allowed_paths=list(allowed))
+                    work_project = project
+                    cmd_use = cmd
+                    allowed_use = list(allowed)
+                    session_use = session_id
+                    prep_note = ''
+                    if self.sandbox_root is not None:
+                        from cli_dispatcher.desktop_r3 import (
+                            NeedsUserWorkingCopy,
+                            ensure_host_check,
+                            infer_allowed_paths,
+                            inspect_project,
+                            persist_projects_index,
+                            resolve_safe_working_copy,
+                            R3_KIND_COPY,
+                        )
+                        binding = self.catalog.binding_for(str(project))
+                        try:
+                            work_project, copy_meta = resolve_safe_working_copy(
+                                project,
+                                source_origin=binding.source_origin,
+                                sandbox_root=self.sandbox_root,
+                            )
+                        except NeedsUserWorkingCopy as exc:
+                            raise ValueError(str(exc)) from exc
+                        if copy_meta.get('rematerialized'):
+                            # Register the fresh copy; keep the dirty tree on disk untouched.
+                            cmd_use = ensure_host_check(work_project)
+                            allowed_use = infer_allowed_paths(work_project)
+                            profile = inspect_project(
+                                work_project,
+                                source=Path(binding.source_origin) if binding.source_origin else None,
+                            )
+                            pid = self._project_id_for(work_project)
+                            with self.lock:
+                                self.projects[pid] = work_project
+                                self.catalog.add_extra(str(work_project))
+                                self.catalog.update_binding(
+                                    str(work_project),
+                                    test_cmd=cmd_use,
+                                    title=binding.title or Path(binding.source_origin or work_project).name,
+                                    kind=R3_KIND_COPY,
+                                    source_origin=binding.source_origin,
+                                    allowed_paths=allowed_use,
+                                    chrome_session_id=self._session_id(pid),
+                                    profile=profile,
+                                    last_goal=goal.strip(),
+                                )
+                                self.catalog.set_selected(str(work_project))
+                                persist_projects_index(self.sandbox_root, self.projects.values())
+                            session_use = self._session_id(pid)
+                            prep_note = (
+                                'Обнаружены незакоммиченные файлы в прежней копии '
+                                f"({', '.join(copy_meta.get('dirty_paths') or [])}). "
+                                'Создана новая чистая рабочая копия; старые файлы не перезаписаны. '
+                            )
+                    value = self.prepare(work_project, goal.strip(), session_use,
+                                         cmd_use, allowed_paths=list(allowed_use))
                     with self.lock:
                         if self.cancel.is_set():
                             self.message = 'Подготовка отменена. Ничего не запущено.'
@@ -548,9 +603,11 @@ class DesktopService:
                             raise ValueError(value.error or 'Контекст содержит секреты')
                         else:
                             self.preview, self.preview_id = value, uuid.uuid4().hex
-                            self.message = ('Контекст готов. Нужно подтверждение.'
+                            self.message = prep_note + (
+                                'Контекст готов. Нужно подтверждение.'
                                 if self.is_fixture or is_live_send_armed() else
-                                'Контекст готов. Отправка агентам ещё не разрешена.')
+                                'Контекст готов. Отправка агентам ещё не разрешена.'
+                            )
                         self.events.append(op, 'prepare_result', self.message, source='host')
                 except Exception as exc:
                     self._error(op, exc)
@@ -748,14 +805,50 @@ class DesktopService:
                             'Задача остановлена. Полученные изменения сохранены в рабочей копии.')
         elif 'uncertain' in human_reason.lower() or 'resend' in human_reason.lower():
             human_reason = 'Доставка сообщения не подтверждена. Автоматический повтор запрещён.'
+        artifact = self.store.read_artifact(task_id) or {}
+        final = artifact.get('final_report') or {}
+        checked_meta = final.get('checked') if isinstance(final.get('checked'), dict) else {}
+        baseline_fails = checked_meta.get('baseline_failures') or checked_meta.get('baseline_still_failing') or []
+        new_fails = checked_meta.get('new_failures') or []
+        if rec.last_checks_passed is None and not final:
+            checked_text = 'Не выполнялись'
+        elif rec.last_checks_skipped:
+            checked_text = 'Пропущены'
+        elif rec.last_task_related_passed:
+            checked_text = (
+                'Задача: без новых ошибок'
+                + (f'; прежние падения сохранены: {", ".join(map(str, baseline_fails[:8]))}' if baseline_fails else '')
+            )
+            if rec.last_checks_passed and static_only:
+                checked_text = 'Базовая проверка пройдена; функциональные тесты не настроены'
+            elif rec.last_checks_passed:
+                checked_text = 'Успешно'
+        elif rec.last_checks_passed:
+            checked_text = 'Успешно'
+        else:
+            checked_text = 'Есть новые ошибки' if new_fails else 'Есть ошибки'
+        issues = ''
+        if rec.state in ('needs_user', 'stopped', 'failed', 'error'):
+            issues = human_reason
+        if new_fails:
+            issues = (issues + ' · ' if issues else '') + 'Новые: ' + ', '.join(map(str, new_fails[:12]))
+        if baseline_fails and rec.state == 'complete':
+            issues = (issues + ' · ' if issues else '') + 'Прежние (не блокируют): ' + ', '.join(map(str, baseline_fails[:12]))
+        binding = self.catalog.binding_for(rec.project)
+        ready = bool(getattr(rec, 'ready_to_promote', False) or final.get('ready_to_promote'))
         public['result_summary'] = dict(
-            done=human_reason,
-            checked=('Не выполнялись' if rec.last_checks_passed is None else
-                     'Пропущены' if rec.last_checks_skipped else
-                     'Базовая проверка пройдена; функциональные тесты не настроены' if rec.last_checks_passed and static_only else
-                     'Успешно' if rec.last_checks_passed else 'Есть ошибки'),
-            issues=human_reason if rec.state in ('needs_user','stopped','failed','error') else '',
-            result_path=rec.project)
+            done=human_reason if rec.state != 'complete' else (final.get('done') or human_reason or 'Задача выполнена'),
+            checked=checked_text,
+            issues=issues,
+            result_path=rec.project,
+            source_origin=binding.source_origin or '',
+            ready_to_promote=ready,
+            promote_note=(
+                'Изменения только в рабочей копии; в оригинал не перенесены.'
+                if ready else
+                'К переносу в оригинал не готово.' if rec.state in ('complete','needs_user','stopped','failed','error','done') else ''
+            ),
+        )
         return public
 
     def get_snapshot(self):

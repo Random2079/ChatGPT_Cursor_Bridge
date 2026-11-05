@@ -295,6 +295,16 @@ def _path_in_allowlist(rel: str, allowed: Sequence[str] | None) -> bool:
     return False
 
 
+def _is_ephemeral_rel(rel: str) -> bool:
+    """Host-check noise (bytecode/caches) must not trip scope/WIP gates."""
+    rel_n = _normalize_rel(rel)
+    parts = Path(rel_n).parts
+    if any(p in _EXCLUDE_DIR_NAMES for p in parts):
+        return True
+    name = Path(rel_n).name.lower()
+    return name.endswith((".pyc", ".pyo", ".pyd")) or name == ".coverage"
+
+
 def _tracked_files(root: Path) -> list[str]:
     try:
         proc = subprocess.run(
@@ -657,10 +667,14 @@ def check_scope_after_execute(
 
     now_dirty = set(git_status_paths(root))
     for rel in sorted(now_dirty - old_dirty):
+        if _is_ephemeral_rel(rel):
+            continue
         if not _path_in_allowlist(rel, allow):
             return f"new change outside permitted paths: {rel}"
     for rel in sorted(now_dirty & old_dirty):
         if rel in foreign:
+            continue
+        if _is_ephemeral_rel(rel):
             continue
         if not _path_in_allowlist(rel, allow):
             # Already dirty + not allowed: content must stay at baseline hash

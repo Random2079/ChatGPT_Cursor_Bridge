@@ -1,6 +1,16 @@
 # MAP — CLI Chat Dispatcher
 
-Обновлено: 2026-11-04 (**Chrome teardown on Bridge close: только session-owned; attach/foreign не трогаем**; без live/hello/push). **Канон статуса/очереди.**
+Обновлено: 2026-11-05 (**Autonomous ProjectLoop Phase1–3 offline**: baseline vs new checks, safe rematerialize, ≤3 task fixes, final report; без push/live). **Канон статуса/очереди.**
+
+## Autonomous ProjectLoop supervisor — 2026-11-05
+
+- 🎯 Цель: user task → GPT plan → Cursor → host checks → GPT judge → ≤3 task-related fixes → ясный отчёт (не ранний `needs_user` на baseline red / dirty copy).
+- ✅ Audit: `needs_user` paths — dirty protected WIP + complete gate on any red suite (см. agent-store `internal/project-loop-audit.md`).
+- ✅ Safe prep: dirty disposable + `source_origin` → новая `materialize_disposable_copy`; старое дерево не перезаписывается; иначе `needs_user` + конкретные пути.
+- ✅ Checks: pre-execute baseline; structured (pytest) baseline-only failures не блокируют `complete`; opaque single-script failures по-прежнему требуют green exit.
+- ✅ Cap: `MAX_TASK_RELATED_FIX_ATTEMPTS=3`; `final_report` + `ready_to_promote` в artifact / result_summary.
+- 🧪 Offline: `tests/test_check_baseline.py`, `tests/test_supervisor_e2e_offline.py` + project_loop/desktop regressions **90 passed**. Live/SubRipper не гоняли; push нет.
+- 🚫 Relay/markers/Live Send / original mutation без изменений политики.
 
 ## Chrome lifecycle / teardown — 2026-11-04
 
