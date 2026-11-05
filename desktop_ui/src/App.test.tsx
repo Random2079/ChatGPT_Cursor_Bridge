@@ -436,3 +436,11 @@ test('login window is an explicit user action without task permission',async()=>
  await waitFor(()=>expect(calls.some(x=>x[0]==='open_gpt_login')).toBe(true));
  expect(calls.some(x=>x[0]==='request_plan'||x[0]==='confirm_start')).toBe(false);
 });
+
+test('tasks from another work copy stay under one logical project and focus is remembered',async()=>{
+ const s:any={...state(),projects:[{id:'demo',name:'Проект',path:'copy-a',project_id:'original'}],
+  tasks:[{id:'task-b',title:'Задача из второй копии',goal:'Fix B',state:'draft',project:'copy-b',project_id:'original'}]};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Задача из второй копии'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='focus_task'&&x[1]==='task-b')).toBe(true));
+});

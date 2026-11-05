@@ -40,6 +40,7 @@ class ProjectBinding:
     allowed_paths: list[str] = field(default_factory=list)
     archived: bool = False
     profile: dict[str, Any] = field(default_factory=dict)
+    last_task_id: str = ""
 
 
 @dataclass
@@ -133,6 +134,7 @@ class ProjectCatalog:
             allowed_paths=[str(x) for x in allowed if str(x).strip()],
             archived=raw.get('archived') is True,
             profile=dict(raw.get('profile') or {}),
+            last_task_id=str(raw.get('last_task_id') or ''),
         )
 
     def update_binding(
@@ -149,9 +151,12 @@ class ProjectCatalog:
         clear_chrome: bool = False,
         archived: bool | None = None,
         profile: dict | None = None,
+        last_task_id: str | None = None,
     ) -> ProjectBinding:
         key = str(Path(path).resolve())
         cur = self.binding_for(key)
+        if last_task_id is not None:
+            cur.last_task_id = last_task_id
         if archived is not None:
             cur.archived = archived
         if profile is not None:

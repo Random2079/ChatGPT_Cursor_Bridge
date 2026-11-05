@@ -144,3 +144,21 @@ def test_adapter_reports_exact_phase_without_retry(tmp_path, monkeypatch):
     with pytest.raises(AdapterSendUncertain, match='phase=activation_visibility.*TimeoutError'):
         adapter._attach_file_before_insert(tmp_path/'context.txt', cancel=None)
     assert calls == ['attach']
+
+def test_structural_label_does_not_depend_on_button_language():
+    html = '<form><textarea id="prompt-textarea"></textarea><input id="docs" type="file" accept=".txt"><label for="docs">任意のラベル</label></form>'
+    class Eval:
+        def evaluate(self, expression, **kwargs):
+            return dom_eval(html,expression)
+    candidates = CdpFileAttach(Eval())._query_attach_candidates()
+    assert len(candidates)==1
+    assert candidates[0]["why"]=="structural_upload"
+    assert candidates[0]["structural"]
+
+
+def test_composer_plus_testid_is_menu_not_file_upload():
+    class Eval:
+        def evaluate(self, expression, **kwargs):
+            return dom_eval('<button data-testid="composer-plus-btn">任意</button>',expression)
+    candidates = CdpFileAttach(Eval())._query_attach_candidates()
+    assert len(candidates)==1 and candidates[0]["why"]=="plus_menu"

@@ -580,6 +580,7 @@ class CdpFileAttach:
                 out.push({
                   why,
                   rank,
+                  structural: el.getAttribute("data-bridge-upload-trigger") || "",
                   tag: el.tagName,
                   id: el.id || '',
                   testid: el.getAttribute('data-testid') || '',
@@ -587,6 +588,20 @@ class CdpFileAttach:
                   text: ((el.innerText || '') + '').trim().replace(/\s+/g, ' ').slice(0, 80),
                 });
               };
+              // Prefer a real label associated with an eligible composer file input.
+              const composer = document.querySelector('#prompt-textarea, [data-testid="prompt-textarea"]');
+              const scope = composer && (composer.closest('[data-composer-body]') ||
+                composer.closest('[class*="ComposerLayoutRoot-"]') || composer.closest('form'));
+              if (scope) for (const input of scope.querySelectorAll('input[type="file"]')) {
+                const accept = (input.accept || '').trim().toLowerCase();
+                if (input.disabled || (accept && !/(?:\.txt|text\/plain|text\/\*)/.test(accept))) continue;
+                for (const label of input.labels || []) {
+                  if (!scope.contains(label)) continue;
+                  if (!label.dataset.bridgeUploadTrigger) label.dataset.bridgeUploadTrigger = crypto.randomUUID();
+                  push(label, 'structural_upload', 110);
+                }
+              }
+              push(document.querySelector('[data-testid="composer-plus-btn"]'), 'plus_menu', 40);
               push(document.querySelector('#attach-btn'), 'fixture_attach_btn', 100);
               push(document.querySelector('[data-testid="attach-button"]'), 'testid_attach', 100);
               for (const b of document.querySelectorAll('button, [role="menuitem"], div[role="button"]')) {
@@ -623,7 +638,12 @@ class CdpFileAttach:
         root = ((doc or {}).get("root") or {}).get("nodeId")
         if not root:
             raise RuntimeError("DOM.getDocument missing root")
-        if choice.get("id"):
+        if choice.get("structural"):
+            token = str(choice["structural"])
+            if not re.fullmatch(r"[a-zA-Z0-9-]+", token):
+                raise AmbiguousFileInput("invalid structural upload handle")
+            selector = f'[data-bridge-upload-trigger="{token}"]'
+        elif choice.get("id"):
             selector = f"#{choice['id']}"
         elif choice.get("testid"):
             selector = f'[data-testid="{choice["testid"]}"]'
@@ -715,6 +735,11 @@ class CdpFileAttach:
         self.last_phase = 'upload_menu'
         self._dismiss_open_menus()
         cands = self._query_attach_candidates()
+        structural = [c for c in cands if c.get("why") == "structural_upload"]
+        if len(structural) > 1:
+            raise AmbiguousFileInput("multiple composer upload labels")
+        if len(structural) == 1:
+            return self._node_for_candidate(structural[0])
         fixtures = [c for c in cands if c.get("why") in ("fixture_attach_btn", "testid_attach")]
         if len(fixtures) == 1:
             return self._node_for_candidate(fixtures[0])
@@ -726,7 +751,7 @@ class CdpFileAttach:
 
         plus = [c for c in cands if c.get("why") == "plus_menu"]
         if len(plus) != 1:
-            return self.resolve_attach_trigger_node()
+            raise NoEligibleFileInput("upload control missing or ambiguous; refuse clicking a generic plus button")
 
         opened = self._node_for_candidate(plus[0])
         self._cdp_click_node_id(int(opened["nodeId"]))
@@ -739,7 +764,7 @@ class CdpFileAttach:
                 guard()
             time.sleep(0.2)
             cands2 = self._query_attach_candidates()
-            uploads2 = [c for c in cands2 if c.get("why") == "upload_from_computer"]
+            uploads2 = [c for c in cands2 if c.get("why") == "structural_upload"] or [c for c in cands2 if c.get("why") == "upload_from_computer"]
             if len(uploads2) == 1:
                 break
             if len(uploads2) > 1:
@@ -755,7 +780,7 @@ class CdpFileAttach:
                     guard()
                 time.sleep(0.2)
                 cands2 = self._query_attach_candidates()
-                uploads2 = [c for c in cands2 if c.get("why") == "upload_from_computer"]
+                uploads2 = [c for c in cands2 if c.get("why") == "structural_upload"] or [c for c in cands2 if c.get("why") == "upload_from_computer"]
                 if len(uploads2) == 1:
                     break
                 if len(uploads2) > 1:

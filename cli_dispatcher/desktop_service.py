@@ -33,6 +33,29 @@ def task_title(goal: str) -> str:
     return short + '…'
 
 
+def user_problem(detail, phase=""):
+    text = str(detail or "")
+    low = text.lower()
+    stage = {"coordinator":"получение плана GPT", "executor":"выполнение Cursor", "host_tests":"проверка результата", "review":"оценка GPT"}.get(phase, "связь с ChatGPT")
+    if any(x in low for x in ("attach", "filechooser", "вложени")):
+        return ("Не удалось подтвердить прикрепление файла к ChatGPT. "
+                "Задача остановлена, чтобы избежать повторной отправки. "
+                "Этап: прикрепление контекста. Проверьте вложение в выбранном чате и журнал.")
+    if any(x in low for x in ("uncertain", "resend", "pending")):
+        return ("Не удалось подтвердить доставку сообщения в ChatGPT. "
+                "Задача остановлена без повтора. Этап: отправка и подтверждение. "
+                "Проверьте выбранный чат и журнал перед дальнейшими действиями.")
+    if "pin" in low:
+        return "Выбранный чат ChatGPT изменился. Этап: проверка чата. Верните закреплённый чат и проверьте подключение."
+    if "stream" in low:
+        return "ChatGPT ещё отвечает. Этап: ожидание ответа. Дождитесь завершения ответа или остановите задачу."
+    if any(x in low for x in ("timeout", "timed out", "connect", "cdp", "chrome")):
+        return f"Не удалось завершить связь с ChatGPT. Этап: {stage}. Проверьте подключение и журнал; отправка могла остаться неподтверждённой."
+    if phase in ("executor", "host_tests"):
+        return f"Не удалось завершить проверку задачи. Этап: {stage}. Изменения сохранены; откройте журнал и результаты проверок."
+    return text
+
+
 class TrackedProvider:
     """Keep the service busy even when runner returns before a provider thread."""
     def __init__(self, provider, cancelled):
@@ -127,7 +150,9 @@ class DesktopService:
         self.preview = None
         self.preview_id = None
         self.operation = None
-        self.current_task = None
+        self.current_task = next((r.id for r in reversed(self.store.list())
+            if self._same_project(r.project, self.catalog.selected) and not r.archived
+            and self.catalog.binding_for(r.project).last_task_id == r.id), None)
         self.source_draft = None
         self.runner = None
         self.worker = None
@@ -341,6 +366,11 @@ class DesktopService:
 
     def _project(self, project_id):
         if project_id not in self.projects:
+            matches = [(k,p) for k,p in self.projects.items()
+                       if self._logical_id(k,p) == project_id]
+            if matches:
+                project_id = next((k for k,p in matches if str(p)==self.catalog.selected), matches[0][0])
+        if project_id not in self.projects:
             raise ValueError('Неизвестный проект')
         p = self.projects[project_id]
         binding = self.catalog.binding_for(str(p))
@@ -351,6 +381,46 @@ class DesktopService:
         if p.resolve() != p or p.is_symlink() or not p.is_dir():
             raise ValueError('Путь проекта изменился')
         return self._guard_project_path(p)
+
+    def _logical_id(self, copy_id, path):
+        if not self.catalog.binding_for(str(path)).source_origin:
+            return copy_id
+        return hashlib.sha256(self._origin(path).encode()).hexdigest()[:16]
+
+    def _origin(self, path):
+        """Stable logical identity, never derived from names or remotes."""
+        seen = set()
+        while path:
+            key = str(Path(path).resolve()).casefold()
+            if key in seen:
+                return min(seen)
+            seen.add(key)
+            origin = self.catalog.binding_for(str(path)).source_origin
+            if not origin:
+                return key
+            path = origin
+        return ""
+
+    def _same_project(self, a, b):
+        return bool(a and b and self._origin(a) == self._origin(b))
+
+    def _remember_task(self):
+        if self.current_task:
+            rec = self.store.get(self.current_task)
+            if rec:
+                for path in self.projects.values():
+                    if self._same_project(path, rec.project):
+                        self.catalog.update_binding(str(path), last_task_id=rec.id)
+
+    def focus_task(self, task_id):
+        with self.lock:
+            self._ensure_idle()
+            rec = self.store.get(task_id)
+            if not rec or not self._same_project(rec.project, self.catalog.selected):
+                raise ValueError('Задача другого проекта')
+            self.current_task = task_id
+            self._remember_task()
+        return {}
 
     def _project_id_for(self, path: Path) -> str:
         return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
@@ -386,20 +456,30 @@ class DesktopService:
         with self.lock:
             self._ensure_idle()
             self._clear_permission()
+            self._remember_task()
             self.catalog.set_selected(str(self._project(project_id)))
             self.preview = self.preview_id = None
-            self.current_task = self.operation = None
+            self.current_task = next((r.id for r in reversed(self.store.list())
+                if self._same_project(r.project, self.catalog.selected)
+                and self.catalog.binding_for(r.project).last_task_id == r.id and not r.archived), None)
+            self.operation = None
             self.message = 'Проект выбран. Опишите новую задачу или откройте его историю.'
         return {}
 
     def archive_project(self, project_id, archived=True):
         with self.lock:
             self._ensure_idle()
-            if not isinstance(archived, bool) or project_id not in self.projects:
+            if not isinstance(archived, bool):
                 raise ValueError('Неизвестный проект или действие')
-            path = str(self.projects[project_id])
-            self.catalog.update_binding(path, archived=archived)
-            if archived and self.catalog.selected == path:
+            # Restore also accepts archived projects (the normal _project guard does not).
+            paths = [p for k,p in self.projects.items() if k==project_id or self._logical_id(k,p)==project_id]
+            if not paths:
+                raise ValueError('Неизвестный проект или действие')
+            path = str(paths[0])
+            for candidate in self.projects.values():
+                if self._same_project(candidate, path):
+                    self.catalog.update_binding(str(candidate), archived=archived)
+            if archived and self._same_project(self.catalog.selected, path):
                 self._clear_permission()
                 self.catalog.set_selected('')
                 self.preview = self.preview_id = self.current_task = self.operation = None
@@ -428,7 +508,7 @@ class DesktopService:
         with self.lock:
             self._ensure_idle()
             project = self._project(project_id)
-            if str(project) != self.catalog.selected:
+            if not self._same_project(project, self.catalog.selected):
                 raise ValueError('Сначала выберите проект')
             self._clear_permission()
             self.preview = self.preview_id = self.current_task = self.operation = self.source_draft = None
@@ -444,6 +524,11 @@ class DesktopService:
                 raise ValueError('Добавление проектов доступно только в disposable sandbox (R2/R3)')
             if not isinstance(source_path, str) or not source_path.strip() or len(source_path) > 4000:
                 raise ValueError('Укажите путь к локальной папке проекта')
+            for pid, existing in self.projects.items():
+                if self._same_project(existing, source_path.strip()):
+                    self.select_project(pid)
+                    self.message = 'Этот проект уже добавлен. Выбрана существующая запись.'
+                    return {'project_id': pid, 'existing': True}
             self.cancel = threading.Event()
             self.busy, self.stopping = True, False
             self.operation = uuid.uuid4().hex
@@ -510,14 +595,16 @@ class DesktopService:
             self._ensure_idle()
             self._clear_permission()
             project = self._project(project_id)
-            if self.user_projects_only and str(project) != self.catalog.selected:
+            if self.user_projects_only and not self._same_project(project, self.catalog.selected):
                 raise ValueError('Сначала выберите этот проект в списке')
             if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
                 raise ValueError('Введите цель длиной до 10000 символов')
             if draft_id:
                 draft = self.store.get(draft_id)
-                if not draft or draft.archived or draft.state != 'draft' or draft.project != str(project) or draft.goal != goal.strip():
+                if not draft or draft.archived or draft.state != 'draft' or not self._same_project(draft.project, project) or draft.goal != goal.strip():
                     raise ValueError('Черновик изменился или недоступен')
+            if draft_id:
+                project = self._project(self._project_id_for(Path(draft.project)))
             self.source_draft = draft_id
             cmd = self._command_for(project)
             allowed = self._allowed_for(project)
@@ -696,7 +783,8 @@ class DesktopService:
                     rec = runner.run(preview, approved=True)
                     with self.lock:
                         self.current_task = rec.id
-                        self.message = rec.reason or rec.error or rec.state
+                        self._remember_task()
+                        self.message = user_problem(rec.error or rec.reason or rec.state, rec.phase)
                         result['task_id'] = rec.id
                     # Validation can return an unpersisted needs_user record.
                     if self.store.get(rec.id) is None:
@@ -729,7 +817,7 @@ class DesktopService:
 
     def _error(self, op, exc):
         with self.lock:
-            self.message = str(exc)
+            self.message = user_problem(str(exc))
         self.events.append(op, 'error', str(exc), source='host')
 
     def stop_task(self, operation_id):
@@ -751,7 +839,7 @@ class DesktopService:
         with self.lock:
             self._ensure_idle()
             project = self._project(project_id)
-            if self.user_projects_only and str(project) != self.catalog.selected:
+            if self.user_projects_only and not self._same_project(project, self.catalog.selected):
                 raise ValueError('Сначала выберите этот проект в списке')
             if not isinstance(goal, str) or not goal.strip() or len(goal) > 10000:
                 raise ValueError('Введите задачу длиной до 10000 символов')
@@ -764,6 +852,7 @@ class DesktopService:
             self.catalog.set_selected(str(project))
             self.preview = self.preview_id = None
             self.current_task = rec.id
+            self._remember_task()
             self.operation = self.source_draft = None
             self.message = 'Черновик сохранён. Отправок нет.'
             return {'task_id': rec.id}
@@ -794,10 +883,13 @@ class DesktopService:
         public['stages'] = build_stage_rows(phase=rec.phase, state=rec.state, history=rec.history,
             executor_count=rec.executor_count, last_checks_passed=rec.last_checks_passed,
             reason=rec.reason, error=rec.error)
+        public["project_id"] = self._origin(rec.project)
         artifact = self.store.read_artifact(task_id) or {}
-        public['reports'] = artifact.get('reports', [])
+        public['reports'] = list(artifact.get('reports', []))
+        if rec.error or rec.reason:
+            public['reports'].append(dict(kind='Технические подробности', text=rec.error or rec.reason))
         static_only = 'bridge_host_check' in rec.test_cmd
-        human_reason = rec.reason or rec.error or 'Результат ещё не получен'
+        human_reason = user_problem(rec.error or rec.reason or 'Результат ещё не получен', rec.phase)
         if rec.state == 'draft':
             human_reason = 'Черновик сохранён. Выполнение ещё не начиналось.'
         elif rec.state == 'stopped':
@@ -883,7 +975,23 @@ class DesktopService:
                     archived=binding.archived,
                     profile=binding.profile,
                 ))
-            selected_id = next((k for k, p in self.projects.items() if str(p) == self.catalog.selected), '')
+            # A non-destructive projection: all aliases remain registered and on disk.
+            grouped = {}
+            for row in project_rows:
+                identity = self._origin(row['path'])
+                if identity not in grouped:
+                    row['id'] = self._logical_id(row['id'], Path(row['path']))
+                    row['copy_paths'] = []
+                    row['project_id'] = identity
+                    grouped[identity] = row
+                grouped[identity]['copy_paths'].append(row['path'])
+                if row['path'] == self.catalog.selected and row is not grouped[identity]:
+                    row['id'] = grouped[identity]['id']
+                    row['project_id'] = identity
+                    row['copy_paths'] = grouped[identity]['copy_paths']
+                    grouped[identity] = row
+            project_rows = list(grouped.values())
+            selected_id = next((r['id'] for r in project_rows if self._same_project(r['path'], self.catalog.selected)), '')
             selected_row = next((row for row in project_rows if row['id'] == selected_id), None)
             selected_goal = self.default_goal
             if selected_row and selected_row['kind']=='disposable_copy':
@@ -947,7 +1055,7 @@ class DesktopService:
                 selected=selected_id,
                 selected_meta=selected_row,
                 projects=project_rows,
-                preview=preview, tasks=[dict(id=r.id, title=r.title or task_title(r.goal), goal=r.goal, state=r.state, project=r.project, archived=r.archived)
+                preview=preview, tasks=[dict(id=r.id, title=r.title or task_title(r.goal), goal=r.goal, state=r.state, project=r.project, project_id=self._origin(r.project), archived=r.archived)
                                        for r in reversed(self.store.list())])
 
     def get_events(self, after_seq=0):
@@ -1036,6 +1144,9 @@ class DesktopApi:
 
     def archive_task(self, task_id, archived=True):
         return self._call('archive_task', task_id, archived)
+
+    def focus_task(self, task_id):
+        return self._call('focus_task', task_id)
 
     def begin_task(self, project_id):
         return self._call('begin_task', project_id)
