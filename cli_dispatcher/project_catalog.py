@@ -49,6 +49,7 @@ class ProjectCatalogData:
     extras: list[str] = field(default_factory=list)
     selected: str = ""
     bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    accepted_versions: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     version: int = 1
 
 
@@ -75,6 +76,7 @@ class ProjectCatalog:
             bindings={
                 str(k): dict(v) for k, v in (raw.get("bindings") or {}).items() if isinstance(v, dict)
             },
+            accepted_versions=dict(raw.get("accepted_versions") or {}),
             version=int(raw.get("version") or 1),
         )
 
@@ -86,10 +88,24 @@ class ProjectCatalog:
             "extras": list(self._data.extras),
             "selected": self._data.selected,
             "bindings": dict(self._data.bindings),
+            "accepted_versions": self._data.accepted_versions,
         }
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.path)
+
+    def accepted_for(self, identity: str) -> dict:
+        versions = self._data.accepted_versions.get(identity) or []
+        return dict(versions[-1]) if versions else {}
+
+    def accept_version(self, identity: str, version: dict) -> None:
+        versions = self._data.accepted_versions.setdefault(identity, [])
+        versions.append(dict(version))
+        try:
+            self.save()
+        except Exception:
+            versions.pop()
+            raise
 
     @property
     def root(self) -> str:

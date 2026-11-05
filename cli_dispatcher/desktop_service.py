@@ -428,6 +428,88 @@ class DesktopService:
             self.message = 'Старая попытка завершена после проверки чата. Повтор старого сообщения запрещён. Проверьте условия нового запуска.'
         return {}
 
+    def _record_completed_version(self, rec):
+        if rec.state == 'complete' and rec.ready_to_promote and self.sandbox_root is not None:
+            from cli_dispatcher.project_versions import workspace_manifest, manifest_digest
+            self.store.merge_artifact(rec.id, {
+                'result_manifest': manifest_digest(workspace_manifest(Path(rec.project))),
+                'accepted_parent_revision': self.catalog.binding_for(rec.project).profile.get('accepted_base_revision','')})
+
+    def accept_task_result(self, task_id, confirm=False):
+        """Keep an accepted internal version. Never promote to the original."""
+        with self.lock:
+            self._ensure_idle()
+            if confirm is not True or self.sandbox_root is None:
+                raise ValueError('Нужно явно принять результат для следующих задач')
+            if self.preview is not None:
+                raise ValueError('Сначала отмените подготовку другой задачи')
+            rec = self.store.get(task_id)
+            if (not rec or rec.archived or rec.state != 'complete' or not rec.ready_to_promote
+                or not rec.scope_valid or not self._same_project(rec.project, self.catalog.selected)):
+                raise ValueError('Принять можно только проверенный завершённый результат выбранного проекта')
+            self._guard_project_path(Path(rec.project))
+            from cli_dispatcher.project_versions import workspace_manifest, manifest_digest
+            artifact = self.store.read_artifact(rec.id) or {}
+            identity = self._origin(rec.project)
+            current = self.catalog.accepted_for(identity)
+            manifest = manifest_digest(workspace_manifest(Path(rec.project)))
+            if artifact.get('result_manifest') and artifact['result_manifest'] != manifest:
+                raise ValueError('Файлы изменились после завершения задачи. Непроверенные изменения не принимаю.')
+            if current.get('task_id') == task_id and current.get('manifest_digest') == manifest:
+                return {'accepted': current}
+            parent = artifact.get('accepted_parent_revision', '')
+            if parent != current.get('revision', ''):
+                raise ValueError('Результат основан на прежней версии проекта. Принятую работу не перезаписываю.')
+            self.cancel = threading.Event()
+            self.busy, self.stopping = True, False
+            self.operation = uuid.uuid4().hex
+            op = self.operation
+            self.message = 'Проверяю и сохраняю результат для следующих задач. Оригинал не меняется.'
+
+            def work():
+                try:
+                    from cli_dispatcher.project_versions import snapshot_workspace
+                    from cli_dispatcher.check_baseline import build_failure_set, classify_failures
+                    candidate, initial = snapshot_workspace(Path(rec.project), self.sandbox_root)
+                    checker = ProjectLoopRunner(self.store, None, None,
+                        should_stop=self.cancel.is_set, provider_timeout_s=120)
+                    with self.lock:
+                        self.runner = checker
+                    checked = checker._run_host_check_raw(rec.test_cmd, candidate)
+                    failures = build_failure_set(checked.stdout, checked.stderr, checked.exit_code)
+                    classification = classify_failures((artifact.get('check_baseline') or {}).get('keys', []), failures)
+                    if checked.stopped or checked.skipped or not classification.task_related_passed:
+                        raise ValueError('Повторная проверка результата не пройдена. Прежняя принятая версия сохранена.')
+                    if manifest_digest(workspace_manifest(candidate)) != initial['manifest_digest']:
+                        raise ValueError('Проверка изменила файлы результата. Принятая версия сохранена.')
+                    if manifest_digest(workspace_manifest(Path(rec.project))) != manifest:
+                        raise ValueError('Рабочие файлы изменились во время проверки. Принятая версия сохранена.')
+                    _, version = snapshot_workspace(candidate, self.sandbox_root, accepted=True)
+                    version.update(task_id=rec.id, parent_revision=parent, source_origin=identity)
+                    with self.lock:
+                        if self.cancel.is_set():
+                            self.message = 'Принятие отменено. Прежняя версия сохранена.'
+                            return
+                        if self.catalog.accepted_for(identity).get('revision', '') != parent:
+                            raise ValueError('Принятая версия изменилась во время проверки')
+                        self.catalog.accept_version(identity, version)
+                        self.store.add_report(rec.id, 'Принято для следующих задач',
+                            'Сохранена внутренняя версия ' + version['revision'] + '. Оригинал не менялся.')
+                        self.message = 'Результат принят для следующих задач. Оригинал не изменён.'
+                        self.events.append(op, 'accepted_version', self.message, source='host', task_id=rec.id,
+                                           revision=version['revision'])
+                except Exception as exc:
+                    self._error(op, exc)
+                finally:
+                    with self.lock:
+                        self.runner = None
+                        self.busy = self.stopping = False
+            self.worker = threading.Thread(target=work, daemon=True)
+            self.worker.start()
+            return {'operation_id': op}
+
+
+
     def focus_task(self, task_id):
         with self.lock:
             self._ensure_idle()
@@ -659,11 +741,18 @@ class DesktopService:
                         )
                         binding = self.catalog.binding_for(str(project))
                         try:
-                            work_project, copy_meta = resolve_safe_working_copy(
-                                project,
-                                source_origin=binding.source_origin,
-                                sandbox_root=self.sandbox_root,
-                            )
+                            accepted = self.catalog.accepted_for(self._origin(project))
+                            if accepted:
+                                from cli_dispatcher.project_versions import fork_accepted
+                                work_project = fork_accepted(accepted, self.sandbox_root)
+                                copy_meta = dict(rematerialized=True, dirty_paths=[],
+                                    accepted_base_revision=accepted['revision'])
+                            else:
+                                work_project, copy_meta = resolve_safe_working_copy(
+                                    project,
+                                    source_origin=binding.source_origin,
+                                    sandbox_root=self.sandbox_root,
+                                )
                         except NeedsUserWorkingCopy as exc:
                             raise ValueError(str(exc)) from exc
                         if copy_meta.get('rematerialized'):
@@ -674,6 +763,7 @@ class DesktopService:
                                 work_project,
                                 source=Path(binding.source_origin) if binding.source_origin else None,
                             )
+                            profile['accepted_base_revision'] = copy_meta.get('accepted_base_revision', '')
                             pid = self._project_id_for(work_project)
                             with self.lock:
                                 self.projects[pid] = work_project
@@ -697,6 +787,8 @@ class DesktopService:
                                 f"({', '.join(copy_meta.get('dirty_paths') or [])}). "
                                 'Создана новая чистая рабочая копия; старые файлы не перезаписаны. '
                             )
+                    if self.sandbox_root is not None and copy_meta.get('accepted_base_revision'):
+                        prep_note = 'Продолжаю принятую версию проекта в новой рабочей копии. '
                     value = self.prepare(work_project, goal.strip(), session_use,
                                          cmd_use, allowed_paths=list(allowed_use))
                     with self.lock:
@@ -797,6 +889,7 @@ class DesktopService:
                     if not self.is_fixture:
                         self._assert_real_launch_allowed()
                     rec = runner.run(preview, approved=True)
+                    self._record_completed_version(rec)
                     with self.lock:
                         self.current_task = rec.id
                         self._remember_task()
@@ -895,6 +988,10 @@ class DesktopService:
             raise ValueError('Неизвестная задача')
         public = rec.to_public_dict()
         public['title'] = rec.title or task_title(rec.goal)
+        accepted = self.catalog.accepted_for(self._origin(rec.project))
+        public['accepted_for_next_tasks'] = accepted.get('task_id') == task_id
+        public['can_accept_result'] = (self.sandbox_root is not None and rec.state == 'complete'
+            and rec.ready_to_promote and rec.scope_valid and not rec.archived)
         public.pop('artifact_path', None)
         public['stages'] = build_stage_rows(phase=rec.phase, state=rec.state, history=rec.history,
             executor_count=rec.executor_count, last_checks_passed=rec.last_checks_passed,
@@ -1009,6 +1106,8 @@ class DesktopService:
             project_rows = list(grouped.values())
             selected_id = next((r['id'] for r in project_rows if self._same_project(r['path'], self.catalog.selected)), '')
             selected_row = next((row for row in project_rows if row['id'] == selected_id), None)
+            for row in project_rows:
+                row['accepted_version'] = self.catalog.accepted_for(self._origin(row['path']))
             selected_goal = self.default_goal
             if selected_row and selected_row['kind']=='disposable_copy':
                 selected_goal = selected_row['last_goal']
@@ -1168,6 +1267,9 @@ class DesktopApi:
 
     def finish_checked_send(self, digest, confirm=False):
         return self._call('finish_checked_send', digest, confirm)
+
+    def accept_task_result(self, task_id, confirm=False):
+        return self._call('accept_task_result', task_id, confirm)
 
     def focus_task(self, task_id):
         return self._call('focus_task', task_id)

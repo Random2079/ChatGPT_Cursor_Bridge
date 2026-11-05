@@ -458,3 +458,21 @@ test('manual review retires only old attempt and never starts or sends',async()=
  expect(calls.some(x=>['request_plan','confirm_start'].includes(x[0]))).toBe(false);
  vi.mocked(window.confirm).mockRestore();
 });
+
+test('accepting a result is explicit and only stores an internal base, never sends',async()=>{
+ const s:any={...state(),task_id:'finished'};
+ const accepted=vi.fn(async()=>({ok:true,data:{operation_id:'accept'}}));
+ window.pywebview={api:{
+  get_snapshot:vi.fn(async()=>({ok:true,data:s})),
+  get_events:vi.fn(async()=>({ok:true,data:[]})),
+  get_task:vi.fn(async()=>({ok:true,data:{id:'finished',state:'complete',project:'fixture',
+    title:'Done',goal:'Goal',can_accept_result:true,stages:[],reports:[]}})),
+  ui_ready:vi.fn(async()=>({ok:true,data:{}})),accept_task_result:accepted}};
+ vi.spyOn(window,'confirm').mockReturnValue(false);render(<App/>);
+ const button=await screen.findByText('Принять для следующих задач');
+ expect(accepted).not.toHaveBeenCalled();
+ fireEvent.click(button);expect(accepted).not.toHaveBeenCalled();
+ vi.mocked(window.confirm).mockReturnValue(true);fireEvent.click(button);
+ await waitFor(()=>expect(accepted).toHaveBeenCalledWith('finished',true));
+ vi.mocked(window.confirm).mockRestore();
+});
