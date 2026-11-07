@@ -27,6 +27,7 @@ NONTERMINAL_STATES = frozenset(
         "review",
         "running",
         "pending",
+        "awaiting_plan",
     }
 )
 TERMINAL_STATES = frozenset({"complete", "done", "needs_user", "stopped", "failed", "error"})

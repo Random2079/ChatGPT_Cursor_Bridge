@@ -1,5 +1,6 @@
 """Real service/runner/guards with isolated fake model transport. No Live Send."""
 import json
+import threading
 import time
 from pathlib import Path
 import pytest
@@ -78,45 +79,56 @@ def prepare(s):
     return s.preview_id
 
 
-def approve(s):
-    plan=until(lambda:s.get_snapshot()['execution_plan'])
-    s.approve_plan(plan['id'],s.operation,True)
-    return plan
-
-
-def test_preview_and_planning_consent_are_not_cursor_permission(setup):
+@pytest.mark.parametrize('approval',[True,False])
+def test_one_grant_runs_a_safe_plan_without_a_second_stop(setup,approval):
     s,p,c,x,grants=setup
+    c.replies=[decision(approval=approval),dict(action='complete',instruction='',reason='checked')]
     preview=prepare(s)
     assert not c.calls and not x.calls and not is_live_send_armed()
     with pytest.raises(ValueError):s.request_plan(preview,'r',False)
     with pytest.raises(RuntimeError):s.confirm_start(preview,'legacy-bypass')
-    first=s.request_plan(preview,'r',True)
-    plan=until(lambda:s.execution_plan)
-    assert len(c.calls)==1 and not x.calls
-    assert plan['instruction']=='Set result.txt to ready'
-    assert s.request_plan(preview,'r',True)==first
-    assert not is_live_send_armed()
-    with pytest.raises(ValueError):s.approve_plan('stale',s.operation,True)
-    with pytest.raises(ValueError):s.approve_plan(plan['id'],'other-operation',True)
-    assert not x.calls
-    s.approve_plan(plan['id'],s.operation,True)
+    first=s.request_plan(preview,'safe',True)
+    assert s.request_plan(preview,'safe',True)==first
     until(lambda:not s.busy)
     rec=s.store.get(s.current_task)
     assert rec.state=='complete',rec.reason
     assert rec.executor_count==1 and rec.last_checks_passed
     assert len(c.calls)==2 and len(x.calls)==1
     assert (p/'result.txt').read_text()=='ready'
-    assert grants[0].revoked and not is_live_send_armed()
+    assert any(item.get('event')=='plan_host_allowed' for item in rec.history)
+    assert grants[0].revoked and grants[0].task_id==rec.id and not is_live_send_armed()
+    assert s.task_authorization is None and s.execution_plan is None
 
 
-def test_stop_at_plan_revokes_permission_without_cursor(setup):
+def test_stop_revokes_the_grant_and_blocks_the_next_action(setup):
     s,p,c,x,grants=setup
+    c.replies=[decision(large=True,approval=False)]
     s.request_plan(prepare(s),'stop',True)
     plan=until(lambda:s.execution_plan)
     s.stop_task(s.operation)
     until(lambda:not s.busy)
-    assert not x.calls and grants[0].revoked
+    assert not x.calls and grants[0].revoked and s.task_authorization is None
     with pytest.raises(ValueError):s.approve_plan(plan['id'],s.operation,True)
+    with pytest.raises(RuntimeError):grants[0].require('execute',project=p,pin='test-pin')
+    with pytest.raises(RuntimeError):grants[0].require('send',project=p,pin='test-pin')
+    assert s.store.get(s.current_task).state=='stopped'
+
+
+def test_stop_during_execution_blocks_the_next_model_action(setup):
+    s,p,c,x,grants=setup
+    started,release=threading.Event(),threading.Event()
+    def execute(prompt,**kwargs):
+        x.calls.append(prompt);started.set();release.wait(5)
+        return TurnResult('done',session_id='cursor-test',outcome='ok')
+    x.execute=execute
+    x.stop=release.set
+    c.replies=[decision(approval=False),dict(action='complete',instruction='',reason='checked')]
+    s.request_plan(prepare(s),'mid-stop',True)
+    assert started.wait(15)
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+    assert len(c.calls)==1 and len(x.calls)==1 and grants[0].revoked
+    with pytest.raises(RuntimeError):grants[0].require('send',project=p,pin='test-pin')
     assert s.store.get(s.current_task).state=='stopped'
 
 
@@ -134,16 +146,17 @@ def test_bad_plan_never_executes_or_resends(setup,bad):
 def test_small_revision_automatic_major_revision_waits(setup,major):
     s,p,c,x,grants=setup
     x.first_bad=True
-    c.replies=[decision(),dict(decision(large=major,approval=major),action='revise'),
+    c.replies=[decision(approval=False),dict(decision(large=major,approval=False),action='revise'),
                dict(action='complete',instruction='',reason='checked')]
     s.request_plan(prepare(s),'revision',True)
-    initial=approve(s)
     if major:
-        next_plan=until(lambda:s.execution_plan and s.execution_plan['id']!=initial['id'] and s.execution_plan)
-        assert len(x.calls)==1
+        next_plan=until(lambda:s.execution_plan)
+        assert len(x.calls)==1 and 'Крупное' in next_plan['owner_reason']
+        assert next_plan['requires_approval'] is False
         s.approve_plan(next_plan['id'],s.operation,True)
     until(lambda:not s.busy)
-    assert s.store.get(s.current_task).state=='complete'
+    rec=s.store.get(s.current_task)
+    assert rec.state=='complete',rec.reason
     assert len(x.calls)==2 and len(c.calls)==3
 
 
@@ -217,3 +230,194 @@ def test_additional_blocker_prevents_task_permission_and_model_calls(setup):
     with pytest.raises(RuntimeError):s.request_plan(preview,'blocked-start',True)
     assert not c.calls and not x.calls and not grants
     assert s.task_authorization is None and not is_live_send_armed()
+
+
+def test_large_or_false_flag_does_not_run_until_the_owner_decides(setup):
+    s,p,c,x,grants=setup
+    c.replies=[decision(large=True,approval=False),dict(action='complete',instruction='',reason='checked')]
+    s.request_plan(prepare(s),'large',True)
+    plan=until(lambda:s.execution_plan)
+    assert not x.calls and plan['requires_approval'] is False and 'Крупное' in plan['owner_reason']
+    assert not is_live_send_armed()
+    with pytest.raises(ValueError):s.approve_plan('stale',s.operation,True)
+    with pytest.raises(ValueError):s.approve_plan(plan['id'],'other-operation',True)
+    assert not x.calls
+    s.approve_plan(plan['id'],s.operation,True)
+    until(lambda:not s.busy)
+    assert s.store.get(s.current_task).state=='complete'
+    assert len(x.calls)==1 and len(c.calls)==2
+
+
+def test_expanded_plan_blocks_despite_requires_approval_false(setup):
+    s,p,c,x,grants=setup
+    s.allowed_paths=['result.txt','README.md']
+    x.first_bad=True
+    c.replies=[decision(approval=False),
+               dict(decision(approval=False,files=['result.txt','README.md']),action='revise'),
+               dict(action='complete',instruction='',reason='checked')]
+    s.request_plan(prepare(s),'expand',True)
+    plan=until(lambda:s.execution_plan)
+    assert len(x.calls)==1 and plan['requires_approval'] is False
+    assert 'расшир' in plan['owner_reason']
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+    assert len(x.calls)==1 and grants[0].revoked
+
+
+def test_model_cannot_grant_itself(setup):
+    s,p,c,x,grants=setup
+    raw=decision(approval=False)
+    raw['plan'].update(approved=True,grant=True,consent=True)
+    c.replies=[raw]
+    s.request_plan(prepare(s),'self',True)
+    plan=until(lambda:s.execution_plan)
+    assert not x.calls and not is_live_send_armed()
+    assert 'разрешение' in plan['owner_reason']
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+    assert grants[0].revoked and not x.calls
+
+
+def test_dangerous_or_unknown_plan_is_not_treated_as_safe(setup):
+    s,p,c,x,grants=setup
+    dangerous=decision(approval=False)
+    dangerous['plan']['operations']=[{'op':'push','path':'result.txt'}]
+    unknown=decision(approval=False)
+    unknown['plan']['retry_uncertain']=True
+    c.replies=[dangerous]
+    s.request_plan(prepare(s),'danger',True)
+    plan=until(lambda:s.execution_plan)
+    assert not x.calls and 'опасн' in plan['owner_reason']
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+    c.replies=[unknown]
+    s.request_plan(prepare(s),'unknown',True)
+    plan=until(lambda:s.execution_plan)
+    assert 'не может проверить' in plan['owner_reason'] and len(x.calls)==0
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+
+
+def test_goal_scope_task_and_path_changes_reject_the_grant(setup):
+    s,p,c,x,grants=setup
+    c.replies=[decision(large=True,approval=False)]
+    s.request_plan(prepare(s),'bound',True)
+    plan=until(lambda:s.execution_plan)
+    grant=grants[0]
+    grant.bind_task(plan['task_id'])
+    with pytest.raises(RuntimeError):grant.bind_task('other-task')
+    with pytest.raises(RuntimeError):grant.require('status',project=p,pin='test-pin',task_id='other-task')
+    with pytest.raises(RuntimeError):grant.require('status',project=p,pin='test-pin',goal='другая цель')
+    with pytest.raises(RuntimeError):grant.require('execute',project=p.parent,pin='test-pin')
+    rec=s.store.get(plan['task_id'])
+    rec.chrome_session_id='other-pin'
+    s.store.update(rec)
+    with pytest.raises(ValueError):s.approve_plan(plan['id'],s.operation,True)
+    rec=s.store.get(plan['task_id'])
+    rec.chrome_session_id='test-pin'
+    rec.goal='другая цель'
+    s.store.update(rec)
+    with pytest.raises(ValueError):s.approve_plan(plan['id'],s.operation,True)
+    rec=s.store.get(plan['task_id'])
+    rec.goal=grant.goal
+    s.store.update(rec)
+    s.catalog.update_binding(str(p),allowed_paths=['result.txt','README.md'])
+    with pytest.raises(ValueError,match='Область'):s.approve_plan(plan['id'],s.operation,True)
+    s.catalog.update_binding(str(p),allowed_paths=['result.txt'],last_goal='совсем другая цель')
+    with pytest.raises(ValueError):s.approve_plan(plan['id'],s.operation,True)
+    assert not x.calls
+    s.stop_task(s.operation)
+    until(lambda:not s.busy)
+
+
+def test_grant_refuses_the_original_and_leaves_it_untouched(setup,tmp_path):
+    s,p,c,x,grants=setup
+    original=tmp_path/'original-src'
+    original.mkdir()
+    marker=original/'keep.txt'
+    marker.write_text('orig',encoding='utf-8')
+    readme=(p/'README.md').read_bytes()
+    preview=prepare(s)
+    s.catalog.update_binding(str(p),source_origin=str(p.resolve()))
+    with pytest.raises(ValueError,match='оригинал'):s.request_plan(preview,'orig',True)
+    assert not c.calls and not x.calls and not grants
+    s.catalog.update_binding(str(p),source_origin=str(original.resolve()))
+    c.replies=[decision(approval=False),dict(action='complete',instruction='',reason='checked')]
+    s.request_plan(preview,'copy',True)
+    until(lambda:not s.busy)
+    assert s.store.get(s.current_task).state=='complete',s.store.get(s.current_task).reason
+    assert marker.read_text(encoding='utf-8')=='orig'
+    assert (p/'README.md').read_bytes()==readme
+    assert grants[0].source_origin==str(original.resolve())
+    assert grants[0].work_copy==str(p.resolve())
+
+
+def test_protected_preview_path_is_not_executed(setup):
+    s,p,c,x,grants=setup
+    preview=prepare(s)
+    before=(p/'result.txt').read_bytes()
+    object.__setattr__(s.preview,'dirty_paths',('result.txt',))
+    c.replies=[decision(approval=False)]
+    s.request_plan(preview,'dirty',True)
+    until(lambda:not s.busy)
+    assert not x.calls and s.store.get(s.current_task).state=='needs_user'
+    assert (p/'result.txt').read_bytes()==before and grants[0].revoked
+
+
+def test_uncertain_judge_is_not_retried(setup):
+    s,p,c,x,grants=setup
+    def send(prompt,**kwargs):
+        c.calls.append(prompt)
+        if len(c.calls)==1:
+            return TurnResult(json.dumps(decision(approval=False)),session_id='test-pin',outcome='ok')
+        return TurnResult('',session_id='test-pin',outcome='uncertain',error='delivery unknown')
+    c.send=send
+    s.request_plan(prepare(s),'uncertain-judge',True)
+    until(lambda:not s.busy)
+    assert len(c.calls)==2 and len(x.calls)==1
+    assert s.store.get(s.current_task).state=='needs_user' and grants[0].revoked
+    time.sleep(.2)
+    assert len(c.calls)==2 and len(x.calls)==1
+
+
+def test_restart_does_not_resume_the_grant(setup):
+    s,p,c,x,grants=setup
+    c.replies=[decision(large=True,approval=False)]
+    s.request_plan(prepare(s),'restart',True)
+    until(lambda:s.execution_plan)
+    task_id=s.current_task
+    data=s.store.path.parent
+    s.instance.close()
+    def boom(*args,**kwargs):
+        raise AssertionError('restarted process must not build providers')
+    s2=DesktopService(data,[p],boom,fixture_command(),chrome_session_id='test-pin',
+                      sandbox_root=s.sandbox_root,is_fixture=False,allowed_paths=['result.txt'],
+                      readiness_probe=evidence,readiness_guard=evidence,supports_task_permissions=True)
+    try:
+        assert s2.task_authorization is None and not s2.busy and not is_live_send_armed()
+        rec=s2.store.get(task_id)
+        assert rec.state=='needs_user' and 'restart' in (rec.reason or '')
+        with pytest.raises(ValueError):s2.approve_plan('any','missing',True)
+        assert 'task_authorization' not in (data/'project_tasks.json').read_text(encoding='utf-8')
+        assert not x.calls
+    finally:
+        s2.close()
+        if s.busy:
+            s.stop_task(s.operation)
+            until(lambda:not s.busy)
+
+
+def test_host_ignores_requires_approval_and_keeps_the_fix_cap():
+    from cli_dispatcher.project_loop import MAX_TASK_RELATED_FIX_ATTEMPTS
+    from cli_dispatcher.task_plan import host_plan_verdict
+    assert MAX_TASK_RELATED_FIX_ATTEMPTS==3
+    safe=decision(approval=False)['plan']
+    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small') is None
+    marked=decision(approval=True)['plan']
+    assert host_plan_verdict(marked,approved_files=set(),files=['result.txt'],change_size='small') is None
+    large=decision(large=True,approval=False)['plan']
+    assert host_plan_verdict(large,approved_files={'result.txt'},files=['result.txt'],change_size='large')
+    safe['operations']=[{'op':'edit','path':'result.txt'}]
+    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small') is None
+    safe['operations']=[{'op':'retry_send','path':'result.txt'}]
+    assert 'опасн' in host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small')

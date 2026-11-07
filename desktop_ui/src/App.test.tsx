@@ -278,11 +278,14 @@ test('uncertain shows real journal action instead of only disarmed',async()=>{
 });
 
 
-test('task consent separates planning from Cursor approval',async()=>{
+test('one grant is the existing permission control and does not add a second stop',async()=>{
  const s:any={...state(),fixture:false,can_request_plan:true,planning_ready:true,readiness:'disarmed',readiness_blockers:['live_send_disarmed']};
  const calls=bridge(s);render(<App/>);
  fireEvent.click(await screen.findByText('Подготовить контекст'));
  const plan=await screen.findByText('Разрешить и запустить');
+ expect(await screen.findByText(/одно разрешение/i)).toBeTruthy();
+ expect(screen.queryByText('Одобрить план и запустить')).toBeNull();
+ expect(screen.getByText('Отмена')).toBeTruthy();
  expect(calls.some(x=>x[0]==='request_plan')).toBe(false);
  fireEvent.click(plan);
  await waitFor(()=>expect(calls.filter(x=>x[0]==='request_plan')).toHaveLength(1));
@@ -290,11 +293,13 @@ test('task consent separates planning from Cursor approval',async()=>{
  expect(calls.some(x=>x[0]==='confirm_start'||x[0]==='approve_plan')).toBe(false);
 });
 
-test('received plan requires explicit approval, targeted to operation',async()=>{
+test('a plan outside the grant reuses the existing decision and Stop',async()=>{
  const s:any={...state(),fixture:false,can_request_plan:true,busy:true,
- task_permission:{stage:'awaiting_plan'},execution_plan:{id:'plan1',project:'fixture',summary:'Исправить файл',steps:['Изменить','Проверить'],files:['result.txt'],test_cmd:'python check.py'}};
+ task_permission:{stage:'awaiting_plan'},execution_plan:{id:'plan1',project:'fixture',summary:'Исправить файл',steps:['Изменить','Проверить'],files:['result.txt'],test_cmd:'python check.py',owner_reason:'Крупное изменение плана. Нужно новое решение владельца.'}};
  const calls=bridge(s);render(<App/>);
  expect(await screen.findByText('Исправить файл')).toBeTruthy();
+ expect(screen.getByRole('alert').textContent).toMatch(/Крупное изменение/);
+ expect(screen.getByText('Остановить')).toBeTruthy();
  expect(calls.some(x=>x[0]==='approve_plan')).toBe(false);
  fireEvent.click(screen.getByText('Одобрить план и запустить'));
  await waitFor(()=>expect(calls.some(x=>x[0]==='approve_plan'&&x[1]==='plan1'&&x[2]==='op'&&x[3]===true)).toBe(true));

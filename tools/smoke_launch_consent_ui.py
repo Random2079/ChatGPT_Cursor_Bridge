@@ -39,7 +39,7 @@ class FakeChrome:
   self.calls+=1
   return TurnResult(json.dumps(dict(action='execute',instruction='Set result.txt to ready',reason='offline smoke',
    plan=dict(summary='Проверить UI без реальных отправок',steps=['Изменить только тестовый файл','Проверить результат'],
-   files=['result.txt'],change_size='small',requires_approval=True))),session_id='offline-pin',outcome='ok')
+   files=['result.txt'],change_size='large',requires_approval=False))),session_id='offline-pin',outcome='ok')
  def stop(self):pass
 class FakeCursor:
  reply_timeout=10

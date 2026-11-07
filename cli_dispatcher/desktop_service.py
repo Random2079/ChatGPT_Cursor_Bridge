@@ -19,7 +19,7 @@ from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.project_stages import build_stage_rows
 from cli_dispatcher.session_store import SessionStore
 from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness, infrastructure_ready
-from cli_dispatcher.task_plan import validate_plan
+from cli_dispatcher.task_plan import host_plan_verdict, scope_key, validate_plan
 
 
 def task_title(goal: str) -> str:
@@ -283,8 +283,13 @@ class DesktopService:
             drift = verify_preview_unchanged(preview)
             if drift:
                 raise ValueError(drift)
+            binding = self.catalog.binding_for(preview.project)
+            origin = binding.source_origin or ''
+            if origin and str(Path(origin).resolve()) == str(Path(preview.project).resolve()):
+                raise ValueError('Разрешение нельзя выдать на оригинальный проект')
             self._clear_permission()
-            self.task_authorization = TaskAuthorization(preview, preview_id)
+            self.task_authorization = TaskAuthorization(
+                preview, preview_id, source_origin=origin, binding_paths=scope_key(binding.allowed_paths))
             self.authorized_preview = preview
             self.plan_event = threading.Event()
             try:
@@ -293,32 +298,83 @@ class DesktopService:
                 self._clear_permission()
                 raise
 
+    def _assert_grant_scope(self, auth, rec=None):
+        """The grant stays bound to the project, goal, pin, copy, and paths."""
+        if auth is None or auth.revoked:
+            raise ValueError('Разрешение задачи отозвано')
+        preview = self.authorized_preview
+        if preview is None:
+            raise ValueError('Контекст разрешения отсутствует')
+        self._validate_binding(preview)
+        if (preview.goal != auth.goal or preview.test_cmd != auth.test_cmd
+                or preview.content_hash != auth.content_hash
+                or tuple(preview.allowed_paths) != tuple(auth.allowed_paths)
+                or str(Path(preview.project).resolve()) != auth.work_copy):
+            raise ValueError('Цель, копия или область разрешения изменились. Нужно новое разрешение.')
+        binding = self.catalog.binding_for(preview.project)
+        origin = str(Path(binding.source_origin).resolve()) if binding.source_origin else ''
+        if origin != auth.source_origin or scope_key(binding.allowed_paths) != auth.binding_paths:
+            raise ValueError('Область работы изменилась. Нужно новое разрешение.')
+        if auth.source_origin and auth.source_origin == auth.work_copy:
+            raise ValueError('Оригинальный проект менять нельзя')
+        if rec is not None:
+            try:
+                auth.bind_task(rec.id)
+                auth.require('status', project=rec.project, pin=rec.chrome_session_id,
+                             task_id=rec.id, goal=rec.goal, test_cmd=rec.test_cmd)
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from exc
+
+    def _accept_plan(self, auth, rec, plan, *, event):
+        if auth.stage != 'execution':
+            if auth.stage == 'planning':
+                auth.pause_for_plan()
+            auth.approve_execution()
+        self.approved_files.update(plan['files'])
+        rec.allowed_paths = sorted(self.approved_files)
+        if rec.state == 'awaiting_plan':
+            rec.state = 'running'
+        rec.history.append(dict(event=event, files=list(plan['files'])))
+        self.store.update(rec)
+        self.store.add_report(rec.id, 'Plan', json.dumps(dict(plan, host=event), ensure_ascii=False))
+        self.execution_plan = None
+        self.plan_event.set()
+
     def _wait_for_plan(self, rec, decision):
         with self.lock:
             auth = self.task_authorization
             if auth is None:
                 raise RuntimeError('Разрешение задачи отсутствует')
-            auth.require('status', project=rec.project, pin=rec.chrome_session_id)
-            self._validate_binding(self.authorized_preview)
-            plan = validate_plan(decision.plan, allowed_paths=self.authorized_preview.allowed_paths,
+            if self.cancel.is_set() or self.stopping:
+                return False
+            self._assert_grant_scope(auth, rec)
+            plan = validate_plan(decision.plan, allowed_paths=auth.allowed_paths,
                                  dirty_paths=self.authorized_preview.dirty_paths)
-            if (self.approved_files and set(plan['files']).issubset(self.approved_files)
-                    and plan['change_size']=='small' and not plan['requires_approval']):
+            # The model flag is intentionally not an input to this decision.
+            verdict = host_plan_verdict(decision.plan or {}, approved_files=self.approved_files,
+                                        files=plan['files'], change_size=plan['change_size'])
+            if verdict is None:
+                if self.cancel.is_set() or auth.revoked:
+                    return False
+                self._accept_plan(auth, rec, plan, event='plan_host_allowed')
+                self.message = 'План внутри разрешения. Cursor выполняет задачу.'
+                self.events.append(self.operation, 'phase', 'execution', source='host', task_id=rec.id)
                 return True
             auth.pause_for_plan()
             self.plan_event.clear()
             self.execution_plan = dict(plan, id=uuid.uuid4().hex, project=rec.project,
                                        task_id=rec.id, operation_id=self.operation, test_cmd=rec.test_cmd,
-                                       instruction=decision.instruction)
-            self.message = 'План GPT готов. Одобрите его перед изменениями.'
+                                       instruction=decision.instruction, owner_reason=verdict)
+            self.message = verdict
             rec.phase = 'awaiting_plan'
+            rec.state = 'awaiting_plan'
             self.store.update(rec)
-            self.store.add_report(rec.id, 'Plan', json.dumps(self.execution_plan,ensure_ascii=False))
-            self.events.append(self.operation,'phase','awaiting_plan',source='host',task_id=rec.id)
+            self.store.add_report(rec.id, 'Plan', json.dumps(self.execution_plan, ensure_ascii=False))
+            self.events.append(self.operation, 'phase', 'awaiting_plan', source='host', task_id=rec.id)
         while not self.plan_event.wait(.1):
             if self.cancel.is_set() or time.monotonic() >= auth.deadline:
                 return False
-        return not self.cancel.is_set() and not auth.revoked and auth.stage=='execution'
+        return not self.cancel.is_set() and not auth.revoked and auth.stage == 'execution'
 
     def approve_plan(self, plan_id, operation_id, consent=False):
         with self.lock:
@@ -330,22 +386,22 @@ class DesktopService:
             auth = self.task_authorization
             if auth is None:
                 raise ValueError('Разрешение задачи отозвано')
-            self._validate_binding(self.authorized_preview)
             rec = self.store.get(plan['task_id'])
             if rec is None:
                 raise ValueError('Задача не найдена')
+            self._assert_grant_scope(auth, rec)
             if rec.executor_count == 0:
                 drift = verify_preview_unchanged(self.authorized_preview)
                 if drift:
                     raise ValueError(drift)
-            auth.approve_execution()
-            self.approved_files.update(plan['files'])
-            rec.allowed_paths = sorted(self.approved_files)
-            rec.history.append(dict(event='plan_approved',plan_id=plan_id))
-            self.store.update(rec)
-            self.execution_plan = None
+            validate_plan(
+                dict(summary=plan['summary'], steps=plan['steps'], files=plan['files'],
+                     change_size=plan['change_size'], requires_approval=bool(plan.get('requires_approval'))),
+                allowed_paths=auth.allowed_paths,
+                dirty_paths=self.authorized_preview.dirty_paths,
+            )
+            self._accept_plan(auth, rec, plan, event='plan_approved')
             self.message = 'План одобрен. Cursor выполняет задачу.'
-            self.plan_event.set()
             return {}
 
     def _guard_project_path(self, path: Path) -> Path:

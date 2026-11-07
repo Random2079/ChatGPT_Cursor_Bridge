@@ -28,7 +28,7 @@ Scope новой/подготовляемой R3-копии — весь project
 ## Интерфейс
 
 Нативный title «Bridge — проекты и задачи», стандартные Windows controls/resizing сохранены. AppUserModelID Main и root checks part07 сохраняются. Friendly GPT/Cursor/task status; readiness codes, full agents reports и timeline — details/logs. Заголовок «Bridge · основной» различает архивный экземпляр.
-План дополняют optional purpose/expected_result/risks; в coordinator contract human поля на русском. Первое согласование плана, auto minor fixes и renewed approval для large/expanded scope сохранены. Нет глобального auto ARM.
+План дополняют optional purpose/expected_result/risks; в coordinator contract human поля на русском. Одно уже выданное разрешение покрывает безопасный план: host проверяет границы и сам запускает обычные действия. Новое решение владельца остаётся для large/expanded/опасного плана. Нет глобального auto ARM.
 
 ## Проверки
 

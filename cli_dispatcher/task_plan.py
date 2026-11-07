@@ -1,7 +1,60 @@
 """Validate the proposed human plan; unstructured/expanded scope never executes."""
 from pathlib import PurePosixPath
 import os
-from cli_dispatcher.project_context import _path_in_allowlist
+from cli_dispatcher.project_context import _normalize_rel, _path_in_allowlist
+
+# Fields the host knows how to check. Anything else is not assumed safe.
+_PLAN_FIELDS = frozenset({
+    'summary', 'steps', 'files', 'change_size', 'requires_approval',
+    'purpose', 'expected_result', 'risks', 'operations',
+})
+# A model must not be able to grant, arm, or approve itself through the plan.
+_SELF_GRANT_FIELDS = frozenset({
+    'approved', 'approval', 'consent', 'grant', 'authorize', 'authorized',
+    'self_approved', 'permission', 'host_approved', 'arm', 'live_send',
+})
+_SAFE_OPERATIONS = frozenset({'edit'})
+
+
+def scope_key(paths):
+    return tuple(sorted(_normalize_rel(str(p)) for p in paths or [] if str(p).strip()))
+
+
+def host_plan_verdict(raw, *, approved_files, files, change_size):
+    """Return None when the existing user grant covers this plan.
+
+    ``requires_approval`` is not evidence. False does not authorize, and the
+    model cannot grant permission to itself. Unknown or dangerous actions stop
+    for one owner decision instead of being guessed safe.
+    """
+    if not isinstance(raw, dict):
+        return 'GPT не прислал структурированный план. Нужно решение владельца.'
+    keys = set(raw)
+    if keys & _SELF_GRANT_FIELDS:
+        return 'Модель не может выдать разрешение себе. Нужно решение владельца.'
+    if keys - _PLAN_FIELDS:
+        return 'В плане есть поле, которое host не может проверить. Нужно решение владельца.'
+    if 'operations' in raw:
+        reason = _operation_verdict(raw.get('operations'), files)
+        if reason:
+            return reason
+    if change_size != 'small':
+        return 'Крупное изменение плана. Нужно новое решение владельца.'
+    if approved_files and not set(files) <= set(approved_files):
+        return 'План расширяет разрешённые действия. Нужно новое решение владельца.'
+    return None
+
+
+def _operation_verdict(operations, files):
+    if not isinstance(operations, list):
+        return 'План содержит действие, которое host не может проверить. Нужно решение владельца.'
+    allowed = set(files)
+    for op in operations:
+        if not isinstance(op, dict) or set(op) - {'op', 'path'}:
+            return 'План содержит действие, которое host не может проверить. Нужно решение владельца.'
+        if op.get('op') not in _SAFE_OPERATIONS or op.get('path') not in allowed:
+            return 'План содержит опасное действие. Нужно решение владельца.'
+    return None
 
 
 def validate_plan(plan, *, allowed_paths, dirty_paths):

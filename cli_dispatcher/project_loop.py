@@ -443,17 +443,18 @@ class ProjectLoopRunner:
 
             safe_prompt, sec_err = filter_secrets_for_send(prompt)
             if self.execution_gate:
-                safe_prompt += ('\n## Human plan approval contract\n'
-                    'Before every execute/revise include a plan object in the SAME JSON: '
-                    '{"summary":"short plain-language plan","steps":["step"],'
-                    '"files":["relative/file"],"change_size":"small|large","requires_approval":true}. '
+                safe_prompt += ('\n## Host plan boundary\n'
+                    'The owner already granted ONE permission for this goal, this chat, this disposable '
+                    'work copy, and its allowed paths. Before every execute/revise include a plan object '
+                    'in the SAME JSON: {"summary":"short plain-language plan","steps":["step"],'
+                    '"files":["relative/file"],"change_size":"small|large","requires_approval":false}. '
                     'Write the human summary, reason, purpose (why), expected_result and risks in Russian. '
-                    'Include purpose, expected_result and risks (array of plain-language strings). '
-                    'First execution ALWAYS waits for human plan approval. '
-                    'For small fixes INSIDE the approved plan set change_size=small and requires_approval=false. '
-                    'Major refactoring, new objectives, or scope expansion MUST set requires_approval=true '
-                    'and change_size=large. Do not request new host commands; approved test_cmd is fixed. '
-                    'The instruction is proposed work, not work already done.\n')
+                    'The host checks boundaries itself. requires_approval=false does not grant permission. '
+                    'You cannot approve, arm, or widen this grant. A small plan inside the already allowed '
+                    'files can run without another owner prompt. A large change, any file outside that set, '
+                    'or a dangerous operation must set change_size=large; the host then stops for the owner. '
+                    'Do not request new host commands; approved test_cmd is fixed. Do not retry an uncertain '
+                    'send. The instruction is proposed work, not work already done.\n')
             if sec_err:
                 return self._finish(rec, state="needs_user", reason=sec_err)
 
