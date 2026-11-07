@@ -706,6 +706,7 @@ def test_cursor_execute_flags_windows_safe(tmp_path: Path) -> None:
             return_value=["C:/fake/agent.exe"],
         ),
         patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen", side_effect=fake_popen),
+        patch("bridge.host_send_gate.assert_granted_submit", lambda payload: None),
     ):
         provider.execute("edit files", session_id=None, workspace=tmp_path)
 
@@ -726,6 +727,7 @@ def test_cursor_execute_flags_windows_safe(tmp_path: Path) -> None:
             return_value=["C:/fake/agent.exe"],
         ),
         patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen", side_effect=fake_popen),
+        patch("bridge.host_send_gate.assert_granted_submit", lambda payload: None),
     ):
         provider.send("q", session_id=None, mode="ask", force=False, workspace=tmp_path)
     cmd2 = captured[0]
@@ -888,6 +890,7 @@ def test_execute_resolves_node_directly_instead_of_expanding_prompt_in_cmd(tmp_p
     def spawn(cmd,**kw):
         captured.append(cmd);proc=MagicMock();proc.stdout=iter([]);proc.stderr.read.return_value='';proc.wait.return_value=0;proc.poll.return_value=0;return proc
     monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.subprocess.Popen',spawn)
+    monkeypatch.setattr('bridge.host_send_gate.assert_granted_submit', lambda payload: None)
     prompt='edit a quote \" and an ampersand & safely'
     CursorCliProvider(tmp_path).execute(prompt,session_id=None)
     assert captured[0][-1]==prompt and captured[0][0]==str(version/'node.exe')

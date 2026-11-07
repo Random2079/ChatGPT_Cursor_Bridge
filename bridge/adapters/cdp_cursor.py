@@ -348,6 +348,8 @@ class CursorCdpAdapter(AgentAdapter):
         return str(snap.get("promptDraft") or "").strip()
 
     def paste_and_send(self, text: str) -> None:
+        from bridge import host_send_gate
+        host_send_gate.assert_granted_submit(text)
         if self.is_generating():
             raise AdapterAmbiguity("Cursor busy — refuse send")
         if self.read_composer_draft():

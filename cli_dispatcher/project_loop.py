@@ -38,6 +38,7 @@ from cli_dispatcher.project_context import (
     scoped_diff_excerpt,
     verify_preview_unchanged,
 )
+from cli_dispatcher.task_plan import host_actual_change_verdict
 from cli_dispatcher.project_loop_store import ProjectLoopRecord, ProjectLoopStore
 from cli_dispatcher.project_protocol import (
     build_first_coordinator_prompt,
@@ -449,12 +450,12 @@ class ProjectLoopRunner:
                     'in the SAME JSON: {"summary":"short plain-language plan","steps":["step"],'
                     '"files":["relative/file"],"change_size":"small|large","requires_approval":false}. '
                     'Write the human summary, reason, purpose (why), expected_result and risks in Russian. '
-                    'The host checks boundaries itself. requires_approval=false does not grant permission. '
-                    'You cannot approve, arm, or widen this grant. A small plan inside the already allowed '
-                    'files can run without another owner prompt. A large change, any file outside that set, '
-                    'or a dangerous operation must set change_size=large; the host then stops for the owner. '
-                    'Do not request new host commands; approved test_cmd is fixed. Do not retry an uncertain '
-                    'send. The instruction is proposed work, not work already done.\n')
+                    'The host checks boundaries itself. requires_approval=false and change_size=small do not '
+                    'grant permission. You cannot approve, arm, or widen this grant. The host may continue '
+                    'only when it has checked the file list, the disposable copy, and its own size limits, '
+                    'then measured the real diff after you run. A large, dangerous, unknown, or out-of-scope '
+                    'change stops for the owner. Do not request new host commands; approved test_cmd is fixed. '
+                    'Do not retry an uncertain send. The instruction is proposed work, not work already done.\n')
             if sec_err:
                 return self._finish(rec, state="needs_user", reason=sec_err)
 
@@ -474,6 +475,9 @@ class ProjectLoopRunner:
                 drift = check_scope_after_execute(root, baseline=preview.baseline, allowed_paths=rec.allowed_paths)
                 if drift:
                     return self._finish(rec, state='needs_user', reason=drift)
+                measured = host_actual_change_verdict(root, allowed_paths=rec.allowed_paths, baseline=preview.baseline)
+                if measured:
+                    return self._finish(rec, state='needs_user', reason=measured)
                 gate = validate_complete_gate(
                     executor_rounds=rec.executor_count,
                     last_checks_passed=bool(rec.last_checks_passed),
@@ -547,6 +551,10 @@ class ProjectLoopRunner:
                 if scope_err:
                     rec.scope_valid = False
                     return self._finish(rec, state="needs_user", reason=scope_err)
+                measured = host_actual_change_verdict(root, allowed_paths=rec.allowed_paths, baseline=preview.baseline)
+                if measured:
+                    rec.scope_valid = False
+                    return self._finish(rec, state="needs_user", reason=measured)
                 rec.scope_valid = True
 
                 check = self._run_host_check(rec, preview.test_cmd, root)

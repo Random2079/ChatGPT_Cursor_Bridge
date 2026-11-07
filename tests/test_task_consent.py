@@ -407,17 +407,54 @@ def test_restart_does_not_resume_the_grant(setup):
             until(lambda:not s.busy)
 
 
-def test_host_ignores_requires_approval_and_keeps_the_fix_cap():
+def test_host_ignores_model_words_and_keeps_the_fix_cap():
     from cli_dispatcher.project_loop import MAX_TASK_RELATED_FIX_ATTEMPTS
-    from cli_dispatcher.task_plan import host_plan_verdict
-    assert MAX_TASK_RELATED_FIX_ATTEMPTS==3
+    from cli_dispatcher.task_plan import AUTO_MAX_FILES, host_plan_verdict
+    assert MAX_TASK_RELATED_FIX_ATTEMPTS==3 and AUTO_MAX_FILES==5
     safe=decision(approval=False)['plan']
-    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small') is None
+    bounds=dict(allowed_paths=['result.txt'], dirty_paths=(), work_copy=None)
+    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small')
     marked=decision(approval=True)['plan']
-    assert host_plan_verdict(marked,approved_files=set(),files=['result.txt'],change_size='small') is None
+    assert host_plan_verdict(marked,approved_files=set(),files=['result.txt'],change_size='small',**bounds) is None
+    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small',**bounds) is None
     large=decision(large=True,approval=False)['plan']
-    assert host_plan_verdict(large,approved_files={'result.txt'},files=['result.txt'],change_size='large')
+    assert host_plan_verdict(large,approved_files={'result.txt'},files=['result.txt'],change_size='large',**bounds)
+    many=['f%d.txt'%i for i in range(AUTO_MAX_FILES+1)]
+    wide=dict(safe, files=many)
+    assert host_plan_verdict(wide,approved_files=set(),files=many,change_size='small',allowed_paths=['.'])
     safe['operations']=[{'op':'edit','path':'result.txt'}]
-    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small') is None
+    assert host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small',**bounds) is None
     safe['operations']=[{'op':'retry_send','path':'result.txt'}]
-    assert 'опасн' in host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small')
+    assert 'опасн' in host_plan_verdict(safe,approved_files=set(),files=['result.txt'],change_size='small',**bounds)
+
+
+def test_actual_diff_over_host_limit_is_not_accepted(setup):
+    s,p,c,x,grants=setup
+    def execute(prompt,**kwargs):
+        x.calls.append(prompt)
+        (p/'result.txt').write_text('x\n'*250, encoding='utf-8')
+        return TurnResult('done', session_id='cursor-test', outcome='ok')
+    x.execute=execute
+    c.replies=[decision(approval=False), dict(action='complete', instruction='', reason='checked')]
+    s.request_plan(prepare(s),'big-diff',True)
+    until(lambda: not s.busy)
+    rec=s.store.get(s.current_task)
+    assert rec.state=='needs_user', rec.reason
+    assert 'предел' in (rec.reason or '') and len(x.calls)==1 and len(c.calls)==1
+
+
+def test_cursor_write_outside_allowed_area_is_not_accepted(setup):
+    s,p,c,x,grants=setup
+    def execute(prompt,**kwargs):
+        x.calls.append(prompt)
+        (p/'result.txt').write_text('ready\n', encoding='utf-8')
+        (p/'other.txt').write_text('nope\n', encoding='utf-8')
+        return TurnResult('done', session_id='cursor-test', outcome='ok')
+    x.execute=execute
+    c.replies=[decision(approval=False)]
+    s.request_plan(prepare(s),'outside',True)
+    until(lambda: not s.busy)
+    rec=s.store.get(s.current_task)
+    assert rec.state=='needs_user', rec.reason
+    assert 'outside' in (rec.reason or '').lower() or 'вне' in (rec.reason or '')
+    assert len(x.calls)==1

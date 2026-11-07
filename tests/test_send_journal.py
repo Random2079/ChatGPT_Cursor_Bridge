@@ -180,12 +180,15 @@ def test_subprocess_fresh_python_blocks(isolated_send_journal):
     eng.join(2)
     assert dst.sends == 1
 
+    root = Path(__file__).resolve().parents[1]
     script = """
+import sys
 import time
 from pathlib import Path
+root = Path(r"%s")
+sys.path.insert(0, str(root))
 from bridge.engine import BridgeEngine, BridgeState
 from bridge.safety import SafetyConfig
-from bridge.send_journal import SendJournal
 from tests.test_send_journal import _ChatGptSrc, _UncertainOnFirstSend
 
 path = Path(r"%s")
@@ -197,7 +200,7 @@ while eng.state != BridgeState.PAUSED and time.monotonic() < deadline:
     time.sleep(0.05)
 print("sends", dst.sends, "state", eng.state.name)
 eng.stop()
-""" % path.as_posix().replace("\\", "\\\\")
+""" % (root.as_posix(), path.as_posix())
 
     env = {**os.environ, "BRIDGE_SEND_JOURNAL_PATH": str(path)}
     proc = subprocess.run(

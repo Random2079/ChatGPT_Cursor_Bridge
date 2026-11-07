@@ -11,14 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from cli_dispatcher.desktop_r2 import ensure_sandbox_root
+from cli_dispatcher.desktop_r2 import create_hello_project, ensure_sandbox_root
 from cli_dispatcher.desktop_r3 import (
     list_dirty_paths,
     materialize_disposable_copy,
     resolve_safe_working_copy,
     NeedsUserWorkingCopy,
 )
-from cli_dispatcher.project_context import prepare_project
+from cli_dispatcher.project_context import build_baseline, prepare_project
 from cli_dispatcher.project_loop import MAX_TASK_RELATED_FIX_ATTEMPTS, ProjectLoopRunner
 from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.providers.base import TurnResult
@@ -68,6 +68,30 @@ def test_resolve_safe_working_copy_rematerializes_without_overwrite(tmp_path: Pa
     assert not list_dirty_paths(fresh)
     assert (dirty_copy / "wip.txt").read_text(encoding="utf-8") == before
     assert "wip.txt" in meta["dirty_paths"]
+
+
+def test_repeat_hello_ignores_service_artifact_but_not_user_wip(tmp_path: Path) -> None:
+    root = ensure_sandbox_root(tmp_path / "sandbox")
+    project = create_hello_project(root)
+    artifact = project / "hello_dispatcher.txt"
+    artifact.write_bytes(b"GPT_CURSOR_BRIDGE_OK")
+    fresh, meta = resolve_safe_working_copy(project, source_origin=None, sandbox_root=root)
+    assert fresh.resolve() == project.resolve()
+    assert meta["reused"] is True and meta["rematerialized"] is False
+    assert artifact.read_bytes() == b"GPT_CURSOR_BRIDGE_OK"
+    baseline = build_baseline(project, ["hello_dispatcher.txt"])
+    assert "hello_dispatcher.txt" not in baseline["dirty"]
+
+    notes = project / "notes.txt"
+    notes.write_text("user wip\n", encoding="utf-8")
+    before = notes.read_text(encoding="utf-8")
+    with pytest.raises(NeedsUserWorkingCopy) as ei:
+        resolve_safe_working_copy(project, source_origin=None, sandbox_root=root)
+    assert "notes.txt" in str(ei.value)
+    assert "hello_dispatcher.txt" not in ei.value.dirty_paths
+    assert notes.read_text(encoding="utf-8") == before
+    assert artifact.read_bytes() == b"GPT_CURSOR_BRIDGE_OK"
+    assert "notes.txt" in build_baseline(project, ["hello_dispatcher.txt"])["dirty"]
 
 
 def test_resolve_safe_working_copy_needs_user_without_origin(tmp_path: Path) -> None:

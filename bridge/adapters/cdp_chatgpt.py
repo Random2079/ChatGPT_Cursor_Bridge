@@ -281,6 +281,8 @@ class ChatGPTCdpAdapter(AgentAdapter):
         poll_interval: float | None = None,
         attachment: Path | None = None,
     ) -> None:
+        from bridge import host_send_gate
+        host_send_gate.assert_granted_submit(text)
         self._raise_if_cancelled(cancel)
         if not isinstance(text, str) or not text.strip():
             raise AdapterAmbiguity("ChatGPT outbound text is empty")
@@ -354,6 +356,8 @@ class ChatGPTCdpAdapter(AgentAdapter):
         btn_timeout: float, ack_timeout: float, poll: float,
         attachment: Path | None = None,
     ) -> None:
+        from bridge import host_send_gate
+        host_send_gate.assert_submit_open(text)
         pinned = self.pinned_conversation_id or ""
         token = secrets.token_hex(16)
         before = self._evaluate_send_phase(baseline_js(pinned), phase="baseline", cancel=cancel)

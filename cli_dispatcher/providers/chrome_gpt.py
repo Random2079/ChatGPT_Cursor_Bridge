@@ -387,6 +387,10 @@ class ChromeGptProvider:
 
         try:
             # Direct adapter call — NEVER durable_submit / send_journal.
+            # The adapter still refuses unless the host bound this payload.
+            if composer_text != prompt:
+                from bridge.host_send_gate import retarget_granted_submit
+                retarget_granted_submit(composer_text)
             adapter.paste_and_send(  # type: ignore[attr-defined]
                 composer_text,
                 cancel=stopped,

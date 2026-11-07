@@ -274,6 +274,8 @@ class LiveHotkeyAdapter(AgentAdapter):
         return text
 
     def paste_and_send(self, text: str) -> None:
+        from bridge import host_send_gate
+        host_send_gate.assert_granted_submit(text)
         if self.is_generating():
             raise AdapterAmbiguity(f"{self.name}: still generating — refuse paste")
 

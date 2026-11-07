@@ -204,14 +204,17 @@ def resolve_safe_working_copy(
     """
     project = Path(project).resolve()
     dirty = list_dirty_paths(project)
+    from cli_dispatcher.project_context import paths_blocking_reuse
+    blocking = paths_blocking_reuse(project, dirty)
     meta = {
         "reused": True,
         "rematerialized": False,
         "previous_project": str(project),
-        "dirty_paths": dirty,
+        "dirty_paths": blocking,
+        "service_outputs": [p for p in dirty if p not in blocking],
         "source_origin": source_origin or "",
     }
-    if not dirty:
+    if not blocking:
         return project, meta
 
     origin = (source_origin or "").strip()
@@ -219,8 +222,8 @@ def resolve_safe_working_copy(
         raise NeedsUserWorkingCopy(
             "Рабочая копия содержит незакоммиченные файлы, а оригинал не известен. "
             "Не перезаписываю их. Укажите исходный проект или закоммитьте/разберите WIP. "
-            f"Пути: {', '.join(dirty)}",
-            dirty_paths=dirty,
+            f"Пути: {', '.join(blocking)}",
+            dirty_paths=blocking,
         )
     origin_path = reject_dangerous_source(Path(origin))
     # Do not overwrite the dirty tree — spawn a sibling disposable copy.

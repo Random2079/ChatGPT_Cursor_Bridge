@@ -18,7 +18,8 @@ from bridge.adapters.chatgpt_guard import extract_composer_draft, extract_conver
 from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
 from bridge.cdp.client import list_targets
 from bridge.cdp.discover import ChatTarget, list_chatgpt_chats
-from bridge.durable_submit import find_progress_blocker, live_send_journal
+from bridge.durable_submit import find_progress_blocker, gated_adapter_submit, live_send_journal
+from bridge.host_send_gate import HostSendDenied, require_bound_grant
 from bridge.experiments.chatgpt_txt_attach import (
     CONFIRM_TXT_ATTACH_LIVE,
     LIVE_GATE,
@@ -268,6 +269,13 @@ def prepare_live_txt_e2e(
             plan.blockers.append(str(exc))
             plan.verdict = "NO-GO"
             return plan
+        try:
+            require_bound_grant()
+        except HostSendDenied as exc:
+            plan.executed = {"attached": False, "sent": False, "error": str(exc), "resend": False}
+            plan.blockers.append("host_grant_missing")
+            plan.verdict = "NO-GO"
+            return plan
 
         # --- Live path (owner-armed only) ---
         # File-chooser intercept + backendNodeId (index-only setFileInputFiles left files=0 on ChatGPT).
@@ -317,7 +325,18 @@ def prepare_live_txt_e2e(
 
         baseline_assistant = last_chatgpt_assistant_turn(adapter._page_state().get("body") or "")
         try:
-            adapter.paste_and_send(bundle.instruction, cancel=cancel)
+            gated_adapter_submit(adapter, bundle.instruction, cancel=cancel)
+        except HostSendDenied as exc:
+            plan.executed = {
+                "attached": True,
+                "ready": ready,
+                "sent": False,
+                "error": str(exc),
+                "resend": False,
+            }
+            plan.blockers.append("host_grant_missing")
+            plan.verdict = "NO-GO"
+            return plan
         except AdapterSendUncertain as exc:
             plan.executed = {
                 "attached": True,

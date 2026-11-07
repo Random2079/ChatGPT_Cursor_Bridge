@@ -6,10 +6,18 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cli_dispatcher.providers.base import TurnResult
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 from cli_dispatcher.session_store import ChatMessage, SessionStore
+
+
+@pytest.fixture(autouse=True)
+def _fake_cursor_process_is_not_a_submit(monkeypatch):
+    """CLI parsing uses a fake process. Host refusal is covered in test_host_send_gate."""
+    monkeypatch.setattr("bridge.host_send_gate.assert_granted_submit", lambda payload: None)
 
 
 def test_session_store_roundtrip(tmp_path: Path) -> None:

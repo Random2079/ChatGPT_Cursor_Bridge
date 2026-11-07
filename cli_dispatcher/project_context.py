@@ -370,8 +370,39 @@ def _collect_candidate_rels(root: Path, allowed_paths: Sequence[str] | None) -> 
     return ordered
 
 
+def bridge_service_outputs(root: Path) -> set[str]:
+    """Bridge's own disposable-hello artifact. Not user WIP."""
+    root = Path(root)
+    if not root.name.startswith("hello_"):
+        return set()
+    check = root / "check_result.py"
+    try:
+        text = check.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    if "hello_dispatcher.txt" in text and "GPT_CURSOR_BRIDGE_OK" in text:
+        return {"hello_dispatcher.txt"}
+    return set()
+
+
+def paths_blocking_reuse(project: Path, dirty: Sequence[str]) -> list[str]:
+    """Dirty paths that still forbid reuse. Service output and bytecode do not."""
+    ignored = bridge_service_outputs(project)
+    blocking: list[str] = []
+    for rel in dirty:
+        norm = _normalize_rel(str(rel).strip().strip('"'))
+        if norm in ignored or _is_ephemeral_rel(norm):
+            continue
+        blocking.append(str(rel))
+    return blocking
+
+
 def build_baseline(root: Path, allowed_paths: Sequence[str] | None) -> dict[str, Any]:
-    dirty = git_status_paths(root)
+    ignored = bridge_service_outputs(root)
+    dirty = [
+        rel for rel in git_status_paths(root)
+        if _normalize_rel(rel) not in ignored and not _is_ephemeral_rel(rel)
+    ]
     hashes: dict[str, str] = {}
     for rel in dirty:
         p = root / rel

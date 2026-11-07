@@ -278,8 +278,6 @@ class DesktopService:
                 raise ValueError('Подготовьте новый контекст')
             preview = self.preview
             self._validate_binding(preview)
-            if Path(preview.project).name.startswith('hello_') and (Path(preview.project)/'hello_dispatcher.txt').exists():
-                raise ValueError('Этот тестовый hello уже завершён. Выберите другой проект или новую копию.')
             drift = verify_preview_unchanged(preview)
             if drift:
                 raise ValueError(drift)
@@ -290,6 +288,8 @@ class DesktopService:
             self._clear_permission()
             self.task_authorization = TaskAuthorization(
                 preview, preview_id, source_origin=origin, binding_paths=scope_key(binding.allowed_paths))
+            from bridge.host_send_gate import register_live_grant
+            register_live_grant(self.task_authorization)
             self.authorized_preview = preview
             self.plan_event = threading.Event()
             try:
@@ -351,8 +351,11 @@ class DesktopService:
             plan = validate_plan(decision.plan, allowed_paths=auth.allowed_paths,
                                  dirty_paths=self.authorized_preview.dirty_paths)
             # The model flag is intentionally not an input to this decision.
-            verdict = host_plan_verdict(decision.plan or {}, approved_files=self.approved_files,
-                                        files=plan['files'], change_size=plan['change_size'])
+            verdict = host_plan_verdict(
+                decision.plan or {}, approved_files=self.approved_files,
+                files=plan['files'], change_size=plan['change_size'],
+                allowed_paths=auth.allowed_paths, dirty_paths=self.authorized_preview.dirty_paths,
+                work_copy=auth.work_copy, source_origin=auth.source_origin, grant_project=auth.project)
             if verdict is None:
                 if self.cancel.is_set() or auth.revoked:
                     return False
@@ -1128,8 +1131,6 @@ class DesktopService:
             planning_ready = (self.supports_task_permissions and infrastructure_ready(readiness)
                               and not [b for b in readiness.get('blockers',[]) if b!='live_send_disarmed'])
             target_error = None
-            if self.preview and Path(self.preview.project).name.startswith('hello_') and (Path(self.preview.project)/'hello_dispatcher.txt').exists():
-                target_error = 'Этот тестовый hello уже завершён. Выберите другой проект или новую копию.'
             project_rows = []
             for k, p in self.projects.items():
                 binding = self.catalog.binding_for(str(p))

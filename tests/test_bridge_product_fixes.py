@@ -98,8 +98,19 @@ def test_unconfirmed_attachment_stops_before_insert_and_send(tmp_path,monkeypatc
         return {"href":"https://chatgpt.com/c/pin","id":"pin","turns":[]}
     ad._evaluate_send_phase=evaluate
     path=tmp_path/"context.txt";path.write_text("context")
-    with pytest.raises(AdapterSendUncertain):
+    from bridge.host_send_gate import HostSendDenied
+    from bridge import host_send_gate
+    with pytest.raises(HostSendDenied):
         ad._send_phases("prompt",cancel=None,btn_timeout=.1,ack_timeout=.1,poll=.001,attachment=path)
+    assert calls==[]
+    # paste_and_send opens this permit only after the host grant. The attachment
+    # stop still has to win before insert.
+    token=host_send_gate._opened.set("prompt")
+    try:
+        with pytest.raises(AdapterSendUncertain):
+            ad._send_phases("prompt",cancel=None,btn_timeout=.1,ack_timeout=.1,poll=.001,attachment=path)
+    finally:
+        host_send_gate._opened.reset(token)
     assert calls.count("attach")==1
     assert "insert" not in calls and "click_send" not in calls
     assert "прикрепление" in user_problem("chrome uncertain: TXT attach not confirmed")

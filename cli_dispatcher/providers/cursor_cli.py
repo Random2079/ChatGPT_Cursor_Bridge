@@ -206,6 +206,8 @@ class CursorCliProvider:
         if session_id:
             cmd.extend(["--resume", session_id])
         cmd.append(prompt)
+        from bridge import host_send_gate
+        host_send_gate.assert_granted_submit(prompt)
 
         if on_status:
             on_status(

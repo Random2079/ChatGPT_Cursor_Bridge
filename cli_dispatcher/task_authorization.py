@@ -80,6 +80,8 @@ class TaskAuthorization:
     def revoke(self):
         with self.lock:
             self.revoked = True
+        from bridge.host_send_gate import forget_live_grant
+        forget_live_grant(self)
 
 
 def infrastructure_ready(snapshot):

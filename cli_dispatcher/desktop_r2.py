@@ -486,6 +486,10 @@ class LiveSendGuardProvider:
         if self.authorization is not None and self.pin:
             self.authorization.consume_send(project=self.project, pin=self.pin)
         self.provider.reply_timeout = self.reply_timeout
+        if self.authorization is not None and self.pin:
+            from bridge.host_send_gate import bound_submit
+            with bound_submit(self.authorization, payload='' if prompt is None else str(prompt)):
+                return self.provider.send(*args, **kwargs)
         return self.provider.send(*args, **kwargs)
 
     def execute(self, *args, **kwargs):
@@ -493,6 +497,11 @@ class LiveSendGuardProvider:
         if self.authorization is not None and kwargs.get('workspace') is not None:
             self.authorization.require('execute', project=kwargs['workspace'], pin=self.pin)
         self.provider.reply_timeout = self.reply_timeout
+        prompt = args[0] if args else kwargs.get('prompt')
+        if self.authorization is not None:
+            from bridge.host_send_gate import bound_submit
+            with bound_submit(self.authorization, payload='' if prompt is None else str(prompt)):
+                return self.provider.execute(*args, **kwargs)
         return self.provider.execute(*args, **kwargs)
 
     def stop(self):

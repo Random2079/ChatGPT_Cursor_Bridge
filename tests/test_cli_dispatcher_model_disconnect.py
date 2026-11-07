@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cli_dispatcher.model_info import (
     UNKNOWN,
     extract_model_from_event,
@@ -19,6 +21,12 @@ from cli_dispatcher.model_prefs import ModelPrefs
 from cli_dispatcher.providers.codex_cli import CodexCliProvider
 from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 from cli_dispatcher.stream_watch import StreamStall, iter_stdout_lines
+
+
+@pytest.fixture(autouse=True)
+def _fake_cursor_process_is_not_a_submit(monkeypatch):
+    """Stream parsing uses a fake process. Host refusal is covered in test_host_send_gate."""
+    monkeypatch.setattr("bridge.host_send_gate.assert_granted_submit", lambda payload: None)
 
 
 def test_read_codex_config_model(tmp_path: Path) -> None:

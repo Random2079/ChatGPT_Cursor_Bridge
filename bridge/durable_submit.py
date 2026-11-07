@@ -130,6 +130,16 @@ def durable_paste_and_send(
             j.close()
 
 
+def gated_adapter_submit(recipient: AgentAdapter, payload: str, *, cancel: Callable[[], bool] | None = None) -> None:
+    """Real submit stays inside the adapter host gate. Callers cannot skip it."""
+    from bridge.adapters.cdp_chatgpt import ChatGPTCdpAdapter
+
+    if cancel is not None and isinstance(recipient, ChatGPTCdpAdapter):
+        recipient.paste_and_send(payload, cancel=cancel)
+    else:
+        recipient.paste_and_send(payload)
+
+
 def _mark_unknown(journal: SendJournal, operation_id: str, exc: BaseException) -> str:
     try:
         journal.mark_unresolved(operation_id, result=SendResult.UNCERTAIN, exception_text=str(exc))

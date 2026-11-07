@@ -1,7 +1,20 @@
 """Validate the proposed human plan; unstructured/expanded scope never executes."""
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import os
-from cli_dispatcher.project_context import _normalize_rel, _path_in_allowlist
+import subprocess
+from cli_dispatcher.project_context import (
+    _is_ephemeral_rel,
+    _normalize_rel,
+    _path_in_allowlist,
+    bridge_service_outputs,
+    git_status_paths,
+)
+
+# The model's change_size is not a grant. Automatic continuation stays inside
+# these host limits; anything larger, binary, or unmeasurable needs the owner.
+AUTO_MAX_FILES = 5
+AUTO_MAX_DIFF_LINES = 200
+AUTO_MAX_DIFF_BYTES = 20_000
 
 # Fields the host knows how to check. Anything else is not assumed safe.
 _PLAN_FIELDS = frozenset({
@@ -20,12 +33,23 @@ def scope_key(paths):
     return tuple(sorted(_normalize_rel(str(p)) for p in paths or [] if str(p).strip()))
 
 
-def host_plan_verdict(raw, *, approved_files, files, change_size):
+def _explicit_plan_file(path: str) -> bool:
+    rel = _normalize_rel(path)
+    if not rel or rel in {'.', '*', '**'} or rel.endswith('/') or '*' in rel:
+        return False
+    parts = PurePosixPath(rel).parts
+    return bool(parts) and '..' not in parts and not PurePosixPath(rel).is_absolute()
+
+
+def host_plan_verdict(raw, *, approved_files, files, change_size, allowed_paths=None,
+                      dirty_paths=(), work_copy=None, source_origin=None, grant_project=None):
     """Return None when the existing user grant covers this plan.
 
-    ``requires_approval`` is not evidence. False does not authorize, and the
-    model cannot grant permission to itself. Unknown or dangerous actions stop
-    for one owner decision instead of being guessed safe.
+    ``requires_approval`` and ``change_size=small`` are not evidence. False does
+    not authorize, and the model cannot grant permission to itself. The host
+    allows automatic continuation only for an explicit file list inside the
+    grant, the disposable copy, and AUTO_MAX_FILES. Unknown size or risk stops
+    for one owner decision. The real diff is measured again after Cursor runs.
     """
     if not isinstance(raw, dict):
         return 'GPT не прислал структурированный план. Нужно решение владельца.'
@@ -40,8 +64,108 @@ def host_plan_verdict(raw, *, approved_files, files, change_size):
             return reason
     if change_size != 'small':
         return 'Крупное изменение плана. Нужно новое решение владельца.'
+    if allowed_paths is None:
+        return 'Host не проверил границы плана. Слова модели не разрешают запуск.'
+    if not isinstance(files, (list, tuple)) or len(files) > AUTO_MAX_FILES:
+        return 'План шире консервативного предела host. Нужно решение владельца.'
+    allow = list(allowed_paths)
+    protected = {_normalize_rel(p) for p in dirty_paths or () if str(p).strip()}
+    for rel in files:
+        norm = _normalize_rel(str(rel))
+        if not _explicit_plan_file(norm) or not _path_in_allowlist(norm, allow):
+            return 'План выходит за границы, которые host может проверить. Нужно решение владельца.'
+        if norm in protected or any(norm.startswith(d + '/') or d.startswith(norm + '/') for d in protected):
+            return 'План затрагивает защищённые незакоммиченные файлы. Нужно решение владельца.'
     if approved_files and not set(files) <= set(approved_files):
         return 'План расширяет разрешённые действия. Нужно новое решение владельца.'
+    if work_copy and grant_project:
+        if str(Path(work_copy).resolve()) != str(Path(grant_project).resolve()):
+            return 'План относится к другой рабочей копии. Нужно решение владельца.'
+    if work_copy and source_origin:
+        if str(Path(work_copy).resolve()) == str(Path(source_origin).resolve()):
+            return 'Оригинальный проект менять нельзя. Нужно решение владельца.'
+    return None
+
+
+def _unmeasured(reason='Размер изменения нельзя проверить. Нужно решение владельца.'):
+    return reason
+
+
+def host_actual_change_verdict(root, *, allowed_paths, baseline) -> str | None:
+    """Measure the work copy after Cursor. Do not accept an unknown or oversized diff."""
+    root = Path(root)
+    try:
+        dirty = [_normalize_rel(p) for p in git_status_paths(root)]
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return _unmeasured()
+    protected = {_normalize_rel(p) for p in (baseline or {}).get('dirty') or ()}
+    ignored = bridge_service_outputs(root)
+    changed = [rel for rel in dirty if rel not in protected and rel not in ignored and not _is_ephemeral_rel(rel)]
+    outside = [rel for rel in changed if not _path_in_allowlist(rel, allowed_paths)]
+    if outside:
+        return 'Cursor изменил файл вне разрешённой области. Результат не принят: ' + ', '.join(outside[:8])
+    if len(changed) > AUTO_MAX_FILES:
+        return 'Фактическое изменение больше консервативного предела host. Нужно решение владельца.'
+    try:
+        proc = subprocess.run(
+            ['git', 'diff', '--numstat', 'HEAD'],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=60,
+            check=False,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        diff_proc = subprocess.run(
+            ['git', 'diff', 'HEAD'],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=60,
+            check=False,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _unmeasured()
+    if proc.returncode != 0 or diff_proc.returncode != 0:
+        return _unmeasured()
+    total_lines = 0
+    seen = set()
+    for line in (proc.stdout or '').splitlines():
+        parts = line.split('\t')
+        if len(parts) < 3 or '=>' in parts[2]:
+            return _unmeasured()
+        rel = _normalize_rel(parts[2].strip().strip('"'))
+        if rel in protected or rel in ignored or _is_ephemeral_rel(rel):
+            continue
+        if parts[0] == '-' or parts[1] == '-':
+            return _unmeasured()
+        try:
+            total_lines += int(parts[0]) + int(parts[1])
+        except ValueError:
+            return _unmeasured()
+        seen.add(rel)
+    total_bytes = len((diff_proc.stdout or '').encode('utf-8', 'replace'))
+    for rel in changed:
+        if rel in seen:
+            continue
+        path = root / rel
+        if not path.is_file() or path.is_symlink():
+            return _unmeasured()
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return _unmeasured()
+        if b'\x00' in data:
+            return _unmeasured()
+        total_bytes += len(data)
+        total_lines += data.count(b'\n') + (0 if not data or data.endswith(b'\n') else 1)
+    if total_lines > AUTO_MAX_DIFF_LINES or total_bytes > AUTO_MAX_DIFF_BYTES:
+        return 'Фактическое изменение больше консервативного предела host. Нужно решение владельца.'
     return None
 
 
