@@ -11,14 +11,14 @@
 - Старые задачи, версии, WIP и оригиналы сохраняются. Непринятые изменения не подмешиваются.
 - Приёмка: две задачи через ProjectLoopRunner с fake-провайдерами + restart/stale/tamper/failed/cancel. 41 backend PASS, 37 React PASS, build PASS. f455a53. Это не live Chrome приёмка.
 
-### B. Одно разрешение на работу по цели — ✅ offline слой, не интегрирован
+### B. Одно разрешение на работу по цели — ✅ интегрирован offline в рабочую ветку
 - Выбрать проект → написать цель → одно «Разрешить и запустить». Подготовку контекста Bridge выполняет сам.
 - GPT составляет план; host сам проверяет границы и пропускает обычные действия внутри разрешённой цели и безопасной копии. Штатный план не требует второй остановки. `requires_approval=false`, `change_size=small` и саморазрешение модели не являются разрешением.
 - Реальный submit (CDP/UIA `paste_and_send` и любой запуск Cursor CLI, включая ask/plan/execute) не выполняется, пока host не привязал живой grant к этому тексту. Прямой вызов адаптера и experiment-скрипт блокируются в коде. Process ARM и preview сами ничего не отправляют.
 - После Cursor host меряет фактический diff. Автопродолжение только внутри своих пределов: ≤5 явных файлов, ≤200 строк, ≤20000 байт. Иначе, а также если размер не измерить или файл вышел за область, результат не принимается и нужно новое решение владельца.
 - Повторный disposable hello не блокируется собственным `hello_dispatcher.txt`. Чужой незакоммиченный файл по-прежнему не перезаписывается.
 - Сохранены task/pin/копия/пути/срок, Stop, бюджет времени/executor и ≤3 task-related fix. Глобальный ARM не включён. Оригиналы и защищённый WIP не меняются. Uncertain send не повторяется. Рестарт разрешение не продолжает.
-- Приёмка offline в этой ветке: pytest consent/границы/send-gate + React vitest/build. Live не заявляется. В основной checkout не переносилось.
+- Интеграция: FF `4a2b0f4` → `1ce570ba` в `cursor/autonomous-project-loop-f69a`; rollback `backup/pre-single-grant-integration-4a2b0f4` + tag `rollback/pre-single-grant-20261107`. Offline приёмка после интеграции: 115 pytest + 37 React + build. Live не гоняли. Disposable E2E fixture: `work/e2e-single-grant-20261107/`.
 
 ### C. Восстановление после сбоев — ⬜
 - Различать: до отправки ничего не произошло / отправка подтверждена / результат действительно неизвестен.
@@ -45,11 +45,12 @@
 - Один слой → приёмка → MAP → локальный коммит. Без переписывания приложения целиком.
 - Не удалять данные/копии/историю и не ослаблять защиты. Перенос в оригиналы, push и новые Live Send — по отдельному разрешению.
 
-## 📍 Текущая готовность — 2026-11-05
+## 📍 Текущая готовность — 2026-11-07
 
 | Слой | Статус |
 |------|--------|
 | Offline supervisor (prep→plan→Cursor→checks→judge→≤3 fixes→report) | ✅ зелёный (pytest + fixture e2e) |
+| Single-grant (host bind + submit gate + Stop revoke) | ✅ offline интегрирован (`1ce570ba`); Live ⬜ |
 | Chrome teardown on Bridge close (owned only) | ✅ offline; live UI close не заявляется |
 | Live Send / полный auto ACK на реальном проекте | 🟡 нужен explicit permission |
 | SubRipper live | 🟡 условно: disposable copy + Live Send «да» + structured pytest |
