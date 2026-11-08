@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useRef,useState,type CSSProperties} from 'react';
 type Reply={ok:boolean;data:any;error?:{message:string}};
 declare global {interface Window {pywebview?:{api:Record<string,(...args:any[])=>Promise<Reply>>}}}
 export async function rpc(method:string,...args:any[]){
@@ -66,15 +66,39 @@ function needsGptConnect(snap:any){
  if(snap.gpt_status==='connected'||snap.connection.state==='connected')return false;
  return true;
 }
+const projectHues=[168,32,205,140,350,48,190,15,225,95];
+function projectHue(p:any){
+ const key=String(p?.project_id||p?.path||p?.id||'');let h=0;
+ for(const c of key)h=(h*31+c.charCodeAt(0))>>>0;
+ return projectHues[h%projectHues.length];
+}
+function initials(name:any){
+ const parts=String(name||'?').split(/[_\-\s.]+/).filter(Boolean);
+ return (parts.length>1?parts[0][0]+parts[1][0]:String(parts[0]||'?').slice(0,2)).toUpperCase();
+}
+function Avatar({project,big=false}:{project:any,big?:boolean}){
+ return <span className={'avatar'+(big?' big':'')} aria-hidden="true" style={{'--hue':projectHue(project)} as CSSProperties}>{initials(project?.name)}</span>;
+}
+function useJustConnected(tone:string){
+ const prev=useRef(tone),[flash,setFlash]=useState(false);
+ useEffect(()=>{
+  if(tone==='ok'&&prev.current!=='ok'&&prev.current!==''){setFlash(true);const t=setTimeout(()=>setFlash(false),900);prev.current=tone;return()=>clearTimeout(t);}
+  prev.current=tone;
+ },[tone]);
+ return flash;
+}
 function ConnectionStatus({snap}:{snap:any}){
  const gpt=gptLabel(snap), cursor=cursorLabel(snap);
+ const gptTone=connectionTone(gpt),cursorTone=connectionTone(cursor);
+ const gptFlash=useJustConnected(gptTone),cursorFlash=useJustConnected(cursorTone);
+ const connecting=snap.connection?.state==='connecting';
  const detail=snap.readiness_detail||{};
  const chat=detail.chat||{};
  const cdp=detail.cdp||{};
  return <section className="connection-status" aria-label="Статус подключения">
   <div className="connection-row">
-   <span className={'pill tone-'+connectionTone(gpt)} role="status">{gpt}</span>
-   <span className={'pill tone-'+connectionTone(cursor)} role="status">{cursor}</span>
+   <span className={'pill tone-'+gptTone+(connecting&&gptTone!=='ok'?' is-connecting':'')+(gptFlash?' just-connected':'')} role="status"><span className="led" aria-hidden="true"/>{gpt}</span>
+   <span className={'pill tone-'+cursorTone+(cursor==='Cursor: работает'?' is-working':'')+(cursorFlash?' just-connected':'')} role="status"><span className="led" aria-hidden="true"/>{cursor}</span>
   </div>
   {snap.fixture===false&&snap.backend_ok!==false&&snap.gpt_status==='connected'&&<p className="muted">Подключение фоновое — Chrome открывать не нужно.</p>}
   <details className="connection-tech">
@@ -256,7 +280,7 @@ export function App(){
  const finished=!!task&&['complete','done','failed','stopped','needs_user','error'].includes(task.state);
  const step=!selected?0:preview||snap.execution_plan||['planning','awaiting_plan'].includes(snap.task_permission?.stage)?2:snap.busy||finished?3:1;
  const addButton=(extra='')=><button className={'primary '+extra} disabled={pending||snap.busy||!!preview||snap.backend_ok===false} onClick={()=>void addProject()}>{addingNow?'Добавляю проект…':'+ Добавить проект'}</button>;
- return <><header><strong>{real?'Bridge · основной':'Bridge'}</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button></header>
+ return <><header><span className="logo" aria-hidden="true"><i/><i/></span><strong>{real?'Bridge · основной':'Bridge'}</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button></header>
  <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2>
  {snap.can_add_projects&&<section className="add-project" aria-label="Добавить проект">{addButton('add-main')}
   {addBlocked&&<p className="reason">{addBlocked}</p>}
@@ -268,12 +292,12 @@ export function App(){
    <button disabled={pending||snap.busy||!!preview||snap.backend_ok===false} onClick={()=>void registerProject(addPath)}>Добавить по пути</button></details>
  </section>}
  <p className="muted">{asideHint}</p>
- {activeProjects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>void switchProject(p)}><b>{p.name}</b><small>{p.source_origin?'Рабочая копия':'Локальный проект'}</small></button>)}
+ {activeProjects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>void switchProject(p)}><Avatar project={p}/><span className="pmeta"><b>{p.name}</b><small>{p.source_origin?'Рабочая копия':'Локальный проект'}</small></span></button>)}
  {!activeProjects.length&&<p className="muted">Пока нет проектов. Нажмите «+ Добавить проект».</p>}
  {archivedProjects.length>0&&<details><summary>Архив проектов ({archivedProjects.length})</summary>{archivedProjects.map((p:any)=><div key={p.id}><p>{p.name}</p><button disabled={snap.busy||pending} onClick={()=>void act('archive_project',p.id,false)}>Восстановить проект</button></div>)}</details>}
  {demoProjects.length>0&&<details className="demo-projects"><summary>Демонстрационные тесты</summary><p className="muted">Только история. Обычные задачи здесь не запускаются.</p>{demoProjects.map((p:any)=><div key={p.id}><small>{p.name}</small>{snap.tasks.filter((t:any)=>t.project===p.path).map((t:any)=><button className="history" key={t.id} onClick={()=>setView(t.id)}>{t.title||t.goal}</button>)}</div>)}</details>}
  </aside>
- <main><div className="heading"><div><h1>{selected?.name||'Проект не выбран'}</h1>{selected&&<><p className="muted">{selected.source_origin?'Работа в отдельной копии · оригинал сохранён':selected.path}</p><details><summary>О проекте: папки, инструкции, проверки</summary><p>Рабочая копия: {selected.path}</p>{selected.source_origin&&<p>Оригинал: {selected.source_origin}</p>}<p>{selected.profile?.stack?.join(' · ')}</p><p>Контекст: {selected.profile?.context_files?.join(', ')||'Файлы проекта'}</p><p>Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p><p>Cursor: новая сессия на задачу. История редактора не переносится.</p>{selected.accepted_version&&<p>Следующая задача продолжит принятую рабочую версию. Оригинал не изменён.</p>}{selected.profile?.source_has_uncommitted&&!selected.accepted_version&&<p className="warning">В оригинале есть незакоммиченные изменения. Код рабочей копии взят из последнего коммита; локальные инструкции учтены отдельно.</p>}<div className="project-tools"><button disabled={pending||snap.busy||!!preview} onClick={()=>void act('archive_project',selected.id,true)}>Убрать проект в архив</button></div></details></>}</div>
+ <main><div key={snap.selected||'none'} className={'heading project-head'+(selected?' has-project':'')} style={selected?{'--hue':projectHue(selected)} as CSSProperties:undefined}><div><div className="title-row">{selected&&<Avatar project={selected} big/>}<h1>{selected?.name||'Проект не выбран'}</h1></div>{selected&&<><p className="muted">{selected.source_origin?'Работа в отдельной копии · оригинал сохранён':selected.path}</p><details><summary>О проекте: папки, инструкции, проверки</summary><p>Рабочая копия: {selected.path}</p>{selected.source_origin&&<p>Оригинал: {selected.source_origin}</p>}<p>{selected.profile?.stack?.join(' · ')}</p><p>Контекст: {selected.profile?.context_files?.join(', ')||'Файлы проекта'}</p><p>Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p><p>Cursor: новая сессия на задачу. История редактора не переносится.</p>{selected.accepted_version&&<p>Следующая задача продолжит принятую рабочую версию. Оригинал не изменён.</p>}{selected.profile?.source_has_uncommitted&&!selected.accepted_version&&<p className="warning">В оригинале есть незакоммиченные изменения. Код рабочей копии взят из последнего коммита; локальные инструкции учтены отдельно.</p>}<div className="project-tools"><button disabled={pending||snap.busy||!!preview} onClick={()=>void act('archive_project',selected.id,true)}>Убрать проект в архив</button></div></details></>}</div>
  <div className="actions"><button className="primary" disabled={!!taskBlocked||pending} title={taskBlocked||'Новая задача в выбранном проекте'} onClick={()=>void newTask()}>+ Новая задача</button>{selected&&<button onClick={()=>setHistory(true)}>История задач ({activeTasks.length})</button>}<button onClick={()=>setLogs(true)}>Логи</button></div></div>
  {taskBlocked&&selected&&<p className="reason">«+ Новая задача»: {taskBlocked}</p>}
  <ol className="stepper" aria-label="Шаги">{steps.map((s,i)=><li key={s} className={i<step?'past':i===step?'now':''} aria-current={i===step?'step':undefined}><b>{i+1}</b>{s}</li>)}</ol>
@@ -299,7 +323,8 @@ export function App(){
  <details><summary>Подробная активность агентов</summary><ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol></details>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
  {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Результат</h2>{task.result_summary&&<><p><b>Что сделано:</b> {task.result_summary.done}</p><p><b>Что проверено:</b> {task.result_summary.checked}</p><p><b>Проблемы:</b> {task.result_summary.issues||'Не отмечены'}</p><p><b>Где результат:</b> {task.result_summary.result_path}</p>{task.result_summary.source_origin&&<p><b>Оригинал:</b> {task.result_summary.source_origin}</p>}<p><b>Готово к переносу в оригинал:</b> {task.result_summary.ready_to_promote?'Да':'Нет'}{task.result_summary.promote_note?' — '+task.result_summary.promote_note:''}</p></>}{task.reports.map((r:any,i:number)=><details key={i}><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section>}</main></div>
- {history&&<dialog open aria-label="История задач"><div className="heading"><h2>История задач · {selected?.name}</h2><button autoFocus onClick={()=>setHistory(false)}>Закрыть</button></div>
+ {history&&<div className="scrim" aria-hidden="true" onClick={()=>setHistory(false)}/>}
+ {history&&<dialog open className="drawer" aria-label="История задач"><div className="heading"><h2>История задач · {selected?.name}</h2><button autoFocus onClick={()=>setHistory(false)}>Закрыть</button></div>
   {activeTasks.map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>openTask(t.id)}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
   {!activeTasks.length&&<p className="muted">У этого проекта пока нет задач. Нажмите «+ Новая задача».</p>}
   {archivedTasks.length>0&&<details><summary>Архив задач ({archivedTasks.length})</summary>{archivedTasks.map((t:any)=><button className="history" key={t.id} onClick={()=>{setView(t.id);setHistory(false);}}>{t.title||t.goal}</button>)}</details>}
