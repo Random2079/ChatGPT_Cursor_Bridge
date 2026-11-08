@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import {afterEach,expect,test,vi} from 'vitest';
-import {cleanup,render,screen,fireEvent,waitFor} from '@testing-library/react';
+import {cleanup,render,screen,fireEvent,waitFor,within} from '@testing-library/react';
 import {App,copyToClipboard} from './App';
 afterEach(()=>{cleanup();delete window.pywebview;});
 function bridge(snapshot:any){
@@ -102,7 +102,8 @@ test('real disarmed displays verified Chrome and Stop only cancels current prepa
  expect(await screen.findByText(/GPT: подключён/)).toBeTruthy();
  expect(screen.getByText(/Cursor: доступен/)).toBeTruthy();
  expect(screen.getByText('Технические детали подключения')).toBeTruthy();
- expect(screen.getByText('Добавить копию')).toBeTruthy();
+ expect((screen.getByText('+ Добавить проект') as HTMLButtonElement).disabled).toBe(true);
+ expect(screen.getByText(/Сейчас выполняется задача. Добавить проект можно после/)).toBeTruthy();
  expect(screen.getByText('Отправка агентам не разрешена')).toBeTruthy();
  fireEvent.click(screen.getByText('Остановить'));
  await waitFor(()=>expect(calls.filter(x=>x[0]==='stop_task')).toHaveLength(1));
@@ -154,6 +155,7 @@ test('new task clears editor and adds a draft without prepare or confirm',async(
 test('history uses short title, full goal remains in tooltip',async()=>{
  const s={...state(),tasks:[{id:'old',title:'Проверка связки GPT → Cursor',goal:'VERY_LONG_MACHINE_PROTOCOL',state:'complete',project:'fixture'}]};
  bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('История задач (1)'));
  expect(await screen.findByText('Проверка связки GPT → Cursor')).toBeTruthy();
  expect(screen.queryByText('VERY_LONG_MACHINE_PROTOCOL')).toBeNull();
  expect(screen.getByTitle('VERY_LONG_MACHINE_PROTOCOL')).toBeTruthy();
@@ -342,11 +344,11 @@ test('product home does not silently select or edit a demo hello',async()=>{
  const s:any={...state(),fixture:false,user_projects_only:true,selected:'',default_goal:'',
  projects:[{id:'hello',name:'hello_old',path:'hello',demo:true}],tasks:[],can_add_projects:true};
  const calls=bridge(s);render(<App/>);
- expect(await screen.findByText('Сначала выберите проект')).toBeTruthy();
+ expect(await screen.findByText('Подключите проект')).toBeTruthy();
  expect((screen.getByText('+ Новая задача') as HTMLButtonElement).disabled).toBe(true);
  expect(screen.queryByLabelText('Что нужно сделать?')).toBeNull();
  expect(screen.getByText('Демонстрационные тесты')).toBeTruthy();
- fireEvent.click(screen.getByText('Выбрать папку'));
+ fireEvent.click(screen.getAllByText('+ Добавить проект')[0]);
  await waitFor(()=>expect(calls.some(x=>x[0]==='choose_project_folder')).toBe(true));
  expect(calls.some(x=>['prepare_task','request_plan'].includes(x[0]))).toBe(false);
 });
@@ -405,7 +407,7 @@ test('action error stays readable across healthy background polls',async()=>{
   if(key==='choose_project_folder')return {ok:false,error:{message:'Папка недоступна'}};
   return {ok:true,data:{}};
  })});window.pywebview={api};render(<App/>);
- fireEvent.click(await screen.findByText('Выбрать папку'));
+ fireEvent.click(await screen.findByText('+ Добавить проект'));
  expect(await screen.findByRole('alert')).toBeTruthy();
  await new Promise(resolve=>setTimeout(resolve,650));
  expect(screen.getByRole('alert').textContent).toContain('Папка недоступна');
@@ -446,6 +448,7 @@ test('tasks from another work copy stay under one logical project and focus is r
  const s:any={...state(),projects:[{id:'demo',name:'Проект',path:'copy-a',project_id:'original'}],
   tasks:[{id:'task-b',title:'Задача из второй копии',goal:'Fix B',state:'draft',project:'copy-b',project_id:'original'}]};
  const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('История задач (1)'));
  fireEvent.click(await screen.findByText('Задача из второй копии'));
  await waitFor(()=>expect(calls.some(x=>x[0]==='focus_task'&&x[1]==='task-b')).toBe(true));
 });
@@ -480,4 +483,74 @@ test('accepting a result is explicit and only stores an internal base, never sen
  vi.mocked(window.confirm).mockReturnValue(true);fireEvent.click(button);
  await waitFor(()=>expect(accepted).toHaveBeenCalledWith('finished',true));
  vi.mocked(window.confirm).mockRestore();
+});
+
+function addBridge(s:any,folder='C:\\Work\\NewApp'){
+ const calls:any[]=[];
+ window.pywebview={api:new Proxy({},{get:(_,key:string)=>vi.fn(async(...args:any[])=>{
+  calls.push([key,...args]);
+  if(key==='get_snapshot')return {ok:true,data:s};
+  if(key==='get_events')return {ok:true,data:[]};
+  if(key==='choose_project_folder')return {ok:true,data:{path:folder}};
+  if(key==='add_local_project'){Object.assign(s,{busy:true,operation_id:'add-op',message:'Готовлю disposable-копию проекта.'});return {ok:true,data:{operation_id:'add-op'}};}
+  return {ok:true,data:{}};
+ })}) as any};
+ return calls;
+}
+const home=()=>({...state(),fixture:false,user_projects_only:true,can_add_projects:true,selected:'',default_goal:'',
+ projects:[{id:'hello',name:'hello',path:'hello',demo:true}],tasks:[]});
+
+test('one click adds a Windows folder as a separate project and reports success',async()=>{
+ const s:any=home();const calls=addBridge(s);render(<App/>);
+ expect(await screen.findByText('Подключите проект')).toBeTruthy();
+ fireEvent.click(screen.getAllByText('+ Добавить проект')[0]);
+ await waitFor(()=>expect(calls.some(x=>x[0]==='add_local_project'&&x[1]==='C:\\Work\\NewApp')).toBe(true));
+ expect(await screen.findByText(/Создаю рабочую копию: C:\\Work\\NewApp/)).toBeTruthy();
+ Object.assign(s,{busy:false,selected:'new',message:'Подключён проект «NewApp».',
+  projects:[...s.projects,{id:'new',name:'NewApp',path:'copy',source_origin:'C:\\Work\\NewApp'}]});
+ expect(await screen.findByText(/Проект «NewApp» подключён и выбран/)).toBeTruthy();
+ expect(screen.getByLabelText('Что нужно сделать?')).toBeTruthy();
+ expect((screen.getByText('+ Новая задача') as HTMLButtonElement).disabled).toBe(false);
+ expect(calls.filter(x=>x[0]==='add_local_project')).toHaveLength(1);
+ expect(calls.some(x=>['prepare_task','request_plan','confirm_start'].includes(x[0]))).toBe(false);
+});
+
+test('failed copy and empty manual path are explained next to the add button',async()=>{
+ const s:any=home();const calls=addBridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Указать путь вручную'));
+ fireEvent.click(screen.getByText('Добавить по пути'));
+ expect((await screen.findByRole('alert')).textContent).toContain('Укажите путь к папке проекта');
+ expect(calls.some(x=>x[0]==='add_local_project')).toBe(false);
+ fireEvent.change(screen.getByLabelText('Путь к папке проекта'),{target:{value:'C:\\Missing'}});
+ fireEvent.click(screen.getByText('Добавить по пути'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='add_local_project'&&x[1]==='C:\\Missing')).toBe(true));
+ Object.assign(s,{busy:false,message:'Нужна существующая локальная папка проекта'});
+ await waitFor(()=>expect(screen.getByRole('alert').textContent).toContain('Нужна существующая локальная папка проекта'));
+ expect((screen.getAllByText('+ Добавить проект')[0] as HTMLButtonElement).disabled).toBe(false);
+});
+
+test('prepared launch blocks adding with a visible reason and a cancel action',async()=>{
+ const s:any={...state(),fixture:false,user_projects_only:true,can_add_projects:true,can_request_plan:true,
+  preview:{preview_id:'p',project:'fixture',goal:'Old',test_cmd:'python check.py',allowed_paths:[],dirty_paths:[],omissions:[],payload:'ctx'}};
+ const calls=bridge(s);render(<App/>);
+ const add=await screen.findByText('+ Добавить проект') as HTMLButtonElement;
+ expect(add.disabled).toBe(true);
+ expect(screen.getByText(/Подготовлен запуск задачи/)).toBeTruthy();
+ expect(screen.getByText(/«\+ Новая задача»: Сначала разрешите или отмените/)).toBeTruthy();
+ fireEvent.click(screen.getByText('Отменить подготовленный запуск'));
+ await waitFor(()=>expect(calls.some(x=>x[0]==='stop_task'&&x[1]==='op')).toBe(true));
+ expect(calls.some(x=>['request_plan','confirm_start','add_local_project'].includes(x[0]))).toBe(false);
+});
+
+test('task history opens separately and the task opens on the main screen',async()=>{
+ const s={...state(),tasks:[{id:'t1',title:'Старая задача',goal:'G',state:'complete',project:'fixture'}]};
+ const calls=bridge(s);render(<App/>);
+ await screen.findByText('Начать работу');
+ expect(screen.queryByText('Старая задача')).toBeNull();
+ expect(screen.getByRole('list',{name:'Шаги'}).textContent).toContain('Задача');
+ fireEvent.click(screen.getByText('История задач (1)'));
+ fireEvent.click(within(screen.getByRole('dialog',{name:'История задач'})).getByText('Старая задача'));
+ expect(screen.queryByRole('dialog')).toBeNull();
+ await waitFor(()=>expect(calls.some(x=>x[0]==='focus_task'&&x[1]==='t1')).toBe(true));
+ expect(calls.some(x=>['prepare_task','confirm_start'].includes(x[0]))).toBe(false);
 });

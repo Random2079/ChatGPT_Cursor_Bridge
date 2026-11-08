@@ -120,6 +120,37 @@ def test_folder_picker_rpc_is_readonly(tmp_path):
     finally:s.close()
 
 
+def test_add_project_button_rpc_chain_registers_plain_windows_folder(tmp_path):
+    """Same RPC chain as «+ Добавить проект»: chooser → add_local_project → new selected project."""
+    folder=tmp_path/'Мой проект';folder.mkdir()
+    (folder/'app.py').write_text('print("hi")\n',encoding='utf-8')
+    (folder/'README.md').write_text('# Plain folder, no git',encoding='utf-8')
+    before={p.name:p.read_bytes() for p in folder.iterdir()}
+    root=tmp_path/'sandbox';s=make(root)
+    try:
+        api=DesktopApi(s,on_choose_folder=lambda:str(folder))
+        known={x['id'] for x in s.get_snapshot()['projects']}
+        chosen=api.choose_project_folder()['data']['path']
+        reply=api.add_local_project(chosen)
+        assert reply['ok'] and reply['data']['operation_id']==s.get_snapshot()['operation_id']
+        until(lambda:not s.busy)
+        snap=s.get_snapshot()
+        new=[x for x in snap['projects'] if x['id'] not in known]
+        assert len(new)==1 and new[0]['source_origin']==str(folder.resolve())
+        assert snap['selected']==new[0]['id'] and snap['message'].startswith('Подключён проект')
+        assert Path(new[0]['path']).is_dir() and Path(new[0]['path'])!=folder
+        assert api.begin_task(new[0]['id'])['ok'] and s.current_task is None
+        assert api.add_local_project(chosen)['data']['existing'] is True and not s.busy
+        rows=[x for x in s.get_snapshot()['projects'] if x['source_origin']==str(folder.resolve())]
+        assert len(rows)==1 and s.get_snapshot()['selected']==new[0]['id']
+        assert {p.name:p.read_bytes() for p in folder.iterdir()}==before
+    finally:s.close()
+    restarted=make(root)
+    try:
+        assert any(x['source_origin']==str(folder.resolve()) for x in restarted.get_snapshot()['projects'])
+    finally:restarted.close()
+
+
 def test_empty_fallback_does_not_pass_by_checking_itself(tmp_path):
     project=tmp_path/'empty';project.mkdir()
     cmd=ensure_host_check(project)

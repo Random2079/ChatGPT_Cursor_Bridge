@@ -102,6 +102,14 @@ function consentNote(snap:any){
  if(snap.readiness==='blocked')return 'Запуск заблокирован legacy uncertain/pending. Preview можно смотреть; Send запрещён.';
  return 'До 60 минут и 6 запусков. Disposable hello. Live Send DISARMED — подтверждение preview ≠ разрешение на отправку.';
 }
+function sameFolder(a:any,b:any){
+ const norm=(v:any)=>typeof v==='string'?v.trim().replace(/\//g,'\\').replace(/\\+$/,'').toLowerCase():'';
+ return !!norm(a)&&norm(a)===norm(b);
+}
+function errorText(e:any){return e instanceof Error?e.message:String(e);}
+const steps=['Проект','Задача','Разрешение','Результат'];
+const stepHints=['Добавьте папку проекта или выберите проект в списке.','Опишите задачу и подготовьте контекст.','Проверьте контекст и дайте разрешение на эту задачу.','Ход работы и итог — в блоке «Текущая работа» ниже.'];
+type AddState={phase:'choosing'|'adding'|'done'|'error',text:string,path?:string,op?:string};
 export async function copyToClipboard(text:string){
  if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return;}catch{/* WebView may deny browser clipboard. */}}
  const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';
@@ -117,7 +125,7 @@ export function App(){
  const [draftMode,setDraftMode]=useState(false);
  const [copied,setCopied]=useState(''),[copying,setCopying]=useState(false);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
- const [addPath,setAddPath]=useState('');
+ const [addPath,setAddPath]=useState(''),[adding,setAdding]=useState<AddState|null>(null),[manualAdd,setManualAdd]=useState(false),[history,setHistory]=useState(false);
  const cursor=useRef(0),viewed=useRef<string|null>(null),doing=useRef(false),confirmId=useRef(''),goalInit=useRef(false);
  viewed.current=view;
  useEffect(()=>{
@@ -152,23 +160,39 @@ export function App(){
   return()=>{live=false;clearTimeout(timer);window.removeEventListener('pywebviewready',ready);};
  },[]);
  useEffect(()=>{if(snap?.backend_ok===true)void rpc('ui_ready').catch(()=>{});},[snap?.backend_ok]);
- useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
+ useEffect(()=>{function key(e:KeyboardEvent){if(e.key==='Escape'){setLogs(false);setHistory(false);setMenu(false);}}window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key);},[]);
+ useEffect(()=>{
+  // A background add finishes when its own operation is no longer busy; older poll snapshots carry another operation id.
+  if(!snap||adding?.phase!=='adding'||!adding.op||snap.busy||snap.operation_id!==adding.op)return;
+  const added=snap.projects.find((p:any)=>p.id===snap.selected);
+  if(sameFolder(added?.source_origin,adding.path)||String(snap.message||'').startsWith('Подключён проект')){
+   goalInit.current=true;setGoal('');setDraftMode(false);setView(null);setTask(null);
+   setAdding({phase:'done',text:`Проект «${added?.name||'новый'}» подключён и выбран. Опишите задачу в поле «Что нужно сделать?».`});
+  }else setAdding({phase:'error',text:snap.message||'Не удалось добавить проект. Подробности — в логах.'});
+ },[snap,adding]);
  async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setError('');try{const result=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return result;}catch(e){setError(String(e));}finally{doing.current=false;setPending(false);}}
+ async function quietAct(method:string,...args:any[]):Promise<{data?:any,error?:string}>{
+  if(doing.current)return {error:'Дождитесь завершения предыдущего действия.'};
+  doing.current=true;setPending(true);
+  try{const data=await rpc(method,...args);setSnap(await rpc('get_snapshot'));return {data};}
+  catch(e){return {error:errorText(e)};}finally{doing.current=false;setPending(false);}
+ }
  async function keepDraft(){
   if(dirtyGoal.current&&goal.trim()&&!view&&!snap.preview){const result=await act('add_task',snap.selected,goal);if(!result)return false;}
   dirtyGoal.current=false;return true;
  }
  async function newTask(){
   if(dirtyGoal.current&&!await keepDraft())return;
-  goalInit.current=true;setView(null);setTask(null);setGoal('');setDraftMode(!snap.user_projects_only);setCopied('');setMenu(false);
+  goalInit.current=true;setView(null);setTask(null);setGoal('');setDraftMode(!snap.user_projects_only);setCopied('');setMenu(false);setAdding(null);
   if(snap.user_projects_only)await act('begin_task',snap.selected);
  }
  async function switchProject(p:any){
   if(!await keepDraft())return;
   const result=await act('select_project',p.id);
-  if(result){goalInit.current=true;setGoal('');setDraftMode(false);setView(null);setTask(null);setMenu(false);}
+  if(result){goalInit.current=true;setGoal('');setDraftMode(false);setView(null);setTask(null);setMenu(false);setAdding(null);}
  }
  async function prepareCurrent(){
+  setAdding(null);
   if(snap.user_projects_only){
    const draft=await act('add_task',snap.selected,goal);
    if(!draft?.task_id)return;
@@ -176,7 +200,26 @@ export function App(){
    await act('prepare_task',snap.selected,goal,draft.task_id);
   }else await act('prepare_task',snap.selected,goal);
  }
- async function browseProject(){const result=await act('choose_project_folder');if(result?.path)setAddPath(result.path);}
+ async function registerProject(raw:string){
+  const path=raw.trim();
+  if(!path){setAdding({phase:'error',text:'Укажите путь к папке проекта.'});return;}
+  if(!await keepDraft())return;
+  setAdding({phase:'adding',path,text:`Создаю рабочую копию: ${path}. Оригинал не меняется.`});
+  const r=await quietAct('add_local_project',path);
+  if(r.error){setAdding({phase:'error',path,text:r.error});return;}
+  setAddPath('');setManualAdd(false);setMenu(false);
+  if(r.data?.existing){goalInit.current=true;setGoal('');setDraftMode(false);setView(null);setTask(null);
+   setAdding({phase:'done',text:'Этот проект уже подключён — он выбран в списке.'});return;}
+  setAdding({phase:'adding',path,op:r.data?.operation_id,text:`Создаю рабочую копию: ${path}. Оригинал не меняется.`});
+ }
+ async function addProject(){
+  setAdding({phase:'choosing',text:'Выберите папку проекта в открывшемся окне Windows.'});
+  const r=await quietAct('choose_project_folder');
+  if(r.error){setAdding({phase:'error',text:r.error});if(/вручную/.test(r.error))setManualAdd(true);return;}
+  if(!r.data?.path){setAdding(null);return;}
+  await registerProject(r.data.path);
+ }
+ function openTask(id:string){setView(id);if(!snap.busy)void act('focus_task',id);setMenu(false);setHistory(false);}
 
  async function addDraft(){const result=await act('add_task',snap.selected,goal);if(result?.task_id){dirtyGoal.current=false;setView(result.task_id);setDraftMode(false);}}
  async function removeTask(){if(!task||!window.confirm('Удалить эту задачу из истории? Файлы проекта останутся.'))return;
@@ -202,25 +245,44 @@ export function App(){
  const scopedFlow=real&&snap.can_request_plan;
  const canPlan=scopedFlow&&snap.planning_ready&&!snap.launch_target_error&&preview?.project===selected?.path&&snap.backend_ok!==false;
  const canProceed=scopedFlow?canPlan:canLaunch;
- const asideHint=real?'Изменения в рабочей копии. Оригинал сохранён.':'Изолированные примеры R1';
- return <><header><strong>{real?'Bridge · основной':'Bridge'}</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты и история</button></header>
- <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2><button disabled={snap.busy||pending||!!preview||!selected||selected.demo||selected.archived} onClick={()=>void newTask()}>+ Новая задача</button><p className="muted">{asideHint}</p>
+ const asideHint=real?'Каждый проект работает в своей рабочей копии. Оригинал не меняется.':'Изолированные примеры R1';
+ const addingNow=adding?.phase==='adding'||adding?.phase==='choosing';
+ const addBlocked=snap.backend_ok===false?'Нет связи с приложением. Дождитесь восстановления или переоткройте Bridge.'
+  :addingNow?'':snap.busy?'Сейчас выполняется задача. Добавить проект можно после её завершения или после «Остановить».'
+  :preview?'Подготовлен запуск задачи. Разрешите его или отмените — затем добавьте проект.':'';
+ const taskBlocked=!selected?'Сначала добавьте или выберите проект.':selected.demo||selected.archived?'В этом проекте задачи не создаются.'
+  :snap.busy?'Дождитесь завершения текущей задачи или остановите её.':preview?'Сначала разрешите или отмените подготовленный запуск.':'';
+ const activeTasks=projectTasks.filter((t:any)=>!t.archived),archivedTasks=projectTasks.filter((t:any)=>t.archived);
+ const finished=!!task&&['complete','done','failed','stopped','needs_user','error'].includes(task.state);
+ const step=!selected?0:preview||snap.execution_plan||['planning','awaiting_plan'].includes(snap.task_permission?.stage)?2:snap.busy||finished?3:1;
+ const addButton=(extra='')=><button className={'primary '+extra} disabled={pending||snap.busy||!!preview||snap.backend_ok===false} onClick={()=>void addProject()}>{addingNow?'Добавляю проект…':'+ Добавить проект'}</button>;
+ return <><header><strong>{real?'Bridge · основной':'Bridge'}</strong><span className="fixture">{modeBadge(snap)}</span><button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button></header>
+ <div className="layout"><aside className={menu?'open':''}><h2>Мои проекты</h2>
+ {snap.can_add_projects&&<section className="add-project" aria-label="Добавить проект">{addButton('add-main')}
+  {addBlocked&&<p className="reason">{addBlocked}</p>}
+  {addBlocked&&preview&&!snap.busy&&<button className="link" disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отменить подготовленный запуск</button>}
+  {adding&&<p className={'add-status tone-'+(adding.phase==='error'?'bad':adding.phase==='done'?'ok':'warn')} role={adding.phase==='error'?'alert':'status'}>{adding.text}</p>}
+  <p className="muted">Выберите папку с кодом на компьютере. Bridge сделает отдельную рабочую копию; ничего не отправляется.</p>
+  <details open={manualAdd} onToggle={e=>setManualAdd((e.target as HTMLDetailsElement).open)}><summary>Указать путь вручную</summary>
+   <label htmlFor="add-path">Путь к папке проекта</label><input id="add-path" value={addPath} disabled={pending||addingNow} placeholder="C:\\path\\to\\project" onChange={e=>setAddPath(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!addBlocked)void registerProject(addPath);}}/>
+   <button disabled={pending||snap.busy||!!preview||snap.backend_ok===false} onClick={()=>void registerProject(addPath)}>Добавить по пути</button></details>
+ </section>}
+ <p className="muted">{asideHint}</p>
  {activeProjects.map((p:any)=><button key={p.id} className={'project '+(p.id===snap.selected?'selected':'')} disabled={snap.busy||pending} onClick={()=>void switchProject(p)}><b>{p.name}</b><small>{p.source_origin?'Рабочая копия':'Локальный проект'}</small></button>)}
- {!activeProjects.length&&<p className="muted">Добавьте существующий проект, чтобы создать задачу.</p>}
+ {!activeProjects.length&&<p className="muted">Пока нет проектов. Нажмите «+ Добавить проект».</p>}
  {archivedProjects.length>0&&<details><summary>Архив проектов ({archivedProjects.length})</summary>{archivedProjects.map((p:any)=><div key={p.id}><p>{p.name}</p><button disabled={snap.busy||pending} onClick={()=>void act('archive_project',p.id,false)}>Восстановить проект</button></div>)}</details>}
  {demoProjects.length>0&&<details className="demo-projects"><summary>Демонстрационные тесты</summary><p className="muted">Только история. Обычные задачи здесь не запускаются.</p>{demoProjects.map((p:any)=><div key={p.id}><small>{p.name}</small>{snap.tasks.filter((t:any)=>t.project===p.path).map((t:any)=><button className="history" key={t.id} onClick={()=>setView(t.id)}>{t.title||t.goal}</button>)}</div>)}</details>}
- {snap.can_add_projects&&<section className="add-project"><h2>Добавить проект</h2><label htmlFor="add-path">Папка существующего проекта</label><input id="add-path" value={addPath} disabled={snap.busy||pending} placeholder="C:\\path\\to\\project" onChange={e=>setAddPath(e.target.value)}/><button disabled={snap.busy||pending} onClick={()=>void browseProject()}>Выбрать папку</button><button disabled={snap.busy||pending||!addPath.trim()||!!preview} onClick={()=>{const path=addPath.trim();setAddPath('');void act('add_local_project',path);}}>Добавить копию</button><p className="muted">Выберите папку с кодом или локальный Git-клон. Bridge создаст отдельную рабочую копию и прочитает инструкции проекта. Отправок при добавлении нет.</p></section>}
- <h2 className="history-title">История задач</h2>{projectTasks.filter((t:any)=>!t.archived).map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>{setView(t.id);if(!snap.busy)void act('focus_task',t.id);setMenu(false);}}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
- {!projectTasks.filter((t:any)=>!t.archived).length&&<p className="muted">Задачи выбранного проекта появятся здесь.</p>}
- {projectTasks.some((t:any)=>t.archived)&&<details><summary>Архив задач</summary>{projectTasks.filter((t:any)=>t.archived).map((t:any)=><button className="history" key={t.id} onClick={()=>setView(t.id)}>{t.title||t.goal}</button>)}</details>}</aside>
- <main><div className="heading"><div><h1>{selected?.name||'Выберите проект'}</h1>{selected&&<><p className="muted">{selected.source_origin?'Работа в отдельной копии · оригинал сохранён':selected.path}</p><details><summary>Папки и инструкции проекта</summary><p>Рабочая копия: {selected.path}</p>{selected.source_origin&&<p>Оригинал: {selected.source_origin}</p>}<p>{selected.profile?.stack?.join(' · ')}</p><p>Контекст: {selected.profile?.context_files?.join(', ')||'Файлы проекта'}</p><p>Cursor: новая сессия на задачу. История редактора не переносится.</p>{selected.accepted_version&&<p>Следующая задача продолжит принятую рабочую версию. Оригинал не изменён.</p>}{selected.profile?.source_has_uncommitted&&!selected.accepted_version&&<p className="warning">В оригинале есть незакоммиченные изменения. Код рабочей копии взят из последнего коммита; локальные инструкции учтены отдельно.</p>}</details></>}</div><div className="actions"><button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button><button onClick={()=>setLogs(true)}>Логи</button></div></div>
+ </aside>
+ <main><div className="heading"><div><h1>{selected?.name||'Проект не выбран'}</h1>{selected&&<><p className="muted">{selected.source_origin?'Работа в отдельной копии · оригинал сохранён':selected.path}</p><details><summary>О проекте: папки, инструкции, проверки</summary><p>Рабочая копия: {selected.path}</p>{selected.source_origin&&<p>Оригинал: {selected.source_origin}</p>}<p>{selected.profile?.stack?.join(' · ')}</p><p>Контекст: {selected.profile?.context_files?.join(', ')||'Файлы проекта'}</p><p>Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p><p>Cursor: новая сессия на задачу. История редактора не переносится.</p>{selected.accepted_version&&<p>Следующая задача продолжит принятую рабочую версию. Оригинал не изменён.</p>}{selected.profile?.source_has_uncommitted&&!selected.accepted_version&&<p className="warning">В оригинале есть незакоммиченные изменения. Код рабочей копии взят из последнего коммита; локальные инструкции учтены отдельно.</p>}<div className="project-tools"><button disabled={pending||snap.busy||!!preview} onClick={()=>void act('archive_project',selected.id,true)}>Убрать проект в архив</button></div></details></>}</div>
+ <div className="actions"><button className="primary" disabled={!!taskBlocked||pending} title={taskBlocked||'Новая задача в выбранном проекте'} onClick={()=>void newTask()}>+ Новая задача</button>{selected&&<button onClick={()=>setHistory(true)}>История задач ({activeTasks.length})</button>}<button onClick={()=>setLogs(true)}>Логи</button></div></div>
+ {taskBlocked&&selected&&<p className="reason">«+ Новая задача»: {taskBlocked}</p>}
+ <ol className="stepper" aria-label="Шаги">{steps.map((s,i)=><li key={s} className={i<step?'past':i===step?'now':''} aria-current={i===step?'step':undefined}><b>{i+1}</b>{s}</li>)}</ol>
+ <p className="muted step-hint">{stepHints[step]}</p>
  {error&&<p className="error" role="alert">{error}</p>}
  {copied&&<p role="status">{copied}</p>}
- {selected&&<div className="project-tools"><button disabled={pending||snap.busy||!!preview} onClick={()=>void act('archive_project',selected.id,true)}>Убрать проект в архив</button></div>}
  <ConnectionStatus snap={snap}/>
  {snap.connection&&<div className="actions"><p role="status">{snap.connection.state==='connected'||snap.gpt_status==='connected'?(snap.user_projects_only?'GPT подключён. Браузер работает в фоне.':'GPT подключён.'):snap.user_projects_only?(snap.connection.state==='failed'?'Не удалось подключить браузер GPT. Повторите подключение; подробности доступны в журнале.':snap.connection.message):snap.connection.message}</p>{needsGptConnect(snap)&&<button disabled={pending||snap.busy||snap.connection.state==='connecting'} onClick={()=>void act('ensure_connection')}>{snap.connection.state==='connecting'?'Подключаю GPT…':'Подключить GPT'}</button>}{['login_required','not_ready'].includes(snap.connection.state)&&<button disabled={pending||snap.busy} onClick={()=>void act('open_gpt_login')}>Открыть GPT для входа</button>}</div>}
- {selected&&<details><summary>Проверки и область изменений</summary><p className="muted">Проверка: <code>{selected.test_cmd||'—'}</code> · пути: {(selected.allowed_paths||[]).slice(0,8).join(', ')||'—'}{(selected.allowed_paths||[]).length>8?'…':''}</p></details>}
- {!selected&&<section className="empty-state"><h2>Сначала выберите проект</h2><p>Подключите папку существующего проекта слева. Затем создайте задачу внутри него.</p></section>}
+ {!selected&&<section className="empty-state"><h2>Подключите проект</h2><ol><li>Нажмите «+ Добавить проект» и выберите папку с кодом — Bridge сделает рабочую копию, оригинал не меняется.</li><li>Опишите задачу.</li><li>Проверьте контекст и разрешите запуск.</li><li>Смотрите результат и принимайте его.</li></ol>{snap.can_add_projects&&<div className="actions">{addButton()}{addBlocked&&<span className="reason">{addBlocked}</span>}</div>}{activeProjects.length>0&&<p className="muted">Уже подключённые проекты — в списке слева.</p>}</section>}
  {selected&&!snap.busy&&!preview&&!view&&<section><p className="task-project">Новая задача для <b>{selected.name}</b></p><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" disabled={pending} value={goal} maxLength={10000} onChange={e=>{goalInit.current=true;setGoal(e.target.value);dirtyGoal.current=true;}}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void prepareCurrent();}}}>{draftMode?'Добавить задачу':scopedFlow?'Подготовить контекст':'Начать работу'}</button>{snap.user_projects_only&&<button disabled={pending||!goal.trim()} onClick={()=>void addDraft()}>Сохранить черновик</button>}<span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {preview&&<section className="consent" aria-label="Подтверждение запуска"><h2>{canProceed?scopedFlow?'Контекст готов. Разрешите отправку задачи':'Проверьте запуск':'Контекст готов — запуск пока заблокирован'}</h2><p>{preview.goal}</p><div className="preview-project"><small>Изменения будут в проекте</small><h2>{preview.project_name||selected?.name}</h2><p>{preview.project}</p></div><p>Что сделать: {preview.goal}</p>{preview.test_cmd.includes('bridge_host_check')&&<p className="warning">Доступна только базовая проверка кода. Функциональные тесты проекта не найдены; это ограничение проверки результата.</p>}<p>После разрешения GPT составит план. Обычные действия внутри этой копии и разрешённых файлов продолжатся сами. Если план крупный, шире разрешения или опасный, понадобится ещё одно решение.</p><details><summary>Контекст, проверки и ограничения</summary><p><b>Чат:</b> {preview.chrome_session_id} {real?'(выбранный pin)':'(тестовый)'}</p><p><b>Проверка:</b> <code>{preview.test_cmd}</code></p><p><b>Разрешённые файлы:</b> {preview.allowed_paths.join(', ')}</p><p><b>Защищённые изменения:</b> {preview.dirty_paths.join(', ')||'Нет'}</p></details><p>{consentNote(snap)}</p>
  {snap.blocked_send?.state==='uncertain'&&<div role="alert"><p>Прежняя отправка в этот чат не подтверждена. Разрешение новой задачи не снимает эту блокировку.</p><details><summary>Подробности прежней попытки</summary><pre>{snap.blocked_send.detail}</pre></details><button disabled={pending||snap.busy} onClick={()=>{if(window.confirm('Вы лично проверили выбранный чат ChatGPT? Завершить старую попытку без повтора и без отметки об успешной доставке?'))void act('finish_checked_send',snap.blocked_send.digest,true);}}>Чат проверен — завершить старую попытку</button></div>}
@@ -228,7 +290,7 @@ export function App(){
  <details><summary>Пропуски контекста ({(preview.omissions||[]).length})</summary><pre>{(preview.omissions||[]).map((o:any)=>`${o.path}: ${o.reason}`).join('\n')||'Нет'}</pre></details><details><summary>Точный контекст</summary><pre>{preview.payload}</pre></details>
  <div className="actions"><button className="primary" disabled={pending||!canProceed} onClick={()=>{confirmId.current ||= crypto.randomUUID();if(scopedFlow){void act('request_plan',preview.preview_id,confirmId.current,true);}else{void act('confirm_start',preview.preview_id,confirmId.current);}}}>{scopedFlow?'Разрешить и запустить':canLaunch?'Подтвердить и запустить':!snap.live_send_armed?'Нет разрешения на отправку':'Устраните причины блокировки'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
  {snap.execution_plan&&<section className="consent" aria-label="План GPT"><h2>План GPT</h2><p><b>Проект:</b> {snap.execution_plan.project}</p><p>{snap.execution_plan.summary}</p>{snap.execution_plan.purpose&&<p><b>Зачем:</b> {snap.execution_plan.purpose}</p>}{snap.execution_plan.expected_result&&<p><b>Ожидаемый результат:</b> {snap.execution_plan.expected_result}</p>}{snap.execution_plan.risks?.length>0&&<div><b>Возможные сложности:</b><ul>{snap.execution_plan.risks.map((r:string,i:number)=><li key={i}>{r}</li>)}</ul></div>}<ol>{snap.execution_plan.steps.map((s:string,i:number)=><li key={i}>{s}</li>)}</ol><p><b>Изменяемые файлы:</b> {snap.execution_plan.files.join(', ')}</p><p><b>Проверка:</b> <code>{snap.execution_plan.test_cmd}</code></p><details><summary>Техническое задание</summary><pre>{snap.execution_plan.instruction||'Подробная инструкция отсутствует в сохранённом плане.'}</pre></details>{snap.execution_plan.owner_reason&&<p role="alert">{snap.execution_plan.owner_reason}</p>}<p>Этот план выходит за текущее разрешение. Одно решение ниже относится только к нему. Остановить отзывает разрешение целиком.</p><div className="actions"><button className="primary" disabled={pending||snap.stopping} onClick={()=>void act('approve_plan',snap.execution_plan.id,snap.operation_id,true)}>Одобрить план и запустить</button><button disabled={pending||snap.stopping} onClick={()=>void act('stop_task',snap.operation_id)}>Отклонить и остановить</button></div></section>}
- <section className="work"><div className="heading"><h2>Текущая работа</h2>{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}</div>
+ {(selected||snap.busy||view||task)&&<section className="work"><div className="heading"><h2>{view?'Задача из истории':'Текущая работа'}</h2><div className="actions">{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}<button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button></div></div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
  {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.title}</p>{view&&<p>{task.goal}</p>}
  <div className="actions">{task.state==='draft'&&!task.archived&&(task.project_id||task.project)===(selected?.project_id||selected?.path)&&!preview&&<button className="primary" disabled={snap.busy||pending} onClick={()=>{setView(null);void act('prepare_task',snap.selected,task.goal,task.id);}}>Подготовить запуск</button>}
@@ -236,6 +298,11 @@ export function App(){
  <button disabled={snap.busy||pending} onClick={()=>void act('archive_task',task.id,!task.archived)}>{task.archived?'Восстановить задачу':'В архив'}</button><button disabled={snap.busy||pending||!['draft','complete','done','needs_user','stopped','failed','error'].includes(task.state)} onClick={()=>void removeTask()}>Удалить задачу</button></div><p>{task.result_summary?.done||task.reason||task.error}</p><ul className="stages">{task.stages.map((s:any)=><li key={s.id} data-status={s.status}><span>{s.title}</span><b>{labels[s.status]}</b></li>)}</ul></>}
  <details><summary>Подробная активность агентов</summary><ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol></details>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
- {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Результат</h2>{task.result_summary&&<><p><b>Что сделано:</b> {task.result_summary.done}</p><p><b>Что проверено:</b> {task.result_summary.checked}</p><p><b>Проблемы:</b> {task.result_summary.issues||'Не отмечены'}</p><p><b>Где результат:</b> {task.result_summary.result_path}</p>{task.result_summary.source_origin&&<p><b>Оригинал:</b> {task.result_summary.source_origin}</p>}<p><b>Готово к переносу в оригинал:</b> {task.result_summary.ready_to_promote?'Да':'Нет'}{task.result_summary.promote_note?' — '+task.result_summary.promote_note:''}</p></>}{task.reports.map((r:any,i:number)=><details key={i}><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section></main></div>
+ {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Результат</h2>{task.result_summary&&<><p><b>Что сделано:</b> {task.result_summary.done}</p><p><b>Что проверено:</b> {task.result_summary.checked}</p><p><b>Проблемы:</b> {task.result_summary.issues||'Не отмечены'}</p><p><b>Где результат:</b> {task.result_summary.result_path}</p>{task.result_summary.source_origin&&<p><b>Оригинал:</b> {task.result_summary.source_origin}</p>}<p><b>Готово к переносу в оригинал:</b> {task.result_summary.ready_to_promote?'Да':'Нет'}{task.result_summary.promote_note?' — '+task.result_summary.promote_note:''}</p></>}{task.reports.map((r:any,i:number)=><details key={i}><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section>}</main></div>
+ {history&&<dialog open aria-label="История задач"><div className="heading"><h2>История задач · {selected?.name}</h2><button autoFocus onClick={()=>setHistory(false)}>Закрыть</button></div>
+  {activeTasks.map((t:any)=><button className="history" aria-current={view===t.id} key={t.id} onClick={()=>openTask(t.id)}><span title={t.goal}>{t.title||t.goal}</span><small>{labels[t.state]||t.state}</small></button>)}
+  {!activeTasks.length&&<p className="muted">У этого проекта пока нет задач. Нажмите «+ Новая задача».</p>}
+  {archivedTasks.length>0&&<details><summary>Архив задач ({archivedTasks.length})</summary>{archivedTasks.map((t:any)=><button className="history" key={t.id} onClick={()=>{setView(t.id);setHistory(false);}}>{t.title||t.goal}</button>)}</details>}
+  <p className="muted">Задача откроется на главном экране. Файлы проекта при просмотре не меняются.</p></dialog>}
  {logs&&<dialog open aria-label="Технические логи"><div className="heading"><h2>Технические логи</h2><button disabled={copying} onClick={()=>void copyExport('logs')}>Скопировать все логи</button><button autoFocus onClick={()=>setLogs(false)}>Закрыть</button></div><input aria-label="Поиск в логах" placeholder="Поиск" value={filter} onChange={e=>setFilter(e.target.value)}/><pre>{events.filter(e=>JSON.stringify(e).toLowerCase().includes(filter.toLowerCase())).map(e=>JSON.stringify(e)).join('\n')}</pre><p className="muted">Последние 2000 событий. Полный журнал сохранён в папке данных.</p></dialog>}</>;
 }
