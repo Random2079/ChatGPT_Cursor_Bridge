@@ -1,0 +1,25 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bridge — визуальные концепции A/B/C</title>
+<style>
+body{margin:0;padding:32px;background:#0d0e11;color:#e4e6ea;font:14px/1.55 "Segoe UI Variable Text","Segoe UI",sans-serif}
+h1{font-size:22px;margin:0 0 4px}p{color:#9aa1ab;margin:0 0 24px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+a.card{display:block;padding:18px;border-radius:12px;border:1px solid #262a31;background:#15171b;color:inherit;text-decoration:none;transition:border-color .15s,transform .15s}
+a.card:hover{border-color:#3c424c;transform:translateY(-2px)}
+h2{font-size:16px;margin:0 0 4px}small{color:#8b929c}
+.sw{display:flex;gap:6px;margin:14px 0 10px}.sw i{width:28px;height:28px;border-radius:7px;border:1px solid rgba(255,255,255,.1)}
+ul{margin:8px 0 0;padding-left:18px;color:#b6bcc4}
+</style></head><body>
+<h1>Bridge — визуальные концепции</h1>
+<p>Прототипы главного экрана. Справа внизу каждой — панель состояний (подключение GPT, сцены, «прогнать задачу»). Клик по проекту — переключение; «История» — выезжающая панель; Esc закрывает. Рабочий UI не изменён.</p>
+<div class="grid">
+<a class="card" href="a-graphite.html"><h2>A · Graphite</h2><small>тёмный минимализм · Linear</small>
+<div class="sw"><i style="background:#0f1013"></i><i style="background:#16181c"></i><i style="background:#2d3139"></i><i style="background:#e4e6ea"></i><i style="background:#5eb8ac"></i><i style="background:#7aa7f0"></i></div>
+<ul><li>Серые слои, один бирюзовый акцент</li><li>Без теней и свечений, тонкие линии</li><li>Движение 120–180 мс, только opacity/сдвиг</li></ul></a>
+<a class="card" href="b-circuit.html"><h2>B · Circuit</h2><small>тёмный технологичный · Raycast</small>
+<div class="sw"><i style="background:#090b0f"></i><i style="background:#0e1217"></i><i style="background:#25303d"></i><i style="background:#dde6ee"></i><i style="background:#38d5f2"></i><i style="background:#9be15d"></i></div>
+<ul><li>Сетка фона, LED-статусы со свечением</li><li>Моноширинные данные, сегментный прогресс</li><li>Шаги как переключатель-сегменты</li></ul></a>
+<a class="card" href="c-aurora.html"><h2>C · Aurora</h2><small>выразительный, с акцентами</small>
+<div class="sw"><i style="background:#121014"></i><i style="background:linear-gradient(135deg,hsl(168 75% 58%),hsl(198 70% 45%))"></i><i style="background:linear-gradient(135deg,hsl(32 75% 58%),hsl(62 70% 45%))"></i><i style="background:linear-gradient(135deg,hsl(205 75% 58%),hsl(235 70% 45%))"></i><i style="background:#eceaf0"></i></div>
+<ul><li>Цвет проекта = акцент всего экрана</li><li>При переключении цвет плавно перетекает (600 мс)</li><li>Цветная шапка проекта, градиенты, стекло</li></ul></a>
+</div></body></html>

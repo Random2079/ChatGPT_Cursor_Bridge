@@ -1,0 +1,47 @@
+/* C · Aurora — выразительный: цвет проекта становится акцентом всего экрана и плавно перетекает при переключении. */
+@property --phue{syntax:"<number>";inherits:true;initial-value:168}
+:root{
+ transition:--phue 600ms cubic-bezier(.2,.8,.2,1);
+ --bg:#121014;
+ --bg-image:radial-gradient(1000px 460px at 80% -12%,hsl(var(--phue) 85% 50% / .30),transparent 65%),radial-gradient(800px 420px at 0% 115%,hsl(calc(var(--phue) + 45) 80% 50% / .16),transparent 60%);
+ --sidebar:rgba(16,17,21,.72);--titlebar:rgba(14,15,18,.7);--surface:rgba(25,26,32,.78);--surface-2:rgba(34,36,43,.7);--hover:rgba(255,255,255,.05);
+ --sel-bg:linear-gradient(90deg,hsl(var(--phue) 70% 50% / .22),hsl(var(--phue) 70% 50% / .06));
+ --line:rgba(255,255,255,.07);--line-strong:rgba(255,255,255,.11);--line-hover:rgba(255,255,255,.2);--track:rgba(255,255,255,.07);
+ --text:#eceaf0;--muted:#a3a3ae;--faint:#6f6f7b;
+ --accent:hsl(var(--phue) 72% 60%);--accent-hover:hsl(var(--phue) 75% 65%);--accent-ink:#0b0d0f;--focus:hsl(var(--phue) 80% 70%);
+ --ok:#56d39b;--warn:#f2b35a;--bad:#ff7266;--run:hsl(var(--phue) 75% 64%);
+ --add-bg:linear-gradient(135deg,hsl(var(--phue) 72% 58%),hsl(calc(var(--phue) + 28) 70% 52%));--add-ink:#0b0d0f;
+ --bar:linear-gradient(90deg,hsl(var(--phue) 75% 55%),hsl(calc(var(--phue) + 35) 80% 62%));
+ --card-shadow:0 1px 0 rgba(255,255,255,.04) inset,0 18px 40px -20px rgba(0,0,0,.6);
+ --primary-shadow:0 6px 20px -8px hsl(var(--phue) 80% 55% / .7);
+ --r:10px;--r-sm:8px;--r-lg:16px;--fs-h1:26px;--fs-h2:18px;
+ --scrim:rgba(6,6,9,.5);--drawer:rgba(22,23,28,.92);
+}
+body{background-attachment:fixed}
+.avatar{--avatar-bg:linear-gradient(135deg,hsl(var(--hue) 75% 58%),hsl(calc(var(--hue) + 30) 70% 45%));--avatar-ink:#0b0d0f}
+.titlebar,.sidebar{backdrop-filter:blur(18px) saturate(1.2)}
+.sidebar{border-right-color:rgba(255,255,255,.05)}
+.add-project{height:40px;border-radius:12px;box-shadow:var(--primary-shadow)}
+.sel-indicator{border:1px solid hsl(var(--phue) 70% 60% / .35)}
+.project .avatar{box-shadow:0 4px 12px -4px hsl(var(--hue) 80% 50% / .6)}
+.avatar.big{width:38px;height:38px;font-size:14px;border-radius:11px;vertical-align:-9px;margin-right:12px}
+h1{font-weight:700;letter-spacing:-.6px}
+.proj-head{padding:20px 22px;border-radius:18px;border:1px solid hsl(var(--phue) 70% 60% / .22);
+ background:linear-gradient(120deg,hsl(var(--phue) 75% 45% / .28),hsl(calc(var(--phue) + 35) 70% 45% / .08) 55%,transparent);box-shadow:0 20px 50px -30px hsl(var(--phue) 80% 50% / .8)}
+.proj-head .crumbs{color:hsl(var(--phue) 60% 75% / .8)}
+.steps{margin-top:18px}
+.btn.primary{background:var(--add-bg);border-color:transparent}
+.card{backdrop-filter:blur(14px)}
+.task-card::after{content:"";position:absolute;inset:-1px;border-radius:inherit;padding:1px;pointer-events:none;
+ background:linear-gradient(140deg,hsl(var(--phue) 80% 60% / .55),transparent 40%,transparent 70%,hsl(calc(var(--phue) + 40) 80% 60% / .35));
+ -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+.progress{height:6px}
+.bar{box-shadow:0 0 16px hsl(var(--phue) 80% 55% / .6)}
+.steps li{border-radius:999px}
+.steps .now{background:hsl(var(--phue) 70% 50% / .14);border-color:hsl(var(--phue) 70% 60% / .4)}
+.steps .now .num{background:var(--add-bg);border:0}
+.is-active{background:hsl(var(--phue) 70% 50% / .1)}
+.is-active .sicon{filter:drop-shadow(0 0 6px hsl(var(--phue) 80% 60% / .9))}
+.live{box-shadow:0 0 10px var(--run)}
+.empty-art{color:#0b0d0f;background:var(--add-bg);border:0}
+.drawer{backdrop-filter:blur(20px);border-left-color:rgba(255,255,255,.08)}

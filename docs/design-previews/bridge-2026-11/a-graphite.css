@@ -1,0 +1,18 @@
+/* A · Graphite — тёмный минимализм (Linear-структура). Тихо, один акцент, всё на тонах серого. */
+:root{
+ --bg:#0f1013;--sidebar:#121316;--titlebar:#121316;--surface:#16181c;--surface-2:#1b1e23;--hover:#1f2228;--sel-bg:#1f2228;
+ --line:#23262c;--line-strong:#2d3139;--line-hover:#3a3f48;--track:#22252b;
+ --text:#e4e6ea;--muted:#959ca6;--faint:#656c77;
+ --accent:#5eb8ac;--accent-ink:#04211d;--focus:#7fcfc4;
+ --ok:#4cc38a;--warn:#e3a34b;--bad:#eb6a5b;--run:#7aa7f0;
+ --add-bg:#1b1e23;--add-line:#2d3139;--add-ink:#e4e6ea;
+ --scrim:rgba(5,6,8,.55);--drawer:#15171b;
+}
+.avatar{--avatar-bg:hsl(var(--hue) 22% 21%);--avatar-ink:hsl(var(--hue) 45% 74%)}
+.add-project svg{color:var(--accent)}
+.sel-indicator{box-shadow:inset 2px 0 0 var(--accent)}
+.card{background:var(--surface)}
+.task-card .progress{height:3px}
+.bar::after{opacity:.5}
+.steps li{border-radius:6px}
+.steps .now{background:transparent;border-color:transparent;border-bottom:2px solid var(--accent);border-radius:0;padding-bottom:3px}
