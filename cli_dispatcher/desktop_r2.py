@@ -123,7 +123,7 @@ def create_hello_project(sandbox_root: Path) -> Path:
     return assert_in_sandbox(project, root)
 
 
-def load_or_create_hello(sandbox_root: Path) -> Path:
+def load_or_create_hello(sandbox_root: Path, *, allow_incomplete: bool = False) -> Path:
     root = ensure_sandbox_root(sandbox_root)
     index = root / "projects.json"
     if index.exists():
@@ -131,7 +131,7 @@ def load_or_create_hello(sandbox_root: Path) -> Path:
         if not isinstance(raw, list) or not raw:
             raise ValueError("R2 projects.json повреждён")
         project = assert_in_sandbox(Path(raw[0]), root)
-        if not (project / "check_result.py").is_file():
+        if not allow_incomplete and not (project / "check_result.py").is_file():
             raise ValueError("R2 hello project incomplete")
         return project
     project = create_hello_project(root)
@@ -563,6 +563,7 @@ def make_r2_service(
     readiness_probe=None,
     sessions_path: Path | None = None,
     extra_projects=(),
+    allow_incomplete_hello: bool = False,
 ) -> DesktopService:
     """DesktopService bound to one disposable hello project + isolated state.
 
@@ -571,7 +572,7 @@ def make_r2_service(
     supplies an explicit readiness_probe that reports ready AND arms live send.
     """
     root = ensure_sandbox_root(sandbox_root)
-    project = load_or_create_hello(root)
+    project = load_or_create_hello(root, allow_incomplete=allow_incomplete_hello)
     pin = pin.strip()
     port = int(port)
     if readiness_probe is None:

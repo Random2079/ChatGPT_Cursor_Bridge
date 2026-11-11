@@ -336,7 +336,9 @@ def persist_projects_index(sandbox_root: Path, projects) -> None:
 def load_sandbox_projects(sandbox_root: Path) -> list[Path]:
     """Hello + previously registered disposable copies from projects.json."""
     root = ensure_sandbox_root(sandbox_root)
-    hello = load_or_create_hello(root)
+    # The legacy hidden fixture may have been cleaned from TEMP. Opening the
+    # project manager must not repair it, rerun it, or discard its history.
+    hello = load_or_create_hello(root, allow_incomplete=True)
     index = root / "projects.json"
     raw = json.loads(index.read_text(encoding="utf-8"))
     if not isinstance(raw, list) or not raw:
@@ -369,7 +371,8 @@ def make_r3_service(sandbox_root: Path, *, pin: str = DEFAULT_PIN_HINT, port: in
     # Include persisted copies before DesktopService validates selection, otherwise
     # its one-hello constructor silently resets the selected project on restart.
     projects = load_sandbox_projects(sandbox_root)
-    service = make_r2_service(sandbox_root, pin=pin, port=port, extra_projects=projects, **kwargs)
+    service = make_r2_service(sandbox_root, pin=pin, port=port, extra_projects=projects,
+                              allow_incomplete_hello=True, **kwargs)
     attach_sandbox_projects(service)
     register_hello_binding(service)
     persist_projects_index(sandbox_root, service.projects.values())

@@ -161,3 +161,33 @@ def test_added_copy_and_draft_survive_restart(tmp_path):
     assert any(t.get('state') == 'draft' and 'restart history' in (t.get('goal') or '') for t in snap2['tasks'])
     again.close()
     assert (src / 'README.md').read_text(encoding='utf-8') == '# sample\n'
+
+
+def test_restart_with_cleaned_legacy_hello_preserves_projects_and_history(tmp_path):
+    root = tmp_path / 'cleaned-hello'
+    service = make_r3_service(root, pin='offline-pin')
+    hello = next(p for p in service.projects.values() if p.name.startswith('hello_'))
+    src = _make_source(tmp_path / 'original')
+    service.add_local_project(str(src))
+    until(lambda: not service.busy)
+    copy = next(p for p in service.get_snapshot()['projects'] if p.get('kind') == R3_KIND_COPY)
+    service.add_task(copy['id'], 'Preserve this draft')
+    service.close()
+    (hello / 'check_result.py').unlink()
+    (hello / 'README.md').unlink()
+    index_before = (root / 'projects.json').read_bytes()
+
+    again = make_r3_service(root, pin='offline-pin')
+    try:
+        snap = again.get_snapshot()
+        assert snap['live_send_armed'] is False
+        assert snap['selected'] == copy['id']
+        assert any(t.get('goal') == 'Preserve this draft' for t in snap['tasks'])
+        assert (root / 'projects.json').read_bytes() == index_before
+        assert not (hello / 'check_result.py').exists()
+        assert not (hello / 'README.md').exists()
+        from cli_dispatcher.desktop_r2 import load_or_create_hello
+        with pytest.raises(ValueError, match='incomplete'):
+            load_or_create_hello(root)
+    finally:
+        again.close()
