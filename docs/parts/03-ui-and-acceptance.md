@@ -1,5 +1,25 @@
 # 03 · UI «Проектная задача» и offline acceptance
 
+## Локальная проверка приложения — контракт R3, 2026-11-12
+
+- `get_task(id).result_app` содержит `available`, `token`, `project`, `label`,
+  `status` (`idle/running/closed/error/unavailable`), `message`, хвост `log` (до 8000 байт).
+- `open_result_app(task_id, token)` — отдельный локальный RPC. Только completed scope-valid
+  disposable copy с подтверждённым `source_origin`, внутри `sandbox/projects`, без ссылок.
+  Повторно проверяет задачу, точку входа и сохранённый result manifest, если он есть.
+  Более новая недрафтовая задача в той же папке блокирует запуск старого результата.
+- Host определяет только ограниченные Python GUI-рецепты по файлам/AST: `main.py/app.py/gui.py`
+  с GUI-импортом либо `overlay_player.open_overlay_player`. Произвольные команды/аргументы
+  модели не исполняются; известные singleton-точки входа не используются.
+- Дочерний Python: явный argv, `shell=False`, cwd точной копии, без консоли Windows;
+  отдельные HOME/USERPROFILE/APPDATA/LOCALAPPDATA в state/result_apps. Это не OS sandbox.
+  Lock живёт в дочернем процессе и предотвращает дубли после рестарта backend.
+  Процесс без подтверждённого окна обозначается «запущен», не «визуально проверен».
+- Проверки: `python -m pytest -q tests/test_result_apps.py tests/test_user_project_workflow.py tests/test_project_versions.py`;
+  `cd desktop_ui; npm test; npm run build`. Native: `python tools/smoke_result_app_ui.py`
+  создаёт отдельный локальный Tk-проект, нажимает кнопку в настоящем WebView2 и проверяет
+  запуск/закрытие; task seeded, провайдеры запрещены, Chrome/ARM/модельный E2E отсутствуют.
+
 | | |
 |---|---|
 | **Код** | Ориентир stage2: вкладка Задачи / `ux` рядом с Queue и Safe-task; без React. |

@@ -18,6 +18,7 @@ from cli_dispatcher.project_loop import ProjectLoopRunner, validate_approved_tes
 from cli_dispatcher.project_loop_store import ProjectLoopStore
 from cli_dispatcher.project_stages import build_stage_rows
 from cli_dispatcher.session_store import SessionStore
+from cli_dispatcher.result_launch import ResultApps
 from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness, infrastructure_ready
 from cli_dispatcher.task_plan import host_plan_verdict, scope_key, validate_plan
 
@@ -138,6 +139,7 @@ class DesktopService:
         self.store = ProjectLoopStore(data_dir / 'project_tasks.json')
         self.sessions = SessionStore(data_dir / 'sessions.json')
         self.events = DesktopEvents(data_dir / 'desktop_events.jsonl')
+        self.result_apps = ResultApps(data_dir)
         self.projects = {hashlib.sha256(str(p.resolve()).encode()).hexdigest()[:16]: p.resolve()
                          for p in projects}
         for p in self.projects.values():
@@ -1041,12 +1043,59 @@ class DesktopService:
             self.message = 'Запись удалена из истории. Файлы проекта сохранены.'
             return {}
 
+    def _result_app_project(self, rec):
+        if self.sandbox_root is None or self.is_fixture:
+            raise ValueError('Открытие результата доступно только для реальной рабочей копии.')
+        if rec.state != 'complete' or not rec.scope_valid:
+            raise ValueError('Открытие доступно после успешного завершения задачи в разрешённой области.')
+        raw = Path(rec.project)
+        project = self._guard_project_path(raw)
+        if not project.is_relative_to(self.sandbox_root / 'projects'):
+            raise ValueError('Результат находится вне папки рабочих копий.')
+        for part in (raw, *raw.parents):
+            if part == self.sandbox_root.parent:
+                break
+            if part.is_symlink() or part.is_junction():
+                raise ValueError('Ссылки в пути запуска копии запрещены.')
+        binding = self.catalog.binding_for(str(project))
+        if binding.kind != 'disposable_copy' or not binding.source_origin or Path(binding.source_origin).resolve() == project:
+            raise ValueError('Не подтверждена привязка результата к копии. Оригинал не запускается.')
+        for other in self.store.list():
+            if (other.id != rec.id and other.state != 'draft'
+                    and Path(other.project).resolve() == project and other.created_at > rec.created_at):
+                raise ValueError('Эту копию использовала более новая задача. Откройте результат новой задачи.')
+        return project
+
+    def _result_app_status(self, rec):
+        try:
+            return self.result_apps.describe(rec.id, self._result_app_project(rec))
+        except (ValueError, OSError, SyntaxError) as exc:
+            return dict(available=False, status='unavailable', message=str(exc), log='')
+
+    def open_result_app(self, task_id, token):
+        with self.lock:
+            self._ensure_idle()
+            if self.closed or self.preview is not None:
+                raise ValueError('Сначала завершите или отмените подготовку задачи.')
+            rec = self.store.get(task_id)
+            if not rec:
+                raise ValueError('Неизвестная задача')
+            project = self._result_app_project(rec)
+            # Completed tasks already carry a measured manifest in current R3.
+            artifact = self.store.read_artifact(task_id) or {}
+            if artifact.get('result_manifest'):
+                from cli_dispatcher.project_versions import workspace_manifest, manifest_digest
+                if manifest_digest(workspace_manifest(project)) != artifact['result_manifest']:
+                    raise ValueError('Копия изменилась после завершения задачи. Открытие старого результата заблокировано.')
+            return self.result_apps.start(task_id, project, token)
+
     def get_task(self, task_id):
         rec = self.store.get(task_id)
         if not rec:
             raise ValueError('Неизвестная задача')
         public = rec.to_public_dict()
         public['title'] = rec.title or task_title(rec.goal)
+        public['result_app'] = self._result_app_status(rec)
         accepted = self.catalog.accepted_for(self._origin(rec.project))
         public['accepted_for_next_tasks'] = accepted.get('task_id') == task_id
         public['can_accept_result'] = (self.sandbox_root is not None and rec.state == 'complete'
@@ -1262,6 +1311,11 @@ class DesktopService:
                           'FAIL' if task['last_checks_passed'] is False else 'не выполнялись'),
                       'Команда проверки: ' + task['test_cmd'],
                       'Итог: ' + (task['reason'] or task['error'] or state)]
+            app = task.get('result_app') or {}
+            if app:
+                lines += ['Открытие приложения: ' + app.get('message', '')]
+                if app.get('log'):
+                    lines += ['', '--- Журнал запуска приложения ---', app['log']]
             for report in task.get('reports', []):
                 lines += ['', '--- ' + report['kind'] + ' ---', report['text']]
             # Match operation IDs too: provider events lack task_id.
@@ -1327,6 +1381,9 @@ class DesktopApi:
 
     def accept_task_result(self, task_id, confirm=False):
         return self._call('accept_task_result', task_id, confirm)
+
+    def open_result_app(self, task_id, token):
+        return self._call('open_result_app', task_id, token)
 
     def focus_task(self, task_id):
         return self._call('focus_task', task_id)

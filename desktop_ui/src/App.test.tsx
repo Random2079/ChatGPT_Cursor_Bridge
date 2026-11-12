@@ -23,6 +23,23 @@ function bridge(snapshot:any){
  })});window.pywebview={api};return calls;
 }
 const state=()=>({selected:'demo',projects:[{id:'demo',name:'Пример',path:'fixture'}],tasks:[],busy:false,operation_id:'op',message:'Готово',fixture:true,mode:'fixture',live_send_armed:false,readiness:'fixture',backend_ok:true,default_goal:'Записать ready в result.txt и проверить результат'});
+
+test('completed task review uses dedicated local RPC, not agent start or selected project launch',async()=>{
+ const snapshot={...state(),fixture:false,mode:'real',task_id:'result-task',readiness:'disarmed'};
+ const calls:any[]=[];
+ const task={id:'result-task',project:'fixture',state:'complete',title:'Completed app',goal:'Review',stages:[],reports:[],
+  result_app:{available:true,status:'idle',token:'exact-result-token',project:'C:/sandbox/projects/task-copy',message:'Откроется копия'}};
+ window.pywebview={api:{
+  get_snapshot:async()=>({ok:true,data:snapshot}),get_events:async()=>({ok:true,data:[]}),
+  get_task:async()=>({ok:true,data:task}),
+  open_result_app:async(...args:any[])=>{calls.push(['open_result_app',...args]);return {ok:true,data:{}};},
+ }};
+ render(<App/>);
+ const button=await screen.findByText('Открыть результат');
+ expect(calls).toHaveLength(0);
+ fireEvent.click(button);
+ await waitFor(()=>expect(calls).toEqual([['open_result_app','result-task','exact-result-token']]));
+});
 test('preparation and explicit confirmation are separate; no auto start',async()=>{
  const calls=bridge(state());render(<App/>);
  fireEvent.click(await screen.findByText('Начать работу'));
