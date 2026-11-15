@@ -57,6 +57,12 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
             calls['kwargs'] = kwargs
 
         def execute(self, text, **kwargs):
+            # Real CursorCliProvider would call host_send_gate here; simulate open permit.
+            from bridge import host_send_gate
+            if host_send_gate.submit_already_open(text):
+                host_send_gate.assert_submit_open(text)
+            else:
+                host_send_gate.assert_granted_submit(text)
             calls['text'] = text
             calls['execute_workspace'] = Path(kwargs.get('workspace') or '').resolve()
             return TurnResult(text='created probe', model='auto', outcome='ok')
@@ -67,18 +73,26 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
     monkeypatch.setattr(
         'cli_dispatcher.providers.cursor_cli.CursorCliProvider', FakeProvider,
     )
-    owner = SimpleNamespace(
-        auth=SimpleNamespace(leg=None, consume=lambda *a, **k: None, revoke=lambda: None),
-        cancel=__import__('threading').Event(),
-        directory=tmp_path,
-    )
-    class Ctx:
-        def __enter__(self):
-            return None
-        def __exit__(self, *args):
-            return False
 
-    monkeypatch.setattr('cli_dispatcher.acp_pair.bound_submit', lambda *a, **k: Ctx())
+    from bridge import host_send_gate
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    import time
+
+    engine = SimpleNamespace(
+        grant=dict(
+            operation_id='op1', payload='make probe file', gpt_pin='g', cursor_pin=ACP_PIN,
+            deadline=time.monotonic() + 60,
+        ),
+        gpt=SimpleNamespace(target=SimpleNamespace(target_id='gpt-t'), pin='g'),
+        cursor=SimpleNamespace(target=SimpleNamespace(target_id='acp-hidden'), pin=ACP_PIN),
+        _require=lambda: engine.grant,
+    )
+    auth = AcpPairAuthorization(engine, dict(
+        gpt_pin='g', cursor_pin=ACP_PIN, gpt_target='gpt-t', cursor_target='acp-hidden',
+    ))
+    # Bypass register_acp_pair_grant caller check for unit test.
+    host_send_gate._live_ids.add(id(auth))
+    owner = SimpleNamespace(auth=auth, cancel=__import__('threading').Event(), directory=tmp_path)
     endpoint = AcpCursorEndpoint(owner, client_factory=lambda d: SimpleNamespace(
         cwd=workspace, prefer_agent_p=True,
     ))
@@ -89,3 +103,32 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
     assert endpoint.deliveries == ['make probe file']
     assert endpoint.messages[-1].text == 'created probe'
     assert endpoint.messages[-1].pin == ACP_PIN
+    assert 'cursor' in auth.consumed
+    # Second deliver of same leg must still be blocked (replay protection).
+    with pytest.raises(RuntimeError, match='повтор|Не разрешён'):
+        endpoint.deliver('make probe file', 'd2')
+    host_send_gate.forget_live_grant(auth)
+
+
+def test_mark_acp_pair_submit_open_rejects_wrong_payload(monkeypatch, tmp_path):
+    from bridge import host_send_gate
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    import time
+    engine = SimpleNamespace(
+        grant=dict(operation_id='op2', payload='exact', gpt_pin='g', cursor_pin=ACP_PIN,
+                   deadline=time.monotonic() + 60),
+        gpt=SimpleNamespace(target=SimpleNamespace(target_id='gpt-t'), pin='g'),
+        cursor=SimpleNamespace(target=SimpleNamespace(target_id='acp-hidden'), pin=ACP_PIN),
+        _require=lambda: engine.grant,
+    )
+    auth = AcpPairAuthorization(engine, dict(
+        gpt_pin='g', cursor_pin=ACP_PIN, gpt_target='gpt-t', cursor_target='acp-hidden',
+    ))
+    host_send_gate._live_ids.add(id(auth))
+    with host_send_gate.bound_submit(auth, payload='exact'):
+        auth.consume('exact', 'acp_pair.py')
+        with pytest.raises(host_send_gate.HostSendDenied):
+            host_send_gate.mark_acp_pair_submit_open('other')
+        host_send_gate.mark_acp_pair_submit_open('exact')
+        assert host_send_gate.submit_already_open('exact')
+    host_send_gate.forget_live_grant(auth)

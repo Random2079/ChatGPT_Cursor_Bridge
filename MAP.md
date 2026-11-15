@@ -17,6 +17,12 @@
 
 Обновлено: 2026-11-15 (**E2E blockers: selected cwd + agent -p**). **Канон статуса/очереди.**
 
+### E2E №2 uncertain — двойной consume — 2026-11-16
+- 🐛 `7269d9f8…` / state op `df92b653…`: preview+consent ок, journal begin_send, за ~43 мс `Не разрешён этот текст/повтор ACP-пары`. Cursor/`agent -p` не стартовал; файла нет.
+- 👀 Причина: `AcpCursorEndpoint` уже `consume(acp_pair.py)`, затем `CursorCliProvider` снова `assert_granted_submit` → второй consume. Защита от повторов сработала ложно.
+- ✅ Фикс: после ACP-consume — `mark_acp_pair_submit_open`; CLI идёт через `assert_submit_open`. Чужой payload / повтор по-прежнему denied. Операцию не закрывали/не повторяли.
+- ✅ Офлайн: `test_acp_selected_cwd`+pair 28 PASS.
+
 ### Наблюдение после подключения — 2026-11-16
 - 👀 Вместо baseline/witness/ordering_unproven: при подключении ACP-пары видимые ID и хеши `@Cursor` отмечаются прочитанными; дальше только неизвестный хвост у низа чата.
 - 👀 Прокрутка вверх с известным tip не запускает старые задания; повторы режутся по ID и хешу (`seen` / `baseline_ignored_payloads` / `used_payloads`).

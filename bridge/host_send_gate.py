@@ -169,6 +169,30 @@ def assert_granted_submit(payload: str) -> None:
     _opened.set(str(payload))
 
 
+def mark_acp_pair_submit_open(payload: str) -> None:
+    """After AcpPairAuthorization.consume, let Cursor CLI continue without a second consume.
+
+    agent -p calls assert_granted_submit; the ACP pair already consumed with adapter
+    acp_pair.py. Replay protection stays: different payload / second open still denied.
+    """
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    binding = _bound.get()
+    if binding is None or not _is_live(binding.authorization):
+        raise HostSendDenied(_DENIED)
+    if not isinstance(binding.authorization, AcpPairAuthorization):
+        raise HostSendDenied(_DENIED)
+    if binding.payload != str(payload):
+        raise HostSendDenied(_DENIED)
+    if 'cursor' not in binding.authorization.consumed:
+        raise HostSendDenied(_DENIED)
+    binding.used = True
+    _opened.set(str(payload))
+
+
+def submit_already_open(payload: str) -> bool:
+    return _opened.get() == str(payload)
+
+
 def assert_submit_open(payload: str) -> None:
     """Internal send phases stay behind the same permit. Direct calls do not pass."""
     if _opened.get() != str(payload):

@@ -207,7 +207,11 @@ class CursorCliProvider:
             cmd.extend(["--resume", session_id])
         cmd.append(prompt)
         from bridge import host_send_gate
-        host_send_gate.assert_granted_submit(prompt)
+        # ACP pair may already have consumed the permit (acp_pair.py) before agent -p.
+        if host_send_gate.submit_already_open(prompt):
+            host_send_gate.assert_submit_open(prompt)
+        else:
+            host_send_gate.assert_granted_submit(prompt)
 
         if on_status:
             on_status(

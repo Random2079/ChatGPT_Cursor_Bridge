@@ -58,6 +58,9 @@ class AcpCursorEndpoint:
                 raise AcpError('Stop до отправки в Cursor')
             client = self.client_factory(self.owner.directory)
             if getattr(client, 'prefer_agent_p', False):
+                # Consume once here; mark host permit open so agent -p does not consume again.
+                from bridge import host_send_gate
+                host_send_gate.mark_acp_pair_submit_open(text)
                 answer = self._deliver_via_agent_p(client, text)
                 result = dict(text=answer, via='agent_p', bound=True)
             else:
