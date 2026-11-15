@@ -195,6 +195,10 @@ dialog[open]{position:fixed;inset:5vh 5vw;width:90vw;height:90vh;margin:0;paddin
 dialog .heading{align-items:center;margin-bottom:12px}
 dialog .heading h2{margin:0}
 dialog input{margin-bottom:8px}
+dialog .status-board{display:grid;gap:6px;margin:0 0 14px;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--surface)}
+dialog .status-board p{margin:0}
+dialog .status-board b{font-weight:600}
+dialog details>summary{cursor:pointer;margin:12px 0 8px;color:var(--muted)}
 dialog.drawer[open]{inset:48px 0 0 auto;width:min(400px,92vw);height:auto;border-radius:0;border-width:0 0 0 1px;animation:slidein .26s var(--ease)}
 .scrim{position:fixed;inset:48px 0 0 0;z-index:5;background:rgba(5,6,8,.55);animation:fadein .2s var(--ease)}
 .history{display:block;text-align:left;width:100%;margin:0 0 2px;padding:10px 12px;border:1px solid transparent;border-radius:var(--r);background:transparent;overflow-wrap:anywhere}
