@@ -1,0 +1,218 @@
+"""Artificial mailboxes only. No CDP, processes or model calls."""
+from dataclasses import replace
+import json
+import time
+
+import pytest
+
+from cli_dispatcher.auto_transfer import Message, OfflineAutoTransfer, OfflineMailbox, addressed_command
+
+TEXT = '@Cursor\n  Точный текст\r\nБез перефразирования.\n'
+
+
+@pytest.fixture
+def pair(tmp_path):
+    a, b = OfflineMailbox('offline:gpt'), OfflineMailbox('offline:cursor')
+    engine = OfflineAutoTransfer(tmp_path / 'relay', a, b)
+    yield engine, a, b
+    engine.close()
+
+
+def allow(e, text=TEXT):
+    p = e.prepare(text)['preview']
+    e.allow(p['operation_id'], True, gpt_pin='offline:gpt', cursor_pin='offline:cursor')
+
+
+def command(a, text=TEXT, **kwargs):
+    m = Message(a.pin, 'new-command', 2, 'assistant', text, True)
+    a.messages.append(replace(m, **kwargs))
+
+
+def send_command(e, a):
+    command(a)
+    e.tick()
+    return e.tick()
+
+
+def reply(e, b, **kwargs):
+    m = Message(b.pin, 'report', 4, 'assistant', '@Cursor\nТекст отчёта не является новой командой.',
+                True, e.data['dispatch'])
+    b.messages.append(replace(m, **kwargs))
+
+
+def test_exact_payload_and_one_pair_only(pair):
+    e,a,b=pair
+    allow(e)
+    assert not b.deliveries
+    send_command(e,a)
+    assert b.deliveries[0][1] == TEXT.partition('\n')[2]
+    reply(e,b)
+    e.tick()
+    assert not a.deliveries
+    assert e.tick()['state']=='complete'
+    assert a.deliveries[0][1]==b.messages[0].text
+    assert e.grant is None
+    a.messages.append(Message(a.pin,'next',5,'assistant','@Cursor\nAnother independent task',True))
+    for _ in range(5):e.tick()
+    assert len(b.deliveries)==len(a.deliveries)==1
+    assert len(e.journal.inspect_operations())==2
+
+
+@pytest.mark.parametrize('text',['Обсудим @Cursor','```\n@Cursor\nDo X\n```','> @Cursor\nDo X','Обычный ответ GPT'])
+def test_ordinary_discussion_does_not_route(pair,text):
+    e,a,b=pair;allow(e);command(a,text)
+    e.tick();e.tick()
+    assert not b.deliveries and e.data['state']=='watching'
+    assert addressed_command(text) is None
+
+
+@pytest.mark.parametrize('text',['@Sol\nDo X','@Cursor do X','@Cursor\n','@Cursor\nDo X\n@Sol\nDo Y'])
+def test_unsupported_or_ambiguous_address_rejected(text):
+    with pytest.raises(ValueError):addressed_command(text)
+
+
+@pytest.mark.parametrize('role,complete',[('user',True),('assistant',False)])
+def test_not_an_assistant_or_still_streaming(pair,role,complete):
+    e,a,b=pair;allow(e);command(a,role=role,complete=complete)
+    for _ in range(3):e.tick()
+    assert not b.deliveries
+
+
+def test_changed_completed_snapshot_must_settle_again(pair):
+    e,a,b=pair;allow(e);command(a,'@Cursor\nIncomplete variant')
+    e.tick();a.messages[0]=replace(a.messages[0],text=TEXT)
+    e.tick();assert not b.deliveries
+    e.tick();assert len(b.deliveries)==1
+
+
+def test_old_turns_and_old_incomplete_turns_are_never_replayed(pair):
+    e,a,b=pair;command(a,complete=False)
+    allow(e)
+    a.messages[0]=replace(a.messages[0],complete=True)
+    for _ in range(3):e.tick()
+    assert not b.deliveries
+
+
+def test_exact_grant_wrong_pin_and_changed_text(pair):
+    e,a,b=pair;p=e.prepare(TEXT)['preview']
+    with pytest.raises(ValueError):e.allow(p['operation_id'],True,gpt_pin='other',cursor_pin=b.pin)
+    with pytest.raises(ValueError):e.allow(p['operation_id'],False,gpt_pin=a.pin,cursor_pin=b.pin)
+    e.allow(p['operation_id'],True,gpt_pin=a.pin,cursor_pin=b.pin)
+    command(a,'@Cursor\nDifferent task');e.tick()
+    assert e.tick()['state']=='blocked' and not b.deliveries
+
+
+def test_pin_change_after_permission_blocks(pair):
+    e,a,b=pair;allow(e);a.pin='other'
+    assert e.tick()['state']=='blocked' and not b.deliveries
+
+
+@pytest.mark.parametrize('stage',['before_command','after_command','streaming_report'])
+def test_stop_revokes_and_never_returns_report(pair,stage):
+    e,a,b=pair;allow(e)
+    if stage!='before_command':send_command(e,a)
+    if stage=='streaming_report':reply(e,b,complete=False)
+    e.stop()
+    for _ in range(3):e.tick()
+    assert not a.deliveries and e.grant is None and e.data['state']=='stopped'
+
+
+@pytest.mark.parametrize('field,value',[('complete',False),('reply_to','different-operation'),('role','user')])
+def test_only_finished_correlated_cursor_report_can_return(pair,field,value):
+    e,a,b=pair;allow(e);send_command(e,a);reply(e,b,**{field:value})
+    for _ in range(3):e.tick()
+    assert not a.deliveries
+
+
+@pytest.mark.parametrize('leg',['cursor','gpt'])
+def test_uncertain_no_retry_and_survives_reopen(pair,leg):
+    e,a,b=pair;allow(e)
+    if leg=='cursor':b.fail=True
+    send_command(e,a)
+    if leg=='gpt':
+        a.fail=True;reply(e,b);e.tick();e.tick()
+    assert e.data['state']=='uncertain'
+    blocker=e.journal.find_blocking_operation()
+    assert blocker is not None
+    before=(len(a.deliveries),len(b.deliveries))
+    for _ in range(4):e.tick()
+    assert before==(len(a.deliveries),len(b.deliveries))
+    directory=e.path.parent;e.close()
+    restored=OfflineAutoTransfer(directory,a,b)
+    try:
+        assert restored.grant is None and restored.data['state']=='uncertain'
+        assert restored.journal.find_blocking_operation().operation_id==blocker.operation_id
+        with pytest.raises(ValueError):restored.prepare(TEXT)
+    finally:restored.close()
+
+
+@pytest.mark.parametrize('sent',[False,True])
+def test_restart_never_resumes_permission(pair,sent):
+    e,a,b=pair;allow(e)
+    if sent:send_command(e,a)
+    directory=e.path.parent;e.close();restored=OfflineAutoTransfer(directory,a,b)
+    try:
+        assert restored.data['state']=='paused_restart'
+        assert restored.grant is None
+        before=len(b.deliveries);restored.tick();assert len(b.deliveries)==before
+        with pytest.raises(ValueError):restored.prepare('@Cursor\nNew task')
+    finally:restored.close()
+
+
+def test_pending_blocks_without_rewriting_original_attempt(pair):
+    e,a,b=pair
+    op=e.journal.begin_send(source=a,recipient=b,raw_source_response='old',send_payload='old')
+    record=e.journal.inspect_operations(op)[0]
+    with pytest.raises(ValueError):allow(e)
+    assert e.journal.inspect_operations(op)[0]==record
+    assert not a.deliveries and not b.deliveries
+
+
+def test_pending_survives_restart_without_new_attempt(pair):
+    e,a,b=pair
+    op=e.journal.begin_send(source=a,recipient=b,raw_source_response='pending source',send_payload='pending payload')
+    directory=e.path.parent;e.close();restored=OfflineAutoTransfer(directory,a,b)
+    try:
+        assert restored.journal.find_blocking_operation().operation_id==op
+        with pytest.raises(ValueError):restored.prepare(TEXT)
+        assert not b.deliveries and len(restored.journal.inspect_operations())==1
+    finally:restored.close()
+
+
+def test_stop_while_delivery_result_unknown_keeps_journal_blocked(pair,monkeypatch):
+    e,a,b=pair;allow(e)
+    original=b.deliver
+    def stop_during_delivery(text,op):
+        original(text,op)
+        e.stop()
+    monkeypatch.setattr(b,'deliver',stop_during_delivery)
+    assert send_command(e,a)['state']=='uncertain'
+    assert e.journal.find_blocking_operation() is not None
+    assert not a.deliveries
+
+
+def test_preview_response_cannot_mutate_permission(pair):
+    e,a,b=pair;p=e.prepare(TEXT)['preview'];p['text']='@Cursor\nDifferent'
+    e.allow(p['operation_id'],True,gpt_pin=a.pin,cursor_pin=b.pin)
+    assert e.grant['text']==TEXT
+
+
+def test_identical_payload_cannot_be_resent_with_new_message_id(pair):
+    e,a,b=pair;allow(e);send_command(e,a);reply(e,b);e.tick();e.tick()
+    with pytest.raises(ValueError):e.prepare(TEXT)
+
+
+def test_expiry_and_concurrent_instance_fail_closed(pair):
+    e,a,b=pair;allow(e);e.grant['deadline']=time.monotonic()-1
+    assert e.tick()['state']=='blocked' and not b.deliveries
+    with pytest.raises(RuntimeError):OfflineAutoTransfer(e.path.parent,a,b)
+
+
+def test_reject_real_provider_and_live_pin(tmp_path):
+    with pytest.raises(ValueError):OfflineMailbox('real-chat-id')
+    with pytest.raises(ValueError):OfflineAutoTransfer(tmp_path,object(),OfflineMailbox('offline:cursor'))
+
+
+def test_corrupt_state_is_not_silently_reset(tmp_path):
+    (tmp_path/'state.json').write_text('{not json',encoding='utf-8')
+    with pytest.raises(json.JSONDecodeError):OfflineAutoTransfer(tmp_path,OfflineMailbox('offline:gpt'),OfflineMailbox('offline:cursor'))

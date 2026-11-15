@@ -34,9 +34,21 @@ class _Binding:
 
 def _is_live(authorization) -> bool:
     from cli_dispatcher.task_authorization import TaskAuthorization
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization, AcpPairAuthorization
 
-    if not isinstance(authorization, TaskAuthorization) or authorization.revoked:
+    if not isinstance(authorization, (TaskAuthorization, AnalysisAuthorization, AutoTransferAuthorization, AcpPairAuthorization)) or authorization.revoked:
         return False
+    if isinstance(authorization, (AutoTransferAuthorization, AcpPairAuthorization)):
+        try:
+            authorization.require_active()
+        except (RuntimeError, ValueError):
+            return False
+    if isinstance(authorization, AnalysisAuthorization):
+        try:
+            authorization.require('status', project=authorization.project, pin=authorization.pin)
+        except RuntimeError:
+            return False
     with _lock:
         return id(authorization) in _live_ids
 
@@ -55,22 +67,70 @@ def forget_live_grant(authorization) -> None:
         _live_ids.discard(id(authorization))
 
 
+def register_analysis_grant(authorization) -> None:
+    """Separate host entry; not callable by providers, models or the React facade."""
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    caller = inspect.stack()[1]
+    if (type(authorization) is not AnalysisAuthorization or caller.function != 'request_analysis'
+            or Path(caller.filename).name != 'desktop_service.py'):
+        raise HostSendDenied(_DENIED)
+    with _lock:
+        _live_ids.add(id(authorization))
+
+
+def register_auto_transfer_grant(authorization) -> None:
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization
+    caller = inspect.stack()[1]
+    if (type(authorization) is not AutoTransferAuthorization or caller.function != 'start_auto_transfer_live'
+            or Path(caller.filename).name != 'desktop_service.py'):
+        raise HostSendDenied(_DENIED)
+    authorization.require_active()
+    with _lock:
+        _live_ids.add(id(authorization))
+
+
+def register_acp_pair_grant(authorization) -> None:
+    """Exact GPT→ACP→GPT grant. Not a global/CDP/CLI permission."""
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    caller = inspect.stack()[1]
+    if (type(authorization) is not AcpPairAuthorization or caller.function != 'start_acp_pair_live'
+            or Path(caller.filename).name != 'desktop_service.py'):
+        raise HostSendDenied(_DENIED)
+    authorization.require_active()
+    with _lock:
+        _live_ids.add(id(authorization))
+
+
 @contextmanager
 def bound_submit(authorization, *, payload: str):
     """Bind one live grant to one payload. The adapter consumes it on submit."""
     if not _is_live(authorization):
         raise HostSendDenied(_DENIED)
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    if isinstance(authorization, AnalysisAuthorization):
+        authorization.require_payload(str(payload))
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization, AcpPairAuthorization
+    if isinstance(authorization, (AutoTransferAuthorization, AcpPairAuthorization)):
+        authorization.require_payload(str(payload))
     token = _bound.set(_Binding(authorization, str(payload)))
     try:
         yield
     finally:
         _bound.reset(token)
+        if isinstance(authorization, (AutoTransferAuthorization, AcpPairAuthorization)):
+            _opened.set(None)
 
 
 def require_bound_grant() -> None:
     """Fail closed before a side effect when no host bind is active."""
     binding = _bound.get()
     if binding is None or binding.used or not _is_live(binding.authorization):
+        raise HostSendDenied(_DENIED)
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization, AcpPairAuthorization
+    if isinstance(binding.authorization, (AutoTransferAuthorization, AcpPairAuthorization)):
+        raise HostSendDenied('Автопередача не разрешает CLI или Project Loop')
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    if isinstance(binding.authorization, AnalysisAuthorization) and binding.authorization.transport != 'chrome':
         raise HostSendDenied(_DENIED)
 
 
@@ -96,8 +156,15 @@ def assert_granted_submit(payload: str) -> None:
     binding = _bound.get()
     if binding is None or binding.used or not _is_live(binding.authorization):
         raise HostSendDenied(_DENIED)
+    # Offline analysis consent can exercise host plumbing but NEVER a real adapter.
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    if isinstance(binding.authorization, AnalysisAuthorization) and binding.authorization.transport != 'chrome':
+        raise HostSendDenied(_DENIED)
     if binding.payload != str(payload):
         raise HostSendDenied(_DENIED)
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization, AcpPairAuthorization
+    if isinstance(binding.authorization, (AutoTransferAuthorization, AcpPairAuthorization)):
+        binding.authorization.consume(str(payload), Path(inspect.stack()[1].filename).name)
     binding.used = True
     _opened.set(str(payload))
 
@@ -106,3 +173,11 @@ def assert_submit_open(payload: str) -> None:
     """Internal send phases stay behind the same permit. Direct calls do not pass."""
     if _opened.get() != str(payload):
         raise HostSendDenied(_DENIED)
+    binding = _bound.get()
+    from cli_dispatcher.auto_transfer_authorization import AutoTransferAuthorization, AcpPairAuthorization
+    if binding and isinstance(binding.authorization, (AutoTransferAuthorization, AcpPairAuthorization)) and not _is_live(binding.authorization):
+        raise HostSendDenied(_DENIED)
+    from cli_dispatcher.analysis_authorization import AnalysisAuthorization
+    if binding and isinstance(binding.authorization, AnalysisAuthorization):
+        if binding.authorization.transport != 'chrome' or not _is_live(binding.authorization):
+            raise HostSendDenied(_DENIED)

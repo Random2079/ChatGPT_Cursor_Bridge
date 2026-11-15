@@ -46,7 +46,7 @@ test('ACP verifies only GPT, exposes source readiness and no Cursor selector or 
    baseline_required:!bound,acp_live:{state:'complete',matched:true,answer:'OK'}};
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- expect(await screen.findByText(/Первая строка должна быть @Cursor/,{},{timeout:5000})).toBeTruthy();
+ expect(await screen.findByText(/Попросите GPT ответить заданием/,{},{timeout:5000})).toBeTruthy();
  expect(screen.queryByLabelText('Cursor-чат')).toBeNull();
  expect(screen.queryByText('Проверить чаты')).toBeNull();
  expect(call.mock.calls.some(c=>['start_auto_transfer_live','start_acp_live_test'].includes(c[0]))).toBe(false);

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from cli_dispatcher.session_store import default_data_dir
+from cli_dispatcher.atomic_state import write_state
 
 NONTERMINAL_STATES = frozenset(
     {
@@ -140,12 +141,9 @@ class ProjectLoopStore:
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp.write_text(
+            write_state(self.path,
                 json.dumps(self._data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
             )
-            tmp.replace(self.path)
 
     def recover(self) -> list[str]:
         """After restart: every nonterminal task → ``needs_user`` (no auto-resend)."""
@@ -472,7 +470,5 @@ class ProjectLoopStore:
     def _write_artifact(self, task_id: str, artifact: dict[str, Any]) -> Path:
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         path = self.artifacts_dir / f"{task_id}.json"
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
+        write_state(path, json.dumps(artifact, ensure_ascii=False, indent=2))
         return path

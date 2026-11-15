@@ -1,5 +1,12 @@
 # ТЗ — CLI Chat Dispatcher: project_loop (GPT Chrome ↔ Cursor Auto)
 
+Явное применение результата в оригинал и проверенный откат — [part12](parts/12-result-promotion.md).
+Эта локальная операция не включает Live Send и не заменяет принятие внутренней версии.
+
+Отдельный исследовательский GPT-only офлайн-контракт — [part09](parts/09-gpt-analysis-offline.md).
+Он дополняется отдельным React-входом и типом host-разрешения, не ослабляя проектный
+runner/готовность/разрешения; статус и очередь остаются в MAP.
+
 ## Цель
 
 Один GPT в Chrome руководит; Cursor Auto реально редактирует выбранный проект; мост собирает context / tests / diff и возвращает GPT — без копирования руками. Legacy Queue / Safe-task сохраняются.

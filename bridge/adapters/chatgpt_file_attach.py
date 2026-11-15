@@ -476,17 +476,24 @@ def materialize_prompt_attachment(
     *,
     dest_dir: Path | None = None,
     threshold: int = TXT_ATTACH_CHAR_THRESHOLD,
+    preserve_bytes: bool = False,
+    operation_id: str | None = None,
 ) -> PromptAttachment | None:
     """If prompt is large, write disposable TXT and return short instruction; else None."""
-    text = (prompt or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = (prompt or '') if preserve_bytes else (prompt or "").replace("\r\n", "\n").replace("\r", "\n")
     if len(text) < int(threshold):
         return None
-    op = make_operation_id()
+    if operation_id is not None and str(uuid.UUID(operation_id)) != operation_id:
+        raise ValueError('Exact context operation_id must be a canonical UUID')
+    op = operation_id or make_operation_id()
     root = Path(dest_dir) if dest_dir is not None else Path(tempfile.gettempdir()) / "bridge_chatgpt_attach"
     root.mkdir(parents=True, exist_ok=True)
     name = f"bridge_context_{op}.txt"
     path = root / name
-    path.write_text(text, encoding="utf-8", newline="\n")
+    if preserve_bytes:
+        path.write_bytes(text.encode('utf-8'))
+    else:
+        path.write_text(text, encoding="utf-8", newline="\n")
     instruction = (
         f"Bridge context file attached: {name} (operation_id={op}). "
         f"Read the attached TXT fully and follow the machine protocol inside it. "

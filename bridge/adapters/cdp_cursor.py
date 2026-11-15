@@ -133,6 +133,14 @@ _READ_JS = r"""
 
 # Doubled {{ }} so INSERT .format(text=...) is safe; CLICK uses plain concat (no format).
 _CURSOR_COMPOSER_HELPERS_FMT = r"""
+  const cursorPromptPin = null;
+  const cursorPromptRoot = () => {{
+    if(cursorPromptPin===null)return document;
+    const roots=[...document.querySelectorAll('.agent-panel-conversation-shell[data-glass-agent-id]')]
+      .filter(e=>e.getAttribute('data-glass-agent-id')===cursorPromptPin&&!e.closest('[data-keep-alive-hidden]'));
+    if(roots.length!==1)throw Error('cursor_selected_panel_ambiguous');
+    return roots[0];
+  }};
   const normalizeComposerText = (s) => String(s || '')
     .replace(/\uFEFF/g, '')
     .replace(/[\u200B\u200C\u200D\u2060]/g, '')
@@ -142,10 +150,27 @@ _CURSOR_COMPOSER_HELPERS_FMT = r"""
   const readPromptText = (el) => {{
     if (!el) return '';
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return String(el.value || '');
+    if (String(el.className || '').split(/\s+/).includes('ProseMirror')) {{
+      // innerText reflects CSS paragraph spacing, not the editor document.
+      // Preserve every real paragraph/hard break; never collapse whitespace to match.
+      const readInline = (node) => {{
+        if (node.nodeType === 3) return node.nodeValue || '';
+        if (node.nodeType !== 1) throw new Error('cursor_composer_structure_unverified');
+        if (node.tagName === 'BR') return node.classList.contains('ProseMirror-trailingBreak') ? '' : '\n';
+        if (!['SPAN','STRONG','B','EM','I','U','S','CODE','A','MARK'].includes(node.tagName)
+            || node.getAttribute('contenteditable') === 'false') throw new Error('cursor_composer_structure_unverified');
+        return [...node.childNodes].map(readInline).join('');
+      }};
+      const blocks = [...el.childNodes];
+      // The adapter's plain-text fallback may briefly contain text nodes only.
+      if (blocks.every(n => n.nodeType === 3)) return blocks.map(readInline).join('');
+      if (blocks.some(n => n.nodeType !== 1 || n.tagName !== 'P')) throw new Error('cursor_composer_structure_unverified');
+      return blocks.map(p => [...p.childNodes].map(readInline).join('')).join('\n');
+    }}
     return String(el.innerText != null ? el.innerText : (el.textContent || ''));
   }};
-  const editablePrompts = () => [...document.querySelectorAll('[aria-label="Prompt"]')]
-    .filter(el => !(String(el.className || '').includes('readonly')) && (el.offsetWidth || el.offsetHeight));
+  const editablePrompts = () => [...cursorPromptRoot().querySelectorAll('[aria-label="Prompt"]')]
+    .filter(el => !(String(el.className || '').includes('readonly')) && !el.closest?.('[data-keep-alive-hidden]') && (el.offsetWidth || el.offsetHeight));
 """
 
 _CURSOR_COMPOSER_HELPERS = (
@@ -184,7 +209,7 @@ _INSERT_JS_TMPL = """
     }}
   }}
   const promptText = readPromptText(prompt).slice(0, 120);
-  const sendNow = !!document.querySelector('button[aria-label="Send Now"]');
+  const sendNow = !!cursorPromptRoot().querySelector('button[aria-label="Send Now"]');
   return {{ ok: true, phase: 'insert', inserted, promptText, sendNow }};
 }})()
 """
@@ -214,8 +239,8 @@ _CLICK_SEND_JS = r"""
       got: samples,
     };
   }
-  const findSend = () => document.querySelector('button[aria-label="Send Now"]')
-    || [...document.querySelectorAll('button')].find(b => {
+  const findSend = () => cursorPromptRoot().querySelector('button[aria-label="Send Now"]')
+    || [...cursorPromptRoot().querySelectorAll('button')].find(b => {
       const a = (b.getAttribute('aria-label') || '').toLowerCase();
       return a === 'send' || a.startsWith('send ') || a.includes('send now');
     });
@@ -280,7 +305,8 @@ class CursorCdpAdapter(AgentAdapter):
         time.sleep(1.2)
 
     def _snap(self) -> dict:
-        data = self._cdp.evaluate(_READ_JS)
+        reader=getattr(self,'_snapshot_reader',None)
+        data = reader() if reader is not None else self._cdp.evaluate(_READ_JS)
         if not isinstance(data, dict):
             raise AdapterAmbiguity("Cursor read returned non-object")
         self._last_snap = data

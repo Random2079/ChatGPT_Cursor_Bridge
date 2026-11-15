@@ -33,18 +33,21 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
  if(dirty)return {kind:'action',label:'Требуется действие',hint:'Выбран другой чат. Дождитесь проверки.'};
  if(data.baseline_required)
   return {kind:'action',label:'Требуется действие',hint:'Сначала отметьте уже написанные сообщения как прочитанные. Старые задания отправлены не будут.'};
- if(data.ordering_status==='ordering_unproven')
-  return {kind:'action',label:'Требуется действие',hint:'Прокрутите чат GPT к старым и новым сообщениям, чтобы Bridge увидел непрерывную историю.'};
+ if(data.ordering_status==='ordering_unproven'||/границ|порядок недоказуем|ordering_unproven/i.test(String(data.error||'')))
+  return {kind:'action',label:'Требуется действие',hint:'Прокрутите чат GPT вверх и вниз, чтобы Bridge увидел и старую границу, и новые сообщения.'};
  if(data.gpt_status==='content_unverified')
   return {kind:'action',label:'Требуется действие',hint:'Дождитесь, пока текст в выбранном чате GPT полностью загрузится.'};
+ if(data.error||data.connection_error)
+  return {kind:'action',label:'Требуется действие',hint:'Нужно проверить подключение выбранного чата.'};
  if(preview)
   return {kind:'action',label:'Требуется действие',hint:'Найдено новое задание. Проверьте текст и разрешите одну передачу.'};
  if(data.state==='stopped'&&data.closure_outcome==='abandoned'&&!data.baseline_required)
   return {kind:'ready',label:'Готов',hint:'Предыдущая попытка закрыта без отправки. Можно начать новую.'};
- if((data.observing||data.source_ready)&&!data.error&&!data.connection_error)
-  return {kind:'ready',label:'Готов',hint:'Можно написать новое задание в GPT. Первая строка должна быть @Cursor.'};
- if(data.error||data.connection_error)
-  return {kind:'action',label:'Требуется действие',hint:'Нужно проверить подключение выбранного чата.'};
+ if(data.ordering_status==='idle_offscreen')
+  return {kind:'action',label:'Требуется действие',hint:'Прокрутите чат GPT к новым сообщениям после сохранённой границы.'};
+ if((data.observing||data.source_ready)&&!data.error&&!data.connection_error
+  &&(!data.ordering_status||['ready','witness_ready'].includes(data.ordering_status)))
+  return {kind:'ready',label:'Готов',hint:'Попросите GPT ответить заданием: первая строка строго @Cursor, затем текст.'};
  if(data.state==='disconnected')
   return {kind:'idle',label:'Ожидает',hint:'Чаты ещё не подключены.'};
  return {kind:'idle',label:'Ожидает',hint:'Выберите чат и дождитесь проверки.'};

@@ -58,8 +58,12 @@ def launch(service, root, *, ready_callback=None,
     def choose_folder():
         result = window.create_file_dialog(webview.FileDialog.FOLDER)
         return result[0] if result else ''
+    def choose_analysis_file():
+        result = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=('JSON (*.json)',))
+        return result[0] if result else ''
     window = webview.create_window(title,
-        str(dist), js_api=DesktopApi(service, on_ui_ready=reveal, on_choose_folder=choose_folder), width=1100, height=780,
+        str(dist), js_api=DesktopApi(service, on_ui_ready=reveal, on_choose_folder=choose_folder,
+            on_choose_analysis_file=choose_analysis_file), width=1100, height=780,
         min_size=(600, 450), text_select=True, zoomable=True, hidden=show_when_ready)
     window.events.closed += lambda: host_closed.set()
 

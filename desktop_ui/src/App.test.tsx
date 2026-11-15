@@ -3,7 +3,7 @@ import React from 'react';
 import {afterEach,expect,test,vi} from 'vitest';
 import {cleanup,render,screen,fireEvent,waitFor,within} from '@testing-library/react';
 import {App,copyToClipboard} from './App';
-afterEach(()=>{cleanup();delete window.pywebview;});
+afterEach(()=>{cleanup();delete window.pywebview;localStorage.removeItem('bridge.compact');});
 function bridge(snapshot:any){
  const calls:any[]=[];
  const api:any=new Proxy({}, {get:(_,key:string)=>vi.fn(async(...args:any[])=>{
@@ -23,6 +23,70 @@ function bridge(snapshot:any){
  })});window.pywebview={api};return calls;
 }
 const state=()=>({selected:'demo',projects:[{id:'demo',name:'Пример',path:'fixture'}],tasks:[],busy:false,operation_id:'op',message:'Готово',fixture:true,mode:'fixture',live_send_armed:false,readiness:'fixture',backend_ok:true,default_goal:'Записать ready в result.txt и проверить результат'});
+
+test('auto transfer is a real chat entry, opening it never starts another workflow',async()=>{
+ const calls=bridge(state());render(<App/>);
+ const button=await screen.findByText('Автопередача');
+ expect(calls.some(c=>c[0]==='get_auto_transfer_live_state')).toBe(false);
+ fireEvent.click(button);
+ expect(await screen.findByRole('dialog',{name:'Автопередача'})).toBeTruthy();
+ await waitFor(()=>expect(calls.some(c=>c[0]==='get_auto_transfer_live_state')).toBe(true));
+ expect(screen.queryByText(/Учебный прототип/)).toBeNull();
+ expect(calls.some(c=>['prepare_task','request_plan','request_analysis','start_auto_transfer'].includes(c[0]))).toBe(false);
+});
+
+test('compact workflow uses the same preparation and one host grant, never auto-starts on view change',async()=>{
+ const s={...state(),fixture:false,mode:'real',can_request_plan:true,planning_ready:true,readiness:'disarmed'};
+ const calls=bridge(s);render(<App/>);
+ fireEvent.click(await screen.findByText('Компактно'));
+ expect(screen.getByLabelText('Компактный режим')).toBeTruthy();
+ expect(calls.some(c=>['request_plan','confirm_start','prepare_task'].includes(c[0]))).toBe(false);
+ fireEvent.click(screen.getByText('Подготовить задачу'));
+ const consent=await screen.findByLabelText('Подтверждение запуска');
+ expect(within(consent).getByText(/fake/)).toBeTruthy();
+ expect(within(consent).getByText('result.txt')).toBeTruthy();
+ expect(calls.some(c=>c[0]==='request_plan')).toBe(false);
+ const button=within(consent).getByText('Разрешить и запустить');fireEvent.click(button);fireEvent.click(button);
+ await waitFor(()=>expect(calls.filter(c=>c[0]==='request_plan')).toHaveLength(1));
+ expect(calls.find(c=>c[0]==='request_plan')?.slice(1)).toEqual(['p',expect.any(String),true]);
+ expect(calls.some(c=>['confirm_start','request_analysis','execute','send'].includes(c[0]))).toBe(false);
+});
+
+test('compact preference is local; remount and toggle do not restart a running operation',async()=>{
+ const s={...state(),busy:true};const calls=bridge(s);const first=render(<App/>);
+ fireEvent.click(await screen.findByText('Компактно'));
+ expect(localStorage.getItem('bridge.compact')).toBe('on');first.unmount();render(<App/>);
+ expect(await screen.findByLabelText('Компактный режим')).toBeTruthy();
+ fireEvent.click(screen.getByText('Остановить'));
+ await waitFor(()=>expect(calls.some(c=>c[0]==='stop_task'&&c[1]==='op')).toBe(true));
+ expect(calls.some(c=>['prepare_task','request_plan','confirm_start'].includes(c[0]))).toBe(false);
+});
+
+test('compact history and technical logs keep using the existing separate dialogs',async()=>{
+ bridge(state());render(<App/>);fireEvent.click(await screen.findByText('Компактно'));
+ expect(screen.queryByRole('dialog')).toBeNull();
+ fireEvent.click(screen.getByText('История задач'));expect(screen.getByRole('dialog',{name:'История задач'})).toBeTruthy();
+ fireEvent.keyDown(window,{key:'Escape'});fireEvent.click(screen.getByText('Логи'));
+ expect(screen.getByRole('dialog',{name:'Технические логи'})).toBeTruthy();
+});
+
+test('compact view keeps uncertain launch disabled with the existing journal explanation',async()=>{
+ const s={...state(),fixture:false,mode:'real',can_request_plan:true,planning_ready:false,readiness:'blocked',
+  readiness_blockers:['r2_sessions_blocked'],blocked_send:{state:'uncertain',digest:'old',detail:'No replay'}};
+ const calls=bridge(s);render(<App/>);fireEvent.click(await screen.findByText('Компактно'));
+ fireEvent.click(screen.getByText('Подготовить задачу'));
+ const button=await screen.findByText('Разрешить и запустить') as HTMLButtonElement;
+ expect(button.disabled).toBe(true);expect(screen.getByText(/Автоматического повтора нет/)).toBeTruthy();
+ expect(calls.some(c=>['request_plan','finish_checked_send','confirm_start'].includes(c[0]))).toBe(false);
+});
+
+test('compact preparation errors remain visible without dispatch',async()=>{
+ const s=state();const calls:any[]=[];
+ window.pywebview={api:{get_snapshot:async()=>({ok:true,data:s}),get_events:async()=>({ok:true,data:[]}),
+  prepare_task:async()=>{calls.push('prepare');return {ok:false,data:null,error:{message:'Неверный контекст'}};}}};
+ render(<App/>);fireEvent.click(await screen.findByText('Компактно'));fireEvent.click(screen.getByText('Подготовить задачу'));
+ expect(await screen.findByText(/Неверный контекст/)).toBeTruthy();expect(calls).toEqual(['prepare']);
+});
 
 test('completed task review uses dedicated local RPC, not agent start or selected project launch',async()=>{
  const snapshot={...state(),fixture:false,mode:'real',task_id:'result-task',readiness:'disarmed'};

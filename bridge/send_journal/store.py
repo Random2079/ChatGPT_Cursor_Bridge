@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable
@@ -357,6 +359,7 @@ class SendJournal:
         recipient: AgentAdapter,
         raw_source_response: str,
         send_payload: str,
+        operation_id: str | None = None,
     ) -> str:
         conn = self._ensure_open()
         src_id = adapter_identity(source)
@@ -364,7 +367,10 @@ class SendJournal:
         msg_id = synthetic_source_message_id(raw_source_response, src_id)
         self.assert_send_allowed(msg_id)
 
-        operation_id = uuid.uuid4().hex
+        if operation_id is None:
+            operation_id = uuid.uuid4().hex
+        elif not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+            raise ValueError("Нужен новый operation ID")
         now = time.time()
         owner_pid = os.getpid()
         owner_token = uuid.uuid4().hex
@@ -411,6 +417,12 @@ class SendJournal:
                 conn.execute("COMMIT")
             except SendJournalBlocked:
                 raise
+            except sqlite3.IntegrityError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise SendJournalBlocked(f"operation already journaled: {operation_id}; no retry") from exc
             except sqlite3.OperationalError as exc:
                 try:
                     conn.execute("ROLLBACK")
@@ -561,6 +573,9 @@ class SendJournal:
         operation_id: str,
         outcome: ManualOutcome,
         note: str,
+        *,
+        expected_fingerprint: str | None = None,
+        cancelled=None,
     ) -> OperationRecord:
         if not note.strip():
             raise JournalError("manual resolution requires a non-empty inspection note")
@@ -583,6 +598,12 @@ class SendJournal:
                     conn.execute("ROLLBACK")
                     raise JournalError(f"operation not found: {operation_id}")
                 rec = OperationRecord.from_row(row)
+                if expected_fingerprint is not None and operation_fingerprint(rec) != expected_fingerprint:
+                    conn.execute("ROLLBACK")
+                    raise JournalError('Operation changed after inspection; resolution refused')
+                if cancelled is not None and cancelled():
+                    conn.execute("ROLLBACK")
+                    raise JournalLockError('Stop before manual resolution; operation preserved')
                 if rec.owner_pid is not None and _pid_alive(rec.owner_pid):
                     conn.execute("ROLLBACK")
                     raise JournalLockError(
@@ -619,6 +640,14 @@ class SendJournal:
                 raise JournalIOError(f"manual resolve failed: {exc}") from exc
         rows = self.inspect_operations(operation_id)
         return rows[0]
+
+
+def operation_fingerprint(record: OperationRecord) -> str:
+    data=asdict(record)
+    # Opening the journal re-touches already-uncertain crash rows. Identity,
+    # payload, owner, phase/result and audit fields must still match exactly.
+    data.pop('updated_at',None)
+    return hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
 def _pid_alive(pid: int) -> bool:

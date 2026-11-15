@@ -414,6 +414,9 @@ def build_baseline(root: Path, allowed_paths: Sequence[str] | None) -> dict[str,
         "dirty": dirty,
         "file_hashes": hashes,
         "allowed_paths": [ _normalize_rel(a) for a in (allowed_paths or ()) ],
+        "head_revision": subprocess.check_output(
+            ['git','--no-optional-locks','rev-parse','HEAD'],cwd=root,
+            creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)).decode().strip(),
     }
 
 

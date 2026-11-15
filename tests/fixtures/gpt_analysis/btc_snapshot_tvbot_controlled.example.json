@@ -1,0 +1,49 @@
+{
+  "cut_time_unix": 1700035200,
+  "cut_time_utc": "2023-11-15T08:00:00Z",
+  "frames": [
+    {
+      "bars": [
+        {
+          "close": 42050.0,
+          "close_time": 1700006400,
+          "high": 42100.0,
+          "low": 41900.0,
+          "open": 42000.0,
+          "time": 1699992000,
+          "verified": true,
+          "volume": 12.5
+        }
+      ],
+      "gaps": [
+        {
+          "from_open": 1699992000,
+          "missing": 1,
+          "to_open": 1700020800
+        }
+      ],
+      "step_sec": 14400,
+      "timeframe": "4h",
+      "unconfirmed": [
+        {
+          "close": 42100.0,
+          "close_time": 1700035200,
+          "high": 42200.0,
+          "low": 42000.0,
+          "open": 42050.0,
+          "time": 1700020800,
+          "verified": false,
+          "verify_note": "no_finality_mark",
+          "volume": 10.0
+        }
+      ]
+    }
+  ],
+  "notice": "Срез OHLCV BTCUSDT на cut_time_utc. В bars только свечи, закрытые по часам и прошедшие явную проверку окончательности. unconfirmed закрыты по часам, но не проверены. Формирующаяся свеча и более поздние свечи не входят. Сделки, результаты и любые поля кроме OHLCV не входят.",
+  "schema": "btc_market_snapshot.v1",
+  "source": "tvbot_controlled",
+  "symbol": "BTCUSDT",
+  "timeframes": [
+    "4h"
+  ]
+}

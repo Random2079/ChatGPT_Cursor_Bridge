@@ -82,6 +82,17 @@ def test_sandbox_marker_and_path_guard(tmp_path):
     (foreign / 'x.txt').write_text('nope', encoding='utf-8')
     with pytest.raises(RuntimeError, match='BRIDGE_R2_SANDBOX'):
         ensure_sandbox_root(foreign)
+    named = tmp_path / 'Bridge-React-R2-hello'
+    named.mkdir()
+    (named / 'README.md').write_text('user', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='BRIDGE_R2_SANDBOX'):
+        ensure_sandbox_root(named)
+    residue = tmp_path / 'nested' / 'Bridge-React-R2-hello'
+    (residue / 'state').mkdir(parents=True)
+    (residue / 'state' / 'desktop.lock').write_bytes(b'0')
+    restored = ensure_sandbox_root(residue)
+    assert (restored / SANDBOX_MARKER).is_file()
+    assert (restored / 'state' / 'desktop.lock').read_bytes() == b'0'
     root = ensure_sandbox_root(tmp_path / 'ok')
     assert (root / SANDBOX_MARKER).is_file()
     hello = create_hello_project(root)

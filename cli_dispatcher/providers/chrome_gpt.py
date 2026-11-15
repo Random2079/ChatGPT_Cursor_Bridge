@@ -65,6 +65,7 @@ class ChromeGptProvider:
         reply_timeout: float = 180.0,
         poll_interval: float = 0.5,
         adapter: object | None = None,
+        exact_context_operation: str | None = None,
     ) -> None:
         self.workspace = workspace or Path.home() / ".cli_chat_dispatcher" / "workspace"
         self.port = int(port)
@@ -72,6 +73,7 @@ class ChromeGptProvider:
         self.reply_timeout = reply_timeout
         self.poll_interval = poll_interval
         self._adapter = adapter  # injected for offline tests
+        self.exact_context_operation = exact_context_operation
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.connection_info: dict = {}
@@ -363,7 +365,9 @@ class ChromeGptProvider:
         composer_text = prompt
         attachment = None
         try:
-            packed = materialize_prompt_attachment(prompt)
+            packed = (materialize_prompt_attachment(prompt, threshold=0, preserve_bytes=True,
+                       operation_id=self.exact_context_operation) if self.exact_context_operation else
+                      materialize_prompt_attachment(prompt))
             if packed is not None:
                 attachment = packed.path
                 composer_text = packed.instruction

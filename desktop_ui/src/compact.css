@@ -1,0 +1,22 @@
+/* Same Bridge window, same Graphite tokens; no OS overlay or focus controls. */
+.view-toggle{margin-left:auto;font-size:13px}
+.layout.compact-layout{display:block}
+.compact-layout>main{height:100%;overflow:auto;padding:16px}
+.compact-panel{max-width:720px!important;padding:0;border:0;background:transparent;margin:0 auto}
+.compact-project{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:12px}
+.compact-project label{margin:0}
+.compact-project select{width:100%;min-height:40px;font:inherit;font-size:16px;color:var(--ink);background:var(--surface-2);border:1px solid var(--line-strong);border-radius:var(--r);padding:6px 10px}
+.compact-project select:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.compact-agents{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:12px;align-items:center;margin:16px 0}
+.compact-agents article{padding:14px 16px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--surface);min-width:0;overflow-wrap:anywhere}
+.compact-agents strong{display:block;font-size:28px;line-height:1.2;font-weight:650}
+.compact-agents article[data-working=true]{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+.compact-agents p{margin:6px 0 2px;font-size:16px}
+.compact-arrow{font-size:26px;color:var(--muted)}
+.compact-task h1{font-size:24px;line-height:1.3;margin-bottom:8px}
+.compact-task h2{font-size:18px;line-height:1.4;font-weight:550}
+.compact-panel textarea{min-height:92px}
+.compact-secondary{border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+.compact-panel .consent{margin:16px 0}
+.compact-panel .consent>p{font-size:13px}
+@media(max-width:620px){.compact-layout>main{padding:12px}.compact-agents{gap:8px}.compact-agents article{padding:12px}.compact-agents strong{font-size:25px}.compact-task h1{font-size:22px}}

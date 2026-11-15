@@ -51,11 +51,32 @@ def default_r2_data_dir() -> Path:
     return Path(tempfile.gettempdir()) / DEFAULT_DATA_DIR_NAME
 
 
+_SANDBOX_RESIDUE = frozenset({"state", "projects", SANDBOX_MARKER})
+
+
+def _disposable_sandbox_residue(root: Path) -> bool:
+    """Named disposable dir whose marker file disappeared. Not a user project."""
+    if root.name != DEFAULT_DATA_DIR_NAME or not root.is_dir():
+        return False
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return False
+    if not entries:
+        return False
+    for item in entries:
+        if item.name not in _SANDBOX_RESIDUE or item.is_symlink():
+            return False
+        if item.name != SANDBOX_MARKER and not item.is_dir():
+            return False
+    return True
+
+
 def ensure_sandbox_root(root: Path) -> Path:
     """Create/validate an isolated R2 data root. Never reuse a foreign folder."""
     root = root.resolve()
     marker = root / SANDBOX_MARKER
-    if root.exists() and not marker.exists():
+    if root.exists() and not marker.exists() and not _disposable_sandbox_residue(root):
         raise RuntimeError(
             "Нужна новая disposable R2-папка с маркером BRIDGE_R2_SANDBOX, "
             "а не существующая рабочая папка."

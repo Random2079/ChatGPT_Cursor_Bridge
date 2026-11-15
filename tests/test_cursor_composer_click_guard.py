@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from pathlib import Path
+import html
 
 import pytest
 
@@ -145,3 +147,84 @@ console.log(JSON.stringify({ result, focused, empty: empty.innerText, draft: dra
     out = _node_run(harness)
     assert out["result"]["ok"] and out["focused"] == "empty"
     assert out["empty"] == "outbound only" and out["draft"] == "leftover"
+
+
+def _paragraph_guard(expected, markup):
+    jsdom=str(Path(__file__).resolve().parents[1]/'desktop_ui'/'node_modules'/'jsdom')
+    harness=r'''
+const {JSDOM}=require(%s);
+const d=new JSDOM('<div aria-label="Prompt" class="tiptap ProseMirror">'+%s+'</div><button aria-label="Send Now">Send</button>');
+global.document=d.window.document;
+const prompt=document.querySelector('[aria-label="Prompt"]');
+Object.defineProperty(prompt,'offsetWidth',{get:()=>100});
+Object.defineProperty(prompt,'innerText',{get:()=>%s.replace(/\n\n/g,'\n\n\n\n\n')});
+let clicks=0;document.querySelector('button').onclick=()=>clicks++;
+try { const result=%s;console.log(JSON.stringify({result,clicks})); }
+catch(e){console.log(JSON.stringify({error:e.message,clicks}));}
+''' % (json.dumps(jsdom),json.dumps(markup),json.dumps(expected),_click_js(expected))
+    return _node_run(harness)
+
+
+def test_prosemirror_paragraph_spacing_matches_model_without_collapsing_blanks():
+    payload='\nBridge test\n\nRecipient: Test\n\nKeep\n\n\nall blank lines\n'
+    markup=''.join('<p>'+ (html.escape(line) if line else '<br class="ProseMirror-trailingBreak">')+'</p>' for line in payload.split('\n'))
+    out=_paragraph_guard(payload,markup)
+    assert out['result']['ok'] and out['clicks']==1
+
+
+def test_exact_616_character_failure_uses_shared_model_reader_not_visual_spacing():
+    fixture=json.loads((Path(__file__).parent/'fixtures'/'cursor_prosemirror_616.json').read_text('utf-8'))
+    expected=fixture['expected']
+    assert len(expected)==616 and fixture['html'].count('<p ')==18
+    # Recorded DOM, including initial empty P and alternating empty paragraphs.
+    # _paragraph_guard reproduces the old visual 2 LF -> 5 LF expansion.
+    out=_paragraph_guard(expected,fixture['html'])
+    assert out['result']['ok'] and out['clicks']==1  # artificial DOM only
+    from bridge.adapters.cdp_cursor import _CURSOR_COMPOSER_HELPERS
+    assert _CURSOR_COMPOSER_HELPERS in _CLICK_SEND_JS
+    assert _CURSOR_COMPOSER_HELPERS in _INSERT_JS_TMPL.format(text=json.dumps(expected))
+    changed=fixture['html'].replace('BRIDGE_HANDOFF_OK','BRIDGE_HANDOFF_CHANGED')
+    out=_paragraph_guard(expected,changed)
+    assert not out['result']['ok'] and not out['clicks']
+
+
+def test_pinned_click_never_uses_another_panels_prompt_or_send_button():
+    jsdom=str(Path(__file__).resolve().parents[1]/'desktop_ui'/'node_modules'/'jsdom')
+    script=_click_js('approved task').replace('const cursorPromptPin = null;','const cursorPromptPin = "selected";',1)
+    harness=r'''
+const {JSDOM}=require(%s);
+const d=new JSDOM('<div class="agent-panel-conversation-shell" data-glass-agent-id="other"><div aria-label="Prompt">approved task</div><button aria-label="Send Now">Other</button></div><div class="agent-panel-conversation-shell" data-glass-agent-id="selected"><div aria-label="Prompt">approved task</div><button aria-label="Send Now">Selected</button></div>');
+global.document=d.window.document;
+Object.defineProperty(d.window.HTMLElement.prototype,'offsetWidth',{get:()=>100});
+Object.defineProperty(d.window.HTMLElement.prototype,'innerText',{get(){return this.textContent;}});
+let other=0,selected=0;const buttons=document.querySelectorAll('button');buttons[0].onclick=()=>other++;buttons[1].onclick=()=>selected++;
+const result=%s;console.log(JSON.stringify({result,other,selected}));
+'''%(json.dumps(jsdom),script)
+    out=_node_run(harness)
+    assert out['result']['clicked'] and out['selected']==1 and out['other']==0
+
+
+@pytest.mark.parametrize('markup',[
+    '<p>first</p><p></p><p>second</p>',  # real extra paragraph must not be normalized away
+    '<p>first</p><p>changed</p>',
+    '<p>first</p><p> second</p>',  # significant internal space
+])
+def test_prosemirror_real_content_change_still_refuses_send(markup):
+    out=_paragraph_guard('first\nsecond',markup)
+    assert not out['result']['ok'] and out['clicks']==0
+    assert out['result']['reason']=='composer_changed_before_click'
+
+
+def test_prosemirror_hard_break_and_inline_text_are_preserved():
+    out=_paragraph_guard('first\nsecond\nthird','<p><strong>first</strong><br>second<br class="ProseMirror-trailingBreak"></p><p>third</p>')
+    assert out['result']['ok'] and out['clicks']==1
+
+
+def test_plain_text_insert_fallback_in_prosemirror_keeps_exact_lines():
+    out=_paragraph_guard('first\n\nsecond','first\n\nsecond')
+    assert out['result']['ok'] and out['clicks']==1
+
+
+def test_unknown_rich_editor_structure_fails_closed():
+    out=_paragraph_guard('first','<p>first<span contenteditable="false">attachment</span></p>')
+    assert out['error']=='cursor_composer_structure_unverified' and out['clicks']==0

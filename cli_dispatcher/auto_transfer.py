@@ -1,0 +1,277 @@
+"""One addressed command and one report. OFFLINE ONLY, no model adapters.
+
+Reuse SendJournal and InstanceLock, never register a real host send grant.
+Live observation needs a new completed-turn reader, not copy_last_response
+(the current Dispatcher reader requires an ACK to its own outbound).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import threading
+import time
+import uuid
+
+from bridge.send_journal import SendJournal, SendResult
+from cli_dispatcher.desktop_lock import InstanceLock
+from cli_dispatcher.atomic_state import write_state
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def addressed_command(text: str) -> str | None:
+    """Only a standalone first-line @Cursor header; preserve body exactly."""
+    if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
+        raise ValueError('Сообщение слишком большое или неверного типа')
+    if not text.startswith('@'):
+        return None
+    match = re.fullmatch(r'@Cursor\r?\n([\s\S]+)', text)
+    if not match:
+        raise ValueError('Нужна строка @Cursor, затем текст. Другие получатели не поддержаны.')
+    body = match[1]
+    if not body.strip() or re.search(r'(?m)^@[A-Za-z]', body):
+        raise ValueError('Пустое задание или несколько адресатов')
+    return body
+
+
+@dataclass(frozen=True)
+class Message:
+    pin: str
+    id: str
+    seq: int
+    role: str
+    text: str
+    complete: bool
+    reply_to: str = ''
+
+
+class OfflineMailbox:
+    """In-memory artificial chat. Has no browser/process/clipboard capability."""
+    def __init__(self, pin: str):
+        if pin not in ('offline:gpt', 'offline:cursor'):
+            raise ValueError('Доступны только искусственные чаты')
+        self.pin = pin
+        self.journal_identity = pin
+        self.messages: list[Message] = []
+        self.deliveries: list[tuple[str, str]] = []
+        self.fail = False
+
+    def deliver(self, text: str, delivery_id: str):
+        self.deliveries.append((delivery_id, text))
+        if self.fail:
+            raise TimeoutError('Искусственная неопределённая доставка')
+
+
+class OfflineAutoTransfer:
+    """Finite state machine. A process-local, exact-preview, single-pair grant.
+
+    State and replay ledger are durable; permission never survives restart.
+    There is intentionally NO route accepting a real provider or arbitrary pin.
+    """
+    def __init__(self, directory: Path, gpt: OfflineMailbox, cursor: OfflineMailbox):
+        if type(gpt) is not OfflineMailbox or type(cursor) is not OfflineMailbox:
+            raise ValueError('Реальные адаптеры в офлайн-прототипе запрещены')
+        if (gpt.pin, cursor.pin) != ('offline:gpt', 'offline:cursor'):
+            raise ValueError('Неверные pin')
+        self._initialize(directory, gpt, cursor)
+
+    def _initialize(self, directory, gpt, cursor, journal=None):
+        self.instance = InstanceLock(directory)
+        self.lock = threading.RLock()
+        self.path = directory / 'state.json'
+        self.journal = journal if journal is not None else SendJournal(directory / 'attempts.sqlite3')
+        self.gpt, self.cursor = gpt, cursor
+        self.grant = None
+        self.preview = None
+        self.stable = {}
+        try:
+            self.data = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {
+                'version': 1, 'state': 'idle', 'seen': [], 'used_payloads': [],
+                'recipient': '', 'error': '', 'history': []}
+            if (self.data.get('version') != 1 or not isinstance(self.data.get('seen'), list)
+                    or not isinstance(self.data.get('used_payloads'), list)):
+                raise ValueError('Повреждено состояние автопередачи')
+            if self.data['state'] in ('watching', 'waiting_cursor', 'sending_cursor', 'sending_gpt'):
+                self.data.update(state='paused_restart', error='После перезапуска продолжение запрещено; проверьте журнал.')
+                self._save()
+        except Exception:
+            self.journal.close()
+            self.instance.close()
+            raise
+
+    def _save(self):
+        write_state(self.path, json.dumps(self.data, ensure_ascii=False))
+
+    def snapshot(self):
+        with self.lock:
+            return dict(json.loads(json.dumps(self.data)), transport=getattr(self, 'transport', 'offline'),
+                        live_available=getattr(self, 'live_available', False),
+                        gpt_pin=self.gpt.pin, cursor_pin=self.cursor.pin,
+                        preview=json.loads(json.dumps(self.preview)), permitted=self.grant is not None)
+
+    def prepare(self, exact_message: str):
+        with self.lock:
+            if self.data['state'] not in ('idle', 'complete', 'stopped'):
+                raise ValueError('Прежняя операция не завершена; повтор запрещён')
+            if self.journal.find_blocking_operation():
+                raise ValueError('В журнале pending/uncertain; запуск заблокирован')
+            body = addressed_command(exact_message)
+            if body is None:
+                raise ValueError('Первая строка должна быть @Cursor')
+            if sha(body) in self.data.get('baseline_ignored_payloads',[]):
+                raise ValueError('Задание относится к прочитанной истории baseline; повтор запрещён')
+            if sha(body) in self.data['used_payloads']:
+                raise ValueError('Этот текст задания уже передавался; повтор запрещён')
+            self.preview = dict(operation_id=str(uuid.uuid4()), text=exact_message,
+                                payload=body, sha256=sha(body), gpt_pin=self.gpt.pin,
+                                cursor_pin=self.cursor.pin, seconds=600, max_pairs=1)
+            if self.preview['operation_id'] in self.data.get('abandoned_operation_ids',[]):
+                self.preview=None
+                raise ValueError('Завершённый operation ID запрещён навсегда')
+            return self.snapshot()
+
+    def allow(self, operation_id: str, consent: bool, *, gpt_pin: str, cursor_pin: str):
+        with self.lock:
+            p = self.preview
+            if operation_id in self.data.get('abandoned_operation_ids',[]):
+                raise ValueError('Повтор завершённой операции запрещён')
+            if (consent is not True or not p or p['operation_id'] != operation_id
+                    or (gpt_pin, cursor_pin) != (p['gpt_pin'], p['cursor_pin']) or self.grant):
+                raise ValueError('Нужно явное разрешение именно этого preview и pin')
+            if self.journal.find_blocking_operation():
+                raise ValueError('pending/uncertain: передача запрещена')
+            # Snapshot ALL old turns, including incomplete ones. Never bootstrap an old task.
+            baseline = [m.id for m in self.gpt.messages]
+            floor = max((m.seq for m in self.gpt.messages), default=0)
+            self.grant = dict(p, deadline=time.monotonic()+600, floor=floor,
+                              baseline=baseline)
+            self.data.update(state='watching', recipient='Cursor', error='',
+                             operation_id=operation_id, command_id='', return_text='')
+            self.data['seen'] = sorted(set(self.data['seen']+baseline))
+            self.data['history'].append(dict(event='owner_consent', operation_id=operation_id))
+            self._save()
+            self.preview = None
+            return self.snapshot()
+
+    def _require(self):
+        g = self.grant
+        if g and g['operation_id'] in self.data.get('abandoned_operation_ids',[]):
+            raise ValueError('Завершённая операция не может выполняться повторно')
+        if not g or time.monotonic() >= g['deadline']:
+            raise ValueError('Разрешение отсутствует или истекло')
+        if (self.gpt.pin, self.cursor.pin) != (g['gpt_pin'], g['cursor_pin']):
+            raise ValueError('Изменился pin; передача запрещена')
+        return g
+
+    def _settled(self, m: Message):
+        if m.complete is not True or m.role != 'assistant':
+            self.stable.pop(m.id, None)
+            return False
+        signature = (m.pin, m.seq, m.text, m.reply_to)
+        previous = self.stable.get(m.id)
+        self.stable[m.id] = signature
+        return previous == signature
+
+    def _send(self, source, target, raw: str, payload: str, phase: str):
+        self._require()
+        self.data.update(state=phase, recipient='Cursor' if target is self.cursor else 'GPT')
+        self._save()
+        op = self.journal.begin_send(source=source, recipient=target,
+                                     raw_source_response=raw, send_payload=payload)
+        try:
+            self.journal.mark_adapter_started(op)
+            target.deliver(payload, op)
+            self._require()  # Stop/expiry during a transport must never trigger the return leg.
+            self.journal.complete_success(op)
+        except Exception as exc:
+            # Only this attempt is ours. Never rewrite an older unresolved operation.
+            self.grant = None
+            self.data['state'] = 'uncertain'
+            self.journal.mark_unresolved(op, result=SendResult.UNCERTAIN, exception_text=str(exc))
+            raise
+        self.data['history'].append(dict(event=phase, attempt=op))
+        return op
+
+    def tick(self):
+        with self.lock:
+            phase = self.data['state']
+            if phase not in ('watching', 'waiting_cursor'):
+                return self.snapshot()
+            try:
+                g = self._require()
+                if self.journal.find_blocking_operation():
+                    raise ValueError('pending/uncertain: повтор запрещён')
+                if phase == 'watching':
+                    candidates = [m for m in self.gpt.messages if m.id not in self.data['seen'] and m.seq > g['floor']]
+                    # Whole snapshot must belong to the chosen pin, even if its text is ordinary.
+                    if any(m.pin != g['gpt_pin'] for m in self.gpt.messages):
+                        raise ValueError('Сообщения другого GPT-чата')
+                    ready = []
+                    for m in candidates:
+                        if not self._settled(m):
+                            continue
+                        body = addressed_command(m.text)
+                        if body is None:
+                            self.data['seen'].append(m.id)
+                            continue
+                        ready.append((m, body))
+                    if len(ready) > 1:
+                        raise ValueError('Несколько заданий: выбор автоматически запрещён')
+                    if not ready:
+                        self._save()
+                        return self.snapshot()
+                    m, body = ready[0]
+                    if m.text != g['text'] or sha(body) != g['sha256']:
+                        raise ValueError('Задание отличается от разрешённого preview')
+                    if sha(body) in self.data['used_payloads'] or sha(body) in self.data.get('baseline_ignored_payloads',[]):
+                        raise ValueError('Повтор задания запрещён')
+                    # Persist consumption BEFORE attempting delivery.
+                    self.data['seen'].append(m.id)
+                    self.data['used_payloads'].append(sha(body))
+                    self.data['command_id'] = m.id
+                    self.data['command_sha256'] = sha(body)
+                    self.data['history'].append(dict(event='consume', message_id=m.id))
+                    self._save()
+                    dispatch = self._send(self.gpt, self.cursor, m.id+'\n'+m.text, body, 'sending_cursor')
+                    self.data.update(state='waiting_cursor', dispatch=dispatch, recipient='Cursor')
+                else:
+                    if any(m.pin != g['cursor_pin'] for m in self.cursor.messages):
+                        raise ValueError('Ответ из другого Cursor-чата')
+                    replies = [m for m in self.cursor.messages if m.reply_to == self.data['dispatch'] and self._settled(m)]
+                    if len(replies) > 1:
+                        raise ValueError('Несколько ответов Cursor')
+                    if not replies:
+                        return self.snapshot()
+                    reply = replies[0]
+                    if not reply.text.strip() or len(reply.text.encode('utf-8')) > 20000:
+                        raise ValueError('Пустой или слишком большой ответ Cursor')
+                    self._send(self.cursor, self.gpt, reply.id+'\n'+reply.text, reply.text, 'sending_gpt')
+                    self.data.update(state='complete', recipient='', return_text=reply.text)
+                    self.grant = None  # Exactly one pair; GPT's next command is not consumed.
+                self._save()
+            except Exception as exc:
+                self.grant = None
+                uncertain = self.data['state'] in ('sending_cursor', 'sending_gpt', 'uncertain')
+                self.data.update(state='uncertain' if uncertain else 'blocked', error=str(exc))
+                self._save()
+            return self.snapshot()
+
+    def stop(self):
+        with self.lock:
+            self.grant = None
+            self.preview = None
+            if self.data['state'] not in ('uncertain', 'paused_restart', 'blocked', 'finalizing_unsent', 'complete'):
+                self.data.update(state='stopped', recipient='')
+            self._save()
+            return self.snapshot()
+
+    def close(self):
+        with self.lock:
+            self.grant = None
+            self.journal.close()
+            self.instance.close()

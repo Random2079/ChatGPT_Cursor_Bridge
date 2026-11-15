@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "snapshot_id": "synthetic-demo-001",
+  "payload": {
+    "sample_count": 20,
+    "signal_count": 2
+  }
+}

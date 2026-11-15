@@ -16,3 +16,7 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [07-task-consent-and-background-start.md](07-task-consent-and-background-start.md) — новый штатный consent и read-only cold bootstrap; дополняет part05/06.
 
 - [08-user-project-workflow.md](08-user-project-workflow.md) — обычные проекты и задачи, инструкции, рабочие копии, архив и понятный UI.
+- [09-gpt-analysis-offline.md](09-gpt-analysis-offline.md) — GPT-only офлайн-каркас и подготовленный React-вход: synthetic JSON, отдельный host-grant, readiness без Cursor, общий journal. Live закрыт до отдельного разрешения.
+- [10-compact-workflow.md](10-compact-workflow.md) — компактное представление существующего проектного цикла; те же preview, single-grant, Stop, история и логи.
+- [11-auto-transfer-offline.md](11-auto-transfer-offline.md) — автопередача одной пары: CDP, выбор сохранённых GPT/Cursor чатов и сохранённый offline-прототип для регрессий.
+- [12-result-promotion.md](12-result-promotion.md) — подтверждённый перенос результата в оригинал: конфликт, backup, проверки, открытие и откат.
