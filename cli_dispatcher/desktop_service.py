@@ -1456,13 +1456,32 @@ class DesktopService:
                            legacy_check=lambda _:False,probe=lambda *_:None)
         if state.get('error'):raise ValueError(state['error'])
 
+    def _resolve_acp_project(self, directory=None):
+        """Pinned Cursor cwd for ACP pair: selected disposable/hello, else pair workspace."""
+        from pathlib import Path as P
+        directory = P(directory or (self.data_dir / 'auto_transfer_cdp'))
+        cwd = (directory / 'acp_pair_workspace').resolve()
+        selected = (self.catalog.selected or '').strip()
+        if selected and self.sandbox_root is not None:
+            sel = P(selected).resolve()
+            projects = (self.sandbox_root / 'projects').resolve()
+            try:
+                sel.relative_to(projects)
+            except ValueError:
+                sel = None
+            if sel is not None and sel.is_dir():
+                binding = self.catalog.binding_for(str(sel))
+                if not binding.archived and binding.kind in ('disposable_copy', 'hello'):
+                    return str(sel)
+        return str(cwd)
+
     def _default_acp_client_factory(self):
         """ACP cwd = selected disposable/hello under sandbox/projects; else text-only workspace."""
         def factory(directory):
             from pathlib import Path as P
             from cli_dispatcher.acp_cursor import AcpCursorClient, hidden_agent_acp_command
             directory = P(directory)
-            cwd = directory / 'acp_pair_workspace'
+            cwd = P(self._resolve_acp_project(directory))
             prefer_agent_p = False
             selected = (self.catalog.selected or '').strip()
             if selected and self.sandbox_root is not None:
@@ -1475,7 +1494,6 @@ class DesktopService:
                 if sel is not None and sel.is_dir():
                     binding = self.catalog.binding_for(str(sel))
                     if not binding.archived and binding.kind in ('disposable_copy', 'hello'):
-                        cwd = sel
                         prefer_agent_p = True
             client = AcpCursorClient(
                 hidden_agent_acp_command(),
@@ -1499,12 +1517,14 @@ class DesktopService:
                     if not result['ok'] or result['blocked']:
                         return False
                 return True
+            lane_dir = self.data_dir / 'auto_transfer_cdp'
             self.acp_pair = AcpAutoTransfer(
-                self.data_dir / 'auto_transfer_cdp',
+                lane_dir,
                 legacy_check=check,
                 gpt_factory=self._acp_gpt_factory,
                 client_factory=self._acp_client_factory or self._default_acp_client_factory(),
                 journal=self._acp_journal or SendJournal(),
+                project_resolver=lambda: self._resolve_acp_project(lane_dir),
             )
         return self.acp_pair
 

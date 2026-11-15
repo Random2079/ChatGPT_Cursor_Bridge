@@ -16,7 +16,7 @@ from bridge.host_send_gate import bound_submit
 from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
 from cli_dispatcher.atomic_state import write_state
 from cli_dispatcher.auto_transfer import (
-    Message, OfflineAutoTransfer,
+    Message, OfflineAutoTransfer, SendNotAttempted,
 )
 from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
 from cli_dispatcher.observation_order import (
@@ -47,46 +47,62 @@ class AcpCursorEndpoint:
         self.last_result = None
         self.client = None
 
-    def deliver(self, text: str, delivery_id: str):
+    def deliver(self, text: str, delivery_id: str, on_adapter_start=None):
         auth = self.owner.auth
         if auth is None:
-            raise RuntimeError('Нет разрешения ACP-пары')
+            raise SendNotAttempted('Нет разрешения ACP-пары')
+        grant = self.owner.engine.grant if self.owner.engine else None
+        if not grant:
+            raise SendNotAttempted('Нет grant ACP-пары')
         auth.leg = 'cursor'
+        self._cli_started = False
         with bound_submit(auth, payload=text):
-            auth.consume(text, 'acp_pair.py')
+            # Single consume owner: exactly once here, immediately before launch.
+            try:
+                auth.consume(text, 'acp_pair.py')
+            except Exception as exc:
+                raise SendNotAttempted(str(exc)) from exc
             if self.owner.cancel.is_set():
-                raise AcpError('Stop до отправки в Cursor')
+                raise SendNotAttempted('Stop до отправки в Cursor')
             client = self.client_factory(self.owner.directory)
+            project = grant.get('project')
             if getattr(client, 'prefer_agent_p', False):
-                # Consume once here; mark host permit open so agent -p does not consume again.
+                if not project:
+                    raise SendNotAttempted('В grant не закреплён проект')
+                workspace = Path(client.cwd).resolve()
+                if workspace != Path(project).resolve():
+                    raise SendNotAttempted('Проект изменился после разрешения; передача отменена')
                 from bridge import host_send_gate
                 host_send_gate.mark_acp_pair_submit_open(text)
-                answer = self._deliver_via_agent_p(client, text)
+                answer = self._deliver_via_agent_p(client, text, workspace, on_adapter_start)
                 result = dict(text=answer, via='agent_p', bound=True)
             else:
-                result = self._deliver_via_acp(client, text)
+                result = self._deliver_via_acp(client, text, on_adapter_start)
                 gap = protocol_gap(result)
                 if gap:
                     raise AcpError(gap)
                 answer = str(result.get('text') or '')
-            self.last_result = result
-            self.deliveries.append(text)
-            self.messages.append(Message(
-                self.pin, f'acp-{delivery_id}', len(self.messages) + 1,
-                'assistant', answer, True, delivery_id,
-            ))
-            if self.fail:
-                raise TimeoutError('ACP результат потерян после ответа')
+        self.last_result = result
+        self.deliveries.append(text)
+        self.messages.append(Message(
+            self.pin, f'acp-{delivery_id}', len(self.messages) + 1,
+            'assistant', answer, True, delivery_id,
+        ))
+        if self.fail:
+            raise TimeoutError('ACP результат потерян после ответа')
 
-    def _deliver_via_agent_p(self, client, text: str) -> str:
+    def _deliver_via_agent_p(self, client, text: str, workspace: Path, on_adapter_start=None) -> str:
         from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 
-        workspace = Path(client.cwd).resolve()
         provider = CursorCliProvider(workspace, model='auto', idle_timeout=180.0)
         self.client = provider
+        self._cli_started = False
         try:
             if self.owner.cancel.is_set():
-                raise AcpError('Stop до agent -p')
+                raise SendNotAttempted('Stop до agent -p')
+            if on_adapter_start:
+                on_adapter_start()
+            self._cli_started = True
             result = provider.execute(
                 text,
                 workspace=workspace,
@@ -101,22 +117,32 @@ class AcpCursorEndpoint:
                 pass
         if self.owner.cancel.is_set() or result.outcome == 'stopped':
             raise AcpError('Stop во время agent -p')
-        if result.error or result.outcome == 'error':
-            raise AcpError(result.error or 'agent -p завершился с ошибкой')
+        if result.outcome != 'ok' or result.error:
+            raise AcpError(result.error or f'agent -p завершился с outcome={result.outcome}')
+        # Require a real CLI result event — assistant chunks alone are not success.
+        events = list(result.raw_events or [])
+        has_result = any(isinstance(ev, dict) and ev.get('type') == 'result' and not ev.get('is_error')
+                         for ev in events)
+        if events and not has_result:
+            raise AcpError('Нет подтверждённого result от Cursor CLI')
         answer = str(result.text or '').strip()
         if not answer:
             raise AcpError('Пустой ответ agent -p')
         return answer
 
-    def _deliver_via_acp(self, client, text: str) -> dict:
+    def _deliver_via_acp(self, client, text: str, on_adapter_start=None) -> dict:
         self.client = client
+        self._cli_started = False
         try:
             client.start()
             if self.owner.cancel.is_set():
-                raise AcpError('Stop до session/new')
+                raise SendNotAttempted('Stop до session/new')
             client.new_session()
             if self.owner.cancel.is_set():
-                raise AcpError('Stop до prompt')
+                raise SendNotAttempted('Stop до prompt')
+            if on_adapter_start:
+                on_adapter_start()
+            self._cli_started = True
             return client.prompt(text, timeout=120, should_stop=self.owner.cancel.is_set)
         finally:
             self.client = None
@@ -167,11 +193,13 @@ def _default_client_factory(directory: Path) -> AcpCursorClient:
 class AcpAutoTransfer:
     """GPT CDP read/return + hidden ACP prompt. No Cursor Agent Chat / Cursor CDP."""
 
-    def __init__(self, directory: Path, *, legacy_check, gpt_factory, client_factory=None, journal=None):
+    def __init__(self, directory: Path, *, legacy_check, gpt_factory, client_factory=None, journal=None,
+                 project_resolver=None):
         self.directory = Path(directory)
         self.legacy_check = legacy_check
         self.gpt_factory = gpt_factory
         self.client_factory = client_factory or _default_client_factory
+        self.project_resolver = project_resolver
         self.journal = journal if journal is not None else SendJournal()
         self.engine = self.gpt = self.cursor = None
         self.cancel = threading.Event()
@@ -187,6 +215,26 @@ class AcpAutoTransfer:
         self.baseline_required = True
         self.observation_note = None
         self.ordering_status = 'disconnected'
+
+    def _resolved_project(self) -> str | None:
+        if not callable(self.project_resolver):
+            return None
+        raw = self.project_resolver()
+        if not raw:
+            return None
+        return str(Path(raw).resolve())
+
+    def _invalidate_preview_if_project_changed(self):
+        if not self.engine or not self.engine.preview:
+            return
+        pinned = self.engine.preview.get('project')
+        current = self._resolved_project()
+        if pinned and current and pinned != current:
+            self.engine.preview = None
+            self.command = None
+            self.stable = None
+            self.error = 'Проект изменился; подготовленная передача отменена'
+            self.error_domain = 'project'
 
     def check_legacy(self):
         from bridge.adapters.base import AdapterAmbiguity
@@ -379,17 +427,25 @@ class AcpAutoTransfer:
                 self._persist_seen(rows)
                 self.stable = None
                 return
+            self._invalidate_preview_if_project_changed()
+            if self.engine.preview:
+                return
             row = candidates[0]
             signature = (row['id'], row['text'])
             if signature != self.stable:
                 self.stable = signature
                 return
+            project = self._resolved_project()
+            if not project:
+                raise ValueError('Выберите disposable-проект перед подготовкой передачи')
             self.command = dict(row)
             snap = self.engine.prepare(row['text'])
             preview = snap['preview']
             if preview:
                 preview.update(
                     source_message_id=row['id'],
+                    source_chat_pin=self.gpt.pin,
+                    project=project,
                     cursor_pin=ACP_PIN,
                     destination=ACP_PIN,
                     gpt_pin=self.gpt.pin,
@@ -408,28 +464,50 @@ class AcpAutoTransfer:
         if not self.engine or not self.command or not self.observing or self.error:
             raise ValueError('Нет нового проверенного задания')
         self.check_legacy()
+        preview = self.engine.preview
+        if not preview or preview.get('operation_id') != operation_id:
+            raise ValueError('Нет точного preview для разрешения')
+        pinned_project = preview.get('project') or self._resolved_project()
+        current_project = self._resolved_project()
+        if not pinned_project:
+            raise ValueError('В preview не закреплён проект')
+        if not current_project or current_project != pinned_project:
+            self.engine.preview = None
+            self.command = None
+            raise ValueError('Проект изменился после подготовки; передача отменена')
         current = self._read_source()
-        if current.get('streaming') or current.get('draft'):
-            raise ValueError('Preview устарел; чат/черновик изменился')
-        window = resolve_observation_window(current.get('rows') or [], self.engine.data, self.gpt.pin)
-        if window['status'] != 'ready':
-            raise ValueError('Нет нового сообщения после подключения; обновите наблюдение')
-        candidates = candidate_commands(window['rows'], self.engine.data)
-        if len(candidates) != 1 or candidates[0]['id'] != self.command['id']:
-            raise ValueError('Источник preview больше не является единственным новым заданием')
-        live = candidates[0]
+        # Draft/streaming blocks consent UI confirm, but later chat after the pinned
+        # @Cursor must NOT cancel: locate by message id, not tip-last.
+        if current.get('streaming'):
+            raise ValueError('Дождитесь завершения текущего ответа GPT')
+        if current.get('draft'):
+            raise ValueError('Сначала уберите черновик из composer; Bridge его не перезаписывает')
+        rows = current.get('rows') or []
+        live = next((r for r in rows if r.get('id') == self.command['id']), None)
+        if live is None:
+            raise ValueError('Закреплённое сообщение @Cursor больше не видно в чате')
         if live.get('text') != self.command['text']:
-            raise ValueError('Текст задания изменился')
-        if current['rows'][-1]['id'] != self.command['id'] or live.get('complete') is False:
-            raise ValueError('После preview GPT изменился; исходный ход должен оставаться последним завершённым')
-        self.gpt.messages=[m for m in self.gpt.messages if m.id != self.command['id']]
+            raise ValueError('Текст закреплённого задания изменился')
+        if live.get('complete') is False:
+            raise ValueError('Закреплённое задание ещё не завершено')
+        if live.get('role') != 'assistant':
+            raise ValueError('Закреплённое задание должно быть ответом GPT')
+        # Pin survives tip growth: later user/assistant turns after @Cursor are OK.
+        self.gpt.messages = [m for m in self.gpt.messages if m.id != self.command['id']]
         self.engine.allow(operation_id, consent, gpt_pin=gpt_pin, cursor_pin=ACP_PIN)
-        self.engine.grant['cursor_pin'] = ACP_PIN
+        grant = self.engine.grant
+        grant['cursor_pin'] = ACP_PIN
+        grant['project'] = pinned_project
+        grant['source_message_id'] = self.command['id']
+        grant['source_chat_pin'] = gpt_pin
+        grant['text'] = self.command['text']
         self.gpt.messages.append(Message(
             gpt_pin, self.command['id'], len(self.baseline) + 1, 'assistant', self.command['text'], True))
         self.auth = AcpPairAuthorization(self.engine, dict(
             gpt_pin=gpt_pin, cursor_pin=ACP_PIN,
             gpt_target=self.gpt.target.target_id, cursor_target=ACP_TARGET,
+            project=pinned_project,
+            source_message_id=self.command['id'],
         ))
         self.observing = False
         return self.auth

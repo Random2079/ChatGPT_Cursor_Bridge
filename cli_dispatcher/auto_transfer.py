@@ -50,6 +50,10 @@ class Message:
     reply_to: str = ''
 
 
+class SendNotAttempted(Exception):
+    """Failed before any Cursor CLI / adapter side effect. Not journal-uncertain."""
+
+
 class OfflineMailbox:
     """In-memory artificial chat. Has no browser/process/clipboard capability."""
     def __init__(self, pin: str):
@@ -177,27 +181,62 @@ class OfflineAutoTransfer:
         self.stable[m.id] = signature
         return previous == signature
 
-    def _send(self, source, target, raw: str, payload: str, phase: str):
+    def _send(self, source, target, raw: str, payload: str, phase: str, *, on_adapter_start=None):
+        """Deliver one leg. Caller must NOT hold self.lock across this call for live CLI."""
         self._require()
-        self.data.update(state=phase, recipient='Cursor' if target is self.cursor else 'GPT')
-        self._save()
-        op = self.journal.begin_send(source=source, recipient=target,
-                                     raw_source_response=raw, send_payload=payload)
-        try:
+        with self.lock:
+            self.data.update(state=phase, recipient='Cursor' if target is self.cursor else 'GPT')
+            self._save()
+            op = self.journal.begin_send(source=source, recipient=target,
+                                         raw_source_response=raw, send_payload=payload)
+        started = False
+
+        def note_start():
+            nonlocal started
+            if started:
+                return
             self.journal.mark_adapter_started(op)
-            target.deliver(payload, op)
-            self._require()  # Stop/expiry during a transport must never trigger the return leg.
+            started = True
+            if on_adapter_start:
+                on_adapter_start()
+
+        try:
+            deliver = target.deliver
+            try:
+                deliver(payload, op, on_adapter_start=note_start)
+            except TypeError:
+                # Offline mailbox / older fakes have no on_adapter_start kw.
+                note_start()
+                deliver(payload, op)
+            self._require()
             self.journal.complete_success(op)
-        except Exception as exc:
-            # Only this attempt is ours. Never rewrite an older unresolved operation.
+        except SendNotAttempted as exc:
             self.grant = None
-            self.data['state'] = 'uncertain'
-            self.journal.mark_unresolved(op, result=SendResult.UNCERTAIN, exception_text=str(exc))
+            with self.lock:
+                self.data['state'] = 'blocked'
+                self.data['error'] = str(exc)
+                self._save()
+            self.journal.release_not_attempted(op, str(exc))
             raise
-        self.data['history'].append(dict(event=phase, attempt=op))
+        except Exception as exc:
+            self.grant = None
+            with self.lock:
+                if started:
+                    self.data['state'] = 'uncertain'
+                    self.journal.mark_unresolved(op, result=SendResult.UNCERTAIN, exception_text=str(exc))
+                else:
+                    self.data['state'] = 'blocked'
+                    self.data['error'] = str(exc)
+                    self.journal.release_not_attempted(op, str(exc))
+                self._save()
+            raise
+        with self.lock:
+            self.data['history'].append(dict(event=phase, attempt=op))
+            self._save()
         return op
 
     def tick(self):
+        send_args = None
         with self.lock:
             phase = self.data['state']
             if phase not in ('watching', 'waiting_cursor'):
@@ -207,8 +246,8 @@ class OfflineAutoTransfer:
                 if self.journal.find_blocking_operation():
                     raise ValueError('pending/uncertain: повтор запрещён')
                 if phase == 'watching':
+                    # Bound grant already fixed text/sha/pins; match the consented command once.
                     candidates = [m for m in self.gpt.messages if m.id not in self.data['seen'] and m.seq > g['floor']]
-                    # Whole snapshot must belong to the chosen pin, even if its text is ordinary.
                     if any(m.pin != g['gpt_pin'] for m in self.gpt.messages):
                         raise ValueError('Сообщения другого GPT-чата')
                     ready = []
@@ -230,15 +269,26 @@ class OfflineAutoTransfer:
                         raise ValueError('Задание отличается от разрешённого preview')
                     if sha(body) in self.data['used_payloads'] or sha(body) in self.data.get('baseline_ignored_payloads',[]):
                         raise ValueError('Повтор задания запрещён')
-                    # Persist consumption BEFORE attempting delivery.
+                    if self.data.get('cli_launched_operation_id') == g['operation_id']:
+                        raise ValueError('Эта операция уже запускала Cursor; повтор запрещён')
+                    # Mark message seen so we do not re-queue; used_payloads only when CLI starts.
                     self.data['seen'].append(m.id)
-                    self.data['used_payloads'].append(sha(body))
                     self.data['command_id'] = m.id
                     self.data['command_sha256'] = sha(body)
                     self.data['history'].append(dict(event='consume', message_id=m.id))
                     self._save()
-                    dispatch = self._send(self.gpt, self.cursor, m.id+'\n'+m.text, body, 'sending_cursor')
-                    self.data.update(state='waiting_cursor', dispatch=dispatch, recipient='Cursor')
+                    body_sha = sha(body)
+                    op_id = g['operation_id']
+
+                    def on_start():
+                        with self.lock:
+                            if body_sha not in self.data['used_payloads']:
+                                self.data['used_payloads'].append(body_sha)
+                            self.data['cli_launched_operation_id'] = op_id
+                            self._save()
+
+                    send_args = ('cursor', self.gpt, self.cursor, m.id + '\n' + m.text, body,
+                                 'sending_cursor', on_start)
                 else:
                     if any(m.pin != g['cursor_pin'] for m in self.cursor.messages):
                         raise ValueError('Ответ из другого Cursor-чата')
@@ -250,16 +300,38 @@ class OfflineAutoTransfer:
                     reply = replies[0]
                     if not reply.text.strip() or len(reply.text.encode('utf-8')) > 20000:
                         raise ValueError('Пустой или слишком большой ответ Cursor')
-                    self._send(self.cursor, self.gpt, reply.id+'\n'+reply.text, reply.text, 'sending_gpt')
-                    self.data.update(state='complete', recipient='', return_text=reply.text)
-                    self.grant = None  # Exactly one pair; GPT's next command is not consumed.
+                    send_args = ('gpt', self.cursor, self.gpt, reply.id + '\n' + reply.text, reply.text,
+                                 'sending_gpt', None)
+            except SendNotAttempted as exc:
+                self.grant = None
+                self.data.update(state='blocked', error=str(exc))
                 self._save()
+                return self.snapshot()
             except Exception as exc:
                 self.grant = None
                 uncertain = self.data['state'] in ('sending_cursor', 'sending_gpt', 'uncertain')
                 self.data.update(state='uncertain' if uncertain else 'blocked', error=str(exc))
                 self._save()
+                return self.snapshot()
+
+        if send_args is None:
             return self.snapshot()
+        kind, source, target, raw, payload, phase, on_start = send_args
+        try:
+            # Do not hold the engine lock across live Cursor CLI / CDP submit.
+            dispatch = self._send(source, target, raw, payload, phase, on_adapter_start=on_start)
+            with self.lock:
+                if kind == 'cursor':
+                    self.data.update(state='waiting_cursor', dispatch=dispatch, recipient='Cursor')
+                else:
+                    self.data.update(state='complete', recipient='', return_text=payload)
+                    self.grant = None
+                self._save()
+        except SendNotAttempted:
+            return self.snapshot()
+        except Exception:
+            return self.snapshot()
+        return self.snapshot()
 
     def stop(self):
         with self.lock:

@@ -122,22 +122,36 @@ class CdpEndpoint:
             seen.add(row['id'])
         return data
 
-    def deliver(self, text, delivery_id):
+    def deliver(self, text, delivery_id, on_adapter_start=None):
         from bridge.host_send_gate import bound_submit
+        from cli_dispatcher.auto_transfer import SendNotAttempted
         auth = self.owner.auth
         if auth is None:
-            raise AdapterAmbiguity('Нет owner-разрешения')
+            raise SendNotAttempted('Нет owner-разрешения')
         self.owner.check_legacy()
         before = self.read()
         if before['streaming'] or before['draft']:
-            raise AdapterAmbiguity('Генерация или черновик: не перезаписываю')
+            # Never overwrite the user's composer draft; retry later / fail soft.
+            raise SendNotAttempted('Генерация или черновик: не перезаписываю')
+        grant = self.owner.engine.grant if self.owner.engine else None
         baseline = {r['id'] for r in before['rows']}
         leg = 'cursor' if self.kind == 'cursor' else 'gpt'
         if leg == 'gpt':
-            if auth.consumed != {'cursor'} or before['rows'][-1]['id'] != self.owner.command['id']:
-                raise AdapterAmbiguity('Главный GPT-чат изменился во время выполнения')
+            if auth.consumed != {'cursor'}:
+                raise SendNotAttempted('Возврат в GPT до успешной ноги Cursor запрещён')
+            # Bound to pinned source chat — tip may have moved after @Cursor; that is OK.
+            if grant and grant.get('source_chat_pin') and before.get('pin') != grant['source_chat_pin']:
+                raise SendNotAttempted('Возврат только в исходный GPT-чат операции')
+            if grant and grant.get('gpt_pin') and before.get('pin') != grant['gpt_pin']:
+                raise SendNotAttempted('Pin GPT-чата изменился; возврат запрещён')
+            if self.owner.command and self.owner.command.get('id'):
+                pinned = next((r for r in before['rows'] if r.get('id') == self.owner.command['id']), None)
+                if pinned is None:
+                    raise SendNotAttempted('Закреплённое @Cursor-сообщение не видно; возврат отложен/запрещён')
             auth.leg, auth.return_payload = 'gpt', text
         auth.require_payload(text)
+        if on_adapter_start:
+            on_adapter_start()
         with bound_submit(auth, payload=text), background_page(self.adapter._cdp):
             self.adapter.paste_and_send(text)
         deadline = time.monotonic()+10
@@ -388,13 +402,25 @@ class CdpAutoTransfer:
             raise ValueError('Cursor-чат закреплён в фоне, не на экране. Я его читаю и не переключаю. Отправка выключена: ввод забрал бы фокус редактора.')
         if self.anchor not in [r['id'] for r in current['rows']]:
             raise ValueError('Граница не видна в загруженных сообщениях. Прокрутите GPT к свежим ответам и разрешите снова. Старые задания не отправляю.')
-        if (current['streaming'] or current['draft'] or c['streaming'] or c['draft']
-                or current['rows'][-1] != self.command):
-            raise ValueError('Preview устарел; чат/черновик изменился')
+        if current['streaming'] or c['streaming']:
+            raise ValueError('Дождитесь завершения текущего ответа')
+        if current['draft'] or c['draft']:
+            raise ValueError('Сначала уберите черновик; Bridge его не перезаписывает')
+        # Tip may move after the pinned @Cursor — locate by id, do not require tip-last.
+        live = next((r for r in current['rows'] if r.get('id') == self.command['id']), None)
+        if live is None:
+            raise ValueError('Закреплённое сообщение @Cursor больше не видно')
+        if live.get('text') != self.command['text'] or live.get('complete') is False:
+            raise ValueError('Текст/завершённость закреплённого задания изменились')
         self.engine.allow(operation_id,consent,gpt_pin=gpt_pin,cursor_pin=cursor_pin)
+        grant = self.engine.grant
+        grant['source_message_id'] = self.command['id']
+        grant['source_chat_pin'] = gpt_pin
+        grant['text'] = self.command['text']
         self.gpt.messages.append(Message(gpt_pin,self.command['id'],len(self.baseline)+1,'assistant',self.command['text'],True))
         self.auth=AutoTransferAuthorization(self.engine,dict(gpt_pin=gpt_pin,cursor_pin=cursor_pin,
-            gpt_target=self.gpt.target.target_id,cursor_target=self.cursor.target.target_id))
+            gpt_target=self.gpt.target.target_id,cursor_target=self.cursor.target.target_id,
+            source_message_id=self.command['id']))
         self.observing=False
         return self.auth
 

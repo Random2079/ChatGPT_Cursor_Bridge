@@ -14,6 +14,7 @@ from cli_dispatcher.acp_pair import ACP_PIN, AcpAutoTransfer
 from cli_dispatcher.acp_cursor import AcpCursorClient
 from cli_dispatcher.desktop_service import DesktopApi, DesktopService
 from cli_dispatcher.observation_order import resolve_observation_window
+from cli_dispatcher.providers.base import TurnResult
 
 MOCK = Path(__file__).resolve().parent / 'acp_mock_server.py'
 
@@ -39,10 +40,19 @@ class FakeGpt:
     def read(self):
         return deepcopy(self.data)
 
-    def deliver(self, text, delivery_id):
+    def deliver(self, text, delivery_id, on_adapter_start=None):
         from bridge.host_send_gate import bound_submit
         auth = self.owner.auth
+        grant = self.owner.engine.grant if self.owner.engine else None
+        if grant and grant.get('source_chat_pin') and self.pin != grant['source_chat_pin']:
+            from cli_dispatcher.auto_transfer import SendNotAttempted
+            raise SendNotAttempted('Возврат только в исходный GPT-чат операции')
+        if self.data.get('draft'):
+            from cli_dispatcher.auto_transfer import SendNotAttempted
+            raise SendNotAttempted('Генерация или черновик: не перезаписываю')
         auth.leg, auth.return_payload = 'gpt', text
+        if on_adapter_start:
+            on_adapter_start()
         with bound_submit(auth, payload=text):
             auth.consume(text, 'cdp_chatgpt.py')
             self.deliveries.append(text)
@@ -302,12 +312,14 @@ def test_hash_and_id_block_replays(tmp_path):
 
 
 def test_new_command_survives_tip_only_virtualization(setup):
+    """Pin while known overlap exists; tip-only virtualization later must not cancel."""
     service,api,lane=setup
     lane.gpt.data['rows'].append(row('new-task','assistant','@Cursor\nWitness task'))
     service.get_auto_transfer_live_state()
-    lane.gpt.data['rows']=lane.gpt.data['rows'][-1:]
     state=service.get_auto_transfer_live_state()
     p=state['preview'];assert p and p['source_message_id']=='new-task'
+    # After pin, ChatGPT may virtualize to tip-only — authorize still finds by message id.
+    lane.gpt.data['rows']=lane.gpt.data['rows'][-1:]
     assert api.start_acp_pair_live(p['operation_id'],True,'main',ACP_PIN)['ok']
     wait(lambda:not service.busy)
     assert lane.engine.data['state']=='complete' and len(lane.cursor.deliveries)==1
@@ -413,3 +425,123 @@ def test_active_pair_keeps_stop_available_without_starting_second_prompt(setup):
     assert api.stop_acp_pair_live(p['operation_id'])['ok']
     wait(lambda:not service.busy)
     assert lane.auth.revoked and lane.engine.grant is None and len(lane.gpt.deliveries)==0
+
+
+def test_chat_after_cursor_command_still_runs_and_returns(setup):
+    """After @Cursor is pinned, later Main chat must not cancel or block GPT return."""
+    service, api, lane = setup
+    p = preview_pair(service, lane, '@Cursor\nBackground task')
+    assert p.get('source_message_id') == 'cmd1'
+    assert p.get('project')
+    assert p.get('source_chat_pin') == 'main'
+    # Tip moves: ordinary discussion after the command — still the same pinned message.
+    lane.gpt.data['rows'].extend([
+        row('user-later', 'user', 'ок, жду в фоне'),
+        row('asst-later', 'assistant', 'Продолжаем болтать, Bridge уже взял задание'),
+    ])
+    assert api.start_acp_pair_live(p['operation_id'], True, p['gpt_pin'], ACP_PIN)['ok']
+    wait(lambda: not service.busy)
+    assert lane.engine.data['state'] == 'complete'
+    assert lane.cursor.deliveries == ['Background task']
+    assert len(lane.gpt.deliveries) == 1
+    assert lane.engine.grant is None
+
+
+def test_draft_blocks_gpt_return_without_uncertain_replay(setup):
+    service, api, lane = setup
+    p = preview_pair(service, lane, '@Cursor\nDraft guard')
+    assert api.start_acp_pair_live(p['operation_id'], True, p['gpt_pin'], ACP_PIN)['ok']
+    # After Cursor finishes, GPT composer has a user draft — return must not overwrite it.
+    original = lane.gpt.deliver
+
+    def deliver_with_draft(text, delivery_id, on_adapter_start=None):
+        lane.gpt.data['draft'] = 'user typing'
+        return original(text, delivery_id, on_adapter_start=on_adapter_start)
+
+    lane.gpt.deliver = deliver_with_draft
+    wait(lambda: not service.busy)
+    assert lane.engine.data['state'] == 'blocked'
+    assert lane.gpt.deliveries == []
+    assert 'черновик' in (lane.engine.data.get('error') or '').lower() or 'не перезаписываю' in (
+        lane.engine.data.get('error') or '').lower()
+
+
+def test_project_change_cancels_authorize(setup, tmp_path):
+    service, api, lane = setup
+    p = preview_pair(service, lane, '@Cursor\nPinned project')
+    pinned = p['project']
+    # Simulate owner switching selected project after preview.
+    lane.project_resolver = lambda: str(tmp_path / 'other_project')
+    assert not api.start_acp_pair_live(p['operation_id'], True, p['gpt_pin'], ACP_PIN)['ok']
+    assert lane.engine.grant is None
+    assert lane.cursor.deliveries == []
+    assert pinned != str(tmp_path / 'other_project')
+
+
+def test_pre_cli_auth_failure_is_blocked_not_uncertain(tmp_path):
+    """Consume/auth failure before adapter start must release_not_attempted, not uncertain."""
+    from cli_dispatcher.auto_transfer import OfflineAutoTransfer, OfflineMailbox, SendNotAttempted, Message
+    from bridge.send_journal import SendJournal
+
+    directory = tmp_path / 'offline'
+    gpt, cursor = OfflineMailbox('offline:gpt'), OfflineMailbox('offline:cursor')
+    engine = OfflineAutoTransfer(directory, gpt, cursor)
+    snap = engine.prepare('@Cursor\nNever launched')
+    engine.allow(snap['preview']['operation_id'], True, gpt_pin='offline:gpt', cursor_pin='offline:cursor')
+    gpt.messages.append(Message('offline:gpt', 'm1', 1, 'assistant', '@Cursor\nNever launched', True))
+
+    def boom(text, delivery_id, on_adapter_start=None):
+        raise SendNotAttempted('Нет разрешения ACP-пары')
+
+    cursor.deliver = boom
+    state = engine.tick()
+    if state['state'] == 'watching':
+        state = engine.tick()
+    assert state['state'] == 'blocked'
+    assert engine.journal.find_blocking_operation() is None
+    engine.close()
+
+
+def test_agent_p_rejects_without_confirmed_result_event(monkeypatch, tmp_path):
+    from cli_dispatcher.acp_pair import AcpCursorEndpoint, AcpError
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    from bridge import host_send_gate
+    import time
+
+    class FakeProvider:
+        def __init__(self, ws, **kwargs):
+            pass
+
+        def execute(self, text, **kwargs):
+            if host_send_gate.submit_already_open(text):
+                host_send_gate.assert_submit_open(text)
+            else:
+                host_send_gate.assert_granted_submit(text)
+            return TurnResult(
+                text='orphan chunks', model='auto', outcome='ok',
+                raw_events=[dict(type='assistant', message=dict(content=[dict(type='text', text='orphan chunks')]))],
+            )
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.CursorCliProvider', FakeProvider)
+    workspace = tmp_path / 'copy'
+    workspace.mkdir()
+    engine = SimpleNamespace(
+        grant=dict(operation_id='op', payload='x', gpt_pin='g', cursor_pin=ACP_PIN,
+                   deadline=time.monotonic() + 60, project=str(workspace.resolve())),
+        gpt=SimpleNamespace(target=SimpleNamespace(target_id='t'), pin='g'),
+        cursor=SimpleNamespace(target=SimpleNamespace(target_id='c'), pin=ACP_PIN),
+        _require=lambda: engine.grant,
+    )
+    auth = AcpPairAuthorization(engine, dict(
+        gpt_pin='g', cursor_pin=ACP_PIN, gpt_target='t', cursor_target='acp-hidden'))
+    host_send_gate._live_ids.add(id(auth))
+    owner = SimpleNamespace(auth=auth, cancel=__import__('threading').Event(), directory=tmp_path,
+                            engine=engine)
+    endpoint = AcpCursorEndpoint(owner, client_factory=lambda d: SimpleNamespace(
+        cwd=workspace, prefer_agent_p=True))
+    with pytest.raises(AcpError, match='подтверждённого result'):
+        endpoint.deliver('x', 'd1')
+    host_send_gate.forget_live_grant(auth)

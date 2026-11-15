@@ -15,7 +15,14 @@
 - Запуск R3 падал с `R2 hello project incomplete`: в старой TEMP hello-папке отсутствует `check_result.py`. R3 теперь допускает загрузку каталога с неполной скрытой hello-папкой, не восстанавливает файлы и не запускает старую задачу. Строгая проверка отдельного R2 сохранена.
 - Проверено на сохранённом состоянии: настоящий backend загружается в DISARMED; окно `Bridge — проекты и задачи` запущено и отвечает. Физическая визуальная приёмка не заявляется. Live Send не выполнялся.
 
-Обновлено: 2026-11-15 (**E2E blockers: selected cwd + agent -p**). **Канон статуса/очереди.**
+Обновлено: 2026-11-16 (**фон: pin @Cursor, chat не блокирует**). **Канон статуса/очереди.**
+
+### Фон после @Cursor — 2026-11-16
+- 👀 Bridge постоянно смотрит Main; реагирует только на новое завершённое `@Cursor`. После обнаружения в preview/grant фиксируются: message ID, текст, выбранный проект, исходный чат.
+- 👀 Обычная переписка после команды **не** отменяет операцию и **не** требует tip-last на время Cursor/возврата. Возврат в GPT — по закреплённому чату; черновик composer не перезаписывается (blocked / not-attempted).
+- 👀 Смена выбранного проекта после preview → cancel. Один consume → один CLI; pre-CLI сбой → `blocked`/`release_not_attempted`, не false uncertain. Успех CLI только при confirmed `result` (или text-only ACP protocol).
+- 👀 Lock движка не держится на время CLI; Stop/status доступны. Replay/consent/Stop сохранены. Op `7269d9f8…` не трогали.
+- ✅ Офлайн: ACP pair/cwd/readiness/auto_transfer **83 PASS**. Live E2E — только после согласия. Без push.
 
 ### E2E №2 uncertain — двойной consume — 2026-11-16
 - 🐛 `7269d9f8…` / state op `df92b653…`: preview+consent ок, journal begin_send, за ~43 мс `Не разрешён этот текст/повтор ACP-пары`. Cursor/`agent -p` не стартовал; файла нет.

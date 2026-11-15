@@ -1,9 +1,11 @@
-"""Post-connect tip tracking for GPT history.
+"""Post-connect GPT observation without baseline/witness chronology.
 
 On connect/arm: every visible message ID and every visible @Cursor body hash
-are marked already seen. Later polls treat only a contiguous unknown suffix at
-the tip as new. Scroll-loaded older IDs above a known tip are absorbed into
-seen and never launched. Replays stay blocked by message ID and payload hash.
+are marked already read. Later polls treat rows as new only when the window
+still contains a known ID and unknown completed rows appear after it.
+
+A fully unknown window (virtualization) is not proof of novelty — do not send.
+Replays stay blocked by message ID and payload hash.
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ def _cursor_hashes(rows: list[dict]) -> list[str]:
 
 
 def arm_observation(rows: list[dict], saved: dict, pin: str) -> dict:
-    """Mark the current DOM as already read and start tip watching for this pin."""
+    """Mark the current DOM as already read and start watching for this pin."""
     ids = [row['id'] for row in rows]
     ignored = _cursor_hashes(rows)
     receipt = dict(
@@ -59,8 +61,26 @@ def arm_observation(rows: list[dict], saved: dict, pin: str) -> dict:
 
 
 def absorb_visible_ids(saved: dict, rows: list[dict]) -> dict:
-    """Remember every currently visible ID so scroll-up history cannot become 'new'."""
-    ids = [row['id'] for row in rows if row.get('id')]
+    """Remember currently visible IDs that are already known or follow a known floor."""
+    known = set(saved.get('seen') or [])
+    arm = None
+    for item in saved.get('observation_arms') or []:
+        if isinstance(item, dict) and item.get('armed_ids'):
+            arm = item
+    if arm:
+        known.update(arm.get('armed_ids') or [])
+    ids = []
+    saw_known = False
+    for row in rows:
+        row_id = row.get('id')
+        if not row_id:
+            continue
+        if row_id in known:
+            saw_known = True
+            ids.append(row_id)
+        elif saw_known:
+            # Only absorb unknowns that appear after a known row in this window.
+            ids.append(row_id)
     if not ids:
         return saved
     seen = list(dict.fromkeys(list(saved.get('seen') or []) + ids))
@@ -70,12 +90,13 @@ def absorb_visible_ids(saved: dict, rows: list[dict]) -> dict:
 
 
 def resolve_observation_window(rows: list[dict], saved: dict, pin: str) -> dict:
-    """Return the tip window of messages that appeared after the last arm.
+    """Return new rows only when proven after a still-visible known message.
 
     status:
-      watching_required — no arm for this pin yet (connect should arm automatically)
-      ready — unknown contiguous suffix at the tip
-      idle — tip is already known (no new messages)
+      watching_required — no arm for this pin yet
+      ready — known overlap present; unknown suffix after last known ID
+      idle — known tip/window, nothing new after last known
+      unproven — no known ID in the window (virtualization); do not send
     """
     arm = _arm_for_pin(saved, pin)
     if arm is None:
@@ -92,30 +113,39 @@ def resolve_observation_window(rows: list[dict], saved: dict, pin: str) -> dict:
     if not rows:
         return dict(status='idle', rows=[], anchor=arm.get('tip_id'), floor_id=arm.get('tip_id'), note=None)
 
-    tip = rows[-1]
-    tip_id = tip.get('id')
-    if tip_id in known:
-        return dict(status='idle', rows=[], anchor=arm.get('tip_id'), floor_id=tip_id, note=None)
+    last_known_index = None
+    for index, row in enumerate(rows):
+        if row.get('id') in known:
+            last_known_index = index
 
-    # Contiguous unknown suffix at the tip only. IDs above a known row stay ignored.
-    start = len(rows)
-    for index in range(len(rows) - 1, -1, -1):
-        row_id = rows[index].get('id')
-        if row_id in known:
-            break
-        start = index
-    suffix = rows[start:]
+    if last_known_index is None:
+        return dict(
+            status='unproven',
+            rows=[],
+            anchor=arm.get('tip_id'),
+            floor_id=None,
+            note=dict(
+                code='observation_unproven',
+                message=('В окне GPT нет уже известных сообщений. '
+                         'Неизвестные ID после виртуализации не доказывают новизну; отправка запрещена.'),
+            ),
+        )
+
+    floor_id = rows[last_known_index]['id']
+    suffix = rows[last_known_index + 1:]
+    if not suffix:
+        return dict(status='idle', rows=[], anchor=arm.get('tip_id'), floor_id=floor_id, note=None)
     return dict(
         status='ready',
         rows=suffix,
         anchor=arm.get('tip_id'),
-        floor_id=suffix[0]['id'] if suffix else tip_id,
+        floor_id=floor_id,
         note=None,
     )
 
 
 def record_order_witnesses(saved: dict, pin: str, rows_after_anchor: list[dict]) -> list[dict]:
-    """Deprecated no-op kept for import compatibility. Tip tracking does not use witnesses."""
+    """Deprecated no-op kept for import compatibility."""
     return list(saved.get('order_witnesses') or [])
 
 

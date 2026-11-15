@@ -65,7 +65,11 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
                 host_send_gate.assert_granted_submit(text)
             calls['text'] = text
             calls['execute_workspace'] = Path(kwargs.get('workspace') or '').resolve()
-            return TurnResult(text='created probe', model='auto', outcome='ok')
+            return TurnResult(
+                text='created probe', model='auto', outcome='ok',
+                raw_events=[dict(type='assistant', message=dict(content=[dict(type='text', text='created probe')])),
+                            dict(type='result', subtype='success', is_error=False, result='created probe')],
+            )
 
         def stop(self):
             calls['stopped'] = True
@@ -81,7 +85,8 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
     engine = SimpleNamespace(
         grant=dict(
             operation_id='op1', payload='make probe file', gpt_pin='g', cursor_pin=ACP_PIN,
-            deadline=time.monotonic() + 60,
+            deadline=time.monotonic() + 60, project=str(workspace.resolve()),
+            source_message_id='cmd1', source_chat_pin='g',
         ),
         gpt=SimpleNamespace(target=SimpleNamespace(target_id='gpt-t'), pin='g'),
         cursor=SimpleNamespace(target=SimpleNamespace(target_id='acp-hidden'), pin=ACP_PIN),
@@ -92,7 +97,8 @@ def test_agent_p_deliver_uses_workspace(monkeypatch, tmp_path):
     ))
     # Bypass register_acp_pair_grant caller check for unit test.
     host_send_gate._live_ids.add(id(auth))
-    owner = SimpleNamespace(auth=auth, cancel=__import__('threading').Event(), directory=tmp_path)
+    owner = SimpleNamespace(auth=auth, cancel=__import__('threading').Event(), directory=tmp_path,
+                            engine=engine)
     endpoint = AcpCursorEndpoint(owner, client_factory=lambda d: SimpleNamespace(
         cwd=workspace, prefer_agent_p=True,
     ))
