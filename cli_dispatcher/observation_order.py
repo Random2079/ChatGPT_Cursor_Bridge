@@ -1,147 +1,126 @@
-"""Fail-closed ordering for virtualized GPT history.
+"""Post-connect tip tracking for GPT history.
 
-Never infer chronology from UUIDs, titles, read time, or weak text match.
-Unknown IDs while the anchor is absent stay blocked unless a durable
-exact-ID + content-hash witness already proven after the boundary is still present.
+On connect/arm: every visible message ID and every visible @Cursor body hash
+are marked already seen. Later polls treat only a contiguous unknown suffix at
+the tip as new. Scroll-loaded older IDs above a known tip are absorbed into
+seen and never launched. Replays stay blocked by message ID and payload hash.
 """
 from __future__ import annotations
+
+import time
+import uuid
 
 from cli_dispatcher.auto_transfer import addressed_command, sha
 
 
-def _receipts_for_pin(saved: dict, pin: str) -> list[dict]:
-    return [r for r in saved.get('observation_baselines') or []
-            if isinstance(r, dict) and r.get('gpt_pin') == pin and r.get('anchor_id')]
+def _arm_for_pin(saved: dict, pin: str) -> dict | None:
+    arms = [a for a in saved.get('observation_arms') or []
+            if isinstance(a, dict) and a.get('gpt_pin') == pin and a.get('id')]
+    return arms[-1] if arms else None
 
 
-def _witnesses_for_pin(saved: dict, pin: str) -> list[dict]:
-    receipts = _receipts_for_pin(saved, pin)
-    if not receipts:return []
-    boundary = receipts[-1]
-    out = []
-    for item in saved.get('order_witnesses') or []:
-        if not isinstance(item, dict):
+def _cursor_hashes(rows: list[dict]) -> list[str]:
+    ignored = []
+    for row in rows:
+        if row.get('role') != 'assistant' or row.get('non_text'):
             continue
-        if item.get('gpt_pin') != pin or not item.get('id') or not item.get('sha256'):
-            continue
-        if item.get('after_anchor') is not True:
-            continue
-        if item.get('anchor_id') != boundary['anchor_id'] or item.get('receipt_id') != boundary.get('id'):
-            continue
-        out.append(item)
-    return out
+        try:
+            body = addressed_command(row.get('text') or '')
+        except ValueError:
+            body = None
+        if body is not None:
+            ignored.append(sha(body))
+    return ignored
+
+
+def arm_observation(rows: list[dict], saved: dict, pin: str) -> dict:
+    """Mark the current DOM as already read and start tip watching for this pin."""
+    ids = [row['id'] for row in rows]
+    ignored = _cursor_hashes(rows)
+    receipt = dict(
+        id=uuid.uuid4().hex,
+        gpt_pin=pin,
+        tip_id=ids[-1] if ids else None,
+        armed_ids=list(ids),
+        ignored_payloads=list(ignored),
+        at=time.time(),
+    )
+    data = dict(saved)
+    data['seen'] = list(dict.fromkeys(list(data.get('seen') or []) + ids))
+    data['baseline_ignored_payloads'] = list(dict.fromkeys(
+        list(data.get('baseline_ignored_payloads') or []) + ignored))
+    arms = [a for a in data.get('observation_arms') or [] if isinstance(a, dict)]
+    arms.append(receipt)
+    data['observation_arms'] = arms
+    history = list(data.get('history') or [])
+    history.append(dict(event='observation_armed', **receipt))
+    data['history'] = history
+    return data
+
+
+def absorb_visible_ids(saved: dict, rows: list[dict]) -> dict:
+    """Remember every currently visible ID so scroll-up history cannot become 'new'."""
+    ids = [row['id'] for row in rows if row.get('id')]
+    if not ids:
+        return saved
+    seen = list(dict.fromkeys(list(saved.get('seen') or []) + ids))
+    if seen == list(saved.get('seen') or []):
+        return saved
+    return dict(saved, seen=seen)
 
 
 def resolve_observation_window(rows: list[dict], saved: dict, pin: str) -> dict:
-    """Return a concrete observation window or a specific fail-closed status.
+    """Return the tip window of messages that appeared after the last arm.
 
     status:
-      baseline_required — no durable boundary for this pin
-      ready — anchor visible; candidates are strictly after it
-      witness_ready — anchor absent, but a matching post-boundary witness proves a floor
-      ordering_unproven — anchor absent and unknowns present without proof
-      idle_offscreen — anchor absent, no unknown IDs (already covered by seen/skipped)
+      watching_required — no arm for this pin yet (connect should arm automatically)
+      ready — unknown contiguous suffix at the tip
+      idle — tip is already known (no new messages)
     """
-    receipts = _receipts_for_pin(saved, pin)
-    if not receipts:
-        return dict(status='baseline_required', rows=[], anchor=None, floor_id=None, note=None)
-    receipt = receipts[-1]
-    anchor = receipt['anchor_id']
-    ids = [r['id'] for r in rows]
-    seen = set(saved.get('seen') or [])
-    skipped = set()
-    for item in receipts:
-        for mid in item.get('skipped_ids') or []:
-            skipped.add(mid)
-        skipped.add(item['anchor_id'])
-    known = seen | skipped
+    arm = _arm_for_pin(saved, pin)
+    if arm is None:
+        return dict(status='watching_required', rows=[], anchor=None, floor_id=None, note=dict(
+            code='watching_required',
+            message='После подключения Bridge отметит видимые сообщения и будет ждать только новые.',
+        ))
 
-    if anchor in ids:
-        return dict(status='ready', rows=rows[ids.index(anchor) + 1:],
-                    anchor=anchor, floor_id=anchor, note=None)
+    known = set(saved.get('seen') or [])
+    known.update(arm.get('armed_ids') or [])
+    if arm.get('tip_id'):
+        known.add(arm['tip_id'])
 
-    # Anchor missing: never treat every unknown ID as newer (history may reappear).
-    unknowns = [r for r in rows if r['id'] not in known]
-    witnesses = _witnesses_for_pin(saved, pin)
-    by_id = {r['id']: r for r in rows}
-    matched = []
-    for witness in witnesses:
-        row = by_id.get(witness['id'])
-        if row is None:
-            continue
-        # Older receipts only recorded assistant turns.
-        if (row.get('role') != witness.get('role', 'assistant') or row.get('non_text')
-                or row.get('complete') is not True or sha(row.get('text') or '') != witness['sha256']):
-            continue
-        matched.append((ids.index(witness['id']), witness['id']))
-    if matched:
-        matched.sort()
-        floor_index, floor_id = matched[0]
-        return dict(
-            status='witness_ready',
-            rows=rows[floor_index:],
-            anchor=anchor,
-            floor_id=floor_id,
-            note=dict(
-                code='anchor_offscreen_witness',
-                message_id=floor_id,
-                message=('Граница временно не видна; порядок доказан сохранённым '
-                         'witness после границы. Старые задания не переигрываются.'),
-            ),
-        )
+    if not rows:
+        return dict(status='idle', rows=[], anchor=arm.get('tip_id'), floor_id=arm.get('tip_id'), note=None)
 
-    if unknowns:
-        return dict(
-            status='ordering_unproven',
-            rows=[],
-            anchor=anchor,
-            floor_id=None,
-            note=dict(
-                code='ordering_unproven',
-                message_id=unknowns[0]['id'],
-                message=('Граница не видна, а в DOM есть ID вне сохранённых seen/skipped. '
-                         'Без exact witness после границы порядок недоказуем; '
-                         'исторические сообщения могут вернуться. Отправка запрещена.'),
-            ),
-        )
+    tip = rows[-1]
+    tip_id = tip.get('id')
+    if tip_id in known:
+        return dict(status='idle', rows=[], anchor=arm.get('tip_id'), floor_id=tip_id, note=None)
 
+    # Contiguous unknown suffix at the tip only. IDs above a known row stay ignored.
+    start = len(rows)
+    for index in range(len(rows) - 1, -1, -1):
+        row_id = rows[index].get('id')
+        if row_id in known:
+            break
+        start = index
+    suffix = rows[start:]
     return dict(
-        status='idle_offscreen',
-        rows=[],
-        anchor=anchor,
-        floor_id=None,
-        note=dict(
-            code='anchor_offscreen',
-            message_id=anchor,
-            message=('Старая граница сейчас не в загруженном куске GPT. '
-                     'Уже сохранённые задания не повторяю.'),
-        ),
+        status='ready',
+        rows=suffix,
+        anchor=arm.get('tip_id'),
+        floor_id=suffix[0]['id'] if suffix else tip_id,
+        note=None,
     )
 
 
 def record_order_witnesses(saved: dict, pin: str, rows_after_anchor: list[dict]) -> list[dict]:
-    """Append durable exact-ID/hash witnesses for rows already proven after the boundary."""
-    receipts = _receipts_for_pin(saved, pin)
-    if not receipts:return list(saved.get('order_witnesses') or [])
-    boundary = receipts[-1]
-    existing = {(w.get('gpt_pin'),w.get('anchor_id'),w.get('receipt_id'),w.get('id'), w.get('sha256')) for w in saved.get('order_witnesses') or []
-                if isinstance(w, dict)}
-    witnesses = list(saved.get('order_witnesses') or [])
-    for row in rows_after_anchor:
-        if row.get('role') not in ('user', 'assistant') or row.get('non_text') or row.get('complete') is not True or not row.get('text'):
-            continue
-        digest = sha(row.get('text') or '')
-        key = (pin,boundary['anchor_id'],boundary.get('id'),row['id'],digest)
-        if key in existing:
-            continue
-        witnesses.append(dict(id=row['id'], role=row['role'], sha256=digest, gpt_pin=pin, after_anchor=True,
-                              anchor_id=boundary['anchor_id'],receipt_id=boundary.get('id')))
-        existing.add(key)
-    return witnesses
+    """Deprecated no-op kept for import compatibility. Tip tracking does not use witnesses."""
+    return list(saved.get('order_witnesses') or [])
 
 
 def candidate_commands(window_rows: list[dict], saved: dict) -> list[dict]:
-    """Strict completed first-line @Cursor rows not already seen/ignored/used."""
+    """Strict completed first-line @Cursor rows not already seen/ignored/used by ID or hash."""
     ignored = set(saved.get('baseline_ignored_payloads') or []) | set(saved.get('used_payloads') or [])
     seen = set(saved.get('seen') or [])
     out = []

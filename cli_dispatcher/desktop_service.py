@@ -1456,6 +1456,36 @@ class DesktopService:
                            legacy_check=lambda _:False,probe=lambda *_:None)
         if state.get('error'):raise ValueError(state['error'])
 
+    def _default_acp_client_factory(self):
+        """ACP cwd = selected disposable/hello under sandbox/projects; else text-only workspace."""
+        def factory(directory):
+            from pathlib import Path as P
+            from cli_dispatcher.acp_cursor import AcpCursorClient, hidden_agent_acp_command
+            directory = P(directory)
+            cwd = directory / 'acp_pair_workspace'
+            prefer_agent_p = False
+            selected = (self.catalog.selected or '').strip()
+            if selected and self.sandbox_root is not None:
+                sel = P(selected).resolve()
+                projects = (self.sandbox_root / 'projects').resolve()
+                try:
+                    sel.relative_to(projects)
+                except ValueError:
+                    sel = None
+                if sel is not None and sel.is_dir():
+                    binding = self.catalog.binding_for(str(sel))
+                    if not binding.archived and binding.kind in ('disposable_copy', 'hello'):
+                        cwd = sel
+                        prefer_agent_p = True
+            client = AcpCursorClient(
+                hidden_agent_acp_command(),
+                cwd,
+                session_path=directory / 'acp_pair_session.json',
+            )
+            client.prefer_agent_p = prefer_agent_p
+            return client
+        return factory
+
     def _get_acp_pair(self):
         if self.closed or self.is_fixture:
             raise ValueError('Настоящая автопередача доступна только в основном Bridge')
@@ -1473,7 +1503,7 @@ class DesktopService:
                 self.data_dir / 'auto_transfer_cdp',
                 legacy_check=check,
                 gpt_factory=self._acp_gpt_factory,
-                client_factory=self._acp_client_factory,
+                client_factory=self._acp_client_factory or self._default_acp_client_factory(),
                 journal=self._acp_journal or SendJournal(),
             )
         return self.acp_pair

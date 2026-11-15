@@ -1,7 +1,8 @@
-"""One GPT → hidden ACP → GPT pair. Offline-verifiable; production wiring with injected fakes.
+"""One GPT → hidden Cursor CLI/ACP → GPT pair. Offline-verifiable; production wiring with injected fakes.
 
-Selection alone never arms. Exact one-use grant, journal legs, Stop, denied tools.
-Does not masquerade ACP as a native Cursor Agent Chat.
+Selection alone never arms. Exact one-use grant, journal legs, Stop.
+Disposable selected project cwd uses working `agent -p`; plain ACP workspace stays text-only
+(tool requests rejected). Does not masquerade as a native Cursor Agent Chat.
 """
 from __future__ import annotations
 
@@ -15,11 +16,11 @@ from bridge.host_send_gate import bound_submit
 from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
 from cli_dispatcher.atomic_state import write_state
 from cli_dispatcher.auto_transfer import (
-    Message, OfflineAutoTransfer, addressed_command, sha,
+    Message, OfflineAutoTransfer,
 )
 from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
 from cli_dispatcher.observation_order import (
-    candidate_commands, record_order_witnesses, resolve_observation_window,
+    absorb_visible_ids, arm_observation, candidate_commands, resolve_observation_window,
 )
 
 ACP_PIN = 'acp:bridge'
@@ -27,7 +28,11 @@ ACP_TARGET = 'acp-hidden'
 
 
 class AcpCursorEndpoint:
-    """Hidden ACP destination. Text prompt only; tool requests stay rejected by the client."""
+    """Hidden Cursor destination for the ACP pair lane.
+
+    Selected disposable/hello project cwd → `agent -p` execute.
+    Otherwise → ACP text prompt with tools rejected.
+    """
 
     pin = ACP_PIN
     journal_identity = 'acp:bridge|hidden'
@@ -50,28 +55,18 @@ class AcpCursorEndpoint:
         with bound_submit(auth, payload=text):
             auth.consume(text, 'acp_pair.py')
             if self.owner.cancel.is_set():
-                raise AcpError('Stop до отправки в ACP')
+                raise AcpError('Stop до отправки в Cursor')
             client = self.client_factory(self.owner.directory)
-            self.client = client
-            try:
-                client.start()
-                if self.owner.cancel.is_set():
-                    raise AcpError('Stop до session/new')
-                client.new_session()
-                if self.owner.cancel.is_set():
-                    raise AcpError('Stop до prompt')
-                result = client.prompt(text, timeout=120, should_stop=self.owner.cancel.is_set)
-            finally:
-                self.client = None
-                try:
-                    client.close()
-                except Exception:
-                    pass
+            if getattr(client, 'prefer_agent_p', False):
+                answer = self._deliver_via_agent_p(client, text)
+                result = dict(text=answer, via='agent_p', bound=True)
+            else:
+                result = self._deliver_via_acp(client, text)
+                gap = protocol_gap(result)
+                if gap:
+                    raise AcpError(gap)
+                answer = str(result.get('text') or '')
             self.last_result = result
-            gap = protocol_gap(result)
-            if gap:
-                raise AcpError(gap)
-            answer = str(result.get('text') or '')
             self.deliveries.append(text)
             self.messages.append(Message(
                 self.pin, f'acp-{delivery_id}', len(self.messages) + 1,
@@ -80,21 +75,68 @@ class AcpCursorEndpoint:
             if self.fail:
                 raise TimeoutError('ACP результат потерян после ответа')
 
+    def _deliver_via_agent_p(self, client, text: str) -> str:
+        from cli_dispatcher.providers.cursor_cli import CursorCliProvider
+
+        workspace = Path(client.cwd).resolve()
+        provider = CursorCliProvider(workspace, model='auto', idle_timeout=180.0)
+        self.client = provider
+        try:
+            if self.owner.cancel.is_set():
+                raise AcpError('Stop до agent -p')
+            result = provider.execute(
+                text,
+                workspace=workspace,
+                should_stop=self.owner.cancel.is_set,
+                idle_timeout=180.0,
+            )
+        finally:
+            self.client = None
+            try:
+                provider.stop()
+            except Exception:
+                pass
+        if self.owner.cancel.is_set() or result.outcome == 'stopped':
+            raise AcpError('Stop во время agent -p')
+        if result.error or result.outcome == 'error':
+            raise AcpError(result.error or 'agent -p завершился с ошибкой')
+        answer = str(result.text or '').strip()
+        if not answer:
+            raise AcpError('Пустой ответ agent -p')
+        return answer
+
+    def _deliver_via_acp(self, client, text: str) -> dict:
+        self.client = client
+        try:
+            client.start()
+            if self.owner.cancel.is_set():
+                raise AcpError('Stop до session/new')
+            client.new_session()
+            if self.owner.cancel.is_set():
+                raise AcpError('Stop до prompt')
+            return client.prompt(text, timeout=120, should_stop=self.owner.cancel.is_set)
+        finally:
+            self.client = None
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def refresh_report(self):
         return
 
     def close(self):
         client = self.client
         self.client = None
-        if client is not None:
-            try:
-                client.cancel_session()
-            except Exception:
-                pass
-            try:
-                client.close()
-            except Exception:
-                pass
+        if client is None:
+            return
+        for name in ('cancel_session', 'stop', 'close'):
+            action = getattr(client, name, None)
+            if callable(action):
+                try:
+                    action()
+                except Exception:
+                    pass
 
 
 class AcpPairEngine(OfflineAutoTransfer):
@@ -110,11 +152,13 @@ class AcpPairEngine(OfflineAutoTransfer):
 
 
 def _default_client_factory(directory: Path) -> AcpCursorClient:
-    return AcpCursorClient(
+    client = AcpCursorClient(
         hidden_agent_acp_command(),
         directory / 'acp_pair_workspace',
         session_path=directory / 'acp_pair_session.json',
     )
+    client.prefer_agent_p = False
+    return client
 
 
 class AcpAutoTransfer:
@@ -171,7 +215,7 @@ class AcpAutoTransfer:
             if g.get('draft') or g.get('streaming'):
                 raise ValueError('Сначала завершите генерацию/сохраните черновик')
             self.engine = AcpPairEngine(self.directory, self.gpt, self.cursor, self.journal)
-            self._resume_baseline()
+            self._arm_watching()
         except Exception:
             if self.engine:self.engine.close()
             if self.gpt:self.gpt.close()
@@ -179,7 +223,8 @@ class AcpAutoTransfer:
             raise
         return self.snapshot()
 
-    def _resume_baseline(self):
+    def _arm_watching(self):
+        """On connect: mark visible history read and watch only tip-new messages."""
         state = self.engine.data.get('state')
         if state not in ('idle', 'complete', 'stopped'):
             self.baseline = []
@@ -188,97 +233,72 @@ class AcpAutoTransfer:
             self.observing = False
             self.ordering_status = 'blocked'
             self.error_domain = 'baseline'
-            self.error = 'Незавершённая попытка. Новую границу сам не ставлю и ничего не отправляю.'
+            self.error = 'Незавершённая попытка. Новое наблюдение сам не ставлю и ничего не отправляю.'
             return
         g = self._read_source()
         if g.get('draft') or g.get('streaming'):
             raise ValueError('GPT изменился во время подключения. Дождитесь завершения ответа.')
-        window = resolve_observation_window(g.get('rows') or [], self.engine.data, self.gpt.pin)
-        self.ordering_status = window['status']
-        self.observation_note = window.get('note')
-        if window['status'] == 'baseline_required':
-            self.baseline = []
-            self.anchor = None
-            self.baseline_required = True
-            self.observing = False
-            self.error = ''
-            self.error_domain = ''
-            return
-        self.anchor = window['anchor']
-        self.baseline = deepcopy(g['rows'])
+        rows = g.get('rows') or []
+        previous = deepcopy(self.engine.data)
+        data = arm_observation(rows, previous, self.gpt.pin)
+        window = resolve_observation_window(rows, data, self.gpt.pin)
+        replay = candidate_commands(window['rows'], data)
+        if window['status'] != 'idle' or replay:
+            raise ValueError('После отметки видимых сообщений всё ещё есть новое задание; сначала уберите его из чата')
+        with self.engine.lock:
+            self.engine.data = data
+            try:
+                self.engine._save()
+            except Exception:
+                self.engine.data = previous
+                raise
+        self.anchor = (data.get('observation_arms') or [{}])[-1].get('tip_id')
+        self.baseline = deepcopy(rows)
         self.gpt.messages = [
             Message(self.gpt.pin, r['id'], i, r['role'], r['text'], True)
             for i, r in enumerate(self.baseline)
         ]
         self.baseline_required = False
-        if window['status'] in ('ready', 'witness_ready', 'idle_offscreen'):
-            self._remember_window(window)
-            self.observing = True
-            self.error = ''
-            self.error_domain = ''
-        elif window['status'] == 'ordering_unproven':
-            self.observing = True  # Keep reading for proof; never grant while unproven.
-            self.error_domain = 'baseline'
-            self.error = window['note']['message']
-        else:
-            self.observing = False
+        self.observing = True
+        self.ordering_status = 'idle'
+        self.observation_note = None
+        self.error = ''
+        self.error_domain = ''
 
     def initialize_gpt_baseline(self, gpt_pin, confirm=False):
-        """Mark the current GPT transcript read. Does not send or replay old tasks."""
+        """Re-arm tip watching on the current DOM. Does not send or replay old tasks."""
         if confirm is not True or not self.engine or not self.gpt:
-            raise ValueError('Подтвердите установку границы для подключённого GPT')
+            raise ValueError('Подтвердите обновление наблюдения для подключённого GPT')
         if (self.worker and self.worker.is_alive()) or self.engine.grant or (self.auth and not self.auth.revoked):
-            raise ValueError('Сначала завершите передачу; baseline при отправке не меняется')
+            raise ValueError('Сначала завершите передачу; наблюдение при отправке не меняется')
         if self.engine.data['state'] not in ('idle', 'complete', 'stopped'):
-            raise ValueError('Незавершённая попытка блокирует baseline')
+            raise ValueError('Незавершённая попытка блокирует обновление наблюдения')
         if self.error and self.error_domain != 'baseline':
             raise ValueError('Сначала устраните ошибку подключения')
         if gpt_pin != self.gpt.pin:
             raise ValueError('Выбранный GPT pin изменился')
         self.check_legacy()
         if self.journal.find_blocking_operation():
-            raise ValueError('Journal pending/uncertain блокирует baseline')
+            raise ValueError('Journal pending/uncertain блокирует наблюдение')
         self.auth = None
         self.cancel.clear()
         first = self._read_source()
         second = self._read_source()
         if first != second or first.get('pin') != gpt_pin:
-            raise ValueError('GPT изменился во время проверки. Повторите установку после завершения ответа')
+            raise ValueError('GPT изменился во время проверки. Повторите после завершения ответа')
         if first.get('streaming') or first.get('draft'):
-            raise ValueError('Дождитесь завершения ответа и уберите черновик перед установкой границы')
+            raise ValueError('Дождитесь завершения ответа и уберите черновик')
         rows = first.get('rows') or []
-        if not rows or rows[-1].get('role') != 'assistant' or any(row.get('complete') is False for row in rows):
-            raise ValueError('Нужно последнее завершённое сообщение GPT')
+        if not rows or any(row.get('complete') is False for row in rows):
+            raise ValueError('Нужны завершённые сообщения GPT')
         if self.cancel.is_set():
-            raise ValueError('Stop: установка baseline отменена')
-        import time
-        import uuid
+            raise ValueError('Stop: обновление наблюдения отменено')
         previous = deepcopy(self.engine.data)
-        data = deepcopy(previous)
-        ids = [row['id'] for row in rows]
-        ignored = []
-        for row in rows:
-            if row.get('role') != 'assistant' or row.get('non_text'):
-                continue
-            try:
-                body = addressed_command(row.get('text') or '')
-            except ValueError:
-                body = None
-            if body is not None:
-                ignored.append(sha(body))
-        receipt = dict(
-            id=uuid.uuid4().hex, gpt_pin=gpt_pin, cursor_pin=ACP_PIN,
-            gpt_target=self.gpt.target.target_id, cursor_target=ACP_TARGET,
-            anchor_id=ids[-1], skipped_ids=ids, ignored_payloads=ignored, at=time.time(),
-        )
-        data['seen'] = list(dict.fromkeys(data.get('seen', []) + ids))
-        data['baseline_ignored_payloads'] = list(dict.fromkeys(data.get('baseline_ignored_payloads', []) + ignored))
-        data.setdefault('observation_baselines', []).append(receipt)
-        data.setdefault('history', []).append(dict(event='acp_gpt_baseline_initialized', **receipt))
+        data = arm_observation(rows, previous, gpt_pin)
         window = resolve_observation_window(rows, data, gpt_pin)
         replay = candidate_commands(window['rows'], data)
-        if window['status'] != 'ready' or window['anchor'] != ids[-1] or window['rows'] or replay:
-            raise ValueError('Проверка границы не доказала, что старые задания остались до неё')
+        if window['status'] != 'idle' or replay:
+            raise ValueError('После отметки видимых сообщений всё ещё есть новое задание')
         with self.engine.lock:
             self.engine.data = data
             try:
@@ -287,7 +307,7 @@ class AcpAutoTransfer:
                 self.engine.data = previous
                 raise
         self.baseline = deepcopy(rows)
-        self.anchor = ids[-1]
+        self.anchor = (data.get('observation_arms') or [{}])[-1].get('tip_id')
         self.gpt.messages = [
             Message(gpt_pin, row['id'], index, row['role'], row['text'], True)
             for index, row in enumerate(self.baseline)
@@ -299,19 +319,17 @@ class AcpAutoTransfer:
         self.error_domain = ''
         self.baseline_required = False
         self.observing = True
-        self.ordering_status = 'ready'
+        self.ordering_status = 'idle'
         self.observation_note = None
         return self.snapshot()
 
-    def _remember_window(self, window):
-        if window['status'] not in ('ready', 'witness_ready') or not window['rows']:
-            return
+    def _persist_seen(self, rows):
         with self.engine.lock:
             previous = self.engine.data
-            witnesses = record_order_witnesses(previous, self.gpt.pin, window['rows'])
-            if witnesses == previous.get('order_witnesses', []):
+            updated = absorb_visible_ids(previous, rows)
+            if updated is previous:
                 return
-            self.engine.data = dict(previous, order_witnesses=witnesses)
+            self.engine.data = updated
             try:
                 self.engine._save()
             except Exception:
@@ -333,32 +351,29 @@ class AcpAutoTransfer:
             if g.get('streaming') or g.get('draft'):
                 self.stable = None
                 return
-            window = resolve_observation_window(g.get('rows') or [], self.engine.data, self.gpt.pin)
+            rows = g.get('rows') or []
+            window = resolve_observation_window(rows, self.engine.data, self.gpt.pin)
             self.ordering_status = window['status']
             self.observation_note = window.get('note')
-            if window['status'] == 'ordering_unproven':
-                self.error = window['note']['message']
-                self.error_domain = 'baseline'
-                self.stable = None
-                self.engine.preview = None
-                return
-            if window['status'] in ('baseline_required',):
+            if window['status'] == 'watching_required':
                 self.baseline_required = True
                 self.observing = False
                 return
-            if window['status'] == 'idle_offscreen':
+            if window['status'] == 'idle':
+                self._persist_seen(rows)
                 self.stable = None
                 if self.error_domain == 'baseline':
                     self.error = self.error_domain = ''
                 return
-            if self.error_domain=='baseline':
-                self.error='';self.error_domain=''
-            # Record witnesses only for rows already proven after the boundary.
-            self._remember_window(window)
+            if self.error_domain == 'baseline':
+                self.error = ''
+                self.error_domain = ''
             candidates = candidate_commands(window['rows'], self.engine.data)
             if len(candidates) > 1:
                 raise ValueError('Несколько заданий @Cursor; автоматический выбор запрещён')
             if not candidates:
+                # Tip grew with non-command rows; absorb once stable empty.
+                self._persist_seen(rows)
                 self.stable = None
                 return
             row = candidates[0]
@@ -394,8 +409,8 @@ class AcpAutoTransfer:
         if current.get('streaming') or current.get('draft'):
             raise ValueError('Preview устарел; чат/черновик изменился')
         window = resolve_observation_window(current.get('rows') or [], self.engine.data, self.gpt.pin)
-        if window['status'] not in ('ready', 'witness_ready'):
-            raise ValueError('Порядок сообщений не доказан; разрешите снова когда граница или witness видны')
+        if window['status'] != 'ready':
+            raise ValueError('Нет нового сообщения после подключения; обновите наблюдение')
         candidates = candidate_commands(window['rows'], self.engine.data)
         if len(candidates) != 1 or candidates[0]['id'] != self.command['id']:
             raise ValueError('Источник preview больше не является единственным новым заданием')
@@ -404,11 +419,8 @@ class AcpAutoTransfer:
             raise ValueError('Текст задания изменился')
         if current['rows'][-1]['id'] != self.command['id'] or live.get('complete') is False:
             raise ValueError('После preview GPT изменился; исходный ход должен оставаться последним завершённым')
-        # Reconnecting must not count an unconsumed post-boundary command as old
-        # history merely because it is already present in this process's first read.
         self.gpt.messages=[m for m in self.gpt.messages if m.id != self.command['id']]
         self.engine.allow(operation_id, consent, gpt_pin=gpt_pin, cursor_pin=ACP_PIN)
-        # Force destination pin on the grant (OfflineAutoTransfer stores preview pins).
         self.engine.grant['cursor_pin'] = ACP_PIN
         self.gpt.messages.append(Message(
             gpt_pin, self.command['id'], len(self.baseline) + 1, 'assistant', self.command['text'], True))
@@ -454,7 +466,7 @@ class AcpAutoTransfer:
         preview = state.get('preview')
         live = bool(
             self.engine and not self.error and not needs_baseline
-            and self.ordering_status in ('ready', 'witness_ready')
+            and self.ordering_status == 'ready'
             and preview is not None
         )
         return dict(
@@ -476,9 +488,9 @@ class AcpAutoTransfer:
             ordering_status=self.ordering_status,
             acp_handoff_available=True,
             source_ready=bool(self.observing and not needs_baseline and self.ordering_status in (
-                'ready', 'witness_ready', 'idle_offscreen')),
+                'ready', 'idle')),
             can_initialize_baseline=bool(
-                needs_baseline and (not self.error or self.error_domain == 'baseline')
+                self.engine and safe and (not self.error or self.error_domain == 'baseline')
                 and not state.get('permitted') and not blocker
             ),
             baseline_block_reason=blocked_reason,

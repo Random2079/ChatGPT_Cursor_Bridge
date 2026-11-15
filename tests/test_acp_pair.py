@@ -62,9 +62,10 @@ def client_factory(directory):
 
 def write_baseline(directory, pin='main', anchor='anchor', seen=None, extra=None):
     directory.mkdir(parents=True, exist_ok=True)
-    data = dict(version=1, state='stopped', seen=seen or ['a0', 'anchor'], used_payloads=[],
+    ids = seen or ['a0', 'anchor']
+    data = dict(version=1, state='stopped', seen=list(ids), used_payloads=[],
                 recipient='', error='', history=[],
-                observation_baselines=[dict(gpt_pin=pin, anchor_id=anchor, skipped_ids=['a0', 'anchor'])])
+                observation_arms=[dict(id='arm1', gpt_pin=pin, tip_id=anchor, armed_ids=list(ids))])
     if extra:
         data.update(extra)
     (directory / 'state.json').write_text(json.dumps(data), encoding='utf-8')
@@ -251,25 +252,34 @@ def test_selection_never_arms(setup):
     assert state['cursor_transport']=='acp'
 
 
-def test_ordering_unproven_without_witness(tmp_path):
-    saved = dict(version=1, state='idle', seen=['anchor'], used_payloads=[],
-                 observation_baselines=[dict(gpt_pin='main', anchor_id='anchor', skipped_ids=['anchor'])])
+def test_watching_required_without_arm(tmp_path):
+    saved = dict(version=1, state='idle', seen=[], used_payloads=[])
     rows = [row('historic-unknown', 'assistant', 'old'), row('maybe-new', 'assistant', '@Cursor\nX')]
     window = resolve_observation_window(rows, saved, 'main')
-    assert window['status'] == 'ordering_unproven'
+    assert window['status'] == 'watching_required'
     assert window['rows'] == []
 
 
-def test_witness_chain_allows_detection(tmp_path):
+def test_known_tip_ignores_scroll_loaded_history(tmp_path):
+    from cli_dispatcher.observation_order import arm_observation, candidate_commands
+    rows = [row('a0', 'user', 'hi'), row('anchor', 'assistant', 'Old')]
+    saved = arm_observation(rows, dict(version=1, state='idle', seen=[], used_payloads=[]), 'main')
+    scrolled = [row('historic', 'assistant', '@Cursor\nOld'), row('anchor', 'assistant', 'Old')]
+    window = resolve_observation_window(scrolled, saved, 'main')
+    assert window['status'] == 'idle' and window['rows'] == []
+    assert candidate_commands(window['rows'], saved) == []
+
+
+def test_tip_suffix_detects_new_command(tmp_path):
+    from cli_dispatcher.observation_order import arm_observation, candidate_commands
     text = '@Cursor\nWitnessed'
-    from cli_dispatcher.auto_transfer import sha
-    saved = dict(version=1, state='idle', seen=['anchor', 'mid'], used_payloads=[],
-                 observation_baselines=[dict(gpt_pin='main', anchor_id='anchor', skipped_ids=['anchor', 'mid'])],
-                 order_witnesses=[dict(id='mid', sha256=sha('middle'), gpt_pin='main', after_anchor=True,anchor_id='anchor',receipt_id=None)])
-    rows = [row('mid', 'assistant', 'middle'), row('cmd', 'assistant', text)]
+    base = [row('a0', 'user', 'hi'), row('anchor', 'assistant', 'Old')]
+    saved = arm_observation(base, dict(version=1, state='idle', seen=[], used_payloads=[]), 'main')
+    rows = base + [row('cmd', 'assistant', text)]
     window = resolve_observation_window(rows, saved, 'main')
-    assert window['status'] == 'witness_ready'
-    assert [r['id'] for r in window['rows']] == ['mid','cmd']
+    assert window['status'] == 'ready'
+    assert [r['id'] for r in window['rows']] == ['cmd']
+    assert [r['id'] for r in candidate_commands(window['rows'], saved)] == ['cmd']
 
 
 def test_readiness_poll_never_uses_cursor_cdp(setup, monkeypatch):
@@ -281,20 +291,20 @@ def test_readiness_poll_never_uses_cursor_cdp(setup, monkeypatch):
     assert state['acp_handoff_available'] is True
 
 
-def test_witness_does_not_cross_a_newer_boundary(tmp_path):
-    from cli_dispatcher.observation_order import record_order_witnesses
-    saved=write_baseline(tmp_path)
-    rows=[row('mid','assistant','Known post-boundary')]
-    saved['order_witnesses']=record_order_witnesses(saved,'main',rows)
-    saved['observation_baselines'].append(dict(id='later',gpt_pin='main',anchor_id='later-anchor'))
-    window=resolve_observation_window(rows+[row('historical','assistant','@Cursor\nOld')],saved,'main')
-    assert window['status']=='ordering_unproven' and not window['rows']
+def test_hash_and_id_block_replays(tmp_path):
+    from cli_dispatcher.observation_order import arm_observation, candidate_commands
+    old = '@Cursor\nSame body'
+    rows = [row('a0', 'user', 'hi'), row('old', 'assistant', old)]
+    saved = arm_observation(rows, dict(version=1, state='idle', seen=[], used_payloads=[]), 'main')
+    assert candidate_commands([row('copy', 'assistant', old)], saved) == []
+    assert candidate_commands([row('old', 'assistant', '@Cursor\nOther')], saved) == []
+    assert [r['id'] for r in candidate_commands([row('new', 'assistant', '@Cursor\nFresh')], saved)] == ['new']
 
 
-def test_witnessed_unconsumed_command_survives_anchor_virtualization(setup):
+def test_new_command_survives_tip_only_virtualization(setup):
     service,api,lane=setup
     lane.gpt.data['rows'].append(row('new-task','assistant','@Cursor\nWitness task'))
-    service.get_auto_transfer_live_state()  # stable first read persists ordering proof
+    service.get_auto_transfer_live_state()
     lane.gpt.data['rows']=lane.gpt.data['rows'][-1:]
     state=service.get_auto_transfer_live_state()
     p=state['preview'];assert p and p['source_message_id']=='new-task'
@@ -303,7 +313,7 @@ def test_witnessed_unconsumed_command_survives_anchor_virtualization(setup):
     assert lane.engine.data['state']=='complete' and len(lane.cursor.deliveries)==1
 
 
-def test_virtual_window_overlaps_only_on_completed_user_turn(setup):
+def test_tip_new_command_after_known_overlap(setup):
     service, _, lane = setup
     overlap = row('user-turn', 'user', 'context')
     lane.gpt.data['rows'].append(overlap)
@@ -313,11 +323,11 @@ def test_virtual_window_overlaps_only_on_completed_user_turn(setup):
     assert service.get_auto_transfer_live_state()['preview']['source_message_id'] == 'fresh'
     for changed in (dict(role='assistant'), dict(text='edited'), dict(complete=False)):
         window = resolve_observation_window([dict(overlap, **changed)], lane.engine.data, 'main')
-        assert window['status'] == 'ordering_unproven'
+        assert window['status'] == 'idle'
     assert not lane.cursor.deliveries
 
 
-def test_reconnect_preserves_unconsumed_post_boundary_command(setup):
+def test_reconnect_arms_visible_history_then_waits_for_newer(setup):
     service,api,old=setup
     old.close();service.acp_pair=None
     def factory(target_id,pin,owner):
@@ -327,27 +337,29 @@ def test_reconnect_preserves_unconsumed_post_boundary_command(setup):
     service._acp_gpt_factory=factory
     service.auto_connect_auto_transfer_chats('gpt:main:t','')
     lane=service.acp_pair
-    # The first polling frame after connection already lost the anchor.
-    lane.gpt.data['rows'] = lane.gpt.data['rows'][-1:]
+    # Visible at connect → armed, not launched.
+    assert service.get_auto_transfer_live_state().get('preview') is None
+    lane.gpt.data['rows'].append(row('after-connect','assistant','@Cursor\nReally new'))
     service.get_auto_transfer_live_state();p=service.get_auto_transfer_live_state()['preview']
-    assert p and api.start_acp_pair_live(p['operation_id'],True,'main',ACP_PIN)['ok']
+    assert p and p['source_message_id']=='after-connect'
+    assert api.start_acp_pair_live(p['operation_id'],True,'main',ACP_PIN)['ok']
     wait(lambda:not service.busy)
-    assert lane.engine.data['state']=='complete' and lane.cursor.deliveries==['After restart']
+    assert lane.engine.data['state']=='complete' and lane.cursor.deliveries==['Really new']
 
 
-def test_unproven_order_recovers_only_after_real_anchor_returns(setup):
+def test_scroll_loaded_history_above_known_tip_is_not_launched(setup):
     service,api,lane=setup
-    original=deepcopy(lane.gpt.data['rows'])
-    lane.gpt.data['rows']=[row('unknown','assistant','@Cursor\nCannot order')]
+    lane.gpt.data['rows']=[row('unknown','assistant','@Cursor\nCannot order'), *lane.gpt.data['rows']]
     state=service.get_auto_transfer_live_state()
-    assert not state['live_available'] and not state.get('preview')
-    lane.gpt.data['rows']=original+[row('after-proof','assistant','@Cursor\nProved')]
+    assert state.get('preview') is None
+    assert state.get('ordering_status') == 'idle'
+    lane.gpt.data['rows']=lane.gpt.data['rows']+[row('after-proof','assistant','@Cursor\nProved')]
     service.get_auto_transfer_live_state();state=service.get_auto_transfer_live_state()
     assert state['preview'] and state['preview']['source_message_id']=='after-proof'
     assert not lane.cursor.deliveries and lane.auth is None
 
 
-def test_acp_gpt_baseline_marks_old_tasks_and_checks_the_boundary(tmp_path):
+def test_acp_connect_arms_visible_and_blocks_old_hash(tmp_path):
     from cli_dispatcher.observation_order import candidate_commands
     journal = SendJournal(tmp_path / 'journal.sqlite3')
     lane = AcpAutoTransfer(
@@ -360,17 +372,15 @@ def test_acp_gpt_baseline_marks_old_tasks_and_checks_the_boundary(tmp_path):
     old = '@Cursor\nСтарое задание'
     gpt.data['rows'] = [row('user-1', 'user', 'hi'), row('old', 'assistant', old), row('tail', 'assistant', 'Готово')]
     snap = lane.connect(gpt)
-    assert snap['baseline_required'] is True and snap['can_initialize_baseline'] is True
-    with pytest.raises(ValueError, match='Подтвердите'):
-        lane.initialize_gpt_baseline('main', False)
-    done = lane.initialize_gpt_baseline('main', True)
-    assert done['baseline_required'] is False and done['baseline_anchor'] == 'tail'
-    assert done['ordering_status'] == 'ready' and lane.cursor.deliveries == []
+    assert snap['baseline_required'] is False and snap['ordering_status'] == 'idle'
+    assert snap['observing'] is True and lane.cursor.deliveries == []
     saved = json.loads((tmp_path / 'auto_transfer_cdp' / 'state.json').read_text(encoding='utf-8'))
     window = resolve_observation_window(gpt.read()['rows'], saved, 'main')
-    assert window['status'] == 'ready' and window['anchor'] == 'tail' and window['rows'] == []
+    assert window['status'] == 'idle' and window['rows'] == []
     assert candidate_commands([row('copy', 'assistant', old)], saved) == []
     assert [item['id'] for item in candidate_commands([row('new', 'assistant', '@Cursor\nНовое')], saved)] == ['new']
+    rearmed = lane.initialize_gpt_baseline('main', True)
+    assert rearmed['ordering_status'] == 'idle' and rearmed['baseline_anchor'] == 'tail'
     lane.close()
 
 

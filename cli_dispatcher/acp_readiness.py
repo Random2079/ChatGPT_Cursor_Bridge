@@ -43,23 +43,21 @@ def source_state(directory, journal_path, pin, target_id, *, legacy_check, probe
         result['ordering_status'] = window['status']
         result['observation_note'] = window.get('note')
         result['baseline_anchor'] = window.get('anchor')
-        if window['status'] == 'baseline_required':
-            result['gpt_status'] = 'baseline_required'
+        if window['status'] == 'watching_required':
+            # Connect will arm automatically; RO probe alone does not create an arm.
+            result['gpt_status'] = 'watching_required'
+            result['baseline_required'] = True
             return result
         result['baseline_required'] = False
-        if window['status'] == 'ordering_unproven':
-            raise ValueError(window['note']['message'])
-        if window['status'] == 'idle_offscreen':
-            result.update(source_ready=True, observing=False)
-            return result
-        # ready or witness_ready
         result.update(source_ready=True, observing=True)
+        if window['status'] == 'idle':
+            return result
         candidates = candidate_commands(window['rows'], saved)
         if len(candidates) > 1:
             raise ValueError('Несколько новых заданий @Cursor; автоматический выбор запрещён')
         result['detected_message_id'] = candidates[0]['id'] if candidates else None
     except UnreadableTurn as exc:
-        if exc.pin == pin:
+        if getattr(exc, 'pin', None) == pin:
             result.update(confirmed_gpt_pin=pin, gpt_status='content_unverified',
                           connection_error_domain='content', connection_state='error',
                           error=str(exc), connection_error=str(exc))

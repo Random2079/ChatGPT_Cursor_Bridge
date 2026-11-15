@@ -6,20 +6,21 @@ import pytest
 
 from cli_dispatcher.acp_readiness import source_state
 from cli_dispatcher.desktop_service import DesktopService
+from cli_dispatcher.observation_order import arm_observation
 
 
 def fixture_state(tmp_path):
     directory=tmp_path/'auto_transfer_cdp';directory.mkdir()
-    saved=dict(state='stopped',closure_outcome='abandoned',seen=['anchor'],used_payloads=[],
-        observation_baselines=[dict(gpt_pin='main',anchor_id='anchor')])
+    rows=[dict(id='anchor',role='assistant',text='old',complete=True)]
+    saved=arm_observation(rows, dict(state='stopped',closure_outcome='abandoned',seen=[],used_payloads=[]), 'main')
     (directory/'state.json').write_text(json.dumps(saved),encoding='utf-8')
     snap=dict(ok=True,pin='main',draft='',streaming=False,rows=[
-        dict(id='anchor',role='assistant',text='old'),
+        dict(id='anchor',role='assistant',text='old',complete=True),
         dict(id='new',role='assistant',text='@Cursor\nNew limited task',complete=True)])
     return directory,saved,snap
 
 
-def test_source_detects_only_after_saved_boundary_without_mutation(tmp_path):
+def test_source_detects_only_after_arm_without_mutation(tmp_path):
     directory,_,snap=fixture_state(tmp_path);before=(directory/'state.json').read_bytes()
     for _ in range(2):
         result=source_state(directory,tmp_path/'missing.sqlite3','main','target',legacy_check=lambda _:True,probe=lambda *_:snap)
@@ -69,20 +70,20 @@ def test_unreadable_content_proves_only_matching_pin(tmp_path, actual, confirmed
     assert result['connection_error_domain'] == ('content' if confirmed else 'gpt')
 
 
-def test_baseline_missing_offscreen_and_seen_never_replayed(tmp_path):
+def test_seen_and_known_tip_never_replay_scroll_history(tmp_path):
     directory,saved,snap=fixture_state(tmp_path);path=directory/'state.json'
-    saved['seen'].append('new');path.write_text(json.dumps(saved))
+    saved['seen']=list(dict.fromkeys(list(saved.get('seen') or [])+['new']));path.write_text(json.dumps(saved))
     check=lambda:source_state(directory,tmp_path/'missing','main','t',legacy_check=lambda _:True,probe=lambda *_:snap)
-    assert check()['detected_message_id'] is None
+    assert check().get('detected_message_id') is None
     snap['rows']=snap['rows'][1:]
-    # Anchor gone but every loaded ID is already known → idle, not a new-task window.
-    idle=check();assert idle.get('source_ready') and idle.get('ordering_status')=='idle_offscreen'
+    idle=check();assert idle.get('source_ready') and idle.get('ordering_status')=='idle'
     assert idle.get('detected_message_id') is None and not idle.get('live_available')
-    snap['rows']=[dict(id='historic-unknown',role='assistant',text='old'),dict(id='mystery',role='assistant',text='@Cursor\nX',complete=True)]
-    blocked=check();assert blocked['error'] and not blocked.get('source_ready')
-    assert 'недоказуем' in blocked['error'] or 'ordering' in (blocked.get('ordering_status') or '')
-    saved['observation_baselines']=[];path.write_text(json.dumps(saved))
-    assert check()['baseline_required'] and not check().get('source_ready')
+    snap['rows']=[dict(id='historic-unknown',role='assistant',text='@Cursor\nX',complete=True),
+                  dict(id='anchor',role='assistant',text='old',complete=True)]
+    still=check();assert still.get('source_ready') and still.get('ordering_status')=='idle'
+    assert still.get('detected_message_id') is None
+    saved['observation_arms']=[];path.write_text(json.dumps(saved))
+    missing=check();assert missing.get('baseline_required') and not missing.get('source_ready')
 
 
 def test_service_acp_poll_never_calls_old_cdp_observer(tmp_path,monkeypatch):
@@ -117,8 +118,6 @@ def test_acp_connect_ignores_cursor_key_and_does_not_construct_pair(tmp_path,mon
     monkeypatch.setattr('bridge.send_journal.get_journal_path',lambda:tmp_path/'missing')
     monkeypatch.setattr('cli_dispatcher.acp_readiness.probe_gpt',lambda *_:snap)
     monkeypatch.setattr(service,'_get_auto_transfer_live',lambda:pytest.fail('pair must not be constructed'))
-    # This legacy source-only test checks GPT readiness, not the newly connected
-    # pair; no real endpoint discovery is allowed in an offline regression.
     monkeypatch.setattr(service,'_connect_acp_pair',lambda *_:service._get_acp_source_state())
     try:
         result=service.auto_connect_auto_transfer_chats('gpt:main:t','cursor-chat:stale:wrong')

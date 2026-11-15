@@ -31,10 +31,8 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
   ||['uncertain','finalizing_unsent','paused_restart','blocked'].includes(data.state))
   return {kind:'action',label:'Требуется действие',hint:'Есть незавершённая попытка. Закройте её, прежде чем продолжать. Повтор той же отправки запрещён.'};
  if(dirty)return {kind:'action',label:'Требуется действие',hint:'Выбран другой чат. Дождитесь проверки.'};
- if(data.baseline_required)
-  return {kind:'action',label:'Требуется действие',hint:'Сначала отметьте уже написанные сообщения как прочитанные. Старые задания отправлены не будут.'};
- if(data.ordering_status==='ordering_unproven'||/границ|порядок недоказуем|ordering_unproven/i.test(String(data.error||'')))
-  return {kind:'action',label:'Требуется действие',hint:'Прокрутите чат GPT вверх и вниз, чтобы Bridge увидел и старую границу, и новые сообщения.'};
+ if(data.baseline_required||data.ordering_status==='watching_required')
+  return {kind:'action',label:'Требуется действие',hint:'Подключите чат — Bridge отметит уже видимые сообщения и будет ждать только новые.'};
  if(data.gpt_status==='content_unverified')
   return {kind:'action',label:'Требуется действие',hint:'Дождитесь, пока текст в выбранном чате GPT полностью загрузится.'};
  if(data.error||data.connection_error)
@@ -43,10 +41,8 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
   return {kind:'action',label:'Требуется действие',hint:'Найдено новое задание. Проверьте текст и разрешите одну передачу.'};
  if(data.state==='stopped'&&data.closure_outcome==='abandoned'&&!data.baseline_required)
   return {kind:'ready',label:'Готов',hint:'Предыдущая попытка закрыта без отправки. Можно начать новую.'};
- if(data.ordering_status==='idle_offscreen')
-  return {kind:'action',label:'Требуется действие',hint:'Прокрутите чат GPT к новым сообщениям после сохранённой границы.'};
  if((data.observing||data.source_ready)&&!data.error&&!data.connection_error
-  &&(!data.ordering_status||['ready','witness_ready'].includes(data.ordering_status)))
+  &&(!data.ordering_status||['ready','idle'].includes(data.ordering_status)))
   return {kind:'ready',label:'Готов',hint:'Попросите GPT ответить заданием: первая строка строго @Cursor, затем текст.'};
  if(data.state==='disconnected')
   return {kind:'idle',label:'Ожидает',hint:'Чаты ещё не подключены.'};
@@ -189,7 +185,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
   {!acpClosure&&!closure&&!active&&data?.baseline_required&&data?.acp_live?.state!=='uncertain'
    &&!['uncertain','finalizing_unsent'].includes(data?.state)&&<button className="primary" disabled={!canBaseline}
    onClick={()=>acpMode?void act('initialize_acp_gpt_baseline',data.gpt_pin,true)
-    :void act('initialize_auto_transfer_baseline',data.gpt_pin,data.cursor_pin,true)}>Отметить старые сообщения прочитанными</button>}
+    :void act('initialize_auto_transfer_baseline',data.gpt_pin,data.cursor_pin,true)}>Отметить видимые сообщения и ждать новые</button>}
 
   {!acpClosure&&!closure&&!active&&preview&&<section aria-label="Новое задание">
    <pre>{preview.payload}</pre>

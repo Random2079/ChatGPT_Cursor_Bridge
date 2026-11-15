@@ -70,7 +70,7 @@ test('ACP shows verified GPT pin separately from missing baseline',async()=>{
   opened_gpt_target_id:'t',source_ready:false,baseline_required:true,error:'Граница GPT не видна',
   acp_live:{state:'complete',matched:true,answer:'OK'}});
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- expect(await screen.findByText(/уже написанные сообщения/)).toBeTruthy();
+ expect(await screen.findByText(/отметит уже видимые сообщения|Подключите чат/i)).toBeTruthy();
  expect(screen.getByText('Диагностика').closest('details')?.textContent).toContain('Граница GPT не видна');
  expect(within(screen.getByLabelText('Статусы')).queryByText(/Граница GPT не видна/)).toBeNull();
  expect(screen.queryByText(/^Готов$/)).toBeNull();
@@ -158,9 +158,9 @@ test('explicit baseline marks current history read, never grants a send, and sho
   return {state:'idle',observing:false,baseline_required:true,can_initialize_baseline:true,gpt_pin:'a',cursor_pin:'c',preview:null};
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- const button=await screen.findByText('Отметить старые сообщения прочитанными');
+ const button=await screen.findByText('Отметить видимые сообщения и ждать новые');
  await waitFor(()=>expect((button as HTMLButtonElement).disabled).toBe(false));
- expect(screen.getByText(/уже написанные сообщения/)).toBeTruthy();
+ expect(screen.getByText(/отметит уже видимые сообщения|Подключите чат/i)).toBeTruthy();
  expect(call.mock.calls.some(c=>c[0]==='initialize_auto_transfer_baseline')).toBe(false);
  fireEvent.click(button);fireEvent.click(button);
  expect(await screen.findByText(/^Готов$/)).toBeTruthy();
@@ -175,7 +175,7 @@ test('baseline failure keeps history unapproved and cannot show ready or send',a
   return {state:'idle',baseline_required:true,can_initialize_baseline:true,gpt_pin:'a',cursor_pin:'c',preview:null};
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- const button=await screen.findByText('Отметить старые сообщения прочитанными');
+ const button=await screen.findByText('Отметить видимые сообщения и ждать новые');
  await waitFor(()=>expect((button as HTMLButtonElement).disabled).toBe(false));
  fireEvent.click(button);
  await screen.findByRole('alert');
@@ -429,7 +429,7 @@ test('ACP baseline waits for closed uncertain and closes only after confirmation
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  expect(await screen.findByRole('button',{name:'Проверить незавершённую попытку'})).toBeTruthy();
- expect(screen.queryByRole('button',{name:'Отметить старые сообщения прочитанными'})).toBeNull();
+ expect(screen.queryByRole('button',{name:'Отметить видимые сообщения и ждать новые'})).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'Проверить незавершённую попытку'}));
  expect(await screen.findByText(/Запрос уже ушёл в Cursor/)).toBeTruthy();
  await openDiag();
@@ -437,7 +437,7 @@ test('ACP baseline waits for closed uncertain and closes only after confirmation
  expect(call.mock.calls.some(c=>c[0]==='confirm_acp_delivered_closure'||c[0]==='initialize_acp_gpt_baseline'||c[0]==='start_acp_live_test')).toBe(false);
  fireEvent.click(screen.getByRole('button',{name:'Закрыть попытку'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('confirm_acp_delivered_closure','preview-1',true));
- expect(await screen.findByText(/Отметить старые сообщения прочитанными/)).toBeTruthy();
+ expect(await screen.findByText(/Отметить видимые сообщения и ждать новые/)).toBeTruthy();
  expect(call.mock.calls.filter(c=>c[0]==='confirm_acp_delivered_closure')).toHaveLength(1);
 });
 
