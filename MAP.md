@@ -9,6 +9,10 @@
 
 ## 🗄 История проекта и подтверждений
 
+### UI+backend готовы к перезапуску — 2026-11-16
+- Dist пересобран: `desktop_ui/dist/assets/index-Bzr4HmW6.js` (кнопка «Закрыть незавершённую попытку», `unsent_close_kind=gpt_return_ack`). Старый `index-CZzId8_Z.js` больше не в index.html.
+- Backend на диске: `f525e9a` + текущие модули `py_compile` ок. Живой процесс не останавливал. `c0b81727…` остаётся `inflight/uncertain`. Новое окно подхватит код только после ручного перезапуска ярлыка.
+
 ### Подготовлено закрытие GPT-ACK `c0b81727…` — 2026-11-16, НЕ применено
 - 📍 Journal `work/send_journal.sqlite3`: attempt `c0b8172775a8469288630be3be5680ca` `inflight/uncertain`, recipient GPT pin `6af2fef3…`, payload `BRIDGE_OK c47e29b801f64aa5b3d09c728ef1456a`, ошибка `ChatGPT phase=ack` CDP 2s Uncaught. Других unresolved нет.
 - 📍 Engine `TEMP/Bridge-React-R2-hello/state/auto_transfer_cdp/state.json`: task `b4f0855a…` `uncertain`, recipient GPT, dispatch/Cursor `46659260…` journal `resolved/ok`. `return_text` пустой. leftover `unsent_resolution` от 7269 и `blocked_resolution` от b8bb.
