@@ -46,7 +46,7 @@ test('ACP verifies only GPT, exposes source readiness and no Cursor selector or 
    baseline_required:!bound,acp_live:{state:'complete',matched:true,answer:'OK'}};
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- expect(await screen.findByText(/Попросите GPT ответить заданием/,{},{timeout:5000})).toBeTruthy();
+ expect(await screen.findByText(/Ожидание новой команды @Cursor/,{},{timeout:5000})).toBeTruthy();
  expect(screen.queryByLabelText('Cursor-чат')).toBeNull();
  expect(screen.queryByText('Проверить чаты')).toBeNull();
  expect(call.mock.calls.some(c=>['start_auto_transfer_live','start_acp_live_test'].includes(c[0]))).toBe(false);
@@ -127,9 +127,10 @@ test('changing a chat hides only unconfirmed preview; never clears or confirms j
 });
 
 test('uncertain and unavailable CDP do not enable permission',async()=>{
- const call=backend({state:'uncertain',error:'CDP unavailable',preview:null,live_available:false});
+ const call=backend({state:'uncertain',operation_id:'u1',error:'CDP unavailable',preview:null,live_available:false});
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- expect(await screen.findByText(/незавершённая попытка/i)).toBeTruthy();
+ expect(await screen.findByText(/Незавершённая попытка u1.*CDP unavailable/i)).toBeTruthy();
+ expect(screen.getByText('Проверить незавершённую попытку')).toBeTruthy();
  expect(screen.queryByText('Разрешить одну передачу')).toBeNull();
 });
 
@@ -315,7 +316,7 @@ test('unsent closure requires readonly inspection then a separate owner confirma
  const confirm=await screen.findByRole('button',{name:'Закрыть попытку'});
  expect(call.mock.calls.some(c=>c[0]==='finish_auto_transfer_unsent')).toBe(false);
  fireEvent.click(confirm);fireEvent.click(confirm);
- expect(await screen.findByText(/закрыта без отправки/)).toBeTruthy();
+ expect(await screen.findByText(/Ожидание новой команды @Cursor/)).toBeTruthy();
  expect(call.mock.calls.filter(c=>c[0]==='finish_auto_transfer_unsent')).toEqual([['finish_auto_transfer_unsent','closure',true]]);
  expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live')).toBe(false);
 });
@@ -355,7 +356,7 @@ test('external abandonment replaces stale local error and never reconnects on re
  expect(screen.getByRole('alert').textContent).toContain('old composer');
  completed=true;
  await act(async()=>{await vi.advanceTimersByTimeAsync(1500);});
- expect(screen.getByText(/закрыта без отправки/)).toBeTruthy();
+ expect(screen.getByText(/Ожидание новой команды @Cursor/)).toBeTruthy();
  expect(screen.queryByRole('alert')).toBeNull();
  expect(screen.queryByText('Проверить незавершённую попытку')).toBeNull();
  panel.unmount();render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
@@ -366,6 +367,40 @@ test('external abandonment replaces stale local error and never reconnects on re
  expect(call).toHaveBeenCalledWith('auto_connect_auto_transfer_chats','gpt:a:t','cursor-chat:w:c');
  expect(call.mock.calls.filter(c=>c[0]==='auto_connect_auto_transfer_chats')).toHaveLength(1);
  expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live')).toBe(false);
+});
+
+test('ACP after abandoned reconnects to watch for a new @Cursor',async()=>{
+ vi.useFakeTimers();
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_auto_transfer_chats')return {...choices(),selected:{gpt_key:'gpt:a:t',cursor_key:''}};
+  if(method==='auto_connect_auto_transfer_chats')
+   return {cursor_transport:'acp',state:'observing',observing:true,source_ready:true,baseline_required:false,
+    confirmed_gpt_pin:'a',opened_gpt_target_id:'t',gpt_pin:'a',preview:null,closure_outcome:'abandoned',
+    operation_id:'b8bb4318-f83a-4d2d-9c27-0ef3a1032400'};
+  return {cursor_transport:'acp',state:'stopped',closure_outcome:'abandoned',
+   operation_id:'b8bb4318-f83a-4d2d-9c27-0ef3a1032400',preview:null,confirmed_gpt_pin:'a',
+   opened_gpt_target_id:'t',observing:false,source_ready:false,baseline_required:false};
+ });
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
+ expect(screen.getByRole('button',{name:'Продолжить наблюдение'})).toBeTruthy();
+ expect(screen.getByText(/Ожидание новой команды @Cursor/)).toBeTruthy();
+ await act(async()=>{await vi.advanceTimersByTimeAsync(400);});
+ expect(call).toHaveBeenCalledWith('auto_connect_auto_transfer_chats','gpt:a:t','');
+ expect(screen.getByText(/Ожидание новой команды @Cursor/)).toBeTruthy();
+ expect(screen.queryByRole('button',{name:'Продолжить наблюдение'})).toBeNull();
+ expect(call.mock.calls.some(c=>c[0]==='start_acp_pair_live'||c[0]==='start_auto_transfer_live')).toBe(false);
+});
+
+test('blocked attempt shows id and reason without auto-unlock or send',async()=>{
+ const call=backend({state:'blocked',operation_id:'b8bb-blocked',error:'Закреплённое @Cursor-сообщение не видно',preview:null});
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ expect(await screen.findByText(/Незавершённая попытка b8bb-blocked\. Закреплённое @Cursor-сообщение не видно/i)).toBeTruthy();
+ expect(screen.getByText(/автоматический сброс не делается/i)).toBeTruthy();
+ expect(screen.getByText(/Попытка: b8bb-blocked/)).toBeTruthy();
+ expect(screen.queryByText('Разрешить одну передачу')).toBeNull();
+ expect(screen.queryByText('Проверить незавершённую попытку')).toBeNull();
+ expect(call.mock.calls.some(c=>c[0]==='auto_connect_auto_transfer_chats')).toBe(false);
 });
 
 test('ACP transport is an explicit choice and does not send',async()=>{

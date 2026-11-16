@@ -9,6 +9,9 @@
 
 ## 🗄 История проекта и подтверждений
 
+### UX после stopped/abandoned — 2026-11-16
+- После завершённой попытки UI больше не требует «закрыть» без кнопки. Нет открытой операции → статус «Ожидание новой команды @Cursor». ACP после abandoned переподключается к наблюдению (confirmed pin ≠ watching). Реальные uncertain/blocked показывают ID+причину; uncertain сохраняет «Проверить незавершённую попытку»; blocked/paused_restart не авто-сбрасываются. React AutoTransferLivePanel 33 PASS; dist `index-u5RmWC9D.js`. Journal/baseline не трогали; Live/push нет.
+
 ### ACP b8bb4318… closed as stopped — 2026-11-16
 - По явному разрешению владельца: lane task `b8bb4318-f83a-4d2d-9c27-0ef3a1032400` `blocked` → `stopped` / `closure_outcome=abandoned`. Cursor attempt `f8e8ad92…` остался journal resolved/ok (`BRIDGE_OK e0d71c3a…`); GPT return `731e5aa0…` остался resolved/not_attempted. Journal побайтно неизменен; seen/used_payloads/history (плюс audit `owner_abandoned_blocked_return`) сохранены. CLI/GPT send не запускались; baseline не сбрасывался. Tombstones: task + оба attempt ID. Backup `work/close-b8bb4318-deaaedf2/`. UI-кнопки для `blocked` по-прежнему нет — закрытие было one-shot вне UnsentClosure.
 

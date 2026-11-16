@@ -22,14 +22,32 @@ function cursorStatusText(data:any,cursorRow:any,acpMode:boolean,dirty:boolean,c
  return 'Нужна проверка';
 }
 
+function unfinishedHint(data:any):string{
+ const id=data?.acp_live?.state==='uncertain'||data?.acp_live?.state==='finalizing_delivered'
+  ?(data.acp_live.operation_id||data.operation_id):data?.operation_id;
+ const reason=data?.acp_live?.state==='uncertain'||data?.acp_live?.state==='finalizing_delivered'
+  ?(data.acp_live.error||data.error):(data.error||data.connection_error||data.state);
+ const action=data?.acp_live?.state==='uncertain'||data?.acp_live?.state==='finalizing_delivered'
+  ?'Нажмите «Проверить незавершённую попытку».'
+  :['uncertain','finalizing_unsent'].includes(data?.state)
+   ?'Нажмите «Проверить незавершённую попытку».'
+   :'Повтор запрещён. Скопируйте диагностику ниже — автоматический сброс не делается.';
+ return `Незавершённая попытка${id?` ${id}`:''}. ${reason||'состояние сохранено'}. ${action}`;
+}
+
+function waitingForCommand():{kind:Overall;label:string;hint:string}{
+ return {kind:'ready',label:'Готов',hint:'Ожидание новой команды @Cursor'};
+}
+
 function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,preview:any,active:boolean):{kind:Overall;label:string;hint:string}{
  if(offline)return {kind:'action',label:'Требуется действие',hint:'Нет связи с Bridge. Проверьте, что окно запущено.'};
  if(!data)return {kind:'idle',label:'Проверяю…',hint:'Смотрю выбранные чаты.'};
  if(active||['sending_cursor','waiting_cursor','sending_gpt'].includes(data.state)||data.acp_live?.state==='sending')
   return {kind:'working',label:'Работает',hint:'Идёт передача. Можно остановить.'};
+ // stopped/abandoned is finished — never treat it as an open attempt.
  if(data.acp_live?.state==='uncertain'||data.acp_live?.state==='finalizing_delivered'
   ||['uncertain','finalizing_unsent','paused_restart','blocked'].includes(data.state))
-  return {kind:'action',label:'Требуется действие',hint:'Есть незавершённая попытка. Закройте её, прежде чем продолжать. Повтор той же отправки запрещён.'};
+  return {kind:'action',label:'Требуется действие',hint:unfinishedHint(data)};
  if(dirty)return {kind:'action',label:'Требуется действие',hint:'Выбран другой чат. Дождитесь проверки.'};
  if(data.baseline_required||data.ordering_status==='watching_required')
   return {kind:'action',label:'Требуется действие',hint:'Подключите чат — Bridge отметит уже видимые сообщения и будет ждать только новые.'};
@@ -39,11 +57,10 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
   return {kind:'action',label:'Требуется действие',hint:'Нужно проверить подключение выбранного чата.'};
  if(preview)
   return {kind:'action',label:'Требуется действие',hint:'Найдено новое задание. Проверьте текст и разрешите одну передачу.'};
- if(data.state==='stopped'&&data.closure_outcome==='abandoned'&&!data.baseline_required)
-  return {kind:'ready',label:'Готов',hint:'Предыдущая попытка закрыта без отправки. Можно начать новую.'};
- if((data.observing||data.source_ready)&&!data.error&&!data.connection_error
-  &&(!data.ordering_status||['ready','idle'].includes(data.ordering_status)))
-  return {kind:'ready',label:'Готов',hint:'Попросите GPT ответить заданием: первая строка строго @Cursor, затем текст.'};
+ if((data.state==='stopped'&&data.closure_outcome==='abandoned'&&!data.baseline_required)
+  ||((data.observing||data.source_ready)&&!data.error&&!data.connection_error
+   &&(!data.ordering_status||['ready','idle'].includes(data.ordering_status))))
+  return waitingForCommand();
  if(data.state==='disconnected')
   return {kind:'idle',label:'Ожидает',hint:'Чаты ещё не подключены.'};
  return {kind:'idle',label:'Ожидает',hint:'Выберите чат и дождитесь проверки.'};
@@ -109,10 +126,13 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
  const gptRow=(list.gpt||[]).find((c:any)=>c.key===gpt),cursorRow=(list.cursor||[]).find((c:any)=>c.key===cursor);
  const signature=JSON.stringify([data?.cursor_transport,gpt,data?.cursor_transport==='acp'?'':cursor,gptRow?.available,gptRow?.state,data?.cursor_transport==='acp'?null:cursorRow?.available]);
  const connectionBusy=connecting||(dirty&&!pending&&!error&&!data?.error&&!data?.connection_error);
+ const acpWatching=!!(data?.observing||data?.source_ready)&&!data?.baseline_required;
  useEffect(()=>{
   if(data?.cursor_transport==='acp'){
    if(pending||offline||active||blocked||data.project_busy||!gpt||!gptRow?.available)return;
-   if(!dirty&&data.confirmed_gpt_pin===gptRow.pin&&data.opened_gpt_target_id===gptRow.target_id&&!data.error)return;
+   // After stopped/abandoned, confirmed pin alone is not enough — need an active watch.
+   if(!dirty&&data.confirmed_gpt_pin===gptRow.pin&&data.opened_gpt_target_id===gptRow.target_id
+    &&!data.error&&acpWatching)return;
    if(attempted.current===signature)return;
    const timer=setTimeout(()=>{attempted.current=signature;void act('auto_connect_auto_transfer_chats',gpt,'');},250);
    return()=>clearTimeout(timer);
@@ -125,7 +145,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
   if(attempted.current===signature)return;
   const timer=setTimeout(()=>{attempted.current=signature;void act('auto_connect_auto_transfer_chats',gpt,cursorRow?.available?cursor:'');},250);
   return()=>clearTimeout(timer);
- },[signature,pending,offline,active,blocked,data,dirty,gpt,cursor]);
+ },[signature,pending,offline,active,blocked,data,dirty,gpt,cursor,acpWatching]);
  const select=(setter:(s:string)=>void,value:string)=>{setter(value);setDirty(true);setError('');};
  async function copyDiagnostics(){if(doing.current)return;doing.current=true;setPending(true);setError('');
   try{const loaded=(document.querySelector('script[src*="assets/index-"]') as HTMLScriptElement|null)?.src.split('/').pop()||'';
@@ -189,6 +209,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
 
   {!acpClosure&&!closure&&!active&&preview&&<section aria-label="Новое задание">
    <pre>{preview.payload}</pre>
+   {preview.diagnostic_expected&&<p>Диагностика Cursor CLI Auto · {preview.project}. Ответ сохранится только в Bridge.</p>}
    <button className="primary" disabled={!sendSafe}
     onClick={()=>void act(acpMode?'start_acp_pair_live':'start_auto_transfer_live',
      preview.operation_id,true,preview.gpt_pin,acpMode?'acp:bridge':preview.cursor_pin)}>Разрешить одну передачу</button>
@@ -197,11 +218,14 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
   {!acpClosure&&!closure&&!active&&!preview&&!data?.baseline_required&&(error||data?.error)&&!blocked&&<button disabled={pending||offline}
    onClick={()=>{attempted.current='';setDirty(true);void act('auto_connect_auto_transfer_chats',gpt,acpMode?'':cursor);}}>Проверить подключение</button>}
 
-  {!acpMode&&abandoned&&!data?.observing&&!data?.baseline_required&&!preview&&<button disabled={pending||active||offline||data?.project_busy||!gpt||!cursor}
-   onClick={()=>{attempted.current=signature;setDirty(true);void act('auto_connect_auto_transfer_chats',gpt,cursor);}}>Проверить чаты</button>}
+  {abandoned&&!data?.observing&&!data?.source_ready&&!data?.baseline_required&&!preview&&!blocked&&<button disabled={pending||active||offline||data?.project_busy||!gpt||(!acpMode&&!cursor)}
+   onClick={()=>{attempted.current=signature;setDirty(true);void act('auto_connect_auto_transfer_chats',gpt,acpMode?'':cursor);}}>
+   {acpMode?'Продолжить наблюдение':'Проверить чаты'}</button>}
 
   {data?.return_text&&<details open><summary>Ответ</summary><pre>{data.return_text}</pre></details>}
   {!connectionBusy&&error&&overall.kind==='action'&&<p role="alert">{error}</p>}
+  {!connectionBusy&&!error&&overall.kind==='action'&&['blocked','paused_restart'].includes(data?.state)&&data?.operation_id
+   &&<p role="status">Попытка: {data.operation_id}{data.error?` · ${data.error}`:''}</p>}
   {(list.errors||[]).map((e:string,i:number)=><p className="warning" key={i}>{e}</p>)}
 
   <details>
