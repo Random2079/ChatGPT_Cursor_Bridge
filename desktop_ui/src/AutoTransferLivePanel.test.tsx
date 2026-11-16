@@ -13,7 +13,6 @@ const disconnected=()=>({state:'disconnected',preview:null,live_available:false}
 function backend(state:any=disconnected()){
  const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_auto_transfer_chats')return choices();
-  if(method==='add_auto_transfer_chat')return {...choices(),gpt:[...choices().gpt,{key:'gpt:new',pin:'new',title:args[1],available:true,status:'Сохранён'}],added_key:'gpt:new'};
   return state;
  });return call;
 }
@@ -93,16 +92,13 @@ test('explicit selection opens named saved chat plus exact Cursor ID without sen
  expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live')).toBe(false);
 });
 
-test('adding a titled link saves metadata only and selects it for later connection',async()=>{
+test('discovered chats are selectable without a manual URL form',async()=>{
  const call=backend();render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  await screen.findByText(/Saved closed/);
  await openDiag();
- fireEvent.change(screen.getByLabelText('Название GPT-чата'),{target:{value:'Research GPT'}});
- fireEvent.change(screen.getByLabelText('Ссылка GPT-чата'),{target:{value:'https://chatgpt.com/c/new'}});
- fireEvent.click(screen.getByText('Сохранить чат'));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('add_auto_transfer_chat','https://chatgpt.com/c/new','Research GPT'));
- expect((screen.getByLabelText('GPT-чат') as HTMLSelectElement).value).toBe('gpt:new');
- expect(call.mock.calls.some(c=>['select_auto_transfer_chats','start_auto_transfer_live'].includes(c[0]))).toBe(false);
+ expect(screen.queryByText('Добавить чат GPT по ссылке')).toBeNull();
+ expect(screen.queryByLabelText('Ссылка GPT-чата')).toBeNull();
+ expect(screen.getByLabelText('GPT-чат')).toBeTruthy();
 });
 
 test('existing preview binds displayed chat IDs and requires one consent',async()=>{
@@ -132,6 +128,16 @@ test('uncertain and unavailable CDP do not enable permission',async()=>{
  expect(await screen.findByText(/Незавершённая попытка u1.*CDP unavailable/i)).toBeTruthy();
  expect(screen.getByText('Проверить незавершённую попытку')).toBeTruthy();
  expect(screen.queryByText('Разрешить одну передачу')).toBeNull();
+});
+
+test('GPT return ACK timeout shows an explicit close button without send',async()=>{
+ const call=backend({state:'uncertain',operation_id:'b4f0855a-03ad-4376-a236-bb130621a7db',
+  unsent_close_kind:'gpt_return_ack',error:'Отправка ответа Cursor в GPT не подтверждена (ACK timeout). Повтор запрещён.',
+  preview:null,live_available:false});
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ expect(await screen.findByRole('button',{name:'Закрыть незавершённую попытку'})).toBeTruthy();
+ expect(screen.queryByText('Разрешить одну передачу')).toBeNull();
+ expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live'||c[0]==='start_acp_pair_live'||c[0]==='finish_auto_transfer_unsent')).toBe(false);
 });
 
 test('Cursor error preserves independently verified GPT status and forbids send',async()=>{
@@ -204,22 +210,16 @@ test('Stop uses operation and locks selectors while execution is active',async()
  expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live')).toBe(false);
 });
 
-test('late initial discovery cannot overwrite a newly saved link',async()=>{
+test('discovery updates the picker with a newly visible GPT chat',async()=>{
  let finish:(value:any)=>void=()=>{};
  const call=vi.fn(async(method:string,...args:any[])=>{
-  if(method==='list_auto_transfer_chats')return new Promise(resolve=>{finish=resolve;});
-  if(method==='add_auto_transfer_chat')return {...choices(),gpt:[{key:'gpt:new',pin:'new',title:'New chat',status:'Сохранён',available:true}],added_key:'gpt:new'};
+  if(method==='list_auto_transfer_chats')return args[0]==='auto'?new Promise(resolve=>{finish=resolve;}):choices();
   return disconnected();
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
- await screen.findByText(/Чаты ещё не подключены/);
- await openDiag();
- fireEvent.change(screen.getByLabelText('Ссылка GPT-чата'),{target:{value:'https://chatgpt.com/c/new'}});
- fireEvent.click(screen.getByText('Сохранить чат'));
- await waitFor(()=>expect((screen.getByLabelText('GPT-чат') as HTMLSelectElement).value).toBe('gpt:new'));
- finish(choices());
- await new Promise(resolve=>setTimeout(resolve,20));
- expect((screen.getByLabelText('GPT-чат') as HTMLSelectElement).value).toBe('gpt:new');
+ await screen.findByText(/Saved closed/);
+ await act(async()=>finish({...choices(),gpt:[...choices().gpt,{key:'gpt:new',pin:'new',title:'New chat',available:true}]}));
+ expect(await screen.findByRole('option',{name:/New chat/})).toBeTruthy();
 });
 
 test('restart restores saved choices and automatically binds read-only, without permission',async()=>{
@@ -237,11 +237,11 @@ test('restart restores saved choices and automatically binds read-only, without 
 test('discovery repeats at bounded intervals and stops on unmount',async()=>{
  vi.useFakeTimers();const call=backend();const panel=render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
- expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats')).toHaveLength(1);
+ expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats'&&c[1]==='auto')).toHaveLength(1);
  await act(async()=>{await vi.advanceTimersByTimeAsync(4999);});
- expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats')).toHaveLength(1);
+ expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats'&&c[1]==='auto')).toHaveLength(1);
  await act(async()=>{await vi.advanceTimersByTimeAsync(1);});
- expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats')).toHaveLength(2);
+ expect(call.mock.calls.filter(c=>c[0]==='list_auto_transfer_chats'&&c[1]==='auto')).toHaveLength(2);
  panel.unmount();const before=call.mock.calls.length;
  await vi.advanceTimersByTimeAsync(30000);expect(call.mock.calls.length).toBe(before);
  expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live')).toBe(false);
@@ -411,37 +411,30 @@ test('blocked attempt shows id and reason without auto-unlock or send',async()=>
  expect(call.mock.calls.some(c=>c[0]==='auto_connect_auto_transfer_chats')).toBe(false);
 });
 
-test('ACP transport is an explicit choice and does not send',async()=>{
- const call=vi.fn(async(method:string,mode?:string)=>{
-  if(method==='list_auto_transfer_chats')return choices();
-  if(method==='set_auto_transfer_cursor_transport')return {state:'disconnected',preview:null,live_available:false,cursor_transport:mode,acp_live_armed:false};
-  return {state:'disconnected',preview:null,live_available:false,cursor_transport:'cdp'};
- });
+test('background Cursor has no transport selector',async()=>{
+ const call=backend({cursor_transport:'acp',state:'idle'});
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  await openDiag();
- fireEvent.click(await screen.findByRole('radio',{name:'Фоновый Cursor'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('set_auto_transfer_cursor_transport','acp'));
- expect(call.mock.calls.some(c=>['start_auto_transfer_live','prepare_acp_live_test','start_acp_live_test'].includes(c[0]))).toBe(false);
+ expect(screen.queryByText('Способ Cursor')).toBeNull();
+ expect(screen.queryByRole('radio')).toBeNull();
+ expect(screen.queryByLabelText('Cursor-чат')).toBeNull();
 });
 
 test('ACP text test shows one operation and sends only after that confirmation',async()=>{
  const operationId='a'.repeat(32);
  const preview={operation_id:operationId,text:'Текстовый тест\nOperation: '+operationId,sha256:'b'.repeat(64),kind:'text-only'};
- let transport='cdp',acp:any={state:'idle',preview:null,operation_id:null,answer:'',matched:false,error:''};
+ let acp:any={state:'idle',preview:null,operation_id:null,answer:'',matched:false,error:''};
  const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_auto_transfer_chats')return choices();
-  if(method==='set_auto_transfer_cursor_transport')transport=args[0];
   if(method==='prepare_acp_live_test')acp={state:'prepared',preview,operation_id:operationId,answer:'',matched:false,error:''};
   if(method==='start_acp_live_test')acp={state:'sending',preview:null,operation_id:operationId,answer:'',matched:false,error:''};
-  return {state:'disconnected',preview:null,live_available:false,cursor_transport:transport,acp_live_armed:false,acp_live:acp};
+  return {state:'disconnected',preview:null,live_available:false,cursor_transport:'acp',acp_live_armed:false,acp_live:acp};
  });
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  await openDiag();
- fireEvent.click(await screen.findByRole('radio',{name:'Фоновый Cursor'}));
  const prepare=await screen.findByRole('button',{name:'Подготовить один текстовый ACP-тест'});
  expect((prepare as HTMLButtonElement).disabled).toBe(false);
  expect(screen.queryByLabelText('Cursor-чат')).toBeNull();
- expect((screen.getByRole('radio',{name:'Фоновый Cursor'}) as HTMLInputElement).checked).toBe(true);
  expect(call.mock.calls.some(c=>c[0]==='prepare_acp_live_test'||c[0]==='start_acp_live_test')).toBe(false);
  fireEvent.click(prepare);
  expect(await screen.findByText((_content,element)=>element?.tagName==='PRE'&&element.textContent===preview.text)).toBeTruthy();

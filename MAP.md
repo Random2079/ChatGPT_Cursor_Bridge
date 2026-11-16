@@ -9,6 +9,11 @@
 
 ## 🗄 История проекта и подтверждений
 
+### Подготовлено закрытие GPT-ACK `c0b81727…` — 2026-11-16, НЕ применено
+- 📍 Journal `work/send_journal.sqlite3`: attempt `c0b8172775a8469288630be3be5680ca` `inflight/uncertain`, recipient GPT pin `6af2fef3…`, payload `BRIDGE_OK c47e29b801f64aa5b3d09c728ef1456a`, ошибка `ChatGPT phase=ack` CDP 2s Uncaught. Других unresolved нет.
+- 📍 Engine `TEMP/Bridge-React-R2-hello/state/auto_transfer_cdp/state.json`: task `b4f0855a…` `uncertain`, recipient GPT, dispatch/Cursor `46659260…` journal `resolved/ok`. `return_text` пустой. leftover `unsent_resolution` от 7269 и `blocked_resolution` от b8bb.
+- ✅ Штатное закрытие через существующий UnsentClosure + кнопка «Закрыть незавершённую попытку». Preview readonly; confirm только после отдельного согласия. Journal → `abandoned` (не `not_attempted`); Cursor-нога и история не переписываются; ответ пишется в `return_text`; payload SHA tombstone; новые независимые задачи разблокируются. Live/Send/CLI/закрытие этой операции не выполнялись.
+
 ### Cursor→GPT Main: draft insert без Send — 2026-11-16
 - Причина сбоя обратного пути: GPT leg делал `paste_and_send` + ACK; CDP timeout 2s / JS Uncaught на `phase=ack` → `inflight/uncertain`. Сообщение могло уже оказаться в Main — повтор запрещён.
 - Исправление только Auto Transfer: `ChatGPTCdpAdapter.insert_composer_draft` (baseline+insert+verify draft, без click_send/ack/Enter). `CdpEndpoint._deliver_gpt_draft`: непустой черновик / pin / вкладка → `GptReturnHeld(awaiting_action)`; потеря подтверждения → `unconfirmed`; успех → `draft_inserted`. Ответ всегда в `return_text` локально; journal не блокирует на GPT-leg после старта insert. Project Loop / `paste_and_send` не менялись.

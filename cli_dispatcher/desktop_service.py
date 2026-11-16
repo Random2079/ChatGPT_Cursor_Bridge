@@ -637,7 +637,10 @@ class DesktopService:
             self._ensure_idle()
             self._clear_permission()
             self._remember_task()
-            self.catalog.set_selected(str(self._project(project_id)))
+            selected=str(self._project(project_id))
+            if self.acp_pair and selected!=self.catalog.selected:
+                self.acp_pair.cancel_next_cursor_task('project_changed')
+            self.catalog.set_selected(selected)
             self.preview = self.preview_id = None
             self.current_task = next((r.id for r in reversed(self.store.list())
                 if self._same_project(r.project, self.catalog.selected)
@@ -1390,7 +1393,7 @@ class DesktopService:
                           acp_live=self._acp_live_view())
             if result['cursor_transport']=='acp':
                 result['live_available']=False
-            return result
+            return self._with_unsent_kind(result)
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
         with self.lock:
@@ -1431,7 +1434,12 @@ class DesktopService:
             elif getattr(lane, 'baseline_required', False):
                 order='baseline_required'
             error=str(getattr(lane, 'error', '') or '')
-        return dict(binding=binding, ordering_status=order, anchor=anchor, error=error, acp_live=safe_live)
+        engine=getattr(pair,'engine',None)
+        history=engine.data.get('history',[]) if engine else None
+        return dict(binding=binding, ordering_status=order, anchor=anchor, error=error, acp_live=safe_live,
+                    consent_rpc=getattr(self,'_last_acp_consent_rpc',None),
+                    consent_operation_ids=([h.get('operation_id') for h in history
+                        if h.get('event')=='owner_consent'] if history is not None else None))
 
     def _diagnostic_targets(self):
         from bridge.cdp.discover import list_chatgpt_chats
@@ -1526,6 +1534,29 @@ class DesktopService:
                 journal=self._acp_journal or SendJournal(),
                 project_resolver=lambda: self._resolve_acp_project(lane_dir),
             )
+            pair = self.acp_pair
+            def launch_reserved():
+                # Same service busy/Stop lifecycle as exact-preview launch,
+                # without asking for or manufacturing a second owner consent.
+                with self.lock:
+                    self._ensure_idle()
+                    self.busy = True
+                    self.operation = pair.auth.operation_id
+                    self.cancel = pair.cancel
+                    self.message = 'Предварительный допуск израсходован; запуск Cursor CLI.'
+                    def done():
+                        with self.lock:
+                            self.busy = False
+                            self.stopping = False
+                            self.message = 'Автопередача: '+pair.engine.data['state']
+                    try:
+                        pair.launch(done)
+                        self.worker = pair.worker
+                    except Exception:
+                        self.busy = False
+                        pair.auth.revoke()
+                        raise
+            pair.on_reserved_launch = launch_reserved
         return self.acp_pair
 
     def _connect_acp_pair(self, target_id, pin):
@@ -1575,14 +1606,14 @@ class DesktopService:
     def _get_acp_pair_state(self):
         pair=self.acp_pair
         if pair and pair.engine and self.busy and self.operation==pair.engine.data.get('operation_id'):
-            return dict(pair.snapshot(),cursor_transport='acp',project_busy=False,
+            return self._with_unsent_kind(dict(pair.snapshot(),cursor_transport='acp',project_busy=False,
                 confirmed_gpt_pin=pair.gpt.pin,opened_gpt_target_id=pair.gpt.target.target_id,
-                acp_live=self._acp_live_view(),acp_live_armed=False,cursor_cdp_status='not_required')
+                acp_live=self._acp_live_view(),acp_live_armed=False,cursor_cdp_status='not_required'))
         source=self._get_acp_source_state()
         if source.get('error') and source.get('ordering_status')!='ordering_unproven':
             # Pin/profile/journal failures from the independent source check must
             # not be erased by stale in-memory pair readiness.
-            return source
+            return self._with_unsent_kind(source)
         pair=self.acp_pair
         if pair and pair.engine and not self.busy:
             pair.observe()
@@ -1599,7 +1630,7 @@ class DesktopService:
             source.update(acp_handoff_available=True,live_available=False)
         if self.busy or self.stopping:
             source.update(live_available=False,source_ready=False)
-        return source
+        return self._with_unsent_kind(source)
 
     def initialize_auto_transfer_baseline(self,gpt_pin,cursor_pin,confirm=False):
         with self.lock:
@@ -1630,32 +1661,13 @@ class DesktopService:
                         acp_handoff_available=self._cursor_transport()=='acp')
 
     def _cursor_transport(self):
-        path=self.data_dir / 'auto_transfer_cdp' / 'cursor_transport.json'
-        try:
-            saved=json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
-        except (OSError, json.JSONDecodeError):
-            return 'cdp'
-        return saved.get('mode') if saved.get('mode') in ('cdp','acp') else 'cdp'
+        return 'acp'
 
     def set_auto_transfer_cursor_transport(self, mode):
+        # Compatibility with older windows that explicitly selected background Cursor.
         with self.lock:
-            if mode not in ('cdp','acp'):
-                raise ValueError('Транспорт Cursor: CDP или ACP')
-            if self.busy or self.stopping:
-                raise ValueError('Сначала остановите текущую передачу')
-            lane=self.auto_transfer_live
-            if lane and lane.engine and lane.engine.data.get('state') not in ('idle','complete','stopped'):
-                raise ValueError('Незавершённая передача: транспорт не меняется')
-            if self.acp_pair and self.acp_pair.engine and self.acp_pair.engine.data.get('state') not in ('idle','complete','stopped'):
-                raise ValueError('Незавершённая ACP-пара: транспорт не меняется')
-            if mode!=self._cursor_transport():
-                if self.auto_transfer_live:
-                    self.auto_transfer_live.close();self.auto_transfer_live=None
-                if self.acp_pair:
-                    self.acp_pair.close();self.acp_pair=None
-            from cli_dispatcher.atomic_state import write_state
-            write_state(self.data_dir / 'auto_transfer_cdp' / 'cursor_transport.json', json.dumps({
-                'mode': mode, 'acp_live_armed': False, 'acp_resume_verified': False}, ensure_ascii=False))
+            if mode != 'acp':
+                raise ValueError('Автопередача работает только с фоновым Cursor')
             if self.is_fixture:
                 return dict(cursor_transport=mode, acp_live_armed=False, acp_resume_verified=False, live_available=False)
             return self.get_auto_transfer_live_state()
@@ -1799,6 +1811,41 @@ class DesktopService:
             self.worker=lane.worker
             return lane.snapshot()
 
+    def authorize_next_cursor_task(self, gpt_pin, project, files, actions, seconds=600, consent=False):
+        """K2.3a: owner scope reservation only; no CLI or host submit registration."""
+        with self.lock:
+            self._ensure_idle()
+            if self._cursor_transport()!='acp' or self.is_fixture or not self.acp_pair:
+                raise ValueError('Подключите GPT в режиме Cursor CLI/ACP')
+            if self.preview or self.analysis_preview:
+                raise ValueError('Закройте подготовку другого режима')
+            root=Path(project)
+            if not root.is_absolute() or str(root.resolve())!=self.catalog.selected:
+                raise ValueError('Допуск выдаётся только выбранной рабочей копии')
+            self._guard_project_path(root)
+            binding=self.catalog.binding_for(str(root.resolve()))
+            if (self.sandbox_root is None or not root.resolve().is_relative_to((self.sandbox_root/'projects').resolve())
+                    or binding.kind!='disposable_copy' or binding.archived or not binding.source_origin
+                    or root.resolve()==Path(binding.source_origin).resolve()):
+                raise ValueError('Нужна зарегистрированная disposable-копия, не оригинал')
+            from cli_dispatcher.auto_transfer_authorization import _scope_file
+            from cli_dispatcher.project_context import _path_in_allowlist
+            if not isinstance(files,(list,tuple)) or not files:
+                raise ValueError('Укажите конкретные файлы')
+            if any(not _path_in_allowlist(_scope_file(root.resolve(),f),binding.allowed_paths) for f in files):
+                raise ValueError('Файлы выходят за существующую область проекта')
+            return self.acp_pair.reserve_next_cursor_task(gpt_pin=gpt_pin,project=str(root.resolve()),
+                files=files,actions=actions,seconds=seconds,consent=consent)
+
+    def cancel_next_cursor_task(self, operation_id):
+        with self.lock:
+            self._ensure_idle()
+            pair=self.acp_pair
+            if not pair or not pair.pre_authorization or pair.pre_authorization.operation_id!=operation_id:
+                raise ValueError('Неизвестный предварительный допуск')
+            pair.cancel_next_cursor_task()
+            return pair.pre_authorization_status()
+
     def start_acp_pair_live(self, operation_id, consent, gpt_pin, cursor_pin):
         from bridge.host_send_gate import register_acp_pair_grant
         from cli_dispatcher.acp_pair import ACP_PIN
@@ -1824,6 +1871,8 @@ class DesktopService:
             self.operation=operation_id
             self.cancel=pair.cancel
             self.message='ACP-пара: разрешена одна передача GPT→ACP→GPT.'
+            if pair.engine.grant.get('diagnostic_expected'):
+                self.message='Диагностика: разрешён один запуск Cursor CLI с локальным ответом.'
             def done():
                 with self.lock:
                     self.busy=False
@@ -1849,6 +1898,8 @@ class DesktopService:
 
     def stop_acp_pair_live(self, operation_id):
         pair=self.acp_pair
+        if pair and pair.pre_authorization and pair.pre_authorization.operation_id==operation_id:
+            return pair.stop(operation_id)
         if not pair or not pair.engine or operation_id != pair.engine.data.get('operation_id'):
             raise ValueError('Неизвестная ACP-пара')
         pair.cancel.set()
@@ -1864,8 +1915,38 @@ class DesktopService:
         if lane and ((lane.worker and lane.worker.is_alive()) or
                 (lane.auth and not lane.auth.revoked) or (lane.engine and lane.engine.grant)):
             raise ValueError('Сначала дождитесь остановки отправки/агента')
+        pair=self.acp_pair
+        if pair and ((pair.worker and pair.worker.is_alive()) or
+                (pair.auth and not pair.auth.revoked) or (pair.engine and pair.engine.grant)):
+            raise ValueError('Сначала дождитесь остановки ACP/CLI')
 
-    def _get_unsent_close(self):
+    def _unsent_close_kind(self, result=None):
+        from cli_dispatcher.auto_transfer_close import GPT_RETURN_ACK_CASE
+        data=result or {}
+        path=self.data_dir/'auto_transfer_cdp'/'state.json'
+        if path.is_file():
+            try:saved=json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):saved={}
+            data={**saved,**data}
+        if data.get('operation_id')==GPT_RETURN_ACK_CASE['task_id'] and data.get('state') in ('uncertain','finalizing_unsent'):
+            return 'gpt_return_ack'
+        return ''
+
+    def _with_unsent_kind(self, result):
+        kind=self._unsent_close_kind(result)
+        if kind:
+            result=dict(result,unsent_close_kind=kind)
+            if not str(result.get('error') or '').strip():
+                result['error']='Отправка ответа Cursor в GPT не подтверждена (ACK timeout). Повтор запрещён.'
+        return result
+
+    def _get_unsent_close(self, acp_attempt_id=None, gpt_return_attempt_id=None):
+        current=self.auto_unsent_close
+        if current is not None and (
+                current.acp_attempt_id!=acp_attempt_id
+                or getattr(current,'gpt_return_attempt_id',None)!=gpt_return_attempt_id):
+            current.cancel()
+            self.auto_unsent_close=None
         if self.auto_unsent_close is None:
             from cli_dispatcher.auto_transfer_close import UnsentClosure, inspect_cursor_unsent
             from bridge.send_journal import get_journal_path
@@ -1873,18 +1954,47 @@ class DesktopService:
                 path=self.data_dir / 'auto_transfer_chats.json'
                 return json.loads(path.read_text(encoding='utf-8')).get('selection',{})
             journal_path=self.auto_transfer_live.journal.path if self.auto_transfer_live else get_journal_path()
+            if (acp_attempt_id is not None or gpt_return_attempt_id is not None) and self.acp_pair:
+                journal_path=self.acp_pair.journal.path
+            elif gpt_return_attempt_id is not None:
+                journal_path=get_journal_path()
             self.auto_unsent_close=UnsentClosure(self.data_dir/'auto_transfer_cdp'/'state.json',journal_path,
-                selected,inspect_cursor_unsent,self._unsent_close_guard)
+                selected,inspect_cursor_unsent,self._unsent_close_guard,acp_attempt_id=acp_attempt_id,
+                gpt_return_attempt_id=gpt_return_attempt_id)
         return self.auto_unsent_close
 
     def prepare_auto_transfer_unsent(self):
         with self.lock:
+            from cli_dispatcher.auto_transfer_close import GPT_RETURN_ACK_CASE
+            if self._unsent_close_kind()=='gpt_return_ack':
+                return self._get_unsent_close(gpt_return_attempt_id=GPT_RETURN_ACK_CASE['attempt_id']).prepare()
+            if self.auto_unsent_close and (self.auto_unsent_close.acp_attempt_id is not None
+                    or getattr(self.auto_unsent_close,'gpt_return_attempt_id',None)):
+                self.auto_unsent_close.cancel();self.auto_unsent_close=None
             return self._get_unsent_close().prepare()
+
+    def prepare_acp_unsent(self, attempt_id):
+        with self.lock:
+            from cli_dispatcher.auto_transfer_close import ACP_PRELAUNCH_CASE
+            if attempt_id!=ACP_PRELAUNCH_CASE['attempt_id']:
+                raise ValueError('Неизвестная ACP-попытка; завершение запрещено')
+            return self._get_unsent_close(attempt_id).prepare()
+
+    def finish_acp_unsent(self, attempt_id, preview_id, consent=False):
+        with self.lock:
+            from cli_dispatcher.auto_transfer_close import ACP_PRELAUNCH_CASE
+            closure=self.auto_unsent_close
+            if (attempt_id!=ACP_PRELAUNCH_CASE['attempt_id'] or closure is None
+                    or closure.acp_attempt_id!=attempt_id):
+                raise ValueError('Нет точной подготовки завершения ACP')
+            return self.finish_auto_transfer_unsent(preview_id,consent)
 
     def finish_auto_transfer_unsent(self, preview_id, consent=False):
         with self.lock:
             self._unsent_close_guard()
-            try:return self._get_unsent_close().confirm(preview_id,consent)
+            if self.auto_unsent_close is None:
+                raise ValueError('Нет подготовленного завершения')
+            try:return self.auto_unsent_close.confirm(preview_id,consent)
             finally:
                 # Publish durable state even after a partial failure. Never keep a
                 # stale in-memory ready/uncertain engine over a finalization intent.
@@ -1892,8 +2002,11 @@ class DesktopService:
                     saved=json.loads(self.auto_unsent_close.state_path.read_text(encoding='utf-8'))
                     if self.auto_transfer_live and self.auto_transfer_live.engine:
                         self.auto_transfer_live.engine.data=saved
+                    if self.acp_pair and self.acp_pair.engine:
+                        self.acp_pair.engine.data=saved
                     if saved.get('closure_outcome')=='abandoned' and saved.get('state')=='stopped':
                         if self.auto_transfer_live:self.auto_transfer_live.close();self.auto_transfer_live=None
+                        if self.acp_pair:self.acp_pair.close();self.acp_pair=None
                         self.auto_transfer_binding=None
 
     def cancel_auto_transfer_unsent(self):
@@ -2436,7 +2549,19 @@ class DesktopApi:
         return self._call('start_auto_transfer_live',operation_id,consent,gpt_pin,cursor_pin)
 
     def start_acp_pair_live(self, operation_id, consent, gpt_pin, cursor_pin):
-        return self._call('start_acp_pair_live',operation_id,consent,gpt_pin,cursor_pin)
+        reply=self._call('start_acp_pair_live',operation_id,consent,gpt_pin,cursor_pin)
+        # Diagnostics only: preserve the original RPC reply, never authorize or
+        # retry from this receipt. Polling must not erase the latest refusal.
+        with self._service.lock:
+            self._service._last_acp_consent_rpc=dict(preview_id=operation_id,ok=reply['ok'],
+                error=dict(reply['error']) if reply.get('error') else None)
+        return reply
+
+    def authorize_next_cursor_task(self, gpt_pin, project, files, actions, seconds=600, consent=False):
+        return self._call('authorize_next_cursor_task',gpt_pin,project,files,actions,seconds,consent)
+
+    def cancel_next_cursor_task(self, operation_id):
+        return self._call('cancel_next_cursor_task',operation_id)
 
     def stop_auto_transfer_live(self, operation_id):
         return self._call('stop_auto_transfer_live',operation_id)
@@ -2446,6 +2571,12 @@ class DesktopApi:
 
     def prepare_auto_transfer_unsent(self):
         return self._call('prepare_auto_transfer_unsent')
+
+    def prepare_acp_unsent(self, attempt_id):
+        return self._call('prepare_acp_unsent',attempt_id)
+
+    def finish_acp_unsent(self, attempt_id, preview_id, consent=False):
+        return self._call('finish_acp_unsent',attempt_id,preview_id,consent)
 
     def finish_auto_transfer_unsent(self, preview_id, consent=False):
         return self._call('finish_auto_transfer_unsent',preview_id,consent)

@@ -29,6 +29,8 @@ function unfinishedHint(data:any):string{
   ?(data.acp_live.error||data.error):(data.error||data.connection_error||data.state);
  const action=data?.acp_live?.state==='uncertain'||data?.acp_live?.state==='finalizing_delivered'
   ?'Нажмите «Проверить незавершённую попытку».'
+  :data?.unsent_close_kind==='gpt_return_ack'
+   ?'Нажмите «Закрыть незавершённую попытку».'
   :['uncertain','finalizing_unsent'].includes(data?.state)
    ?'Нажмите «Проверить незавершённую попытку».'
    :'Повтор запрещён. Скопируйте диагностику ниже — автоматический сброс не делается.';
@@ -69,7 +71,6 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
 export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...args:any[])=>Promise<any>;onClose:()=>void}){
  const [data,setData]=useState<any>(null),[list,setList]=useState<any>({gpt:[],cursor:[],errors:[]});
  const [gpt,setGpt]=useState(''),[cursor,setCursor]=useState(''),[dirty,setDirty]=useState(false);
- const [url,setUrl]=useState(''),[title,setTitle]=useState('');
  const [error,setError]=useState(''),[pending,setPending]=useState(false),[offline,setOffline]=useState(false);
  const [closure,setClosure]=useState<any>(null),[diag,setDiag]=useState('');
  const [connecting,setConnecting]=useState(false);
@@ -84,7 +85,18 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    try{if(doing.current)return;const s=await call('get_auto_transfer_live_state');if(live.current&&epoch===generation.current&&!doing.current){setData(s);setOffline(false);}}
    catch(e){if(live.current){setError(String(e));setOffline(true);}}
    finally{if(live.current)timer=setTimeout(poll,1500);}}
-  void load();void poll();return()=>{live.current=false;clearTimeout(timer);clearTimeout(listTimer);};
+  let mounted=true;
+  async function openPanel(){
+   try{
+    const saved=await call('list_auto_transfer_chats');
+    if(mounted&&!doing.current&&generation.current===0){
+     // Saved names are display-only until discovery verifies the targets.
+     setList({...saved,gpt:(saved.gpt||[]).map((row:any)=>({...row,available:false,status:'Проверяю…'})),cursor:[]});
+    }
+   }catch{/* Regular discovery reports connection errors. */}
+   if(mounted)void load();
+  }
+  void openPanel();void poll();return()=>{mounted=false;live.current=false;clearTimeout(timer);clearTimeout(listTimer);};
  },[call]);
  useEffect(()=>{
   if(dirty||pending||restored.current||!data||!list.gpt?.length)return;
@@ -111,7 +123,6 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    if(method==='prepare_auto_transfer_unsent')setClosure(r);
    else if(method==='prepare_acp_delivered_closure')setData(r);
    else if(method==='list_auto_transfer_chats')setList(r);
-   else if(method==='add_auto_transfer_chat'){setList(r);setGpt(r.added_key);setDirty(true);setUrl('');setTitle('');}
    else{setData(r);setOffline(false);if(method==='finish_auto_transfer_unsent'||method==='confirm_acp_delivered_closure'){setClosure(null);setDirty(false);attempted.current=signature;}
     if(method==='initialize_auto_transfer_baseline'||method==='initialize_acp_gpt_baseline'){setDirty(false);attempted.current=signature;}
     if(method==='auto_connect_auto_transfer_chats'){
@@ -154,7 +165,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    await copyToClipboard(text);if(live.current)setDiag('Скопировано. Можно вставить в ChatGPT.');}
   catch(e){if(live.current)setError(String(e));}
   finally{doing.current=false;if(live.current)setPending(false);}}
- const acpMode=data?.cursor_transport==='acp';
+ const acpMode=!data||data.cursor_transport==='acp';
  const overall=overallStatus(data,acpMode,dirty,offline,preview,active);
  const acpClosure=data?.acp_live?.acp_closure;
  const sendSafe=!!preview&&!!data?.live_available&&!data?.error&&!data?.project_busy&&!pending&&!offline&&!active
@@ -185,6 +196,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
 
   {closure&&<section aria-label="Закрытие попытки">
    <p>{closure.summary||'Передача не была нажата. Закройте попытку, чтобы можно было начать новую.'}</p>
+   {closure.result_text&&<pre>{closure.result_text}</pre>}
    <button className="primary" disabled={pending||active||offline||data?.project_busy}
     onClick={()=>void act('finish_auto_transfer_unsent',closure.preview_id,true)}>Закрыть попытку</button>
    <button onClick={()=>{setClosure(null);void call('cancel_auto_transfer_unsent').catch(e=>setError(String(e)));}}>Отменить</button>
@@ -200,7 +212,8 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    onClick={()=>void act('prepare_acp_delivered_closure')}>Проверить незавершённую попытку</button>}
 
   {!acpClosure&&!closure&&!active&&['uncertain','finalizing_unsent'].includes(data?.state)&&data?.acp_live?.state!=='uncertain'&&<button className="primary"
-   disabled={pending||offline||data?.project_busy} onClick={()=>void act('prepare_auto_transfer_unsent')}>Проверить незавершённую попытку</button>}
+   disabled={pending||offline||data?.project_busy} onClick={()=>void act('prepare_auto_transfer_unsent')}>
+   {data?.unsent_close_kind==='gpt_return_ack'?'Закрыть незавершённую попытку':'Проверить незавершённую попытку'}</button>}
 
   {!acpClosure&&!closure&&!active&&data?.baseline_required&&data?.acp_live?.state!=='uncertain'
    &&!['uncertain','finalizing_unsent'].includes(data?.state)&&<button className="primary" disabled={!canBaseline}
@@ -238,19 +251,8 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    {diag&&<p role="status">{diag}</p>}
    {!connectionBusy&&data?.error&&<p role="alert">{data.error}</p>}
    <button disabled={pending||offline} onClick={()=>void copyDiagnostics()}>Скопировать диагностику подключения</button>
-   <fieldset aria-label="Транспорт Cursor"><legend>Способ Cursor</legend>
-    <label><input type="radio" name="cursor-transport" checked={!acpMode} disabled={pending||active||blocked}
-     onChange={()=>void act('set_auto_transfer_cursor_transport','cdp')} /> Окно Cursor</label>
-    <label><input type="radio" name="cursor-transport" checked={!!acpMode} disabled={pending||active||blocked}
-     onChange={()=>void act('set_auto_transfer_cursor_transport','acp')} /> Фоновый Cursor</label>
-   </fieldset>
-   <details><summary>Добавить чат GPT по ссылке</summary>
-    <label>Название<input aria-label="Название GPT-чата" maxLength={120} value={title} disabled={pending||active} onChange={e=>setTitle(e.target.value)}/></label>
-    <label>Ссылка<input aria-label="Ссылка GPT-чата" placeholder="https://chatgpt.com/c/…" value={url} disabled={pending||active} onChange={e=>setUrl(e.target.value)}/></label>
-    <button disabled={pending||active||!url.trim()} onClick={()=>void act('add_auto_transfer_chat',url,title)}>Сохранить чат</button>
-   </details>
    {data?.gpt_pin&&<button disabled={active||pending} onClick={()=>void act('disconnect_auto_transfer_live')}>Отключить чаты</button>}
-   {acpMode&&<section aria-label="Служебный текстовый тест">
+   {data&&acpMode&&<section aria-label="Служебный текстовый тест">
     <p className="muted">Служебная проверка. Не заменяет обычную передачу задания.</p>
     {!['prepared','sending'].includes(data.acp_live?.state)&&<button
      disabled={pending||active||offline||blocked||data?.project_busy||['complete','uncertain','closed_unconfirmed','finalizing_delivered'].includes(data.acp_live?.state)}
