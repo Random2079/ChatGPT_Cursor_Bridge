@@ -1,4 +1,49 @@
-# MAP — CLI Chat Dispatcher
+# MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
+
+Обновлено: **2026-11-16**.
+
+- **Концепции, внутренние этапы и активная продуктовая очередь — в [plan.md](plan.md).** Владелец выбрал отдельный документ; полный план здесь не дублировать.
+- **Текущий фокус:** автопередатчик, К2.3 из plan.md. Выбранный сценарий: ограниченное разрешение → новое @Cursor запускается автоматически → отчёт в отдельном компактном окне. Автоматический Send/insert отчёта в GPT не требуется.
+- Этот файл хранит технические факты, найденные ошибки, коммиты, ограничения и историю проверок. Подробные контракты — docs/TZ.md и docs/parts/.
+- Исторические очереди и PASS ниже относятся к своим версиям/режимам. Они не переопределяют актуальные решения владельца в plan.md и не разрешают повторные Live Send или закрытие uncertain.
+
+## 🗄 История проекта и подтверждений
+
+### ACP b8bb4318… closed as stopped — 2026-11-16
+- По явному разрешению владельца: lane task `b8bb4318-f83a-4d2d-9c27-0ef3a1032400` `blocked` → `stopped` / `closure_outcome=abandoned`. Cursor attempt `f8e8ad92…` остался journal resolved/ok (`BRIDGE_OK e0d71c3a…`); GPT return `731e5aa0…` остался resolved/not_attempted. Journal побайтно неизменен; seen/used_payloads/history (плюс audit `owner_abandoned_blocked_return`) сохранены. CLI/GPT send не запускались; baseline не сбрасывался. Tombstones: task + оба attempt ID. Backup `work/close-b8bb4318-deaaedf2/`. UI-кнопки для `blocked` по-прежнему нет — закрытие было one-shot вне UnsentClosure.
+
+### Диагностика отказа согласия — 2026-11-16
+- DesktopApi.start_acp_pair_live сохраняет в памяти backend исходный ответ RPC: preview ID, ok, полный code/message. Guards, вызов service и порядок исполнения не менялись. Ошибка не стирается обычным polling; новый вызов того же RPC заменяет запись, restart её не восстанавливает.
+- Копируемый отчёт отдельно показывает отказ с точными code/message/preview ID и наличием owner_consent именно для этого ID в engine history (актуальная память, иначе сохранённый history). Старый последний journal не принимается за доказательство нового согласия. Итог BLOCKED поясняется точным отказом RPC, а не общей причиной readiness.
+- Адресные offline-проверки: test_auto_transfer_diagnostics — 7 PASS, включая реальный отказ service RPC до consent, Popen=0 и неизменные тестовые engine/journal; полный длинный текст ошибки не обрезается. Пользовательский journal/операции не менялись, Live/commit/push не выполнялись. Для работающего окна нужен перезапуск Python backend; React не менялся.
+- Совместимость: diagnostics + ACP prebound-launch + ACP pair — 54 PASS. Проверка diff без ошибок.
+
+### ACP 7269d9f8… завершена по отдельному разрешению владельца — 2026-11-16
+- После свежего read-only preview выполнен существующий UnsentClosure.confirm с consent=True под эксклюзивными InstanceLock основного state и ACP lane. Journal attempt 7269d9f8a49e442e864185e75aea9b31 → resolved/abandoned; state task df92b653-5e50-4ade-b206-db88d88d3423 → stopped, closure_outcome=abandoned.
+- Проверены сохранность исходных payload/source/error, всей прежней истории, seen/used SHA и tombstones обоих IDs. Все остальные записи journal побайтно равны прежним по значениям полей. CLI/Send не запускались; разрешение на новую диагностику не выдавалось.
+- Контрольная копия до завершения и verification.json: work/abandon-7269d9f8-257fca19. Без commit/push. Запись ниже описывает предыдущий этап подготовки, а не текущее состояние операции.
+
+### Подготовлено завершение ACP 7269d9f8… — 2026-11-16, НЕ применено
+- Расширен существующий UnsentClosure: только известная audited double-consume попытка до Popen, точные attempt/task/native-message IDs, payload SHA, source/recipient и ошибка. Общие проверки состояния, owner PID, fingerprint и отдельного consent сохранены; другие ACP uncertain этим не закрываются.
+- RPC: prepare_acp_unsent(attempt_id) — только preview; finish_acp_unsent(attempt_id, preview_id, consent=True) — только после отдельного решения владельца. Reuse intent/finalizing_unsent → journal.manual_resolve(abandoned) → state stopped; IDs/hash/история/tombstones сохраняются. При частичном сбое блокировка остаётся, завершение можно продолжить после нового preview/consent. Состояние активного backend синхронизируется с диском; активный ACP/CLI запрещает процедуру.
+- Офлайн: test_acp_unsent_close + прежний test_auto_transfer_close — 37 PASS. Тесты только на временных данных, Popen запрещён. Пользовательская операция не завершалась; Live/CLI/commit/push не выполнялись.
+
+- Диагностика транспорта по точному preview: выбрана тестовая копия, завершённый ответ Main состоит из строки @Cursor и строки «Ответь ровно одной строкой: BRIDGE_OK <32 строчных hex>». Владелец подтверждает preview кнопкой «Разрешить одну передачу». Результат с меткой и exit code 0 сохраняется в истории операции, показывается в «Ответ». Реальный прогон ожидает отдельного согласия. К2.3б остаётся заблокирован до Popen.
+
+### К2.3б — привязка реализована, запуск ограниченного допуска заблокирован, 2026-11-16
+- Reuse предварительного AcpPairAuthorization, engine history/lock, journal, Stop, existing CursorCliProvider. Наблюдатель связывает подходящий новый turn без второго клика; atomic save фиксирует native ID, полный текст, область, расход и replay SHA до host registration/действия. Неподходящие команды не расходуют допуск.
+- Финальный gate перед Popen закрывает повторный execute и повторно проверяет разрешение. Callback adapter-start перенесён к Popen; TypeError delivery больше не вызывает повтор адаптера. Обычный exact-preview путь сохранён; новый путь не отправляет отчёт GPT.
+- Конкретный блокер: agent-p/auto-review не обеспечивает точный file/action allowlist. Для ограниченного допуска сохранён fail-closed `scope_enforcement_unavailable` до процесса; это не успешный автозапуск. К2.3б в plan.md оставлен открытым. Новая система изоляции/исполнитель не создавались. Live/ARM/commit/push и пользовательские uncertain не трогались.
+- Финальные проверки: ACP prebound/preauthorization/pair/selected-cwd + host gate — 100 PASS; после добавления конкурентного execute отдельный prebound — 15 PASS. Настоящие execute/gate/provider, подменены Popen/CDP. `git diff --check` и py_compile пройдены. Первые прогоны выявили исправленный тестовый сценарий restart и потерю ordering-prefix при отклонении команды; отдельно был WinError 5 в fixture project_catalog и Git fixture под системным TEMP. Итоговый прогон в отдельной work/k23b-final-20261116 прошёл без этих ошибок; пользовательское состояние не сбрасывалось.
+
+### К2.3а — предварительный допуск, 2026-11-16
+- В существующий AcpPairAuthorization добавлен офлайн-контракт до появления команды: GPT pin/target, Cursor CLI Auto, зарегистрированная disposable-копия, явные файлы/действия, срок до 600 секунд, max_tasks=1. Reuse: ACP engine lock/history, journal guard, Stop; отдельной системы разрешений нет.
+- DesktopApi умеет выдать/отменить допуск; он process-local, не создаёт engine.grant/host-submit, не ARM и не разрешает отправку. Смена проекта/области, срок, Stop и restart не оживляют старое разрешение. Проверка закрытой декларативной команды не расходует допуск, свободный текст fail-closed. Cwd не считается файловой изоляцией.
+- К2.3б–д, UI и запуск не реализовывались. Технический контракт: docs/parts/11-auto-transfer-offline.md; продуктовый статус — plan.md. Пользовательские journal/uncertain не открывали для изменения; Live/commit/push не выполнялись.
+- Проверки: финальный test_acp_preauthorization — 45 PASS. Совместный прогон ACP pair/selected_cwd/предварительного допуска + Project Loop — 113 PASS, 10 SKIP (до добавления одного pin-кейса; он вошёл в финальные 45). `git diff --check` без ошибок. Реальный UI и live не проверялись.
+
+<details>
+<summary>Развернуть прежние записи: реализации, эксперименты, решения и старые очереди</summary>
 
 ### Пропавший список проектов — проверка 2026-11-15
 - Владелец уточнил: нужен только YouTube_Translator, остальные добавлять не требуется. Оригинал существует в C:\Dev\DS\YouTube_Translator. Активная копия: %LOCALAPPDATA%\Temp\Bridge-React-R2-hello\projects\copy_YouTube_Translator_4eff59ca_745628; запись/индекс указывают именно на неё, archived=false, kind=disposable_copy.
@@ -957,3 +1002,5 @@ React предлагает явно завершить только старую
 - Старые задачи/копии/WIP и оригиналы не изменяются. Legacy complete-результаты не принимаются автоматически: только явное принятие и повторная проверка. Непроверенные/stopped/failed результаты не принимаются.
 - Это первый слой продуктового сценария. Единое разрешение на автономный цикл и полностью автоматическое восстановление ChatGPT ещё отдельные слои. Live Send и перенос в оригиналы не запускались.
 - Проверки слоя: 41 offline PASS (включая две последовательные задачи реального ProjectLoopRunner с fake-провайдерами, restart, WIP, stale/tampered/failed/cancel); 37 React PASS, production build PASS. Наборы не означают live-приёмку Chrome.
+
+</details>
