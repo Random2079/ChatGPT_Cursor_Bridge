@@ -392,6 +392,14 @@ test('ACP after abandoned reconnects to watch for a new @Cursor',async()=>{
  expect(call.mock.calls.some(c=>c[0]==='start_acp_pair_live'||c[0]==='start_auto_transfer_live')).toBe(false);
 });
 
+test('complete GPT draft return shows local answer status without send',async()=>{
+ const call=backend({state:'complete',return_text:'BRIDGE_OK abc',gpt_return_status:'draft_inserted',preview:null,observing:true});
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ expect(await screen.findByText(/Вставлено в черновик/)).toBeTruthy();
+ expect(screen.getByText('BRIDGE_OK abc')).toBeTruthy();
+ expect(call.mock.calls.some(c=>c[0]==='start_auto_transfer_live'||c[0]==='start_acp_pair_live')).toBe(false);
+});
+
 test('blocked attempt shows id and reason without auto-unlock or send',async()=>{
  const call=backend({state:'blocked',operation_id:'b8bb-blocked',error:'Закреплённое @Cursor-сообщение не видно',preview:null});
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);

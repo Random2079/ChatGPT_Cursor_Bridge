@@ -42,23 +42,23 @@ class FakeGpt:
 
     def deliver(self, text, delivery_id, on_adapter_start=None):
         from bridge.host_send_gate import bound_submit
+        from cli_dispatcher.auto_transfer import GptReturnHeld
         auth = self.owner.auth
         grant = self.owner.engine.grant if self.owner.engine else None
         if grant and grant.get('source_chat_pin') and self.pin != grant['source_chat_pin']:
-            from cli_dispatcher.auto_transfer import SendNotAttempted
-            raise SendNotAttempted('Возврат только в исходный GPT-чат операции')
+            raise GptReturnHeld('awaiting_action', 'Исходный GPT-чат недоступен; ответ сохранён в Bridge')
         if self.data.get('draft'):
-            from cli_dispatcher.auto_transfer import SendNotAttempted
-            raise SendNotAttempted('Генерация или черновик: не перезаписываю')
+            raise GptReturnHeld('awaiting_action', 'Черновик Main непустой; ответ сохранён в Bridge')
         auth.leg, auth.return_payload = 'gpt', text
         if on_adapter_start:
             on_adapter_start()
         with bound_submit(auth, payload=text):
             auth.consume(text, 'cdp_chatgpt.py')
-            self.deliveries.append(text)
             if self.fail:
-                raise TimeoutError('GPT return lost')
-        self.data['rows'].append(row('ack-' + delivery_id, 'user', text))
+                raise TimeoutError('GPT draft confirm lost')
+            self.data['draft'] = text
+            self.deliveries.append(text)
+        self.gpt_return_status = 'draft_inserted'
 
     def close(self):
         return
@@ -215,15 +215,16 @@ def test_stop_before_and_between_legs(setup):
     assert len(lane.cursor.deliveries) <= 1
 
 
-def test_gpt_return_timeout_uncertain_no_retry(setup):
+def test_gpt_return_timeout_saves_answer_without_uncertain_blocker(setup):
     service, api, lane = setup
     p = preview_pair(service, lane)
     lane.gpt.fail = True
     assert api.start_acp_pair_live(p['operation_id'], True, p['gpt_pin'], ACP_PIN)['ok']
     wait(lambda: not service.busy)
-    assert lane.engine.data['state'] == 'uncertain'
-    assert lane.journal.find_blocking_operation() is not None
-    assert not api.start_acp_pair_live(p['operation_id'], True, p['gpt_pin'], ACP_PIN)['ok']
+    assert lane.engine.data['state'] == 'complete'
+    assert lane.engine.data.get('gpt_return_status') == 'unconfirmed'
+    assert lane.engine.data.get('return_text')
+    assert lane.journal.find_blocking_operation() is None
 
 
 def test_malformed_acp_and_tool_reject(setup, tmp_path):
@@ -460,10 +461,12 @@ def test_draft_blocks_gpt_return_without_uncertain_replay(setup):
 
     lane.gpt.deliver = deliver_with_draft
     wait(lambda: not service.busy)
-    assert lane.engine.data['state'] == 'blocked'
+    assert lane.engine.data['state'] == 'complete'
+    assert lane.engine.data.get('gpt_return_status') == 'awaiting_action'
+    assert lane.engine.data.get('return_text')
     assert lane.gpt.deliveries == []
-    assert 'черновик' in (lane.engine.data.get('error') or '').lower() or 'не перезаписываю' in (
-        lane.engine.data.get('error') or '').lower()
+    assert lane.gpt.data['draft'] == 'user typing'
+    assert lane.journal.find_blocking_operation() is None
 
 
 def test_project_change_cancels_authorize(setup, tmp_path):

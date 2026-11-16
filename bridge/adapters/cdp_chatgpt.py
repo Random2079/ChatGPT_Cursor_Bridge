@@ -275,6 +275,58 @@ class ChatGPTCdpAdapter(AgentAdapter):
             raise AdapterSendUncertain(f"ChatGPT phase={phase}: {detail}; refuse retry")
         return result
 
+    def insert_composer_draft(
+        self, text: str, *, cancel: Callable[[], bool] | None = None,
+    ) -> str:
+        """Insert exact text into the ChatGPT composer. Never clicks Send/Enter.
+
+        Used by Auto Transfer GPT return only. Project Loop keeps paste_and_send.
+        """
+        from bridge import host_send_gate
+        from bridge.adapters.chatgpt_send_js import normalize_composer_text
+
+        host_send_gate.assert_granted_submit(text)
+        self._raise_if_cancelled(cancel)
+        if not isinstance(text, str) or not text.strip():
+            raise AdapterAmbiguity("ChatGPT outbound text is empty")
+        if not self.pinned_conversation_id:
+            raise AdapterAmbiguity("ChatGPT draft insert requires an explicitly pinned /c/ conversation")
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            lock = self._send_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            raise AdapterAmbiguity("ChatGPT send already in progress; refuse concurrent send")
+        try:
+            with self._send_context():
+                host_send_gate.assert_submit_open(text)
+                pinned = self.pinned_conversation_id or ""
+                token = secrets.token_hex(16)
+                expected = normalize_composer_text(text)
+                before = self._evaluate_send_phase(baseline_js(pinned), phase="baseline", cancel=cancel)
+                self._assert_pin(str(before.get("href") or ""), before.get("id"))
+                turns = before.get("turns")
+                if (not isinstance(turns, list) or any(not isinstance(t, dict)
+                    or not isinstance(t.get("id"), str) or not t["id"]
+                    or not isinstance(t.get("text"), str) for t in turns)
+                    or len({t["id"] for t in turns}) != len(turns)):
+                    raise AdapterAmbiguity("ChatGPT baseline turn identities invalid")
+                self._evaluate_send_phase(insert_js(text, pinned, token, turns), phase="insert", cancel=cancel)
+                draft = normalize_composer_text(self.read_composer_draft())
+                if draft != expected:
+                    raise AdapterSendUncertain(
+                        "ChatGPT draft insert not confirmed; refuse retry "
+                        f"(got {len(draft)} chars)"
+                    )
+                # Re-check pin after insert; never wait for a new user-turn ACK / Send.
+                state = self._page_state()
+                self._assert_pin(
+                    str(state.get("href") or ""),
+                    state.get("id") or extract_conversation_id(state),
+                )
+                return draft
+        finally:
+            lock.release()
+
     def paste_and_send(
         self, text: str, *, cancel: Callable[[], bool] | None = None,
         send_button_timeout: float | None = None, ack_timeout: float | None = None,

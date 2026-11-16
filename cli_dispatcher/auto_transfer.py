@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
@@ -52,6 +53,17 @@ class Message:
 
 class SendNotAttempted(Exception):
     """Failed before any Cursor CLI / adapter side effect. Not journal-uncertain."""
+
+
+class GptReturnHeld(SendNotAttempted):
+    """Cursor answer kept in Bridge; GPT composer was not overwritten / not sent."""
+
+    def __init__(self, status: str, detail: str = ''):
+        super().__init__(detail or status)
+        if status not in ('awaiting_action', 'unconfirmed'):
+            raise ValueError('gpt return status')
+        self.status = status
+        self.detail = detail or status
 
 
 class OfflineMailbox:
@@ -202,14 +214,32 @@ class OfflineAutoTransfer:
 
         try:
             deliver = target.deliver
-            try:
+            parameters = inspect.signature(deliver).parameters
+            if 'on_adapter_start' in parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
                 deliver(payload, op, on_adapter_start=note_start)
-            except TypeError:
+            else:
                 # Offline mailbox / older fakes have no on_adapter_start kw.
+                # Never retry after an internal TypeError in a real adapter.
                 note_start()
                 deliver(payload, op)
             self._require()
             self.journal.complete_success(op)
+        except GptReturnHeld as exc:
+            # Auto Transfer GPT leg only: keep answer locally, never retry insert/send.
+            self.grant = None
+            with self.lock:
+                self.data.update(
+                    state='complete', recipient='', return_text=payload,
+                    gpt_return_status=exc.status, gpt_return_detail=exc.detail, error='')
+                self.data['history'].append(dict(
+                    event='gpt_return_held', attempt=op, status=exc.status, detail=exc.detail))
+                self._save()
+            if started:
+                self.journal.complete_success(op)
+            else:
+                self.journal.release_not_attempted(op, exc.detail)
+            return op
         except SendNotAttempted as exc:
             self.grant = None
             with self.lock:
@@ -219,6 +249,19 @@ class OfflineAutoTransfer:
             self.journal.release_not_attempted(op, str(exc))
             raise
         except Exception as exc:
+            # GPT return uses draft insert (no Send). Lost CDP after start → save answer,
+            # finish without uncertain blocker/retry. Cursor leg keeps uncertain rules.
+            if phase == 'sending_gpt' and started:
+                self.grant = None
+                with self.lock:
+                    self.data.update(
+                        state='complete', recipient='', return_text=payload,
+                        gpt_return_status='unconfirmed', gpt_return_detail=str(exc), error='')
+                    self.data['history'].append(dict(
+                        event='gpt_return_unconfirmed', attempt=op, detail=str(exc)))
+                    self._save()
+                self.journal.complete_success(op)
+                return op
             self.grant = None
             with self.lock:
                 if started:
@@ -230,8 +273,12 @@ class OfflineAutoTransfer:
                     self.journal.release_not_attempted(op, str(exc))
                 self._save()
             raise
+        status = getattr(target, 'gpt_return_status', None) or (
+            'draft_inserted' if phase == 'sending_gpt' else None)
         with self.lock:
             self.data['history'].append(dict(event=phase, attempt=op))
+            if status:
+                self.data['gpt_return_status'] = status
             self._save()
         return op
 
@@ -323,8 +370,12 @@ class OfflineAutoTransfer:
             with self.lock:
                 if kind == 'cursor':
                     self.data.update(state='waiting_cursor', dispatch=dispatch, recipient='Cursor')
+                elif self.data.get('state') != 'complete':
+                    # GptReturnHeld / unconfirmed may already have finalized.
+                    self.data.update(state='complete', recipient='', return_text=payload,
+                                     gpt_return_status=self.data.get('gpt_return_status') or 'draft_inserted')
+                    self.grant = None
                 else:
-                    self.data.update(state='complete', recipient='', return_text=payload)
                     self.grant = None
                 self._save()
         except SendNotAttempted:

@@ -124,31 +124,19 @@ class CdpEndpoint:
 
     def deliver(self, text, delivery_id, on_adapter_start=None):
         from bridge.host_send_gate import bound_submit
-        from cli_dispatcher.auto_transfer import SendNotAttempted
+        from cli_dispatcher.auto_transfer import GptReturnHeld, SendNotAttempted
         auth = self.owner.auth
         if auth is None:
             raise SendNotAttempted('Нет owner-разрешения')
         self.owner.check_legacy()
         before = self.read()
-        if before['streaming'] or before['draft']:
-            # Never overwrite the user's composer draft; retry later / fail soft.
-            raise SendNotAttempted('Генерация или черновик: не перезаписываю')
         grant = self.owner.engine.grant if self.owner.engine else None
         baseline = {r['id'] for r in before['rows']}
         leg = 'cursor' if self.kind == 'cursor' else 'gpt'
         if leg == 'gpt':
-            if auth.consumed != {'cursor'}:
-                raise SendNotAttempted('Возврат в GPT до успешной ноги Cursor запрещён')
-            # Bound to pinned source chat — tip may have moved after @Cursor; that is OK.
-            if grant and grant.get('source_chat_pin') and before.get('pin') != grant['source_chat_pin']:
-                raise SendNotAttempted('Возврат только в исходный GPT-чат операции')
-            if grant and grant.get('gpt_pin') and before.get('pin') != grant['gpt_pin']:
-                raise SendNotAttempted('Pin GPT-чата изменился; возврат запрещён')
-            if self.owner.command and self.owner.command.get('id'):
-                pinned = next((r for r in before['rows'] if r.get('id') == self.owner.command['id']), None)
-                if pinned is None:
-                    raise SendNotAttempted('Закреплённое @Cursor-сообщение не видно; возврат отложен/запрещён')
-            auth.leg, auth.return_payload = 'gpt', text
+            return self._deliver_gpt_draft(text, delivery_id, before, grant, auth, on_adapter_start)
+        if before['streaming'] or before['draft']:
+            raise SendNotAttempted('Генерация или черновик: не перезаписываю')
         auth.require_payload(text)
         if on_adapter_start:
             on_adapter_start()
@@ -166,6 +154,57 @@ class CdpEndpoint:
                 self.ack, self.dispatch = users[0]['id'], delivery_id
                 return
         raise AdapterSendUncertain('CDP ACK timeout: повтор запрещён')
+
+    def _deliver_gpt_draft(self, text, delivery_id, before, grant, auth, on_adapter_start):
+        """Auto Transfer only: insert Cursor answer into Main composer — never Send."""
+        from bridge.host_send_gate import bound_submit
+        from bridge.adapters.base import AdapterAmbiguity, AdapterSendUncertain as Lost
+        from cli_dispatcher.auto_transfer import GptReturnHeld, SendNotAttempted
+
+        self.gpt_return_status = None
+        if auth.consumed != {'cursor'}:
+            raise SendNotAttempted('Возврат в GPT до успешной ноги Cursor запрещён')
+        if grant and grant.get('source_chat_pin') and before.get('pin') != grant['source_chat_pin']:
+            raise GptReturnHeld('awaiting_action', 'Исходный GPT-чат недоступен или pin не совпал; ответ сохранён в Bridge')
+        if grant and grant.get('gpt_pin') and before.get('pin') != grant['gpt_pin']:
+            raise GptReturnHeld('awaiting_action', 'Pin GPT-чата изменился; ответ сохранён в Bridge')
+        if before.get('streaming'):
+            raise GptReturnHeld('awaiting_action', 'GPT ещё отвечает; ответ сохранён в Bridge')
+        if before.get('draft'):
+            raise GptReturnHeld('awaiting_action', 'Черновик Main непустой; ответ сохранён в Bridge, вставка не выполнялась')
+        auth.leg, auth.return_payload = 'gpt', text
+        auth.require_payload(text)
+        if on_adapter_start:
+            on_adapter_start()
+        insert = getattr(self.adapter, 'insert_composer_draft', None)
+        if not callable(insert):
+            raise SendNotAttempted('Адаптер GPT не умеет вставку в черновик')
+        try:
+            with bound_submit(auth, payload=text), background_page(self.adapter._cdp):
+                insert(text, cancel=self.owner.cancel.is_set)
+        except GptReturnHeld:
+            raise
+        except (AdapterAmbiguity, Lost, RuntimeError, ValueError, TimeoutError) as exc:
+            detail = str(exc)
+            if 'composer_draft' in detail or 'черновик' in detail.lower():
+                raise GptReturnHeld('awaiting_action', 'Черновик Main непустой; ответ сохранён в Bridge') from exc
+            if 'mismatch' in detail.lower() or 'pin' in detail.lower():
+                raise GptReturnHeld('awaiting_action', 'Вкладка/pin GPT не подтверждены; ответ сохранён в Bridge') from exc
+            raise GptReturnHeld('unconfirmed', f'Вставку не удалось подтвердить; ответ сохранён в Bridge ({detail})') from exc
+        # Confirm via read draft — never via new user-turn ACK (no Send).
+        from bridge.adapters.chatgpt_send_js import normalize_composer_text
+        try:
+            after = self.read()
+        except Exception as exc:
+            raise GptReturnHeld('unconfirmed', f'После вставки не прочитан composer; ответ сохранён ({exc})') from exc
+        if after.get('pin') != before.get('pin'):
+            raise GptReturnHeld('unconfirmed', 'Pin изменился после вставки; ответ сохранён в Bridge')
+        draft = normalize_composer_text(after.get('draft') or '')
+        if draft != normalize_composer_text(text):
+            raise GptReturnHeld('unconfirmed', 'Текст в черновике не совпал; ответ сохранён в Bridge')
+        self.gpt_return_status = 'draft_inserted'
+        self.dispatch = delivery_id
+        self.ack = None  # No sent user turn — draft only.
 
     def refresh_report(self):
         data = self.read()

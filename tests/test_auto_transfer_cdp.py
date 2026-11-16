@@ -29,13 +29,27 @@ class FakeEndpoint:
     def read(self):
         if self.data['pin']!=self.pin:raise AdapterAmbiguity('pin mismatch')
         return deepcopy(self.data)
-    def deliver(self,text,dispatch):
+    def deliver(self,text,dispatch,on_adapter_start=None):
+        from cli_dispatcher.auto_transfer import GptReturnHeld
         auth=self.owner.auth
         self.owner.check_legacy()
-        if self.target.kind=='chatgpt':auth.leg,auth.return_payload='gpt',text
-        # Simulate adapter consuming the same host-bound exact payload.
+        if self.target.kind=='chatgpt':
+            # Auto Transfer GPT return: draft insert only — never a sent user turn.
+            if self.data.get('draft'):
+                raise GptReturnHeld('awaiting_action','Черновик Main непустой; ответ сохранён в Bridge')
+            auth.leg,auth.return_payload='gpt',text
+            if on_adapter_start:on_adapter_start()
+            with bound_submit(auth,payload=text):
+                auth.consume(text,'cdp_chatgpt.py')
+                if self.fail:raise TimeoutError('CDP result lost after insert')
+                self.data['draft']=text
+                self.deliveries.append(text)
+            self.gpt_return_status='draft_inserted'
+            self.dispatch=dispatch
+            return
+        if on_adapter_start:on_adapter_start()
         with bound_submit(auth,payload=text):
-            auth.consume(text,'cdp_cursor.py' if self.target.kind=='cursor' else 'cdp_chatgpt.py')
+            auth.consume(text,'cdp_cursor.py')
             self.deliveries.append(text)
             if self.fail:raise TimeoutError('CDP result lost after click')
         self.dispatch=dispatch

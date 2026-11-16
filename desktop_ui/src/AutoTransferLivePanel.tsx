@@ -222,7 +222,12 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    onClick={()=>{attempted.current=signature;setDirty(true);void act('auto_connect_auto_transfer_chats',gpt,acpMode?'':cursor);}}>
    {acpMode?'Продолжить наблюдение':'Проверить чаты'}</button>}
 
-  {data?.return_text&&<details open><summary>Ответ</summary><pre>{data.return_text}</pre></details>}
+  {data?.return_text&&<details open><summary>Ответ · {
+    ({draft_inserted:'Вставлено в черновик',awaiting_action:'Ожидает действия',unconfirmed:'Не удалось подтвердить'} as Record<string,string>)[data.gpt_return_status]
+    || (data.state==='complete'?'Вставлено в черновик':'локально')
+  }</summary>
+   {data.gpt_return_detail&&<p className="muted">{data.gpt_return_detail}</p>}
+   <pre>{data.return_text}</pre></details>}
   {!connectionBusy&&error&&overall.kind==='action'&&<p role="alert">{error}</p>}
   {!connectionBusy&&!error&&overall.kind==='action'&&['blocked','paused_restart'].includes(data?.state)&&data?.operation_id
    &&<p role="status">Попытка: {data.operation_id}{data.error?` · ${data.error}`:''}</p>}

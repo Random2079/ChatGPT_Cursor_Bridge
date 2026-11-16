@@ -131,6 +131,10 @@ def test_uncertain_no_retry_and_survives_reopen(pair,leg):
     send_command(e,a)
     if leg=='gpt':
         a.fail=True;reply(e,b);e.tick();e.tick()
+        # GPT return is draft-insert: lost confirm finishes complete/unconfirmed, no blocker.
+        assert e.data['state']=='complete' and e.data.get('gpt_return_status')=='unconfirmed'
+        assert e.data.get('return_text') and e.journal.find_blocking_operation() is None
+        return
     assert e.data['state']=='uncertain'
     blocker=e.journal.find_blocking_operation()
     assert blocker is not None
