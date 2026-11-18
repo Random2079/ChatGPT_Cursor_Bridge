@@ -508,3 +508,63 @@ test('main screen shows statuses and one safe send action without technical jarg
  expect(within(screen.getByLabelText('Новое задание')).queryByText(/SHA-256|CDP|fingerprint/i)).toBeNull();
  expect(screen.getByText('Диагностика').closest('details')?.textContent).toMatch(/SHA-256/);
 });
+
+const watching=()=>({cursor_transport:'acp',state:'observing',observing:true,source_ready:true,
+ confirmed_gpt_pin:'a',gpt_pin:'a',opened_gpt_target_id:'t',preview:null,live_available:false,
+ observer_ready:true,baseline_required:false,cursor_cli_found:false});
+
+test('one GPT chat is confirmed before rebind and send stays off',async()=>{
+ let rebound=false;
+ const disarmed={cursor_transport:'acp',state:'disconnected',preview:null,permitted:false,live_available:false,
+  acp_live_armed:false,observing:false,gpt_status:'rebound_disarmed',confirmed_gpt_pin:'b',gpt_pin:'b',
+  opened_gpt_target_id:'tb',chat_list:{gpt:[{key:'gpt:b:tb',pin:'b',title:'Side',target_id:'tb',status:'Открыт',available:true}],
+   cursor:[],errors:[],selected:{gpt_key:'gpt:b:tb',cursor_key:''}},selection:{gpt_key:'gpt:b:tb',cursor_key:''}};
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='list_auto_transfer_chats')return {...choices(),selected:{gpt_key:'gpt:a:t',cursor_key:''}};
+  if(method==='propose_gpt_chat_rebind')return {proposal:'confirm_one',chats:[{key:'gpt:b:tb',pin:'b',target_id:'tb',title:'Side'}],instruction:''};
+  if(method==='confirm_gpt_chat_rebind'){expect(args).toEqual(['b','tb']);rebound=true;return disarmed;}
+  return rebound?disarmed:watching();
+ });
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Сменить GPT-чат'}));
+ expect(await screen.findByText('Перейти на Side?')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Подтвердить смену'}));
+ expect(await screen.findByText(/Чат сменён · отправка выключена/)).toBeTruthy();
+ expect(screen.getByText(/Отправка выключена/)).toBeTruthy();
+ expect(screen.queryByText('Разрешить одну передачу')).toBeNull();
+ await new Promise(r=>setTimeout(r,400));
+ const names=call.mock.calls.map(c=>c[0]);
+ expect(names.filter(name=>name==='confirm_gpt_chat_rebind')).toHaveLength(1);
+ expect(names.some(name=>['auto_connect_auto_transfer_chats','start_acp_pair_live','start_auto_transfer_live','start_acp_live_test'].includes(name))).toBe(false);
+});
+
+test('several GPT chats stay unselected until the user confirms, and cancel writes nothing',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_auto_transfer_chats')return {...choices(),selected:{gpt_key:'gpt:a:t',cursor_key:''}};
+  if(method==='propose_gpt_chat_rebind')return {proposal:'choose',chats:[
+   {key:'gpt:b:tb',pin:'b',target_id:'tb',title:'Side'},
+   {key:'gpt:c:tc',pin:'c',target_id:'tc',title:'Other'}],instruction:''};
+  return watching();
+ });
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Сменить GPT-чат'}));
+ expect(await screen.findByText(/случайный выбор не делается/)).toBeTruthy();
+ const confirm=screen.getByRole('button',{name:'Подтвердить смену'}) as HTMLButtonElement;
+ expect(confirm.disabled).toBe(true);
+ expect((screen.getByRole('radio',{name:'Side'}) as HTMLInputElement).checked).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Отмена'}));
+ expect(screen.queryByRole('radio',{name:'Side'})).toBeNull();
+ expect(call.mock.calls.some(c=>c[0]==='confirm_gpt_chat_rebind'||String(c[0]).startsWith('start_'))).toBe(false);
+});
+
+test('missing GPT chat shows the Bridge profile instruction',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_auto_transfer_chats')return {...choices(),selected:{gpt_key:'gpt:a:t',cursor_key:''}};
+  if(method==='propose_gpt_chat_rebind')return {proposal:'none',chats:[],instruction:'Откройте чат в профиле Bridge, порт 9222, и снова нажмите «Сменить GPT-чат».'};
+  return watching();
+ });
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Сменить GPT-чат'}));
+ expect(await screen.findByText(/профиле Bridge, порт 9222/)).toBeTruthy();
+ expect(screen.queryByRole('button',{name:'Подтвердить смену'})).toBeNull();
+});

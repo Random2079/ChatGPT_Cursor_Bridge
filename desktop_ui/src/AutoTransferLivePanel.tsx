@@ -8,6 +8,7 @@ function gptStatusText(data:any,gptRow:any,dirty:boolean,connectionBusy:boolean)
  if(!gptRow)return 'Выберите чат';
  if(dirty||!data?.confirmed_gpt_pin)return 'Не подтверждён';
  if(data.gpt_status==='content_unverified')return 'Ждёт загрузки текста';
+ if(data.gpt_status==='rebound_disarmed')return 'Чат сменён · отправка выключена';
  if(data.confirmed_gpt_pin)return 'Подключён · '+(gptRow.title||'чат');
  return 'Нужна проверка';
 }
@@ -59,6 +60,8 @@ function overallStatus(data:any,acpMode:boolean,dirty:boolean,offline:boolean,pr
   return {kind:'action',label:'Требуется действие',hint:'Нужно проверить подключение выбранного чата.'};
  if(preview)
   return {kind:'action',label:'Требуется действие',hint:'Найдено новое задание. Проверьте текст и разрешите одну передачу.'};
+ if(data.gpt_status==='rebound_disarmed')
+  return {kind:'idle',label:'Отправка выключена',hint:'Чат перепривязан. Передача остаётся выключенной, пока не будет отдельного разрешения.'};
  if((data.state==='stopped'&&data.closure_outcome==='abandoned'&&!data.baseline_required)
   ||((data.observing||data.source_ready)&&!data.error&&!data.connection_error
    &&(!data.ordering_status||['ready','idle'].includes(data.ordering_status))))
@@ -74,6 +77,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
  const [error,setError]=useState(''),[pending,setPending]=useState(false),[offline,setOffline]=useState(false);
  const [closure,setClosure]=useState<any>(null),[diag,setDiag]=useState('');
  const [connecting,setConnecting]=useState(false);
+ const [rebind,setRebind]=useState<any>(null),[rebindChoice,setRebindChoice]=useState(''),[rebindHold,setRebindHold]=useState(false);
  const doing=useRef(false),live=useRef(true),generation=useRef(0);
  const attempted=useRef('');
  const restored=useRef(false);
@@ -139,6 +143,7 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
  const connectionBusy=connecting||(dirty&&!pending&&!error&&!data?.error&&!data?.connection_error);
  const acpWatching=!!(data?.observing||data?.source_ready)&&!data?.baseline_required;
  useEffect(()=>{
+  if(rebindHold)return;
   if(data?.cursor_transport==='acp'){
    if(pending||offline||active||blocked||data.project_busy||!gpt||!gptRow?.available)return;
    // After stopped/abandoned, confirmed pin alone is not enough — need an active watch.
@@ -156,8 +161,34 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
   if(attempted.current===signature)return;
   const timer=setTimeout(()=>{attempted.current=signature;void act('auto_connect_auto_transfer_chats',gpt,cursorRow?.available?cursor:'');},250);
   return()=>clearTimeout(timer);
- },[signature,pending,offline,active,blocked,data,dirty,gpt,cursor,acpWatching]);
- const select=(setter:(s:string)=>void,value:string)=>{setter(value);setDirty(true);setError('');};
+ },[signature,pending,offline,active,blocked,data,dirty,gpt,cursor,acpWatching,rebindHold]);
+ const select=(setter:(s:string)=>void,value:string)=>{setRebindHold(false);setter(value);setDirty(true);setError('');};
+ async function proposeRebind(){
+  if(doing.current)return;
+  doing.current=true;setPending(true);setError('');
+  try{
+   const found=await call('propose_gpt_chat_rebind');
+   if(!live.current)return;
+   setRebind(found);
+   setRebindChoice(found?.proposal==='confirm_one'&&found.chats?.[0]?found.chats[0].key:'');
+  }catch(e){if(live.current)setError(String(e));}
+  finally{doing.current=false;if(live.current)setPending(false);}
+ }
+ async function confirmRebind(){
+  const row=(rebind?.chats||[]).find((c:any)=>c.key===rebindChoice);
+  if(!row||doing.current)return;
+  doing.current=true;generation.current++;setPending(true);setError('');
+  try{
+   const next=await call('confirm_gpt_chat_rebind',row.pin,row.target_id);
+   if(!live.current)return;
+   setRebindHold(true);
+   setData(next);setOffline(false);
+   if(next.chat_list)setList(next.chat_list);
+   if(next.selection){setGpt(next.selection.gpt_key||'');setCursor(next.selection.cursor_key||'');}
+   setDirty(false);setRebind(null);setRebindChoice('');
+  }catch(e){if(live.current)setError(String(e));}
+  finally{doing.current=false;if(live.current)setPending(false);}
+ }
  async function copyDiagnostics(){if(doing.current)return;doing.current=true;setPending(true);setError('');
   try{const loaded=(document.querySelector('script[src*="assets/index-"]') as HTMLScriptElement|null)?.src.split('/').pop()||'';
    const report=await call('copy_auto_transfer_diagnostics',loaded);
@@ -182,6 +213,21 @@ export function AutoTransferLivePanel({call,onClose}:{call:(method:string,...arg
    <p role="status"><b>{overall.label}</b> · {overall.hint}</p>
   </section>
 
+  <button disabled={pending||active||blocked} onClick={()=>void proposeRebind()}>Сменить GPT-чат</button>
+  {rebind&&<section aria-label="Смена GPT-чата">
+   {rebind.proposal==='none'&&<p>{rebind.instruction}</p>}
+   {rebind.proposal==='confirm_one'&&<p>Перейти на {rebind.chats[0]?.title||'выбранный чат'}?</p>}
+   {rebind.proposal==='choose'&&<>
+    <p>Открыто несколько чатов. Выберите один — случайный выбор не делается.</p>
+    {(rebind.chats||[]).map((c:any)=><label key={c.key}><input type="radio" name="gpt-rebind" aria-label={c.title} value={c.key}
+     checked={rebindChoice===c.key} onChange={()=>setRebindChoice(c.key)}/> {c.title}</label>)}
+   </>}
+   {rebind.proposal!=='none'&&<>
+    <button disabled={pending||!rebindChoice} onClick={()=>void confirmRebind()}>Подтвердить смену</button>
+    <button onClick={()=>{setRebind(null);setRebindChoice('');}}>Отмена</button>
+   </>}
+   {rebind.proposal==='none'&&<button onClick={()=>{setRebind(null);setRebindChoice('');}}>Закрыть</button>}
+  </section>}
   <label>Чат GPT<select aria-label="GPT-чат" disabled={pending||active||blocked} value={gpt} onChange={e=>select(setGpt,e.target.value)}>
    <option value="">Выберите чат</option>{(list.gpt||[]).map((c:any)=><option key={c.key} value={c.key}>{c.title} · {c.status}</option>)}</select></label>
   {!acpMode&&<label>Чат Cursor<select aria-label="Cursor-чат" disabled={pending||active||blocked} value={cursor} onChange={e=>select(setCursor,e.target.value)}>

@@ -1328,6 +1328,132 @@ class DesktopService:
         # Legacy RPC shares the same pre-navigation pending/uncertain/busy guards.
         return self.auto_connect_auto_transfer_chats(gpt_key,cursor_key)
 
+    def propose_gpt_chat_rebind(self):
+        with self.lock:
+            return self._propose_gpt_chat_rebind()
+
+    def _propose_gpt_chat_rebind(self):
+        """List other open Bridge chats. Does not change the saved pin or send."""
+        from cli_dispatcher.auto_transfer_chats import ChatUnavailable
+        from cli_dispatcher.gpt_rebind import INSTRUCTION, discover_rebind
+        catalog=self._get_auto_chat_catalog()
+        current=(catalog.data.get('selection') or {}).get('gpt_pin') or ''
+        project=self.catalog.selected
+        try:
+            catalog.ensure_profile()
+            found=discover_rebind(current)
+        except ChatUnavailable as exc:
+            found=dict(proposal='none', chats=[], instruction=str(exc)+' '+INSTRUCTION)
+        return dict(found, current_pin=current, project=project, live_available=False, acp_live_armed=False)
+
+    def confirm_gpt_chat_rebind(self, pin, target_id):
+        with self.lock:
+            return self._confirm_gpt_chat_rebind(pin, target_id)
+
+    def _confirm_gpt_chat_rebind(self, pin, target_id):
+        """Replace the saved GPT pin. Live Send stays disarmed; drafts are not copied."""
+        from cli_dispatcher.gpt_rebind import discover_rebind
+        if not isinstance(pin, str) or not isinstance(target_id, str) or not pin or not target_id:
+            raise ValueError('Выберите чат из списка')
+        catalog=self._get_auto_chat_catalog()
+        current=(catalog.data.get('selection') or {}).get('gpt_pin') or ''
+        project=self.catalog.selected
+        self._refuse_unresolved_rebind()
+        catalog.ensure_profile()
+        found=discover_rebind(current)
+        chosen=[row for row in found['chats'] if row['pin']==pin and row['target_id']==target_id]
+        if len(chosen)!=1:
+            raise ValueError('Выбранный чат больше не открыт. Запросите список ещё раз.')
+        self._halt_auto_send_for_rebind()
+        if self._rebind_still_busy():
+            raise ValueError('Смена чата запрещена, пока идёт операция')
+        row=chosen[0]
+        cursor_key=(self.auto_transfer_binding or {}).get('selected_cursor_key') or ''
+        # Drop the old watch before the pin changes. A failed stop leaves the old pin.
+        self._close_transfer_after_rebind()
+        if self._rebind_still_busy():
+            raise ValueError('Смена чата запрещена, пока идёт операция')
+        selection=catalog.data['selection']
+        if pin not in catalog.data['chats']:
+            catalog.data['chats'][pin]=dict(pin=pin, url=row['url'], title=row['title'], owner_named=False)
+        selection['gpt_pin']=pin
+        selection['gpt_target_id']=target_id
+        catalog._save()
+        self._clear_permission()
+        self.auto_transfer_binding=dict(selected_gpt_key=row['key'], selected_cursor_key=cursor_key,
+            opened_gpt_target_id=target_id, selected_gpt_pin=pin, confirmed_gpt_pin=pin,
+            confirmed_cursor_pin=None, connection_state='gpt_rebound', connection_error='')
+        if self.catalog.selected!=project:
+            self.catalog.set_selected(project)
+        view=catalog.view()
+        return dict(cursor_transport=self._cursor_transport(), state='disconnected', preview=None,
+            permitted=False, live_available=False, acp_live_armed=False, observing=False,
+            gpt_pin=pin, confirmed_gpt_pin=pin, opened_gpt_target_id=target_id,
+            gpt_status='rebound_disarmed', project=self.catalog.selected,
+            chat_list=view, selection=view.get('selected') or dict(gpt_key=row['key'], cursor_key=cursor_key))
+
+    def _refuse_unresolved_rebind(self):
+        path=self.data_dir/'auto_transfer_cdp'/'state.json'
+        if path.is_file():
+            try:
+                saved=json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                saved={}
+            if saved.get('state') not in (None, 'idle', 'complete', 'stopped'):
+                raise ValueError('Незавершённая передача не переносится в новый чат')
+        from bridge.send_journal import SendJournal, get_journal_path
+        if SendJournal(get_journal_path()).find_blocking_operation():
+            raise ValueError('Незавершённая операция не переносится в новый чат')
+
+    def _halt_auto_send_for_rebind(self):
+        pair=self.acp_pair
+        if pair and ((pair.worker and pair.worker.is_alive()) or (pair.auth and not pair.auth.revoked)
+                     or (pair.engine and pair.engine.grant)):
+            pair.cancel.set()
+            if pair.auth:
+                pair.auth.revoke()
+            operation=pair.engine.data.get('operation_id') if pair.engine else None
+            if operation:
+                try:
+                    pair.stop(operation)
+                except Exception:
+                    pass
+        lane=self.auto_transfer_live
+        if lane and ((lane.worker and lane.worker.is_alive()) or (lane.auth and not lane.auth.revoked)
+                     or (lane.engine and lane.engine.grant)):
+            lane.cancel.set()
+            if lane.auth:
+                lane.auth.revoke()
+            operation=lane.engine.data.get('operation_id') if lane.engine else None
+            if operation:
+                try:
+                    lane.stop(operation)
+                except Exception:
+                    pass
+
+    def _rebind_still_busy(self):
+        if self.busy:
+            return True
+        pair=self.acp_pair
+        if pair and ((pair.worker and pair.worker.is_alive()) or (pair.engine and pair.engine.grant)
+                     or (pair.auth and not pair.auth.revoked)):
+            return True
+        lane=self.auto_transfer_live
+        return bool(lane and ((lane.worker and lane.worker.is_alive()) or (lane.engine and lane.engine.grant)
+                              or (lane.auth and not lane.auth.revoked)))
+
+    def _close_transfer_after_rebind(self):
+        if self.acp_pair:
+            try:
+                self.acp_pair.close()
+            finally:
+                self.acp_pair=None
+        if self.auto_transfer_live:
+            try:
+                self.auto_transfer_live.close()
+            finally:
+                self.auto_transfer_live=None
+
     def discover_auto_transfer(self):
         if self._cursor_transport()=='acp':
             return self.list_auto_transfer_chats('auto')
@@ -2505,6 +2631,12 @@ class DesktopApi:
 
     def auto_connect_auto_transfer_chats(self, gpt_key='', cursor_key=''):
         return self._call('auto_connect_auto_transfer_chats',gpt_key,cursor_key)
+
+    def propose_gpt_chat_rebind(self):
+        return self._call('propose_gpt_chat_rebind')
+
+    def confirm_gpt_chat_rebind(self, pin, target_id):
+        return self._call('confirm_gpt_chat_rebind', pin, target_id)
 
     def discover_auto_transfer(self):
         return self._call('discover_auto_transfer')
