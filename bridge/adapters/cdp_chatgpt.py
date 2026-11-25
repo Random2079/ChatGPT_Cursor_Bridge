@@ -311,18 +311,24 @@ class ChatGPTCdpAdapter(AgentAdapter):
                     or len({t["id"] for t in turns}) != len(turns)):
                     raise AdapterAmbiguity("ChatGPT baseline turn identities invalid")
                 self._evaluate_send_phase(insert_js(text, pinned, token, turns), phase="insert", cancel=cancel)
-                draft = normalize_composer_text(self.read_composer_draft())
+                # Preserve exact whitespace: read_composer_draft is a legacy
+                # conflict-check helper that collapses whitespace via normalize_turn.
+                state = self._page_state()
+                raw_draft = state.get('draft', state.get('composerDraft'))
+                if not isinstance(raw_draft, str):
+                    raise AdapterAmbiguity('ChatGPT composer draft returned non-text')
+                draft = normalize_composer_text(raw_draft)
                 if draft != expected:
                     raise AdapterSendUncertain(
                         "ChatGPT draft insert not confirmed; refuse retry "
                         f"(got {len(draft)} chars)"
                     )
                 # Re-check pin after insert; never wait for a new user-turn ACK / Send.
-                state = self._page_state()
-                self._assert_pin(
-                    str(state.get("href") or ""),
-                    state.get("id") or extract_conversation_id(state),
-                )
+                href = state.get('href')
+                if not isinstance(href, str):
+                    raise AdapterAmbiguity('ChatGPT draft page URL returned non-text')
+                self._assert_pin(href, state.get('conversationId') or state.get('id')
+                                 or extract_conversation_id(href))
                 return draft
         finally:
             lock.release()

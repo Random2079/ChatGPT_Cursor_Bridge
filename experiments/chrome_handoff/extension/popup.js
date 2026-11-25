@@ -1,0 +1,33 @@
+document.getElementById('select').onclick=async()=>{
+  try { await chrome.permissions.request({origins:['https://chatgpt.com/*']}); } catch(_) {}
+  const result=await chrome.runtime.sendMessage({kind:'select'});
+  document.getElementById('status').textContent=result.ok?'Выполнено':result.error;
+};
+document.getElementById('stop').onclick=async()=>{
+  const result=await chrome.runtime.sendMessage({kind:'stop'});
+  document.getElementById('status').textContent=result.ok?'Наблюдение выключено':result.error;
+};
+const labels={streaming:'генерация (стриминг виден)',state_pending:'ответ ещё не complete',
+  stabilizing:'текст меняется',stabilizing_wait:'жду стабильности 300мс',
+  no_streaming_seen:'без стриминга (старый/из истории)',is_baseline_anchor:'базовое сообщение, не команда',
+  marker_missing:'нет маркера @cursor в 1-й строке',anchor_unset:'базовая точка не задана',
+  snapshot_unproven:'DOM не подтверждён',emitted:'распознано → передано в Bridge'};
+function renderDiag(diag){
+  const list=document.getElementById('diag');list.innerHTML='';
+  for(const d of (diag||[]).slice().reverse()){
+    const li=document.createElement('li');
+    const time=new Date(d.t).toLocaleTimeString();
+    li.textContent=time+' · '+(labels[d.reason]||d.reason)+(d.detail?(' · "'+d.detail+'"'):'');
+    list.appendChild(li);
+  }
+}
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if(area==='session' && Object.prototype.hasOwnProperty.call(changes,'status'))
+    document.getElementById('status').textContent=changes.status.newValue||'Не подключено';
+  if(area==='session' && Object.prototype.hasOwnProperty.call(changes,'diag'))
+    renderDiag(changes.diag.newValue);
+});
+chrome.storage.session.get(['status','diag']).then(({status,diag})=>{
+  document.getElementById('status').textContent=status||'Не подключено';
+  renderDiag(diag);
+});

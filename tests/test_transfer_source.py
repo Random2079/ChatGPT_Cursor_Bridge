@@ -1,0 +1,166 @@
+"""Extension source selection and shared delivery ids. No Chrome and no live send."""
+import json
+from pathlib import Path
+
+import pytest
+
+@pytest.fixture(autouse=True)
+def disarmed():
+    from cli_dispatcher.automatic_send_auth import reset_process_state
+    reset_process_state()
+    yield
+    reset_process_state()
+
+
+from cli_dispatcher.delivery_dedupe import remember, seen
+from cli_dispatcher.transfer_source import extension_poll, inbox_view, read_source, write_source
+from experiments.chrome_handoff.native_store import NativeStore
+
+PIN = "6afdc505-8cb4-83eb-9181-3e14a23f63c8"
+
+
+def test_missing_choice_is_the_extension(tmp_path):
+    assert read_source(tmp_path / "missing.json") == "extension"
+
+
+def test_choice_is_only_the_extension(tmp_path):
+    path = tmp_path / "transfer_source.json"
+    assert write_source(path, "extension") == "extension"
+    assert read_source(path) == "extension"
+    with pytest.raises(ValueError):
+        write_source(path, "project")
+    assert json.loads(path.read_text(encoding="utf-8"))["source"] == "extension"
+
+
+def test_shared_ledger_blocks_the_second_source_and_is_not_the_floor(tmp_path):
+    ledger = tmp_path / "delivery_seen.json"
+    floor = tmp_path / "network_floor.json"
+    assert remember(ledger, PIN, "response-a") is True
+    assert remember(ledger, PIN, "response-a") is False
+    assert seen(ledger, PIN, "response-a") is True
+    assert seen(ledger, PIN, "response-b") is False
+    assert not floor.exists()
+
+
+def test_extension_poll_does_not_require_anchor_floor_or_send(tmp_path):
+    config = tmp_path / "config.json"
+    inbox = tmp_path / "inbox.sqlite3"
+    config.write_text(json.dumps(dict(pin=PIN, inbox=str(inbox))), encoding="utf-8")
+    assert inbox_view(config)["installed"] is True
+    assert inbox_view(config)["recording"] is False
+    store = NativeStore(inbox, PIN)
+    store.receive(dict(kind="hello", chat_id=PIN, document_id="doc-a"))
+    view = inbox_view(config)
+    poll = extension_poll(view)
+    assert view["recording"] is True and view["pin_match"] is True
+    assert poll["observing"] is False
+    assert poll["baseline_required"] is False
+    assert poll["ordering_status"] == "extension"
+    assert poll["live_available"] is False
+    assert poll["source_ready"] is True
+    assert not (tmp_path / "network_floor.json").exists()
+
+
+def test_extension_gate_ignores_a_missing_floor_and_uses_the_shared_ledger(tmp_path):
+    from experiments.chrome_handoff.bridge_gate import dispatch_once
+    from cli_dispatcher.automatic_send_auth import arm_once
+    from tests.test_extension_handoff_mvp import inbox, pair
+
+    store, event = inbox(tmp_path)
+    event_id = store.receive(event)["event_id"]
+    chosen = pair()
+    chosen.delivery_ledger = tmp_path / "delivery_seen.json"
+
+    class Cursor:
+        def verify(self):
+            return False
+
+        def deliver_auto(self, *_args, **_kwargs):
+            raise AssertionError("no delivery")
+
+    arm_once()
+    assert dispatch_once(
+        store, event_id, Cursor(), journal=chosen.journal, ledger=chosen.delivery_ledger,
+        owner_live_go=True, approved_event_id=event_id,
+    ) == "cursor_unverified"
+    assert seen(chosen.delivery_ledger, PIN, event["response_id"]) is False
+    assert remember(chosen.delivery_ledger, PIN, event["response_id"]) is True
+    arm_once()
+    assert dispatch_once(
+        store, event_id, Cursor(), journal=chosen.journal, ledger=chosen.delivery_ledger,
+        owner_live_go=True, approved_event_id=event_id,
+    ) == "already_seen_by_other_source"
+
+
+def test_saved_label_does_not_open_service_chrome(tmp_path):
+    from cli_dispatcher.auto_transfer_chats import AutoChatCatalog
+
+    catalog = AutoChatCatalog(tmp_path / "chats.json")
+    assert catalog.remember("https://chatgpt.com/c/" + PIN, "M") == PIN
+    view = catalog.view()
+    assert view["chrome_available"] is False and view["gpt"][0]["pin"] == PIN
+    with pytest.raises(ValueError, match="расширением"):
+        catalog.refresh()
+    with pytest.raises(ValueError, match="расширением"):
+        catalog.open_gpt("gpt:" + PIN)
+
+
+def test_disarmed_poll_does_not_open_the_inbox_or_cursor(tmp_path, monkeypatch):
+    from cli_dispatcher.desktop_service import DesktopService
+
+    service = DesktopService(tmp_path / "state", [], lambda *_args: pytest.fail("provider"), "", is_fixture=True)
+    monkeypatch.setattr(service, "_extension_config", lambda: tmp_path / "missing.json")
+    monkeypatch.setattr(service, "_automatic", lambda: pytest.fail("cursor"))
+    state = service.get_auto_transfer_live_state()
+    assert state["transfer_source"] == "extension"
+    assert state["dispatch"] == "disarmed"
+    assert state["live_available"] is False
+
+
+def test_project_task_blocks_extension_dispatch(tmp_path, monkeypatch):
+    from cli_dispatcher.desktop_service import DesktopService
+
+    service = DesktopService(tmp_path / "state", [], lambda *_args: pytest.fail("provider"), "", is_fixture=True)
+    monkeypatch.setattr(service, "_extension_config", lambda: tmp_path / "missing.json")
+    monkeypatch.setattr(service, "_dispatch_extension_inbox", lambda: pytest.fail("dispatch"))
+    service.busy = True
+    state = service.get_auto_transfer_live_state()
+    assert state["project_busy"] is True and state["dispatch"] == "project_busy"
+
+
+def test_one_armed_poll_delivers_once_and_the_next_poll_does_not(tmp_path, monkeypatch):
+    from bridge.send_journal import set_journal_path
+    from cli_dispatcher.automatic_send_auth import arm_once
+    from cli_dispatcher.desktop_service import DesktopService
+    from tests.test_extension_handoff_mvp import inbox
+
+    store, event = inbox(tmp_path)
+    store.receive(event)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(dict(pin=PIN, inbox=str(store.path))), encoding="utf-8")
+    service = DesktopService(tmp_path / "state", [], lambda *_args: pytest.fail("provider"), "", is_fixture=True)
+    monkeypatch.setattr(service, "_extension_config", lambda: config)
+    calls = []
+
+    class Cursor:
+        last_result = "sent"
+
+        def verify(self):
+            return True
+
+        def deliver_auto(self, body, permit=None, trace_id=None):
+            calls.append((body, trace_id))
+            self.last_result = "sent"
+
+    monkeypatch.setattr(service, "_automatic", lambda: Cursor())
+    set_journal_path(tmp_path / "journal.sqlite3")
+    try:
+        arm_once()
+        first = service.get_auto_transfer_live_state()
+        assert calls == [("Only offline test", "response-a")]
+        assert first["dispatch"] == "sent"
+        second = service.get_auto_transfer_live_state()
+        assert calls == [("Only offline test", "response-a")]
+        assert second["dispatch"] == "disarmed"
+    finally:
+        set_journal_path(None)

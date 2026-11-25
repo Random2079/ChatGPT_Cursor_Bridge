@@ -1,0 +1,187 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const jsdomPath=[process.cwd(),path.join(process.cwd(),'desktop_ui'),path.join(__dirname,'..','..','desktop_ui')]
+ .map(root=>path.join(root,'node_modules/jsdom')).find(candidate=>{try{require.resolve(candidate);return true;}catch(_){return false;}});
+if(!jsdomPath) throw Error('jsdom_missing');
+const {Tracker,pinOf}=require('./extension/core.js');
+const {snapshot}=require('./extension/core.js');
+const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
+const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
+const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
+assert.equal(pinOf('https://chatgpt.com.evil/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/c/'+pin),pin);
+assert.equal(pinOf('https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com'),pin);
+assert.equal(pinOf('https://chatgpt.com/c/'+pin+'#pricing'),pin);
+assert.equal(pinOf('https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com#pricing'),pin);
+assert.equal(pinOf('https://chatgpt.com/g/g-p-abc/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/c/'+pin+'/extra?utm_source=chatgpt.com'),null);
+assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
+{
+ const {JSDOM}=require(jsdomPath);
+ const html='<main><div class="thread-scroll-container"><div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="old">old</div></div></div></main><div id="prompt-textarea" contenteditable="true"></div>';
+ const dom=new JSDOM(html,{url:'https://chatgpt.com/c/'+pin});const w=dom.window;
+ w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
+ Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ const legacy=snapshot(w.document,w.location.href);
+ assert.equal(legacy.ok,true);
+ assert.equal(legacy.rows[0].id,'old');
+ w.document.querySelector('[data-message-id]').removeAttribute('data-message-id');
+ assert.equal(snapshot(w.document,w.location.href).reason,'message_id_missing');
+ assert.equal(snapshot(w.document,'https://another.example').reason,'not_gpt_conversation');
+ const live=w.document;
+ live.body.innerHTML='<main><div class="thread-scroll-container"><div data-turn-key="turn-1"><div><h4 data-conversation-role="user">Вы сказали</h4><div data-user-message-bubble data-chatgpt-search-message-ids="5a1835eb-81e0-4000-8000-000000000001">question</div></div><div data-talvt-turn-state="complete"><h4 data-conversation-role="assistant">ChatGPT</h4><div data-markdown-copy-content data-chatgpt-selection-message-id="e3c1b247-6910-4000-8000-000000000002" data-dil-message-id="e3c1b247-6910-4000-8000-000000000002">answer body</div><div data-testid="chatgpt-writing-block"><div class="ProseMirror" role="textbox" contenteditable="true">answer body</div></div></div></div></div></main><div data-composer-markdown class="ProseMirror" role="textbox" contenteditable="true"></div>';
+ const current=snapshot(live,w.location.href);
+ assert.equal(current.ok,true,current.reason);
+ assert.deepEqual(current.rows.map(r=>r.role),['user','assistant']);
+ assert.deepEqual(current.rows.map(r=>r.id),['5a1835eb-81e0-4000-8000-000000000001','e3c1b247-6910-4000-8000-000000000002']);
+ assert.equal(current.rows[1].text,'answer body');
+ assert.equal(current.busy,false);
+ assert.equal(current.atLatest,true);
+ const running=new Tracker(pin);
+ running.seed({...current,busy:true,rows:current.rows.map(r=>r.role==='assistant'?{...r,state:'in_progress'}:r)});
+ assert.deepEqual(running.update(current,1000),[]);
+ live.querySelector('[data-composer-markdown]').insertAdjacentHTML('afterend','<div class="ProseMirror" role="textbox" contenteditable="true"></div>');
+ assert.equal(snapshot(live,w.location.href).reason,'composer_ambiguous');
+ delete global.getComputedStyle;dom.window.close();
+}
+{
+ const t=new Tracker(pin);t.seed(snap([old]));
+ assert.deepEqual(t.update(snap([old,row('hydrated-old')]),100),[]);
+ const streaming=row('new','in_progress');
+ assert.deepEqual(t.update(snap([old,streaming],true),200),[]);
+ assert.deepEqual(t.update(snap([old,row('new')]),300),[]);
+ assert.equal(t.update(snap([old,row('new')]),600).length,1);
+ assert.deepEqual(t.update(snap([old,row('new')]),1000),[]);
+ const reload=new Tracker(pin);reload.seed(snap([old,row('new')]));
+ assert.deepEqual(reload.update(snap([old,row('new')]),2000),[]);
+}
+{
+ const t=new Tracker(pin);t.seed(snap([old]));
+ t.update(snap([old,row('n','in_progress')],true),0);
+ t.update(snap([old,row('n','complete','@cursor\nA')]),100);
+ t.update(snap([old,row('n','complete','@cursor\nB')]),300);
+ assert.equal(t.update(snap([old,row('n','complete','@cursor\nB')]),500).length,0);
+ assert.equal(t.update(snap([old,row('n','complete','@cursor\nB')]),600).length,1);
+}
+{
+ const t=new Tracker(pin);t.seed(snap([old]));
+ assert.equal(t.update({...snap([old,row('n','in_progress')],true),pin:'other'},100).length,0);
+ assert.equal(t.blocked,false);
+ assert.equal(t.update(snap([old,row('n','in_progress')],true),200).length,0);
+ assert.equal(t.update(snap([old,row('n')]),600).length,0);
+ assert.equal(t.update(snap([old,row('n')]),900).length,1);
+}
+{
+ const away=new Tracker(pin);away.seed({...snap([old]),atLatest:false});
+ assert.equal(away.blocked,false);
+ assert.deepEqual(away.update({...snap([old,row('historical')]),atLatest:false},100),[]);
+ assert.equal(away.update(snap([old,row('historical'),row('live','in_progress')],true),200).length,0);
+ assert.equal(away.update(snap([old,row('historical'),row('live')]),600).length,0);
+ assert.equal(away.update(snap([old,row('historical'),row('live')]),900).length,1);
+}
+{
+ const recycled=new Tracker(pin);recycled.seed(snap([old]));
+ assert.deepEqual(recycled.update(snap([row('other')]),100),[]);
+ assert.equal(recycled.blocked,false);
+ assert.equal(recycled.update(snap([row('other'),row('live','in_progress')],true),200).length,0);
+ assert.equal(recycled.update(snap([row('other'),row('live')]),600).length,0);
+ assert.equal(recycled.update(snap([row('other'),row('live')]),900).length,1);
+}
+{
+ const t=new Tracker(pin);t.seed(snap([old]));t.update(snap([old,row('n','in_progress','ordinary')],true),100);
+ t.update(snap([old,row('n','complete','ordinary')]),200);assert.deepEqual(t.update(snap([old,row('n','complete','ordinary')]),600),[]);
+}
+{
+ const {JSDOM}=require(jsdomPath);
+ const html='<main><div class="thread-scroll-container"><div><h4 data-conversation-role="user"></h4><div data-user-message-bubble data-chatgpt-search-message-ids="5a1835eb-81e0-4000-8000-000000000001">q</div></div><div data-talvt-turn-state="complete"><h4 data-conversation-role="assistant"></h4><div data-markdown-copy-content data-chatgpt-selection-message-id="e3c1b247-6910-4000-8000-000000000002">done</div></div></div></main><div class="ProseMirror" role="textbox" contenteditable="true"></div>';
+ const dom=new JSDOM(html,{url:'https://chatgpt.com/c/'+pin}); const w=dom.window;
+ w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ let top=6569.6;
+ const view=w.document.querySelector('.thread-scroll-container');
+ Object.defineProperty(view,'scrollHeight',{get:()=>7074});
+ Object.defineProperty(view,'clientHeight',{get:()=>504});
+ Object.defineProperty(view,'scrollTop',{get:()=>top});
+ const shot=snapshot(w.document,w.location.href);
+ assert.equal(shot.ok,true,shot.reason);
+ assert.equal(shot.atLatest,true);
+ const t=new Tracker(pin); t.seed(shot);
+ top=6500;
+ const moved=snapshot(w.document,w.location.href);
+ assert.equal(moved.atLatest,false);
+ assert.equal(t.update(moved,100).length,0);
+ assert.equal(t.blocked,false);
+ delete global.getComputedStyle; w.close();
+}
+(async()=>{
+ const data={},local={},calls=[],injected=[],listeners={};
+ let granted=true;
+ const chrome={runtime:{id:'a'.repeat(32),getURL:p=>'chrome-extension://'+'a'.repeat(32)+'/'+p,
+   onMessage:{addListener:f=>listeners.message=f},onStartup:{addListener:f=>listeners.startup=f},
+   sendNativeMessage:async(host,message)=>{calls.push(message);return {ok:true,lease:'lease',delivery:'disabled'};}},
+  permissions:{contains:async()=>granted},
+  storage:{
+   session:{get:async key=>typeof key==='string'?{[key]:data[key]}:data,set:async patch=>Object.assign(data,patch),clear:async()=>{for(const k of Object.keys(data))delete data[k];}},
+   local:{get:async key=>typeof key==='string'?{[key]:local[key]}:local,set:async patch=>Object.assign(local,patch)}},
+  scripting:{executeScript:async target=>{injected.push(target);}},tabs:{query:async()=>[{id:1,url:'https://chatgpt.com/c/'+pin,status:'complete',active:true}],
+    get:async()=>({url:'https://chatgpt.com/c/'+pin}),sendMessage:async()=>{},onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}}};
+ const context=vm.createContext({chrome,crypto:require('node:crypto').webcrypto,TextEncoder,URL,console});
+ context.importScripts=name=>vm.runInContext(fs.readFileSync(path.join(__dirname,'extension',name),'utf8'),context);
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'extension/worker.js'),'utf8'),context);
+ const send=(message,sender)=>new Promise(resolve=>listeners.message(message,sender,resolve));
+ const popup={id:chrome.runtime.id,url:chrome.runtime.getURL('popup.html')};
+ assert.equal((await send({kind:'select'},popup)).ok,true);
+ assert.equal(local.watch.enabled,true);
+ assert.equal(local.watch.pin,pin);
+ assert.equal(injected.length,1);
+ const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:'doc-a',documentLifecycle:'active',url:'https://chatgpt.com/c/'+pin};
+ assert.equal((await send({kind:'blocked',reason:'composer_ambiguous'},sender)).ok,true);
+ assert.match(data.status,/композеров несколько/);
+ for(const bad of [{...sender,tab:{id:2}},{...sender,frameId:1},{...sender,documentLifecycle:'cached'},{...sender,url:'https://chatgpt.com/c/other'}])
+  assert.equal((await send({kind:'hello',chat_id:pin},bad)).ok,false);
+ assert.equal(calls.length,0);
+ assert.equal((await send({kind:'hello',chat_id:pin},sender)).ok,true);
+ const event={chat_id:pin,response_id:'response',text:'@cursor\nOffline task',complete:true,anchor_id:'old',transition:'streaming_to_complete',completed_at_ms:Date.now()-500};
+ assert.equal((await send({kind:'candidate',event},sender)).ok,true);
+ assert.equal((await send({kind:'candidate',event},sender)).ok,false);
+ assert.equal(calls.filter(x=>x.kind==='candidate').length,1);
+ assert.match(calls.find(x=>x.kind==='candidate').sha256,/^[0-9a-f]{64}$/);
+ await listeners.update(1,{status:'loading'});
+ assert.equal(data.session,null);
+ assert.equal(local.watch.enabled,true);
+ assert.equal((await send({kind:'candidate',event:{...event,response_id:'after-navigation'}},sender)).ok,false);
+ chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com'}];
+ assert.equal((await send({kind:'select'},popup)).ok,true);
+ assert.equal(data.selected.pin,pin);
+ const tracked={...sender,url:'https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com#pricing'};
+ assert.equal((await send({kind:'hello',chat_id:pin},tracked)).ok,true);
+ chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/g/g-p-abc/c/'+pin}];
+ assert.equal((await send({kind:'select'},popup)).error,'not_GPT_conversation');
+ assert.equal((await send({kind:'stop'},popup)).ok,true);
+ assert.equal(local.watch.enabled,false);
+ assert.equal((await send({kind:'candidate',event},sender)).ok,false);
+ assert.equal(calls.at(-1).kind,'stop');
+ local.watch={pin,enabled:true};
+ for(const k of Object.keys(data)) delete data[k];
+ chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/c/'+pin,status:'complete',active:true}];
+ const before=calls.filter(x=>x.kind==='candidate').length;
+ const injectedBefore=injected.length;
+ await listeners.startup();
+ assert.equal(injected.length,injectedBefore+1);
+ assert.equal(calls.filter(x=>x.kind==='candidate').length,before);
+ granted=false;
+ const held=injected.length;
+ await listeners.startup();
+ assert.equal(injected.length,held);
+ delete data.selected; delete data.session;
+ await listeners.update(1,{status:'complete'});
+ assert.equal(injected.length,held);
+ granted=true;
+ await listeners.update(1,{status:'complete'});
+ assert.equal(injected.length,held+1);
+ assert.equal(calls.filter(x=>x.kind==='candidate').length,before);
+ console.log('Extension tracker/source isolation/dedupe: PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -1,0 +1,105 @@
+"""Process-local permission for automatic Cursor sends.
+
+Default is DISARMED. Nothing here is written to disk, so a new process starts
+disarmed. One-shot permission is consumed before CDP insert. Permanent mode
+stays only until Stop. Neither mode arms Live Send.
+"""
+from __future__ import annotations
+
+import threading
+import uuid
+
+_LOCK = threading.Lock()
+_mode = 'disarmed'  # disarmed | once | on
+_ticket: str | None = None
+_stopped = False
+
+_DETAILS = {
+    'disarmed': 'Автоотправка выключена',
+    'once': 'Разрешена одна попытка — после неё снова выключено',
+    'on': 'Автоотправка включена до Stop',
+}
+
+
+def status() -> dict:
+    with _LOCK:
+        mode = _mode
+    return {
+        'mode': mode,
+        'armed': mode != 'disarmed',
+        'detail': _DETAILS.get(mode, 'Автоотправка выключена'),
+    }
+
+
+def reset_process_state() -> None:
+    """Launcher default. A restart cannot inherit a permit from the previous process."""
+    global _mode, _ticket, _stopped
+    with _LOCK:
+        _mode = 'disarmed'
+        _ticket = None
+        _stopped = False
+
+
+def disarm() -> None:
+    """Turn sends off without latching Stop. The next explicit arm is enough."""
+    global _mode, _ticket
+    with _LOCK:
+        _mode = 'disarmed'
+        _ticket = None
+
+
+def stop() -> None:
+    """Forbid this attempt and every later one until the user arms again."""
+    global _mode, _ticket, _stopped
+    with _LOCK:
+        _mode = 'disarmed'
+        _ticket = None
+        _stopped = True
+
+
+def stopped() -> bool:
+    with _LOCK:
+        return _stopped
+
+
+def arm_once() -> None:
+    """Explicit one attempt. Replaces any previous permit. Does not arm Live Send."""
+    global _mode, _ticket, _stopped
+    with _LOCK:
+        _stopped = False
+        _ticket = None
+        _mode = 'once'
+
+
+def arm_on() -> None:
+    """Explicit permanent mode for a future user control. Stop turns it off."""
+    global _mode, _ticket, _stopped
+    with _LOCK:
+        _stopped = False
+        _ticket = None
+        _mode = 'on'
+
+
+def claim() -> str | None:
+    """Take one send right. One-shot becomes DISARMED before the ticket is returned."""
+    global _mode, _ticket
+    with _LOCK:
+        if _stopped or _mode == 'disarmed':
+            return None
+        _ticket = uuid.uuid4().hex
+        if _mode == 'once':
+            _mode = 'disarmed'
+        return _ticket
+
+
+def redeem(ticket) -> bool:
+    """Accept the ticket once. Stop or a second redeem refuses it."""
+    global _ticket
+    with _LOCK:
+        if _stopped:
+            _ticket = None
+            return False
+        if not isinstance(ticket, str) or not ticket or ticket != _ticket:
+            return False
+        _ticket = None
+        return True

@@ -16,6 +16,7 @@ function bridge(snapshot:any){
    if(key==='get_task')return {ok:true,data:{id:args[0],state:'draft',goal:'Saved task',project:'fixture',stages:[],reports:[]}};
    if(key==='archive_project'){const p=snapshot.projects.find((p:any)=>p.id===args[0]);p.archived=args[1];if(args[1])snapshot.selected='';}
 
+   if(key==='copy_auto_transfer_diagnostics')return {ok:true,data:{text:'TRANSFER_REPORT'}};
    if(key==='export_text')return {ok:true,data:{text:'FULL_REPORT_AND_LOGS'}};
    if(key==='prepare_task')snapshot.preview={preview_id:'p',goal:args[1],project:'fixture',chrome_session_id:'fake',test_cmd:'python check.py',allowed_paths:['result.txt'],dirty_paths:[],omissions:[],payload:'context'};
    if(key==='confirm_start'){snapshot.preview=null;snapshot.busy=true;}
@@ -33,6 +34,22 @@ test('auto transfer is a real chat entry, opening it never starts another workfl
  await waitFor(()=>expect(calls.some(c=>c[0]==='get_auto_transfer_live_state')).toBe(true));
  expect(screen.queryByText(/Учебный прототип/)).toBeNull();
  expect(calls.some(c=>['prepare_task','request_plan','request_analysis','start_auto_transfer'].includes(c[0]))).toBe(false);
+});
+
+test('native mini entry opens one host view, never mounts another observer in the big window',async()=>{
+ const calls=bridge({...state(),mini_window_available:true});render(<App/>);
+ fireEvent.click(await screen.findByText('Автопередача'));
+ await waitFor(()=>expect(calls.some(c=>c[0]==='open_transfer_window')).toBe(true));
+ expect(screen.queryByRole('dialog',{name:'Автопередача'})).toBeNull();
+ expect(calls.some(c=>['get_auto_transfer_live_state','list_auto_transfer_chats','start_acp_pair_live'].includes(c[0]))).toBe(false);
+});
+
+test('mini chat picker request opens existing selector backed by shared cache',async()=>{
+ const calls=bridge({...state(),mini_window_available:true,transfer_selector_request:1});render(<App/>);
+ await screen.findByRole('dialog',{name:'Автопередача'});
+ await waitFor(()=>expect(calls.some(c=>c[0]==='get_transfer_window_state')).toBe(true));
+ expect(calls.some(c=>c[0]==='get_auto_transfer_live_state')).toBe(false);
+ expect(calls.some(c=>c[0].startsWith('start_'))).toBe(false);
 });
 
 test('compact workflow uses the same preparation and one host grant, never auto-starts on view change',async()=>{
@@ -198,6 +215,10 @@ test('report and full logs copy with one click without starting a task',async()=
  try{
   const calls=bridge(state());render(<App/>);
   fireEvent.click(await screen.findByText('Скопировать отчёт'));
+  expect(await screen.findByText('Скопировано')).toBeTruthy();
+  expect(writeText).toHaveBeenCalledWith('TRANSFER_REPORT');
+  expect(calls.filter(x=>x[0]==='copy_auto_transfer_diagnostics')).toHaveLength(1);
+  fireEvent.click(screen.getByText('Отчёт по задаче'));
   expect(await screen.findByText('Отчёт с журналом скопирован')).toBeTruthy();
   expect(writeText).toHaveBeenCalledWith('FULL_REPORT_AND_LOGS');
   fireEvent.click(screen.getByText('Логи'));

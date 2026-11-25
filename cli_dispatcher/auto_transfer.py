@@ -26,12 +26,12 @@ def sha(text: str) -> str:
 
 
 def addressed_command(text: str) -> str | None:
-    """Only a standalone first-line @Cursor header; preserve body exactly."""
+    """Accept a standalone ASCII @Cursor header in any case; preserve the body."""
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
     if not text.startswith('@'):
         return None
-    match = re.fullmatch(r'@Cursor\r?\n([\s\S]+)', text)
+    match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)
     if not match:
         raise ValueError('Нужна строка @Cursor, затем текст. Другие получатели не поддержаны.')
     body = match[1]
@@ -125,7 +125,9 @@ class OfflineAutoTransfer:
 
     def snapshot(self):
         with self.lock:
-            return dict(json.loads(json.dumps(self.data)), transport=getattr(self, 'transport', 'offline'),
+            elapsed=(max(0,(self.data.get('finished_at') or time.time())-self.data['started_at'])
+                     if self.data.get('started_at') else None)
+            return dict(json.loads(json.dumps(self.data)), elapsed_seconds=elapsed, transport=getattr(self, 'transport', 'offline'),
                         live_available=getattr(self, 'live_available', False),
                         gpt_pin=self.gpt.pin, cursor_pin=self.cursor.pin,
                         preview=json.loads(json.dumps(self.preview)), permitted=self.grant is not None)
@@ -167,7 +169,10 @@ class OfflineAutoTransfer:
             self.grant = dict(p, deadline=time.monotonic()+600, floor=floor,
                               baseline=baseline)
             self.data.update(state='watching', recipient='Cursor', error='',
-                             operation_id=operation_id, command_id='', return_text='')
+                             operation_id=operation_id, command_id='', return_text='',
+                             started_at=time.time(), finished_at=None, cursor_started_at=None,
+                             cursor_finished_at=None, cursor_status='pending',
+                             gpt_return_status=None, gpt_return_detail='', closure_outcome=None)
             self.data['seen'] = sorted(set(self.data['seen']+baseline))
             self.data['history'].append(dict(event='owner_consent', operation_id=operation_id))
             self._save()
@@ -209,6 +214,10 @@ class OfflineAutoTransfer:
                 return
             self.journal.mark_adapter_started(op)
             started = True
+            if phase == 'sending_cursor':
+                with self.lock:
+                    self.data.update(cursor_status='running',cursor_started_at=time.time())
+                    self._save()
             if on_adapter_start:
                 on_adapter_start()
 
@@ -236,7 +245,7 @@ class OfflineAutoTransfer:
                     event='gpt_return_held', attempt=op, status=exc.status, detail=exc.detail))
                 self._save()
             if started:
-                self.journal.complete_success(op)
+                self.journal.complete_draft_unconfirmed(op, exc.detail)
             else:
                 self.journal.release_not_attempted(op, exc.detail)
             return op
@@ -260,7 +269,7 @@ class OfflineAutoTransfer:
                     self.data['history'].append(dict(
                         event='gpt_return_unconfirmed', attempt=op, detail=str(exc)))
                     self._save()
-                self.journal.complete_success(op)
+                self.journal.complete_draft_unconfirmed(op, str(exc))
                 return op
             self.grant = None
             with self.lock:
@@ -345,10 +354,37 @@ class OfflineAutoTransfer:
                     if not replies:
                         return self.snapshot()
                     reply = replies[0]
-                    if not reply.text.strip() or len(reply.text.encode('utf-8')) > 20000:
+                    if not reply.text.strip() or (not getattr(self,'local_result_delivery',False) and len(reply.text.encode('utf-8')) > 20000):
                         raise ValueError('Пустой или слишком большой ответ Cursor')
-                    send_args = ('gpt', self.cursor, self.gpt, reply.id + '\n' + reply.text, reply.text,
-                                 'sending_gpt', None)
+                    self.data.update(cursor_status='succeeded',
+                                     cursor_finished_at=self.data.get('cursor_finished_at') or time.time())
+                    if g.get('diagnostic_expected') or getattr(self,'local_result_delivery',False):
+                        if g.get('diagnostic_expected') and reply.text != g['diagnostic_expected']:
+                            raise ValueError('Ответ диагностики не совпал с меткой')
+                        event = dict(event='local_cli_result', operation_id=g['operation_id'],
+                            source_message_id=self.data['command_id'], project=g.get('project'), dispatch=self.data['dispatch'],
+                            text=reply.text)
+                        cursor_result = getattr(self.cursor, 'last_result', None) or {}
+                        if (cursor_result.get('via') == 'agent_p' and cursor_result.get('result_event_verified') is True
+                                and self.data.get('cli_launched_operation_id') == g['operation_id']):
+                            event.update(verified_executor='agent_p', gpt_pin=g['gpt_pin'])
+                        self.data['history'].append(event)
+                        self.data.update(state='complete', recipient='', return_text=reply.text,
+                                         gpt_return_status='local_only',finished_at=time.time())
+                        self.grant = None
+                        if getattr(self,'local_result_delivery',False):
+                            # Persist before any OS side effect. Restart/poll never
+                            # redelivers, even if the process dies during copying.
+                            self.data.update(clipboard_status='attempted',clipboard_error='',
+                                             notification_status='attempted',notification_error='')
+                        self._save()
+                        if getattr(self,'local_result_delivery',False):
+                            send_args=('local',None,None,g['operation_id'],reply.text,None,None)
+                        else:
+                            return self.snapshot()
+                    else:
+                        send_args = ('gpt', self.cursor, self.gpt, reply.id + '\n' + reply.text, reply.text,
+                                     'sending_gpt', None)
             except SendNotAttempted as exc:
                 self.grant = None
                 self.data.update(state='blocked', error=str(exc))
@@ -364,6 +400,15 @@ class OfflineAutoTransfer:
         if send_args is None:
             return self.snapshot()
         kind, source, target, raw, payload, phase, on_start = send_args
+        if kind=='local':
+            from cli_dispatcher.result_delivery import deliver_result
+            status=deliver_result(payload)  # Outside engine lock: Stop stays responsive.
+            with self.lock:
+                if self.data.get('operation_id')==raw:
+                    self.data.update(status)
+                    self.data['history'].append(dict(event='result_delivery',operation_id=raw,**status))
+                    self._save()
+            return self.snapshot()
         try:
             # Do not hold the engine lock across live Cursor CLI / CDP submit.
             dispatch = self._send(source, target, raw, payload, phase, on_adapter_start=on_start)
@@ -377,6 +422,8 @@ class OfflineAutoTransfer:
                     self.grant = None
                 else:
                     self.grant = None
+                if kind == 'gpt':
+                    self.data['finished_at']=time.time()
                 self._save()
         except SendNotAttempted:
             return self.snapshot()

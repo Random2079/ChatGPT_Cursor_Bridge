@@ -109,6 +109,7 @@ class CursorCliProvider:
         workspace: Path | None = None,
         idle_timeout: float | None = None,
         model: str | None = "auto",
+        on_process_start: Callable[[], None] | None = None,
     ) -> TurnResult:
         """Real edit/default agent: omit ``--mode``, model auto, never force/yolo."""
         return self.send(
@@ -124,6 +125,7 @@ class CursorCliProvider:
             idle_timeout=idle_timeout,
             model=(model or "auto").strip() or "auto",
             auto_review=True,
+            on_process_start=on_process_start,
         )
 
     def send(
@@ -141,6 +143,7 @@ class CursorCliProvider:
         idle_timeout: float | None = None,
         model: str | None = None,
         auto_review: bool = False,
+        on_process_start: Callable[[], None] | None = None,
     ) -> TurnResult:
         base = find_agent_cmd()
         if base is None:
@@ -227,18 +230,18 @@ class CursorCliProvider:
         stopped = False
         err: str | None = None
         result_text = ""
+        code = None
         outcome = "ok"
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-        )
+        with host_send_gate.cursor_process_launch(prompt, cwd):
+            if should_stop and should_stop():
+                return TurnResult(text='', stopped=True, outcome='stopped')
+            if on_process_start:
+                on_process_start()
+            proc = subprocess.Popen(
+                cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW,
+            )
         with self._lock:
             self._proc = proc
 
@@ -357,6 +360,7 @@ class CursorCliProvider:
             text=text,
             session_id=chat_id,
             raw_events=events,
+            exit_code=code,
             stopped=stopped,
             error=err if keep_err else None,
             model=reported or UNKNOWN,

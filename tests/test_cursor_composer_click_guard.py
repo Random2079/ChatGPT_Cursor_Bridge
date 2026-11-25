@@ -204,6 +204,41 @@ const result=%s;console.log(JSON.stringify({result,other,selected}));
     assert out['result']['clicked'] and out['selected']==1 and out['other']==0
 
 
+def test_click_refuses_when_owning_panel_absent_from_dom():
+    """A backgrounded agent panel Cursor evicted from the DOM must never fall back to
+    another chat's composer: refuse with panel_absent_from_dom and click nothing."""
+    jsdom=str(Path(__file__).resolve().parents[1]/'desktop_ui'/'node_modules'/'jsdom')
+    script=_click_js('approved task').replace('const cursorPromptPin = null;','const cursorPromptPin = "selected";',1)
+    harness=r'''
+const {JSDOM}=require(%s);
+const d=new JSDOM('<div class="agent-panel-conversation-shell" data-glass-agent-id="other"><div aria-label="Prompt">approved task</div><button aria-label="Send Now">Other</button></div>');
+global.document=d.window.document;
+Object.defineProperty(d.window.HTMLElement.prototype,'offsetWidth',{get:()=>100});
+Object.defineProperty(d.window.HTMLElement.prototype,'innerText',{get(){return this.textContent;}});
+let other=0;document.querySelector('button').onclick=()=>other++;
+const result=%s;console.log(JSON.stringify({result,other}));
+'''%(json.dumps(jsdom),script)
+    out=_node_run(harness)
+    assert out['result']['reason']=='panel_absent_from_dom' and not out['result']['clicked'] and out['other']==0
+
+
+def test_click_sends_to_background_panel_without_foreground_visibility():
+    """The owning pin panel is present but hidden (no layout, like a background agent).
+    The click must still reach its own Send button by pin + exact text."""
+    jsdom=str(Path(__file__).resolve().parents[1]/'desktop_ui'/'node_modules'/'jsdom')
+    script=_click_js('approved task').replace('const cursorPromptPin = null;','const cursorPromptPin = "selected";',1)
+    harness=r'''
+const {JSDOM}=require(%s);
+const d=new JSDOM('<div class="agent-panel-conversation-shell" data-glass-agent-id="selected" style="display:none"><div aria-label="Prompt">approved task</div><button aria-label="Send message">Send</button></div>');
+global.document=d.window.document;
+Object.defineProperty(d.window.HTMLElement.prototype,'innerText',{get(){return this.textContent;}});
+let selected=0;document.querySelector('button').onclick=()=>selected++;
+const result=%s;console.log(JSON.stringify({result,selected}));
+'''%(json.dumps(jsdom),script)
+    out=_node_run(harness)
+    assert out['result']['clicked'] and out['result']['ok'] and out['selected']==1
+
+
 @pytest.mark.parametrize('markup',[
     '<p>first</p><p></p><p>second</p>',  # real extra paragraph must not be normalized away
     '<p>first</p><p>changed</p>',

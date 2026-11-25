@@ -61,51 +61,87 @@ def launch(service, root, *, ready_callback=None,
     def choose_analysis_file():
         result = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=('JSON (*.json)',))
         return result[0] if result else ''
+    from cli_dispatcher.transfer_window import TransferWindowHost
+    def create_transfer_window():
+        mini_dist=dist.with_name('mini.html')
+        if not mini_dist.is_file():
+            raise RuntimeError('Нет сборки мини-окна. Пересоберите React.')
+        # Dynamic create_window is synchronous: before_show would already be over
+        # when it returns. Create a hidden blank view, configure it, then load UI.
+        mini=webview.create_window('Bridge · Автопередача', None, js_api=api,
+            width=330, height=420, min_size=(1,1), text_select=True,
+            frameless=True,easy_drag=False,shadow=True,hidden=True,
+            focus=False, on_top=False, background_color='#0f1013')
+        def prepare_mini():
+            guard(mini)
+            from cli_dispatcher.mini_native import independent
+            independent(mini)
+        if getattr(mini,'native',None) is not None:
+            from System import Action
+            if mini.native.InvokeRequired:mini.native.Invoke(Action(prepare_mini))
+            else:prepare_mini()
+        else:
+            mini.events.before_show += prepare_mini
+        mini.load_url(str(mini_dist))
+        return mini
+    def show_chat_picker():
+        window.show();window.restore()
+    preferences=getattr(service,'data_dir',None)
+    window_host=TransferWindowHost(service,create_transfer_window,show_main=show_chat_picker,
+        preferences=preferences/'mini_window_prefs.json' if preferences else None,
+        background_chrome=service.ensure_transfer_chrome_background if isinstance(service,DesktopService) else None)
+    api=DesktopApi(service,on_ui_ready=reveal,on_choose_folder=choose_folder,
+        on_choose_analysis_file=choose_analysis_file,window_host=window_host)
     window = webview.create_window(title,
-        str(dist), js_api=DesktopApi(service, on_ui_ready=reveal, on_choose_folder=choose_folder,
-            on_choose_analysis_file=choose_analysis_file), width=1100, height=780,
+        str(dist), js_api=api, width=1100, height=780,
         min_size=(600, 450), text_select=True, zoomable=True, hidden=show_when_ready)
-    window.events.closed += lambda: host_closed.set()
+    def main_closed():
+        host_closed.set()
+    window.events.closed += main_closed
 
     def startup_watch():
         if not shown.wait(30) and not host_closed.is_set():
             startup_failed.set()
-            window.destroy()
+            lifetime.finish_exit()
 
     if show_when_ready:
         window.events.before_show += lambda: threading.Thread(target=startup_watch, daemon=True).start()
 
     closing = threading.Event()
 
-    def on_close():
+    def may_exit():
         if not service.get_snapshot()['busy']:
             return True
         if closing.is_set():
             return False
         if window.create_confirmation_dialog('Завершить работу?',
-                'Остановить текущую тестовую задачу и закрыть окно?'):
+                'Остановить текущую задачу и выйти из Bridge?'):
             closing.set()
             service.stop_task(service.operation)
             def wait_close():
                 while service.get_snapshot()['busy']:
                     time.sleep(.1)
-                window.destroy()
+                lifetime.finish_exit()
             threading.Thread(target=wait_close, daemon=True).start()
         return False
-    window.events.closing += on_close
+    from cli_dispatcher.window_lifetime import WindowLifetime, BridgeTray
+    lifetime=WindowLifetime(window,window_host,may_exit)
+    window._bridge_lifetime=lifetime
+    window.events.closing += lifetime.main_closing
     # Only local assets enter this privileged window. Engine-level navigation guard
     # is installed synchronously before the form becomes visible.
-    def guard():
+    def guard(target=None):
+        target=target or window
         # Taskbar identity before the form is shown (AUMID + Relaunch* → pin ≠ pythonw).
         # R2 passes its own apply fn so relaunch never opens R1 fixture.
         try:
             apply = taskbar_apply
             if apply is None:
                 from cli_dispatcher.react_win_taskbar import apply_to_webview_window as apply
-            apply(window, root_dir=Path(__file__).resolve().parent)
+            apply(target, root_dir=Path(__file__).resolve().parent)
         except Exception:
             pass
-        form = window.native
+        form = target.native
         browser = form.browser.webview
         origin = {'value': None}
         def navigating(sender, args):
@@ -118,7 +154,19 @@ def launch(service, root, *, ready_callback=None,
             if not allowed or current != origin['value']:
                 args.Cancel = True
         browser.NavigationStarting += navigating
-    window.events.before_show += guard
+    def prepare_main():
+        guard()
+        from cli_dispatcher.window_behavior import WindowBehavior
+        window._bridge_window_behavior=WindowBehavior(window,window_host)
+        lifetime.tray=BridgeTray(lifetime)
+    window.events.before_show += prepare_main
+    restore_started=threading.Event()
+    def restore_panel_view():
+        if not restore_started.is_set():
+            restore_started.set()
+            try:window_host.restore_view()
+            except Exception as exc:window_host.window_error=str(exc)
+    window.events.loaded += lambda: threading.Thread(target=restore_panel_view,daemon=True).start()
     if ready_callback:
         window.events.loaded += lambda: threading.Thread(target=ready_callback, args=(window,), daemon=True).start()
     try:
@@ -129,6 +177,8 @@ def launch(service, root, *, ready_callback=None,
     finally:
         # Stop active work + flush events before any Chrome teardown.
         host_closed.set()
+        lifetime.dispose()
+        window_host.shutdown()
         if service.busy:
             service.stop_task(service.operation)
             if service.worker is not None:

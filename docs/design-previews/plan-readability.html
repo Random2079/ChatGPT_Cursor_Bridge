@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bridge — три варианта читаемого плана</title>
+<style>
+:root{color-scheme:dark;--bg:#12161c;--paper:#1a2029;--text:#e7ecf3;--muted:#acb8c8;--line:#354151;--soft:#242e3b;--blue:#92c8ff;--blue-bg:#21394e;--amber:#f5cf78;--amber-bg:#3b3320;--font:Consolas,monospace;--size:16px}
+body.light{color-scheme:light;--bg:#edf0f4;--paper:#fafbfd;--text:#202a38;--muted:#526176;--line:#c5ced9;--soft:#e9eef4;--blue:#155b9c;--blue-bg:#deecf9;--amber:#775000;--amber-bg:#fff0c9}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:var(--size)/1.65 var(--font)}
+.wrap{max-width:1560px;margin:auto;padding:32px}header{max-width:840px}h1{font-size:28px;line-height:1.25;margin:8px 0 16px}h2{font-size:23px;line-height:1.35;margin:0 0 12px}h3{font-size:18px;line-height:1.45;margin:0}p{margin:0 0 16px}.muted{color:var(--muted)}.eyebrow{font:600 12px/1.5 "Segoe UI",sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.controls{display:flex;gap:16px 24px;flex-wrap:wrap;align-items:end;margin:24px 0;padding:16px 0;border-block:1px solid var(--line)}
+label{display:flex;flex-direction:column;gap:6px;font:14px/1.4 "Segoe UI",sans-serif;color:var(--muted)}select,button{font:14px/1.4 "Segoe UI",sans-serif;background:var(--paper);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:9px 12px}button{cursor:pointer}button:hover{background:var(--soft)}button[aria-pressed=true]{border-color:var(--blue);color:var(--blue)}:focus-visible{outline:2px solid var(--blue);outline-offset:4px}input[type=range]{width:150px;accent-color:var(--blue)}.switches{display:flex;gap:6px;flex-wrap:wrap}
+.variants{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px;align-items:start}.variant{min-width:0}.variant[hidden]{display:none}.variants.single{grid-template-columns:minmax(0,850px);justify-content:center}.caption{min-height:100px;margin-bottom:16px}.caption strong{display:block;margin:4px 0}.caption p{font-size:14px;line-height:1.5;color:var(--muted)}
+.page{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:28px;min-height:680px}.page p,.page li{overflow-wrap:anywhere}.page .intro{margin-bottom:28px}.page section{margin-bottom:24px}.page small{font:12px/1.5 "Segoe UI",sans-serif;color:var(--muted)}.label{display:block;font:600 12px/1.5 "Segoe UI",sans-serif;letter-spacing:.04em;margin-bottom:6px}.page ul{padding-left:20px;margin:12px 0}.page li{margin:8px 0}.page details{margin-top:20px;border-top:1px solid var(--line);padding-top:12px}.page summary{cursor:pointer;color:var(--muted);font-size:14px}.page details p{font-size:14px;margin:12px 0 0;color:var(--muted)}
+.strict .current{border-left:3px solid var(--text);padding-left:16px}.strict .label{color:var(--muted)}.strict .line{margin-bottom:16px}.strict .line strong{display:block}.strict h2{font-weight:650}
+.colored .tag{display:inline-block;font:600 11px/1.5 "Segoe UI",sans-serif;padding:3px 8px;border-radius:4px;margin-bottom:8px}.tag.blue{background:var(--blue-bg);color:var(--blue)}.tag.amber{background:var(--amber-bg);color:var(--amber)}.tag.gray{background:var(--soft);color:var(--muted)}.colored .current{background:var(--amber-bg);border-radius:6px;padding:16px;margin-inline:-8px}.colored .current h3{color:var(--amber)}.colored .next{border-top:1px solid var(--line);padding-top:16px}.colored .row{margin-bottom:18px}.colored h2{font-weight:650}
+.steps .summary{padding-bottom:20px;border-bottom:1px solid var(--line);margin-bottom:24px}.steps .summary strong{font-size:19px;display:block;margin-top:6px}.rail{list-style:none!important;padding:0!important}.rail>li{padding:0 0 24px 28px;margin:0!important;border-left:1px solid var(--line);position:relative}.rail>li:before{content:"";width:9px;height:9px;background:var(--line);position:absolute;left:-5px;top:8px;border-radius:50%}.rail>li.present:before{background:var(--blue)}.rail>li.current:before{background:var(--amber)}.rail>li:last-child{border-left-color:transparent;padding-bottom:0}.steps .stage{font:600 12px/1.5 "Segoe UI",sans-serif;color:var(--muted);display:block;margin-bottom:6px}.steps .current .stage{color:var(--amber)}.steps .current{padding-left:28px}.steps .sub{font-size:14px;color:var(--muted);margin:8px 0}.steps .mini{padding:12px 16px;background:var(--soft);border-radius:6px;font-size:14px;margin-top:14px}
+footer{margin-top:32px;padding-top:20px;border-top:1px solid var(--line);max-width:900px;font-size:14px;color:var(--muted)}footer strong{color:var(--text)}
+@media(max-width:1100px){.wrap{padding:24px}.variants{gap:16px}.page{padding:20px}}@media(max-width:850px){.variants{grid-template-columns:1fr}.caption{min-height:0}.page{min-height:0}.variant{margin-bottom:16px}h1{font-size:25px}}
+@media print{.controls{display:none}:root{--bg:white;--paper:white;--text:#202a38;--muted:#526176;--line:#c5ced9;--soft:#edf1f5;--blue:#155b9c;--blue-bg:#deecf9;--amber:#775000;--amber-bg:#fff0c9}.variants{display:block}.variant{break-inside:avoid;margin-bottom:32px}.page{min-height:0}.wrap{padding:0}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <div class="eyebrow">Bridge / оформление документа / A · B · C</div>
+ <h1>Понять план за один взгляд</h1>
+ <p class="muted">Три оформления одного фрагмента <b>plan.md</b>. Смысл и статусы одинаковые: код есть, текущий сценарий ещё не принят вживую. Это превью документа, а не новое окно Bridge.</p>
+</header>
+<div class="controls" aria-label="Настройки сравнения">
+ <div class="switches" role="group" aria-label="Вариант">
+  <button data-view="all" aria-pressed="false">Все три</button><button data-view="a" aria-pressed="false">A · Строгий</button><button data-view="b" aria-pressed="false">B · Статусы</button><button data-view="c" aria-pressed="true">C · Этапы</button>
+ </div>
+ <label>Шрифт<select id="font"><option value="ui">Segoe UI — привычный</option><option value="serif">Georgia — книжный</option><option value="mono" selected>Consolas — технический</option></select></label>
+ <label for="size">Размер текста <span><input id="size" type="range" min="15" max="20" value="16"> <output id="size-value" for="size">16 px</output></span></label>
+ <button id="theme" aria-pressed="false">Светлая тема</button>
+</div>
+<main class="variants single" id="variants">
+ <article class="variant" data-variant="a" hidden aria-label="Вариант A — строгий">
+  <div class="caption"><div class="eyebrow">Вариант A</div><strong>Структура и жирный текст</strong><p>Ближе всего к обычному Markdown. Удобно переносить между редакторами.</p></div>
+  <div class="page strict">
+   <div class="intro"><small>Bridge · план · 16 ноября 2026</small><h2>Автопередатчик</h2><p>Убрать ручное копирование заданий из GPT в Cursor.</p></div>
+   <section class="line"><span class="label">РЕАЛИЗОВАНО · НЕ ПРИНЯТО ВЖИВУЮ</span><strong>К2.1–К2.2 · Основа</strong><p>Чтение Main, обнаружение @Cursor, запуск Cursor Auto, журнал и Stop.</p></section>
+   <section class="current"><span class="label">СЕЙЧАС</span><h3>К2.3 · Одна фоновая задача</h3><ul><li><b>Допуск заранее</b> — чат, исполнитель, копия и область.</li><li><b>Запуск без второго клика</b> — только одна новая команда.</li><li><b>Отчёт внутри Bridge</b> — без отправки в GPT.</li></ul></section>
+   <section class="line"><span class="label">БЛИЖАЙШИЙ РЕЗУЛЬТАТ</span><p><b>Разрешил → команда появилась → Cursor запустился сам → отчёт в окне.</b></p></section>
+   <section class="line"><span class="label">ПОТОМ</span><p><b>К2.4</b> · Компактное окно.<br><b>К2.5</b> · Отдельно разрешённая живая приёмка.</p></section>
+   <details><summary>Техника и критерий завершения</summary><p>Точные ID/текст/чат/рабочая копия, один допуск — один запуск. Проверка настоящего provider/gate с fake Popen. Оригинал и черновик GPT сохраняются; повтор uncertain запрещён.</p></details>
+  </div>
+ </article>
+ <article class="variant" data-variant="b" hidden aria-label="Вариант B — цветные статусы">
+  <div class="caption"><div class="eyebrow">Вариант B</div><strong>Цвет обозначает состояние</strong><p>Рекомендуемый: смысл передают короткие слова, цвет помогает быстро найти нужное.</p></div>
+  <div class="page colored">
+   <div class="intro"><small>Bridge · план · 16 ноября 2026</small><h2>Автопередатчик</h2><p>Убрать ручное копирование заданий из GPT в Cursor.</p></div>
+   <section class="row"><span class="tag blue">ЕСТЬ КОД · НЕТ LIVE-ПРИЁМКИ</span><h3>К2.1–К2.2 · Основа</h3><p>Чтение Main, обнаружение @Cursor, запуск Cursor Auto, журнал и Stop.</p></section>
+   <section class="current"><span class="tag amber">СЕЙЧАС</span><h3>К2.3 · Одна фоновая задача</h3><ul><li><b>Допуск заранее</b> — чат, исполнитель, копия и область.</li><li><b>Запуск без второго клика</b> — только одна новая команда.</li><li><b>Отчёт внутри Bridge</b> — без отправки в GPT.</li></ul></section>
+   <section><span class="label">БЛИЖАЙШИЙ РЕЗУЛЬТАТ</span><p><b>Разрешил → команда появилась → Cursor запустился сам → отчёт в окне.</b></p></section>
+   <section class="next"><span class="tag gray">ПОТОМ</span><p><b>К2.4</b> · Компактное окно.<br><b>К2.5</b> · Отдельно разрешённая живая приёмка.</p></section>
+   <details><summary>Техника и критерий завершения</summary><p>Точные ID/текст/чат/рабочая копия, один допуск — один запуск. Проверка настоящего provider/gate с fake Popen. Оригинал и черновик GPT сохраняются; повтор uncertain запрещён.</p></details>
+  </div>
+ </article>
+ <article class="variant" data-variant="c" aria-label="Вариант C — маршрут этапов">
+  <div class="caption"><div class="eyebrow">Вариант C</div><strong>Маршрут с фокусом на текущем</strong><p>Важнее всего видно, где остановились. Подробности открываются по желанию.</p></div>
+  <div class="page steps">
+   <div class="summary"><small>Bridge · план · 16 ноября 2026</small><h2>Автопередатчик</h2><p>Убрать ручное копирование заданий из GPT в Cursor.</p></div>
+   <ol class="rail">
+    <li class="present"><span class="stage">К2.1–К2.2 · ЕСТЬ КОД, НЕТ LIVE-ПРИЁМКИ</span><h3>Основа</h3><p class="sub">Чтение Main, обнаружение @Cursor, запуск Cursor Auto, журнал и Stop.</p></li>
+    <li class="current"><span class="stage">К2.3 · ВЫ ЗДЕСЬ</span><h3>Одна фоновая задача</h3><ul><li><b>Допуск заранее</b> — чат, исполнитель, копия и область.</li><li><b>Без второго клика</b> — одна новая команда.</li><li><b>Отчёт внутри Bridge</b> — без отправки в GPT.</li></ul><div class="mini"><b>Ближайший результат</b><br>Разрешил → команда появилась → Cursor запустился сам → отчёт в окне.</div></li>
+    <li><span class="stage">К2.4–К2.5 · ПОТОМ</span><h3>Окно и живая приёмка</h3><p class="sub">Компактное окно. Затем отдельно разрешённая проверка полного сценария.</p></li>
+   </ol>
+   <details><summary>Техника и критерий завершения</summary><p>Точные ID/текст/чат/рабочая копия, один допуск — один запуск. Проверка настоящего provider/gate с fake Popen. Оригинал и черновик GPT сохраняются; повтор uncertain запрещён.</p></details>
+  </div>
+ </article>
+</main>
+<footer><p><strong>Выбран владельцем: C + Consolas.</strong> Цветом выделен статус, а не каждое важное слово. Если нужен обычный переносимый Markdown — A: жирные заголовки, короткое резюме и свёрнутые подробности. Шрифт и цвет в .md зависят от просмотрщика; это HTML-превью воспроизводит их явно.</p><p>Файл автономный: нет загрузки шрифтов, внешних ресурсов, обращения к Bridge или отправок сообщений. Основной plan.md не изменён.</p></footer>
+</div>
+<script>
+const root=document.documentElement;
+document.querySelectorAll('[data-view]').forEach(button=>button.addEventListener('click',()=>{
+ const chosen=button.dataset.view;
+ document.querySelectorAll('[data-view]').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
+ document.querySelectorAll('[data-variant]').forEach(item=>{item.hidden=chosen!=='all'&&item.dataset.variant!==chosen;});
+ document.getElementById('variants').classList.toggle('single',chosen!=='all');
+}));
+document.getElementById('font').addEventListener('change',event=>{
+ const fonts={ui:'"Segoe UI", sans-serif',serif:'Georgia, serif',mono:'Consolas, monospace'};
+ root.style.setProperty('--font',fonts[event.target.value]);
+});
+document.getElementById('size').addEventListener('input',event=>{
+ root.style.setProperty('--size',event.target.value+'px');document.getElementById('size-value').textContent=event.target.value+' px';
+});
+document.getElementById('theme').addEventListener('click',event=>{
+ const light=document.body.classList.toggle('light');event.target.setAttribute('aria-pressed',String(light));
+ event.target.textContent=light?'Тёмная тема':'Светлая тема';
+});
+</script>
+</body>
+</html>

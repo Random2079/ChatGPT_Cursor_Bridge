@@ -3,12 +3,15 @@ import {ResultAppReview} from './ResultAppReview';
 import {ResultPromotionReview} from './ResultPromotionReview';
 import {AnalysisPanel} from './AnalysisPanel';
 import {CompactPanel} from './CompactPanel';
-import {AutoTransferPanel} from './AutoTransferPanel';
+import {AutoTransferLivePanel} from './AutoTransferLivePanel';
+import {acknowledgeReady} from './connectionTiming';
 type Reply={ok:boolean;data:any;error?:{message:string}};
 declare global {interface Window {pywebview?:{api:Record<string,(...args:any[])=>Promise<Reply>>}}}
 export async function rpc(method:string,...args:any[]){
  const api=window.pywebview?.api;if(!api)throw Error('Python bridge недоступен.');
- const r=await api[method](...args);if(!r.ok)throw Error(r.error?.message||'Ошибка');return r.data;
+ const r=await api[method](...args);if(!r.ok)throw Error(r.error?.message||'Ошибка');
+ if(method==='get_transfer_window_state')acknowledgeReady(r.data,id=>api.connection_ui_ready(id));
+ return r.data;
 }
 const labels:Record<string,string>={draft:'Черновик',complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
 const phases:Record<string,string>={awaiting_plan:'План ждёт вашего одобрения',coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
@@ -147,6 +150,29 @@ export async function copyToClipboard(text:string){
  try{area.select();if(!document.execCommand('copy'))throw Error('Не удалось скопировать. Буфер обмена недоступен.');}
  finally{area.remove();focused?.focus();}
 }
+function TransferReportButton(){
+ const [feedback,setFeedback]=useState('');
+ const [busy,setBusy]=useState(false);
+ useEffect(()=>{
+  if(!feedback)return;
+  const timer=setTimeout(()=>setFeedback(''),5000);
+  return ()=>clearTimeout(timer);
+ },[feedback]);
+ async function copyReport(){
+  setBusy(true);setFeedback('');
+  try{
+   const loaded=document.querySelector<HTMLScriptElement>('script[src*="assets/index-"]')?.src.split('/').pop()||'';
+   const report=await rpc('copy_auto_transfer_diagnostics',loaded);
+   if(!report?.text)throw Error('Пустой отчёт');
+   await copyToClipboard(report.text);
+   setFeedback('Скопировано');
+  }catch(error){setFeedback('Ошибка копирования: '+String(error));}
+  finally{setBusy(false);}
+ }
+ return <div className="report-action"><button className="primary" disabled={busy} onClick={copyReport}>{busy?'Готовлю отчёт…':'Скопировать отчёт'}</button>
+  {feedback&&<span role="status">{feedback}</span>}</div>;
+}
+
 export function App(){
  const dirtyGoal=useRef(false),transportFailed=useRef(false);
  const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState('');
@@ -157,6 +183,15 @@ export function App(){
   if(value){setView(null);setTask(null);setHistory(false);setMenu(false);}}
  const [analysisOpen,setAnalysisOpen]=useState(false);
  const [autoTransferOpen,setAutoTransferOpen]=useState(false);
+ const selectorSeen=useRef(0);
+ useEffect(()=>{
+  const request=snap?.transfer_selector_request||0;
+  if(request>selectorSeen.current){selectorSeen.current=request;setAutoTransferOpen(true);}
+ },[snap?.transfer_selector_request]);
+ function openAutoTransfer(){
+  if(snap?.mini_window_available){void rpc('open_transfer_window').catch(e=>setError(String(e)));}
+  else setAutoTransferOpen(true);
+ }
  const [copied,setCopied]=useState(''),[copying,setCopying]=useState(false);
  const [logs,setLogs]=useState(false),[filter,setFilter]=useState(''),[pending,setPending]=useState(false),[menu,setMenu]=useState(false);
  const [addPath,setAddPath]=useState(''),[adding,setAdding]=useState<AddState|null>(null),[manualAdd,setManualAdd]=useState(false),[history,setHistory]=useState(false);
@@ -297,7 +332,7 @@ export function App(){
  <div className="actions"><button className="primary" disabled={pending||!canProceed} onClick={()=>{confirmId.current ||= crypto.randomUUID();if(scopedFlow){void act('request_plan',preview.preview_id,confirmId.current,true);}else{void act('confirm_start',preview.preview_id,confirmId.current);}}}>{scopedFlow?'Разрешить и запустить':canLaunch?'Подтвердить и запустить':!snap.live_send_armed?'Нет разрешения на отправку':'Устраните причины блокировки'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
  {snap.execution_plan&&<section className="consent" aria-label="План GPT"><h2>План GPT</h2><p><b>Проект:</b> {snap.execution_plan.project}</p><p>{snap.execution_plan.summary}</p>{snap.execution_plan.purpose&&<p><b>Зачем:</b> {snap.execution_plan.purpose}</p>}{snap.execution_plan.expected_result&&<p><b>Ожидаемый результат:</b> {snap.execution_plan.expected_result}</p>}{snap.execution_plan.risks?.length>0&&<div><b>Возможные сложности:</b><ul>{snap.execution_plan.risks.map((r:string,i:number)=><li key={i}>{r}</li>)}</ul></div>}<ol>{snap.execution_plan.steps.map((s:string,i:number)=><li key={i}>{s}</li>)}</ol><p><b>Изменяемые файлы:</b> {snap.execution_plan.files.join(', ')}</p><p><b>Проверка:</b> <code>{snap.execution_plan.test_cmd}</code></p><details><summary>Техническое задание</summary><pre>{snap.execution_plan.instruction||'Подробная инструкция отсутствует в сохранённом плане.'}</pre></details>{snap.execution_plan.owner_reason&&<p role="alert">{snap.execution_plan.owner_reason}</p>}<p>Этот план выходит за текущее разрешение. Одно решение ниже относится только к нему. Остановить отзывает разрешение целиком.</p><div className="actions"><button className="primary" disabled={pending||snap.stopping} onClick={()=>void act('approve_plan',snap.execution_plan.id,snap.operation_id,true)}>Одобрить план и запустить</button><button disabled={pending||snap.stopping} onClick={()=>void act('stop_task',snap.operation_id)}>Отклонить и остановить</button></div></section>}
 </>;
- return <><header><span className="logo" aria-hidden="true"><i/><i/></span><strong>{real?'Bridge · основной':'Bridge'}</strong><button className="view-toggle" aria-pressed={compact} onClick={()=>changeCompact(!compact)}>{compact?'Полный вид':'Компактно'}</button><span className="fixture">{modeBadge(snap)}</span><button disabled={analysisOpen} onClick={()=>setAutoTransferOpen(true)}>Автопередача</button>{!compact&&<button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button>}</header>
+ return <><header><span className="logo" aria-hidden="true"><i/><i/></span><strong>{real?'Bridge · основной':'Bridge'}</strong><button className="view-toggle" aria-pressed={compact} onClick={()=>changeCompact(!compact)}>{compact?'Полный вид':'Компактно'}</button><span className="fixture">{modeBadge(snap)}</span><TransferReportButton/><button disabled={analysisOpen} onClick={openAutoTransfer}>Автопередача</button>{!compact&&<button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button>}</header>
  <div className={compact?'layout compact-layout':'layout'}>{!compact&&<aside className={menu?'open':''}><h2>Мои проекты</h2>
  {snap.analysis_available&&<button onClick={()=>setAnalysisOpen(true)}>Анализ GPT</button>}
  {snap.can_add_projects&&<section className="add-project" aria-label="Добавить проект">{addButton('add-main')}
@@ -337,7 +372,7 @@ export function App(){
  {!selected&&<section className="empty-state"><h2>Подключите проект</h2><ol><li>Нажмите «+ Добавить проект» и выберите папку с кодом — Bridge сделает рабочую копию, оригинал не меняется.</li><li>Опишите задачу.</li><li>Проверьте контекст и разрешите запуск.</li><li>Смотрите результат и принимайте его.</li></ol>{snap.can_add_projects&&<div className="actions">{addButton()}{addBlocked&&<span className="reason">{addBlocked}</span>}</div>}{activeProjects.length>0&&<p className="muted">Уже подключённые проекты — в списке слева.</p>}</section>}
  {selected&&!snap.busy&&!preview&&!view&&<section><p className="task-project">Новая задача для <b>{selected.name}</b></p><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" disabled={pending} value={goal} maxLength={10000} onChange={e=>{goalInit.current=true;setGoal(e.target.value);dirtyGoal.current=true;}}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void prepareCurrent();}}}>{draftMode?'Добавить задачу':scopedFlow?'Подготовить контекст':'Начать работу'}</button>{snap.user_projects_only&&<button disabled={pending||!goal.trim()} onClick={()=>void addDraft()}>Сохранить черновик</button>}<span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {taskConsent}
- {(selected||snap.busy||view||task)&&<section className="work"><div className="heading"><h2>{view?'Задача из истории':'Текущая работа'}</h2><div className="actions">{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}<button disabled={copying} onClick={()=>void copyExport('report')}>Скопировать отчёт</button></div></div>
+ {(selected||snap.busy||view||task)&&<section className="work"><div className="heading"><h2>{view?'Задача из истории':'Текущая работа'}</h2><div className="actions">{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}<button disabled={copying} onClick={()=>void copyExport('report')}>Отчёт по задаче</button></div></div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
  {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.title}</p>{view&&<p>{task.goal}</p>}
  <div className="actions">{task.state==='draft'&&!task.archived&&(task.project_id||task.project)===(selected?.project_id||selected?.path)&&!preview&&<button className="primary" disabled={snap.busy||pending} onClick={()=>{setView(null);void act('prepare_task',snap.selected,task.goal,task.id);}}>Подготовить запуск</button>}
@@ -348,7 +383,7 @@ export function App(){
  <details><summary>Подробная активность агентов</summary><ol className="timeline">{rows.map((e:any,i:number)=><li key={e.seq||i}><small>{e.timestamp?new Date(e.timestamp).toLocaleTimeString():e.ts} {e.source||''}</small><div>{phases[e.summary]||e.summary||e.event}{e.outcome?' · '+(labels[e.outcome]||e.outcome):''}</div>{e.detail&&<p>{e.detail}</p>}</li>)}</ol></details>
  {!rows.length&&!task&&<p className="muted">Этапы появятся после начала работы. Активность не имитируется.</p>}
  {task?.reports?.length>0&&<section aria-label="Итоговый отчёт"><h2>Результат</h2>{task.result_summary&&<><p><b>Что сделано:</b> {task.result_summary.done}</p><p><b>Что проверено:</b> {task.result_summary.checked}</p><p><b>Проблемы:</b> {task.result_summary.issues||'Не отмечены'}</p><p><b>Где результат:</b> {task.result_summary.result_path}</p>{task.result_summary.source_origin&&<p><b>Оригинал:</b> {task.result_summary.source_origin}</p>}<p><b>Готово к переносу в оригинал:</b> {task.result_summary.ready_to_promote?'Да':'Нет'}{task.result_summary.promote_note?' — '+task.result_summary.promote_note:''}</p></>}{task.reports.map((r:any,i:number)=><details key={i}><summary>{r.kind}</summary><pre>{r.text}</pre></details>)}</section>}</section>}</>}</main></div>
- {autoTransferOpen&&<AutoTransferPanel call={rpc} onClose={()=>setAutoTransferOpen(false)}/>}
+ {autoTransferOpen&&<AutoTransferLivePanel call={rpc} onClose={()=>setAutoTransferOpen(false)} sharedPolling={!!snap?.mini_window_available}/>}
  {analysisOpen&&<AnalysisPanel call={rpc} initialPin={snap.chrome_session_id} onClose={()=>setAnalysisOpen(false)}/>}
  {history&&<div className="scrim" aria-hidden="true" onClick={()=>setHistory(false)}/>}
  {history&&<dialog open className="drawer" aria-label="История задач"><div className="heading"><h2>История задач · {selected?.name}</h2><button autoFocus onClick={()=>setHistory(false)}>Закрыть</button></div>

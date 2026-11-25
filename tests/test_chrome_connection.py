@@ -142,3 +142,13 @@ def test_login_window_only_opens_after_explicit_call_for_owned_profile(monkeypat
     monkeypatch.setattr(c,'owns_bridge_endpoint',lambda *a:False)
     with pytest.raises(ValueError):connection.show_login()
     assert calls==[9222]
+
+def test_creation_receipt_bound_to_browser_profile_and_port(monkeypatch,tmp_path):
+    from bridge.cdp import launch
+    monkeypatch.setattr(launch,'_created_bridge_tab',dict(port=9222,
+        profile=str(tmp_path.resolve()),browser_ws='ws://new-browser',
+        target_id='created',url='https://chatgpt.com/c/main'))
+    assert launch.created_bridge_tab(9222,tmp_path,'ws://new-browser')['target_id']=='created'
+    assert launch.created_bridge_tab(9222,tmp_path,'ws://old-browser') is None
+    assert launch.created_bridge_tab(9223,tmp_path,'ws://new-browser') is None
+    assert launch.created_bridge_tab(9222,tmp_path/'other','ws://new-browser') is None

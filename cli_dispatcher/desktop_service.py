@@ -22,6 +22,7 @@ from cli_dispatcher.session_store import SessionStore
 from cli_dispatcher.result_launch import ResultApps
 from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness, infrastructure_ready
 from cli_dispatcher.task_plan import host_plan_verdict, scope_key, validate_plan
+from cli_dispatcher.connection_metrics import connection_trace, measured_lock, stage, public_trace
 
 
 def task_title(goal: str) -> str:
@@ -97,6 +98,13 @@ class TrackedProvider:
             self.condition.wait_for(lambda: self.active == 0)
 
 
+def _read_gpt_status(gpt, timeout):
+    """Status poll may bound the focus wait. A send still calls read() with the default."""
+    if timeout is None:
+        return gpt.read()
+    return gpt.read(timeout=timeout)
+
+
 class DesktopService:
     def __init__(self, data_dir: Path, projects: list[Path], provider_factory, test_cmd: str,
                  *, prepare=prepare_project, runner_factory=ProjectLoopRunner,
@@ -106,7 +114,6 @@ class DesktopService:
                  supports_task_permissions=False, analysis_offline_provider=None, analysis_probe=None):
         self.data_dir = data_dir
         self.analysis = None
-        self.auto_transfer_demo = None
         self.auto_transfer_live = None
         self.acp_live = None
         self.acp_pair = None
@@ -1178,6 +1185,7 @@ class DesktopService:
             return self._get_analysis().get_result(operation_id)
 
     def _get_auto_transfer_live(self):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         if self.closed or self.is_fixture:
             raise ValueError('Настоящая автопередача доступна только в основном Bridge')
         if self.auto_transfer_live is None:
@@ -1202,118 +1210,18 @@ class DesktopService:
                 sessions_paths=(self.sessions.path,LEGACY_SESSIONS))
         return self.auto_chat_catalog
 
+    def restore_selected_chrome(self, fallback_pin, port=9222, *, cancelled=lambda: False):
+        """Project Chrome only. Auto-transfer does not choose this tab."""
+        from cli_dispatcher.chrome_connection import connect_chrome_readonly
+        return connect_chrome_readonly(fallback_pin, port, cancelled=cancelled)
+
     def list_auto_transfer_chats(self, refresh=False):
+        """Saved labels only. Auto-transfer does not attach to service Chrome."""
         with self.lock:
-            catalog=self._get_auto_chat_catalog()
-        # CDP discovery may be slow; never hold the service/Stop lock across it.
-        if self._cursor_transport()=='acp':
-            view=catalog.refresh_auto(include_cursor=False) if refresh=='auto' else catalog.refresh(include_cursor=False) if refresh else catalog.view()
-            return dict(view,cursor=[],errors=[e for e in view['errors'] if not e.startswith('Cursor CDP')])
-        return catalog.refresh_auto() if refresh == 'auto' else catalog.refresh() if refresh else catalog.view()
+            return self._get_auto_chat_catalog().view()
 
     def auto_connect_auto_transfer_chats(self, gpt_key='', cursor_key=''):
-        """Read-only binding only. Never authorizes or resumes a delivery."""
-        from cli_dispatcher.auto_transfer_chats import ChatUnavailable
-        with self.lock:
-            self._ensure_idle()
-            if self.preview or self.analysis_preview or self.is_fixture:
-                raise ValueError('Закройте подготовку другого режима; нужны настоящие чаты Bridge')
-            if self._cursor_transport()=='acp':
-                self._acp_source_guard()
-                from cli_dispatcher.desktop_r2 import LEGACY_SESSIONS, inspect_legacy_chrome_guard
-                requested_pin=str(gpt_key).split(':')[1] if str(gpt_key).startswith('gpt:') else ''
-                if not requested_pin:raise ValueError('Выберите точный GPT-чат')
-                for path in (self.sessions.path,LEGACY_SESSIONS):
-                    guard=inspect_legacy_chrome_guard(requested_pin,sessions_path=path)
-                    if not guard['ok'] or guard['blocked']:raise ValueError('GPT pending/uncertain блокирует смену чата')
-                catalog=self._get_auto_chat_catalog()
-                target,pin=catalog.open_gpt(gpt_key,auto_start=True) if gpt_key else (None,None)
-                opened=target.partition(':')[2] if target else None
-                self.auto_transfer_binding=dict(selected_gpt_key=gpt_key,selected_cursor_key='',
-                    opened_gpt_target_id=opened,selected_gpt_pin=pin,confirmed_gpt_pin=None)
-                if self.auto_transfer_live:
-                    self.auto_transfer_live.close()
-                    self.auto_transfer_live=None
-                if self.acp_pair:
-                    self.acp_pair.close()
-                    self.acp_pair=None
-                if target and pin:
-                    try:
-                        result=self._connect_acp_pair(opened,pin)
-                        self.auto_transfer_binding['confirmed_gpt_pin']=pin
-                    except Exception as exc:
-                        self.auto_transfer_binding.update(connection_state='error',connection_error=str(exc),
-                            connection_error_domain='gpt')
-                        result=self._get_acp_source_state()
-                        result.update(error=str(exc),connection_error=str(exc))
-                        return dict(result,chat_list=catalog.view(),selection=dict(gpt_key=gpt_key,cursor_key=''))
-                else:
-                    result=self._get_acp_source_state()
-                return dict(result,chat_list=catalog.view(),selection=dict(gpt_key=gpt_key,cursor_key=''))
-            catalog=self._get_auto_chat_catalog()
-            old=self._get_auto_transfer_live()
-            if gpt_key:
-                requested_pin=str(gpt_key).split(':')[1] if str(gpt_key).startswith('gpt:') else ''
-                if not requested_pin or old.legacy_check(requested_pin) is not True:
-                    raise ValueError('У выбранного GPT-чата pending/uncertain или непроверенный журнал; переход запрещён')
-            state_path=self.data_dir / 'auto_transfer_cdp' / 'state.json'
-            if state_path.is_file():
-                saved=json.loads(state_path.read_text(encoding='utf-8'))
-                if saved.get('state') not in ('idle','complete','stopped'):
-                    raise ValueError('Сохранённая передача не завершена: смена чатов запрещена')
-            if old:
-                if old.journal.find_blocking_operation():
-                    raise ValueError('Journal содержит pending/uncertain: автоматическая перепривязка запрещена')
-                snap=old.snapshot()
-                if snap.get('permitted') or snap.get('state') in (
-                        'uncertain','paused_restart','blocked','finalizing_unsent','sending_cursor','waiting_cursor','sending_gpt'):
-                    raise ValueError('Незавершённая или заблокированная передача: автоматическая перепривязка запрещена')
-                same=(gpt_key=='gpt:'+str(snap.get('gpt_pin'))+':'+str(snap.get('gpt_target_id')) and
-                    cursor_key=='cursor-chat:'+str(snap.get('cursor_target_id'))+':'+str(snap.get('cursor_pin')))
-                if not same or snap.get('error'):
-                    old.close();self.auto_transfer_live=None;old=None
-            self.auto_transfer_binding=dict(selected_gpt_key=gpt_key,selected_cursor_key=cursor_key,
-                opened_gpt_target_id=None,confirmed_gpt_pin=None,confirmed_cursor_pin=None,connection_state='loading',connection_error='')
-            connection_phase='gpt'
-            try:
-                gpt_target,gpt_pin=catalog.open_gpt(gpt_key,auto_start=True) if gpt_key else (None,None)
-                self.auto_transfer_binding.update(opened_gpt_target_id=gpt_target.partition(':')[2] if gpt_target else None,
-                    confirmed_gpt_pin=gpt_pin,connection_state='gpt_ready' if gpt_target else 'cursor_ready')
-                connection_phase='cursor'
-                cursor_target,cursor_pin=catalog.choose_cursor(cursor_key) if cursor_key else (None,None)
-                self.auto_transfer_binding.update(confirmed_cursor_pin=cursor_pin)
-                connection_phase='pair'
-                if not gpt_target or not cursor_target:
-                    if old:
-                        old.close();self.auto_transfer_live=None
-                    return dict(state='disconnected',**self.auto_transfer_binding,
-                        chat_list=catalog.view(),preview=None,live_available=False,
-                        selection=catalog.view().get('selected',dict(gpt_key=gpt_key,cursor_key=cursor_key)))
-                if old and old.gpt and old.cursor and not snap.get('error') and (
-                        snap.get('observing') or snap.get('preview')) and (
-                        snap.get('gpt_target_id')==gpt_target.partition(':')[2] and
-                        snap.get('cursor_target_id')==cursor_target.partition(':')[2] and
-                        snap.get('gpt_pin')==gpt_pin and snap.get('cursor_pin')==cursor_pin):
-                    result=snap  # Keep baseline and unapproved preview intact.
-                else:
-                    if old:
-                        old.close();self.auto_transfer_live=None
-                    result=self._get_auto_transfer_live().connect(gpt_target,cursor_target,expected_cursor_pin=cursor_pin)
-                self.auto_transfer_binding.update(connection_state='available')
-                return dict(result,**self.auto_transfer_binding,chat_list=catalog.view(),selection=dict(
-                    gpt_key='gpt:'+gpt_pin+':'+gpt_target.partition(':')[2],cursor_key=cursor_key,gpt_pin=gpt_pin,cursor_pin=cursor_pin))
-            except ChatUnavailable as exc:
-                if self.auto_transfer_live:
-                    self.auto_transfer_live.close();self.auto_transfer_live=None
-                self.auto_transfer_binding.update(confirmed_gpt_pin=None,connection_state=exc.state,connection_error=str(exc))
-                return dict(state='disconnected',**self.auto_transfer_binding,error=str(exc),
-                    preview=None,live_available=False,chat_list=catalog.view())
-            except Exception as exc:
-                if self.auto_transfer_live:
-                    self.auto_transfer_live.close();self.auto_transfer_live=None
-                self.auto_transfer_binding.update(connection_state='error',connection_error=str(exc),connection_error_domain=connection_phase)
-                if connection_phase!='cursor':self.auto_transfer_binding.update(confirmed_gpt_pin=None,confirmed_cursor_pin=None)
-                raise
+        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
 
     def add_auto_transfer_chat(self, url, title=''):
         with self.lock:
@@ -1329,11 +1237,11 @@ class DesktopService:
         return self.auto_connect_auto_transfer_chats(gpt_key,cursor_key)
 
     def propose_gpt_chat_rebind(self):
-        with self.lock:
-            return self._propose_gpt_chat_rebind()
+        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
 
     def _propose_gpt_chat_rebind(self):
         """List other open Bridge chats. Does not change the saved pin or send."""
+        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
         from cli_dispatcher.auto_transfer_chats import ChatUnavailable
         from cli_dispatcher.gpt_rebind import INSTRUCTION, discover_rebind
         catalog=self._get_auto_chat_catalog()
@@ -1347,11 +1255,11 @@ class DesktopService:
         return dict(found, current_pin=current, project=project, live_available=False, acp_live_armed=False)
 
     def confirm_gpt_chat_rebind(self, pin, target_id):
-        with self.lock:
-            return self._confirm_gpt_chat_rebind(pin, target_id)
+        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
 
     def _confirm_gpt_chat_rebind(self, pin, target_id):
         """Replace the saved GPT pin. Live Send stays disarmed; drafts are not copied."""
+        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
         from cli_dispatcher.gpt_rebind import discover_rebind
         if not isinstance(pin, str) or not isinstance(target_id, str) or not pin or not target_id:
             raise ValueError('Выберите чат из списка')
@@ -1455,10 +1363,7 @@ class DesktopService:
                 self.auto_transfer_live=None
 
     def discover_auto_transfer(self):
-        if self._cursor_transport()=='acp':
-            return self.list_auto_transfer_chats('auto')
-        from cli_dispatcher.auto_transfer_cdp import CdpAutoTransfer
-        return CdpAutoTransfer.discover()
+        return self.list_auto_transfer_chats(False)
 
     def connect_auto_transfer_live(self, gpt_key, cursor_key):
         with self.lock:
@@ -1469,71 +1374,84 @@ class DesktopService:
                 raise ValueError('Сначала отмените preview другого режима')
             return self._get_auto_transfer_live().connect(gpt_key, cursor_key)
 
-    def get_auto_transfer_live_state(self):
+    def _transfer_source(self):
+        from cli_dispatcher.transfer_source import read_source
+        return read_source(self.data_dir / 'transfer_source.json')
+
+    def _extension_config(self):
+        return Path(__file__).resolve().parents[1] / 'work' / 'chrome-handoff-install' / 'config.json'
+
+    def _extension_poll(self):
+        from cli_dispatcher.transfer_source import extension_poll, inbox_view
+        return extension_poll(inbox_view(self._extension_config()))
+
+    def select_transfer_source(self, source):
+        """The only source is the extension. The argument is ignored."""
+        from cli_dispatcher.transfer_source import write_source
         with self.lock:
-            if self._cursor_transport()=='acp':
-                return self._get_acp_pair_state()
-            lane = self._get_auto_transfer_live()
-            if not self.busy:
-                lane.observe()  # Read-only; no grant, submit or target activation.
-            result=lane.snapshot()
-            saved_path=self.data_dir / 'auto_transfer_cdp' / 'state.json'
-            if not lane.engine and saved_path.is_file():
-                saved=json.loads(saved_path.read_text(encoding='utf-8'))
-                if saved.get('state') in ('uncertain','paused_restart','blocked','finalizing_unsent','stopped'):
-                    result.update(saved,preview=None,permitted=False,live_available=False,observing=False)
-            if self.auto_transfer_binding:
-                binding=self.auto_transfer_binding
-                if lane.error and not self.busy:
-                    domain=getattr(lane,'error_domain','pair')
-                    if domain=='baseline':
-                        binding.update(connection_state='available',connection_error='',connection_error_domain='baseline')
-                    else:
-                        binding.update(confirmed_cursor_pin=None,connection_state='error',connection_error=lane.error,connection_error_domain=domain)
-                        if domain!='cursor':binding['confirmed_gpt_pin']=None
-                # The source-only route has no Cursor engine; keep and revalidate its
-                # exact target instead of falling back to the Project Loop's default pin.
-                if not self.busy and binding.get('confirmed_gpt_pin') and (not lane.engine or lane.engine.preview):
-                    try:
-                        catalog=self._get_auto_chat_catalog();catalog.ensure_profile()
-                        from bridge.cdp.discover import list_chatgpt_chats
-                        target=next((t for t in list_chatgpt_chats(9222)
-                            if t.target_id==binding['opened_gpt_target_id']),None)
-                        if target is None:raise ValueError('Выбранная GPT-вкладка закрыта')
-                        from cli_dispatcher.auto_transfer_chats import chat_link
-                        if chat_link(target.url)[0]!=binding['confirmed_gpt_pin']:
-                            raise ValueError('URL выбранного GPT target сменил pin')
-                        snap=catalog._probe(target)
-                        if snap.get('auth_required') or not snap.get('ok') or snap.get('pin')!=binding['confirmed_gpt_pin']:
-                            raise ValueError('Выбранный GPT pin/composer не подтверждён: '+str(snap.get('reason','pin_mismatch')))
-                        if snap.get('draft') or snap.get('streaming'):
-                            raise ValueError('В выбранном GPT-чате черновик или незавершённый ответ')
-                    except Exception as exc:
-                        binding.update(confirmed_gpt_pin=None,connection_state='error',connection_error=str(exc))
-                result.update(binding)
-                if binding.get('connection_error'):
-                    result.update(error=binding['connection_error'],live_available=False,preview=None,observing=False)
-            result=dict(result, project_busy=self.busy and (
-                not lane.engine or self.operation != lane.engine.data.get('operation_id')))
-            result.update(cursor_transport=self._cursor_transport(), acp_live_armed=False, acp_resume_verified=False,
-                          acp_live=self._acp_live_view())
-            if result['cursor_transport']=='acp':
-                result['live_available']=False
-            return self._with_unsent_kind(result)
+            write_source(self.data_dir / 'transfer_source.json', 'extension')
+            return self._extension_poll()
+
+    def _dispatch_extension_inbox(self):
+        """Deliver one captured command only while a one-shot permit is already armed."""
+        from cli_dispatcher.automatic_send_auth import status
+        if status().get('mode') != 'once':
+            return 'disarmed'
+        config_path = self._extension_config()
+        if not config_path.is_file():
+            return 'no_inbox'
+        import json
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        pin, inbox = config.get('pin'), config.get('inbox')
+        if not isinstance(pin, str) or not isinstance(inbox, str) or not Path(inbox).is_file():
+            return 'no_inbox'
+        from bridge.send_journal import SendJournal, get_journal_path
+        from experiments.chrome_handoff.bridge_gate import dispatch_once
+        from experiments.chrome_handoff.native_store import NativeStore
+        store = NativeStore(inbox, pin)
+        with store.connect() as db:
+            ids = [row['id'] for row in db.execute(
+                "SELECT id FROM events WHERE state='captured' ORDER BY id")]
+        if not ids:
+            return 'idle'
+        cursor = self._automatic()
+        journal = SendJournal(get_journal_path())
+        ledger = self.data_dir / 'delivery_seen.json'
+        result = 'idle'
+        for event_id in ids:
+            if status().get('mode') != 'once':
+                break
+            result = dispatch_once(
+                store, event_id, cursor, journal=journal, ledger=ledger,
+                owner_live_go=True, approved_event_id=event_id)
+        return result
+
+    def get_auto_transfer_live_state(self, *, status_timeout=None):
+        with self.lock:
+            busy = bool(self.busy)
+            state = self._extension_poll()
+        state['project_busy'] = busy
+        state['dispatch'] = 'project_busy' if busy else self._dispatch_extension_inbox()
+        return state
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
-        with self.lock:
-            memory=self._diagnostic_memory()
-            transport=self._cursor_transport()
-        from bridge.send_journal import get_journal_path
-        from cli_dispatcher.auto_transfer_diagnostics import collect_auto_transfer_report
-        text=collect_auto_transfer_report(
-            self.data_dir, get_journal_path(), ui_build=str(ui_build or ''),
-            transport=transport, memory=memory,
-            list_targets=self._diagnostic_targets, agent_present=self._diagnostic_agent)
-        return {'text': text}
+        state = self._extension_poll()
+        ext = state.get('extension') or {}
+        recording = bool(ext.get('recording') and ext.get('pin_match'))
+        lines_out = [
+            'Автопередача: расширение Chrome',
+            'Запись: ' + ('да' if recording else 'нет'),
+            'Захвачено: ' + str(ext.get('captured') or 0),
+            'Ожидает: ' + str(ext.get('pending') or 0),
+            'Не подтверждено: ' + str(ext.get('uncertain') or 0),
+            'Команды читает обычный Chrome. Служебный Chrome для автопередачи не используется.',
+            'Отправка только после отдельного разрешения одной команды.',
+            'Сборка: ' + str(ui_build or ''),
+        ]
+        return {'text': '\n'.join(lines_out)}
 
     def _diagnostic_memory(self):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         binding={key: value for key, value in dict(self.auto_transfer_binding or {}).items()
                  if key in ('confirmed_gpt_pin','selected_gpt_pin','opened_gpt_target_id','selected_gpt_key')}
         live=self._acp_live_view()
@@ -1545,6 +1463,10 @@ class DesktopService:
         lane=self.auto_transfer_live
         if self._cursor_transport()=='acp' and pair is not None:
             order=getattr(pair, 'ordering_status', None)
+            if hasattr(pair,'observer_ready'):
+                if order in ('idle','ready'):order='ready' if pair.observer_ready() else 'not_observed'
+                elif order=='unproven':order='ordering_unproven'
+                elif order=='watching_required':order='baseline_required'
             anchor=getattr(pair, 'anchor', None)
             error=str(getattr(pair, 'error', '') or '')
         elif lane is not None:
@@ -1562,12 +1484,105 @@ class DesktopService:
             error=str(getattr(lane, 'error', '') or '')
         engine=getattr(pair,'engine',None)
         history=engine.data.get('history',[]) if engine else None
+        from cli_dispatcher.auto_transfer_diagnostics import build_automatic_path
         return dict(binding=binding, ordering_status=order, anchor=anchor, error=error, acp_live=safe_live,
                     consent_rpc=getattr(self,'_last_acp_consent_rpc',None),
                     consent_operation_ids=([h.get('operation_id') for h in history
-                        if h.get('event')=='owner_consent'] if history is not None else None))
+                        if h.get('event')=='owner_consent'] if history is not None else None),
+                    network=pair.network_diagnostics() if pair is not None and hasattr(pair, 'network_diagnostics') else None,
+                    automatic_path=build_automatic_path(self._automatic_path_raw(pair)))
+
+    def _automatic_path_raw(self, pair):
+        """Read live objects only. Does not verify Cursor, arm a send, or open a socket."""
+        raw = {}
+        if pair is None or not hasattr(pair, 'generation_listener'):
+            raw['listener_active'] = None
+            raw['server_ok_at'] = None
+            raw['server_error'] = None
+        else:
+            listener = pair.generation_listener
+            if listener is None:
+                raw['listener_active'] = False
+                raw['server_ok_at'] = None
+                raw['server_error'] = None
+            else:
+                listening = getattr(listener, 'listening', None)
+                ok_at = getattr(listener, '_server_ok_at', None)
+                error = getattr(listener, '_server_error', None)
+                raw['listener_active'] = listening if isinstance(listening, bool) else None
+                raw['server_ok_at'] = ok_at if isinstance(ok_at, str) else None
+                raw['server_error'] = error if isinstance(error, str) else None
+        if pair is None or not hasattr(pair, '_network_feed'):
+            raw['listener_ready'] = None
+        else:
+            feed = pair._network_feed
+            if feed is None:
+                raw['listener_ready'] = False
+            else:
+                ready = getattr(feed, 'ready', None)
+                err = getattr(feed, 'error', '')
+                if isinstance(ready, bool) and isinstance(err, str):
+                    raw['listener_ready'] = bool(ready and not err)
+                else:
+                    raw['listener_ready'] = None
+        raw['listener_error'] = self._listener_error(pair)
+        if pair is None or not hasattr(pair, '_conversation_floor'):
+            raw['floor'] = None
+        else:
+            floor = pair._conversation_floor
+            ids = getattr(floor, 'ids', None) if floor is not None else None
+            raw['floor'] = isinstance(ids, set) and len(ids) > 0
+        raw['delivery_stage'] = self._seen_text(pair, '_network_dispatch_result')
+        raw['delivery_result'] = self._seen_text(pair, '_network_delivery_result')
+        raw['refusal_reason'] = self._seen_text(pair, '_network_refusal_reason')
+        cursor = getattr(self, '_automatic_cursor', None)
+        raw['cursor_present'] = cursor is not None
+        if cursor is None:
+            raw['cursor_reason'] = raw['cursor_available'] = raw['cursor_pin'] = None
+        else:
+            raw['cursor_reason'] = getattr(cursor, 'reason', None)
+            raw['cursor_available'] = getattr(cursor, 'available', None)
+            raw['cursor_pin'] = getattr(cursor, 'pin', None)
+        try:
+            from cli_dispatcher.automatic_send_auth import status
+            raw['send_mode'] = status().get('mode')
+        except Exception:
+            raw['send_mode'] = None
+        return raw
+
+    @staticmethod
+    def _listener_error(pair):
+        if pair is None or (not hasattr(pair, '_network_feed') and not hasattr(pair, '_network_error_type')):
+            return None
+        chosen = ''
+        known = False
+        if hasattr(pair, '_network_feed'):
+            feed = pair._network_feed
+            if feed is None:
+                known = True
+            else:
+                err = getattr(feed, 'error', None)
+                if isinstance(err, str):
+                    known = True
+                    if err.isidentifier():
+                        chosen = err
+        if hasattr(pair, '_network_error_type'):
+            net = getattr(pair, '_network_error_type')
+            if isinstance(net, str):
+                known = True
+                if not chosen and net.isidentifier():
+                    chosen = net
+        return chosen if known else None
+
+    @staticmethod
+    def _seen_text(pair, name):
+        if pair is None or not hasattr(pair, name):
+            return None
+        value = getattr(pair, name)
+        return value if isinstance(value, str) else None
 
     def _diagnostic_targets(self):
+        raise ValueError('Служебный Chrome не используется автопередачей.')
         from bridge.cdp.discover import list_chatgpt_chats
         return list_chatgpt_chats(9222)
 
@@ -1575,7 +1590,34 @@ class DesktopService:
         from cli_dispatcher.providers.cursor_cli import find_agent_cmd
         return bool(find_agent_cmd())
 
+    def _transfer_chrome_visibility(self):
+        if not hasattr(self,'_transfer_chrome_windows'):
+            from bridge.cdp.window_visibility import BridgeChromeVisibility
+            self._transfer_chrome_windows=BridgeChromeVisibility()
+        return self._transfer_chrome_windows
+
+    def ensure_transfer_chrome_background(self, state):
+        raise ValueError('Служебный Chrome не используется автопередачей.')
+        if self.is_fixture:return dict(status='fixture',error='')
+        windows=self._transfer_chrome_visibility()
+        pin,target=state.get('confirmed_gpt_pin'),state.get('opened_gpt_target_id')
+        if not pin or not target or state.get('error') or self.busy:
+            return dict(windows.status)
+        from cli_dispatcher.acp_readiness import probe_gpt
+        return windows.ensure_hidden(pin,target,lambda:probe_gpt(pin,target))
+
+    def show_transfer_chrome(self):
+        raise ValueError('Служебный Chrome не используется автопередачей.')
+        return self._transfer_chrome_visibility().show()
+
+    def hide_transfer_chrome(self):
+        raise ValueError('Служебный Chrome не используется автопередачей.')
+        windows=self._transfer_chrome_visibility();windows.allow_background()
+        state=self._get_acp_source_state()
+        return self.ensure_transfer_chrome_background(state)
+
     def _acp_source_guard(self):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         lane=self.auto_transfer_live
         if lane and ((lane.worker and lane.worker.is_alive()) or (lane.auth and not lane.auth.revoked)
                      or (lane.engine and (lane.engine.grant or lane.engine.data.get('state') not in ('idle','complete','stopped')))):
@@ -1638,7 +1680,107 @@ class DesktopService:
             return client
         return factory
 
+    def _automatic(self):
+        cursor = getattr(self, '_automatic_cursor', None)
+        if cursor is None:
+            from cli_dispatcher.automatic_cursor import AutomaticCursor
+            cursor = AutomaticCursor(self.data_dir / 'automatic_cursor.json')
+            self._automatic_cursor = cursor
+        cursor.timing_sink = lambda stage, **fields: self.events.append(
+            '', 'automatic_timing', stage, **fields)
+        return cursor
+
+    def _bind_automatic_cursor(self, cursor):
+        pair = getattr(self, 'acp_pair', None)
+        if pair is None:
+            return
+        bind = getattr(cursor, 'bind', None)
+        if callable(bind):
+            bind(getattr(pair, 'cancel', None))
+        choose = getattr(pair, 'select_automatic_cursor', None)
+        if callable(choose):
+            choose(cursor if cursor.available else None)
+
+    def automatic_cursor_view(self):
+        """Read the current Cursor identity independently of the GPT observer."""
+        cursor = self._automatic()
+        if cursor.pin and not self.busy and not cursor._busy:
+            try:
+                cursor.verify()
+            except Exception:
+                cursor.available = False
+                cursor.reason = 'cdp_down'
+                cursor.checked = True
+        elif not cursor.checked:
+            cursor.checked = True
+        self._bind_automatic_cursor(cursor)
+        return cursor.view()
+
+    def list_automatic_cursor_chats(self):
+        cursor = self._automatic()
+        try:
+            cursor.refresh_list()
+            cursor.checked = True
+            if cursor.pin:
+                cursor._apply(cursor.rows)
+            else:
+                cursor.available = False
+                cursor.reason = 'not_selected'
+        except Exception:
+            cursor.rows = []
+            cursor.available = False
+            cursor.reason = 'cdp_down'
+            cursor.checked = True
+        self._bind_automatic_cursor(cursor)
+        return cursor.view()
+
+    def select_automatic_cursor_chat(self, key):
+        """Save one existing Cursor chat. Does not change the GPT pin, baseline or journal."""
+        if self.busy:
+            raise ValueError('Смена чата запрещена, пока Bridge занят')
+        cursor = self._automatic()
+        cursor.select('' if key is None else key)
+        self._bind_automatic_cursor(cursor)
+        return cursor.view()
+
+    def arm_automatic_send_once(self):
+        """Explicit one automatic attempt. Does not arm Live Send or write pin, baseline, or journal."""
+        if self.busy:
+            raise ValueError('Разрешение запрещено, пока Bridge занят')
+        from cli_dispatcher.automatic_send_auth import arm_once
+        arm_once()
+        return self.automatic_cursor_view()
+
+    def arm_automatic_send(self):
+        """Explicit permanent automatic send. Not exposed to JavaScript. Stop turns it off."""
+        if self.busy:
+            raise ValueError('Разрешение запрещено, пока Bridge занят')
+        from cli_dispatcher.automatic_send_auth import arm_on
+        arm_on()
+        return self.automatic_cursor_view()
+
+    def stop_automatic_send(self):
+        """User Stop for automatic sends. Does not rewrite the GPT baseline or the journal."""
+        from cli_dispatcher.automatic_send_auth import stop
+        stop()
+        return self.automatic_cursor_view()
+
+    def _attach_automatic_cursor(self, pair):
+        try:
+            cursor = self._automatic()
+            if cursor.pin and cursor.reason != 'same_chat':
+                cursor.verify()
+            cursor.bind(getattr(pair, 'cancel', None))
+            choose = getattr(pair, 'select_automatic_cursor', None)
+            if callable(choose):
+                choose(cursor if cursor.available else None)
+        except Exception:
+            choose = getattr(pair, 'select_automatic_cursor', None)
+            if callable(choose):
+                choose(None)
+
     def _get_acp_pair(self):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         if self.closed or self.is_fixture:
             raise ValueError('Настоящая автопередача доступна только в основном Bridge')
         if self.acp_pair is None:
@@ -1661,6 +1803,9 @@ class DesktopService:
                 project_resolver=lambda: self._resolve_acp_project(lane_dir),
             )
             pair = self.acp_pair
+            pair.delivery_ledger = self.data_dir / 'delivery_seen.json'
+            pair.timing_sink = lambda stage, **fields: self.events.append(
+                '', 'automatic_timing', stage, **fields)
             def launch_reserved():
                 # Same service busy/Stop lifecycle as exact-preview launch,
                 # without asking for or manufacturing a second owner consent.
@@ -1683,9 +1828,11 @@ class DesktopService:
                         pair.auth.revoke()
                         raise
             pair.on_reserved_launch = launch_reserved
+            self._attach_automatic_cursor(self.acp_pair)
         return self.acp_pair
 
     def _connect_acp_pair(self, target_id, pin):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         from bridge.cdp.discover import list_chatgpt_chats
         from cli_dispatcher.auto_transfer_cdp import CdpEndpoint
         from cli_dispatcher.auto_transfer_chats import chat_link
@@ -1695,12 +1842,15 @@ class DesktopService:
             targets=[t for t in list_chatgpt_chats(9222) if t.target_id==target_id]
             if len(targets)!=1 or chat_link(targets[0].url)[0]!=pin:
                 raise ValueError('Выбранный GPT target/URL не совпадает с pin')
-            endpoint=CdpEndpoint(targets[0], pair)
+            with stage('cdp_connect'):
+                endpoint=CdpEndpoint(targets[0], pair, allow_loading_history=True)
         else:
             endpoint=factory(target_id, pin, pair)
-        return pair.connect(endpoint)
+        with stage('observe'):
+            return pair.connect(endpoint)
 
-    def _get_acp_source_state(self):
+    def _get_acp_source_state(self, probe_override=None, status_timeout=None):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         if self.closed or self.is_fixture:
             raise ValueError('Настоящая автопередача доступна только в основном Bridge')
         from cli_dispatcher.acp_readiness import source_state, probe_gpt
@@ -1713,42 +1863,100 @@ class DesktopService:
         key=binding.get('selected_gpt_key') or ''
         pin=binding.get('selected_gpt_pin') or (key.split(':')[1] if key.startswith('gpt:') else None) or selected.get('gpt_pin')
         target=binding.get('opened_gpt_target_id') or selected.get('gpt_target_id')
+        if pin:
+            key='gpt:'+pin+(':'+target if target else '')
         def legacy(pin):
             return all((r:=inspect_legacy_chrome_guard(pin,sessions_path=p))['ok'] and not r['blocked']
                        for p in (self.sessions.path,LEGACY_SESSIONS))
         catalog=self._get_auto_chat_catalog()
+        cdp_available=None
         def probe(pin,target):
-            if self._acp_gpt_factory is not None and self.acp_pair and self.acp_pair.gpt:
-                return self.acp_pair.gpt.read()
-            catalog.ensure_profile()
-            return probe_gpt(pin,target)
+            nonlocal cdp_available
+            if probe_override is None and self._acp_gpt_factory is not None and self.acp_pair and self.acp_pair.gpt:
+                cdp_available=True
+                return _read_gpt_status(self.acp_pair.gpt, status_timeout)
+            with stage('profile_cdp'):
+                cdp_available=False
+                catalog.ensure_profile()
+                cdp_available=True
+            if probe_override is not None:
+                return probe_override(pin,target)
+            with stage('dom_ready'):
+                if status_timeout is None:
+                    return probe_gpt(pin,target)
+                return probe_gpt(pin,target,timeout=status_timeout)
         result=source_state(self.data_dir/'auto_transfer_cdp',get_journal_path(),pin,target,legacy_check=legacy,probe=probe)
-        result.update(selected_gpt_key=key,selected_cursor_key='',project_busy=self.busy,
+        result['observer_ready']=False  # A DOM probe alone is not an active observer.
+        result.update(selected_gpt_key=key,selected_gpt_pin=pin,selected_cursor_key='',
+                      project_busy=self.busy,gpt_cdp_available=cdp_available,
                       acp_live_armed=False,acp_resume_verified=False,acp_live=self._acp_live_view())
         if self.busy or self.stopping:
             result.update(source_ready=False,live_available=False,gpt_status='paused')
         return result
 
-    def _get_acp_pair_state(self):
+    def _get_acp_pair_state(self, status_timeout=None):
         pair=self.acp_pair
         if pair and pair.engine and self.busy and self.operation==pair.engine.data.get('operation_id'):
             return self._with_unsent_kind(dict(pair.snapshot(),cursor_transport='acp',project_busy=False,
                 confirmed_gpt_pin=pair.gpt.pin,opened_gpt_target_id=pair.gpt.target.target_id,
                 acp_live=self._acp_live_view(),acp_live_armed=False,cursor_cdp_status='not_required'))
-        source=self._get_acp_source_state()
+        reading=[]
+        def probe_once(pin,target):
+            with stage('find_main'):
+                if pair.gpt.pin!=pin or pair.gpt.target.target_id!=target:
+                    raise ValueError('GPT pin/target не совпадает с закреплённым наблюдением')
+            with stage('dom_ready'):
+                dom_started = time.monotonic()
+                from cli_dispatcher.auto_transfer_cdp import UnreadableTurn
+                try:
+                    snap=_read_gpt_status(pair.gpt, status_timeout)
+                except UnreadableTurn as exc:
+                    if exc.pin!=pin or exc.busy:
+                        raise
+                    if callable(getattr(pair, '_recover_boundary', None)) and callable(getattr(pair.gpt, 'scroll_older', None)):
+                        _, window=pair._recover_boundary(pair.engine.data, [], dict(status='unproven', rows=[], note=None))
+                        if window['status']=='unproven':
+                            raise
+                    snap=_read_gpt_status(pair.gpt, status_timeout)
+            pair._last_gpt_dom_seconds = time.monotonic()-dom_started
+            reading.append(snap)
+            return snap
+        reusable=bool(pair and pair.engine and pair.gpt)
+        source=self._get_acp_source_state(probe_once if reusable else None, status_timeout)
+        note=getattr(pair, 'observation_note', None)
+        if (getattr(pair, '_boundary_attempts', 0) and isinstance(note, dict) and note.get('message')
+                and source.get('connection_error_domain')=='content'):
+            source['observation_note']=note
+            source['ordering_status']='unproven'
+            source['boundary_retry_pending']=pair.boundary_retry_pending()
+            source['observation_recovery']=pair._observation_recovery()
+        if reusable and reading:
+            if source.get('ordering_status') in ('idle','ready') and source.get('source_ready') and not source.get('error'):
+                pair.last_observed_monotonic=time.monotonic()
+            else:
+                pair.last_observed_monotonic=None
+                if source.get('ordering_status')=='unproven':pair.ordering_status='unproven'
         if source.get('error') and source.get('ordering_status')!='ordering_unproven':
             # Pin/profile/journal failures from the independent source check must
             # not be erased by stale in-memory pair readiness.
+            if pair and source.get('connection_error_domain')=='content':
+                pair.stable=None
+            if pair and hasattr(pair, 'mark_network_poll'):
+                pair.mark_network_poll('source_error')
             return self._with_unsent_kind(source)
         pair=self.acp_pair
         if pair and pair.engine and not self.busy:
-            pair.observe()
+            with stage('observe'):
+                if reading:pair.observe(source_snapshot=reading[0])
+                else:pair.observe()
             snap=pair.snapshot()
             source.update(snap)
             source.update(acp_handoff_available=True,cursor_cdp_status='not_required',
                           acp_live=self._acp_live_view(),project_busy=self.busy)
             if self.auto_transfer_binding:
+                key=source.get('selected_gpt_key')
                 source.update(self.auto_transfer_binding)
+                source['selected_gpt_key']=key
                 source['confirmed_gpt_pin'] = snap.get('confirmed_gpt_pin')
             if snap.get('source_ready'):
                 source.update(connection_state='gpt_ready',connection_error='',error=snap.get('error',''))
@@ -1759,6 +1967,7 @@ class DesktopService:
         return self._with_unsent_kind(source)
 
     def initialize_auto_transfer_baseline(self,gpt_pin,cursor_pin,confirm=False):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         with self.lock:
             self._ensure_idle()
             if self._cursor_transport()=='acp':
@@ -1890,7 +2099,8 @@ class DesktopService:
             view=self._get_acp_live().cancel_delivered_closure() if self.acp_live else {}
             return dict(cancelled=True, acp_live=view, acp_closure=None)
 
-    def initialize_acp_gpt_baseline(self, gpt_pin, confirm=False):
+    def initialize_acp_gpt_baseline(self, gpt_pin, confirm=False, recovery=None):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         with self.lock:
             self._ensure_idle()
             if self._cursor_transport()!='acp':
@@ -1900,7 +2110,19 @@ class DesktopService:
             pair=self.acp_pair
             if not pair or not pair.engine or not pair.gpt:
                 raise ValueError('Сначала подтвердите GPT-чат')
-            result=pair.initialize_gpt_baseline(gpt_pin, confirm is True)
+            if recovery is not None:
+                if confirm is not True or is_live_send_armed():
+                    raise ValueError('Подтвердите восстановление наблюдения при выключенном Live Send')
+                catalog=self._get_auto_chat_catalog()
+                catalog.ensure_profile()
+                selected=catalog.data.get('selection',{})
+                owned=catalog.data.get('service_tab') or {}
+                target=pair.gpt.target.target_id
+                if (not catalog._owned_browser_ws or selected.get('gpt_pin')!=gpt_pin or selected.get('gpt_target_id')!=target
+                        or owned.get('state')!='owned' or owned.get('target_id')!=target
+                        or owned.get('browser_ws')!=catalog._owned_browser_ws):
+                    raise ValueError('Служебная вкладка выбранного GPT изменилась')
+            result=pair.initialize_gpt_baseline(gpt_pin, confirm is True, recovery)
             result.update(cursor_transport='acp', acp_live=self._acp_live_view(),
                           acp_handoff_available=True, cursor_cdp_status='not_required')
             if self.auto_transfer_binding:
@@ -1909,6 +2131,7 @@ class DesktopService:
             return result
 
     def start_auto_transfer_live(self, operation_id, consent, gpt_pin, cursor_pin):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         from bridge.host_send_gate import register_auto_transfer_grant
         with self.lock:
             self._ensure_idle()
@@ -1973,6 +2196,7 @@ class DesktopService:
             return pair.pre_authorization_status()
 
     def start_acp_pair_live(self, operation_id, consent, gpt_pin, cursor_pin):
+        raise ValueError('Старый маршрут автопередачи удалён.')
         from bridge.host_send_gate import register_acp_pair_grant
         from cli_dispatcher.acp_pair import ACP_PIN
         with self.lock:
@@ -2022,6 +2246,16 @@ class DesktopService:
         if lane.auth:lane.auth.revoke()
         return lane.stop(operation_id)
 
+    def cancel_acp_pair_preview(self, operation_id):
+        """Forget one prepared preview. Does not grant, send, or stop the pair."""
+        with self.lock:
+            if self.closed or self.busy:
+                raise ValueError('Сначала дождитесь остановки передачи')
+            pair=self.acp_pair
+            if not pair or not pair.engine:
+                raise ValueError('Нет этого Preview')
+            return pair.cancel_preview(operation_id)
+
     def stop_acp_pair_live(self, operation_id):
         pair=self.acp_pair
         if pair and pair.pre_authorization and pair.pre_authorization.operation_id==operation_id:
@@ -2058,13 +2292,35 @@ class DesktopService:
             return 'gpt_return_ack'
         return ''
 
+    def _cursor_facts(self):
+        """CLI presence only. Never starts Cursor, ACP, or a model request."""
+        found=False
+        try:
+            from cli_dispatcher.providers.cursor_cli import find_agent_cmd
+            found=find_agent_cmd() is not None
+        except Exception:
+            found=False
+        client=getattr(getattr(getattr(self, 'acp_pair', None), 'cursor', None), 'client', None)
+        proven=bool(client is not None and getattr(client, 'resume_verified', False) is True
+                    and getattr(client, 'loaded_session_id', None))
+        proc=getattr(client, 'proc', None) if client is not None else None
+        started=bool(proc is not None and getattr(proc, 'poll', lambda: 0)() is None)
+        return dict(cursor_cli_found=found, cursor_session_proven=proven, cursor_process_started=started)
+
+    def _annotate_cursor(self, result):
+        if not isinstance(result, dict) or result.get('cursor_transport') not in (None, 'acp'):
+            return result
+        if result.get('cursor_transport')!='acp' and self._cursor_transport()!='acp':
+            return result
+        return dict(result, **self._cursor_facts())
+
     def _with_unsent_kind(self, result):
         kind=self._unsent_close_kind(result)
         if kind:
             result=dict(result,unsent_close_kind=kind)
             if not str(result.get('error') or '').strip():
                 result['error']='Отправка ответа Cursor в GPT не подтверждена (ACK timeout). Повтор запрещён.'
-        return result
+        return self._annotate_cursor(result)
 
     def _get_unsent_close(self, acp_attempt_id=None, gpt_return_attempt_id=None):
         current=self.auto_unsent_close
@@ -2139,34 +2395,6 @@ class DesktopService:
         # No service lock: Stop must interrupt read-only verification promptly.
         if self.auto_unsent_close:self.auto_unsent_close.cancel()
         return dict(cancelled=True)
-
-    def _get_auto_transfer_demo(self):
-        if self.closed:
-            raise ValueError('Bridge закрыт')
-        if self.auto_transfer_demo is None:
-            from cli_dispatcher.auto_transfer_demo import AutoTransferDemo
-            self.auto_transfer_demo = AutoTransferDemo(self.data_dir / 'auto_transfer_offline')
-        return self.auto_transfer_demo
-
-    def get_auto_transfer_state(self):
-        with self.lock:
-            return dict(self._get_auto_transfer_demo().engine.snapshot(), project_busy=self.busy)
-
-    def prepare_auto_transfer(self, text, gpt_pin, cursor_pin):
-        with self.lock:
-            self._ensure_idle()
-            return self._get_auto_transfer_demo().prepare(text, gpt_pin, cursor_pin)
-
-    def start_auto_transfer(self, operation_id, consent, gpt_pin, cursor_pin):
-        with self.lock:
-            self._ensure_idle()
-            return self._get_auto_transfer_demo().start(operation_id, consent, gpt_pin, cursor_pin)
-
-    def stop_auto_transfer(self, operation_id):
-        with self.lock:
-            if not isinstance(operation_id, str) or not operation_id:
-                raise ValueError('Не указана операция Stop')
-            return self._get_auto_transfer_demo().stop(operation_id)
 
     def delete_task(self, task_id, confirm=False):
         with self.lock:
@@ -2565,8 +2793,6 @@ class DesktopService:
                 raise RuntimeError('Сначала остановите текущую задачу')
             self.closed = True
             if self.auto_unsent_close:self.auto_unsent_close.cancel()
-            if self.auto_transfer_demo:
-                self.auto_transfer_demo.close()
             if self.auto_transfer_live:
                 self.auto_transfer_live.close()
             if self.acp_pair:
@@ -2606,11 +2832,65 @@ class DesktopApi:
         return self._call('open_promoted_app',task_id)
 
     """Only this facade is exposed to JavaScript, never service internals."""
-    def __init__(self, service, on_ui_ready=None, on_choose_folder=None, on_choose_analysis_file=None):
+    def __init__(self, service, on_ui_ready=None, on_choose_folder=None, on_choose_analysis_file=None, window_host=None):
         self._service = service
         self._on_ui_ready = on_ui_ready
         self._on_choose_folder = on_choose_folder
         self._on_choose_analysis_file = on_choose_analysis_file
+        self._window_host = window_host
+
+    def open_transfer_window(self):
+        return self._window_call('open')
+
+    def get_transfer_window_state(self):
+        result=self._window_call('snapshot')
+        if result.get('ok'):
+            result['data']['connection_timing']=public_trace(getattr(self._service,'_connection_trace',None))
+        return result
+
+    def hide_transfer_window(self):
+        return self._window_call('hide')
+
+    def minimize_transfer_window(self):
+        return self._window_call('minimize')
+
+    def set_transfer_topmost(self, enabled):
+        return self._window_call('set_topmost',enabled)
+
+    def activate_transfer_input(self):
+        return self._window_call('activate_input')
+
+    def begin_transfer_drag(self):
+        return self._window_call('begin_drag')
+
+    def move_transfer_window(self, dx, dy):
+        return self._window_call('move',dx,dy)
+
+    def collapse_transfer_window(self, value):
+        return self._window_call('set_collapsed',value)
+
+    def dock_transfer_window(self, side):
+        return self._window_call('set_side',side)
+
+    def select_transfer_chat(self, key):
+        return self._window_call('select_chat',key)
+
+    def show_transfer_chrome(self):
+        return self._call('show_transfer_chrome')
+
+    def hide_transfer_chrome(self):
+        return self._call('hide_transfer_chrome')
+
+    def open_transfer_chat_picker(self):
+        return self._window_call('open_chat_picker')
+
+    def _window_call(self, name, *args):
+        try:
+            if self._window_host is None:
+                raise ValueError('Мини-окно недоступно в этом запуске')
+            return {'ok':True,'data':getattr(self._window_host,name)(*args)}
+        except Exception as exc:
+            return {'ok':False,'error':{'code':'WINDOW_UNAVAILABLE','message':str(exc)}}
 
     def choose_analysis_file(self):
         try:
@@ -2644,8 +2924,43 @@ class DesktopApi:
     def connect_auto_transfer_live(self, gpt_key, cursor_key):
         return self._call('connect_auto_transfer_live',gpt_key,cursor_key)
 
+    def list_automatic_cursor_chats(self):
+        return self._call('list_automatic_cursor_chats')
+
+    def select_automatic_cursor_chat(self, key):
+        return self._call('select_automatic_cursor_chat', key)
+
+    def arm_automatic_send_once(self):
+        return self._call('arm_automatic_send_once')
+
+    def stop_automatic_send(self):
+        return self._call('stop_automatic_send')
+
+    def select_transfer_source(self, source):
+        return self._call('select_transfer_source', source)
+
     def get_auto_transfer_live_state(self):
-        return self._call('get_auto_transfer_live_state')
+        result=self._call('get_auto_transfer_live_state')
+        if result.get('ok'):
+            result['data']['connection_timing']=public_trace(getattr(self._service,'_connection_trace',None))
+            view=getattr(self._service,'automatic_cursor_view',None)
+            if callable(view):
+                try:
+                    extra=view()
+                    if isinstance(extra, dict):
+                        result['data'].update(extra)
+                except Exception:
+                    pass
+        return result
+
+    def get_connection_timing(self):
+        return {'ok':True,'data':public_trace(getattr(self._service,'_connection_trace',None))}
+
+    def connection_ui_ready(self, trace_id):
+        trace=getattr(self._service,'_connection_trace',None)
+        if trace and trace['id']==trace_id and trace['outcome']=='ready':
+            trace.setdefault('ui_ready_seconds',time.monotonic()-trace['started'])
+        return self.get_connection_timing()
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
         return self._call('copy_auto_transfer_diagnostics', ui_build)
@@ -2674,8 +2989,8 @@ class DesktopApi:
     def cancel_acp_delivered_closure(self):
         return self._call('cancel_acp_delivered_closure')
 
-    def initialize_acp_gpt_baseline(self, gpt_pin, confirm=False):
-        return self._call('initialize_acp_gpt_baseline', gpt_pin, confirm)
+    def initialize_acp_gpt_baseline(self, gpt_pin, confirm=False, recovery=None):
+        return self._call('initialize_acp_gpt_baseline', gpt_pin, confirm, recovery)
 
     def start_auto_transfer_live(self, operation_id, consent, gpt_pin, cursor_pin):
         return self._call('start_auto_transfer_live',operation_id,consent,gpt_pin,cursor_pin)
@@ -2698,6 +3013,9 @@ class DesktopApi:
     def stop_auto_transfer_live(self, operation_id):
         return self._call('stop_auto_transfer_live',operation_id)
 
+    def cancel_acp_pair_preview(self, operation_id):
+        return self._call('cancel_acp_pair_preview', operation_id)
+
     def stop_acp_pair_live(self, operation_id):
         return self._call('stop_acp_pair_live',operation_id)
 
@@ -2715,18 +3033,6 @@ class DesktopApi:
 
     def cancel_auto_transfer_unsent(self):
         return self._call('cancel_auto_transfer_unsent')
-
-    def get_auto_transfer_state(self):
-        return self._call('get_auto_transfer_state')
-
-    def prepare_auto_transfer(self, text, gpt_pin, cursor_pin):
-        return self._call('prepare_auto_transfer', text, gpt_pin, cursor_pin)
-
-    def start_auto_transfer(self, operation_id, consent, gpt_pin, cursor_pin):
-        return self._call('start_auto_transfer', operation_id, consent, gpt_pin, cursor_pin)
-
-    def stop_auto_transfer(self, operation_id):
-        return self._call('stop_auto_transfer', operation_id)
 
     def prepare_analysis(self, input_file, selected_pin):
         return self._call('prepare_analysis', input_file, selected_pin)
@@ -2789,7 +3095,11 @@ class DesktopApi:
             return {'ok': False, 'error': {'code': 'WINDOW_NOT_READY', 'message': str(exc)}}
 
     def get_snapshot(self):
-        return self._call('get_snapshot')
+        result = self._call('get_snapshot')
+        if result.get('ok'):
+            result['data']['mini_window_available'] = self._window_host is not None and not self._service.is_fixture
+            result['data']['transfer_selector_request'] = self._window_host.selector_request if self._window_host else 0
+        return result
 
     def ensure_connection(self):
         return self._call('ensure_connection')

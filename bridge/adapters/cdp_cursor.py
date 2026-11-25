@@ -131,15 +131,83 @@ _READ_JS = r"""
 # innerText can gain ZWSP/NBSP/trailing newlines. Blind `.trim()` equality then false-fires
 # composer_changed_before_click while the visible payload is still ours (live-r2).
 
+CURSOR_RECIPIENTS_JS = r"""
+  const cursorRecipients = () => {
+    const shell = '.agent-panel-conversation-shell[data-glass-agent-id]';
+    const prompt = '[aria-label="Prompt"]';
+    const editorId = 'data-sidebar-file-drop-editor-agent-id';
+    const visible = el => {
+      if (!el.getClientRects().length) return false;
+      for (let n = el; n; n = n.parentElement) {
+        const s = getComputedStyle(n);
+        if (n.hidden || n.matches('[data-keep-alive-hidden],[inert],[aria-hidden="true"]') ||
+            s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+      }
+      return true;
+    };
+    const side = '[data-chat-surface="side"],[data-chat-type="side"],[data-testid="side-chat"],[aria-label="Side Chat"],.side-chat,.sidechat';
+    const owners = [];
+    for (const root of document.querySelectorAll(shell + ',.agent-panel')) {
+      if (!visible(root) || root.closest(side)) continue;
+      const prompts = [...root.querySelectorAll(prompt)];
+      let pin;
+      if (root.matches(shell)) {
+        pin = root.getAttribute('data-glass-agent-id');
+        if (prompts.some(e => e.hasAttribute(editorId) && e.getAttribute(editorId) !== pin)) continue;
+      } else {
+        if (root.closest(shell) || root.querySelector(shell + ',.agent-panel') || prompts.length !== 1) continue;
+        const e = prompts[0];
+        if (!visible(e) || !e.isContentEditable) continue;
+        pin = e.getAttribute(editorId);
+      }
+      if (pin && pin !== 'empty-state-draft') owners.push({pin,root});
+    }
+    return owners;
+  };
+"""
+
 # Doubled {{ }} so INSERT .format(text=...) is safe; CLICK uses plain concat (no format).
 _CURSOR_COMPOSER_HELPERS_FMT = r"""
   const cursorPromptPin = null;
+""" + CURSOR_RECIPIENTS_JS.replace('{', '{{').replace('}', '}}') + r"""
+  const cursorPanels = () => cursorRecipients().filter(owner=>owner.pin===cursorPromptPin).map(owner=>owner.root);
+  // Owning chat resolved by identity (pin) alone, side chats excluded. Used ONLY by the
+  // send path (insert+click), where cursorPromptPin is the chosen target. Unlike
+  // cursorRecipients() (selection/listing), this does NOT require the panel to be the
+  // foreground/visible tab: Cursor hides non-active agent panels, but a backgrounded
+  // panel is still the right chat. It still refuses on 0 or >1 shells — never falls back
+  // to document or another composer. Selection logic keeps its visibility filter intact.
+  const cursorOwnShells = () => {{
+    // Parallels cursorRecipients() shell discovery (both panel shapes, side excluded,
+    // editor-mismatch + empty-state-draft guards) but WITHOUT the two visible() checks,
+    // then narrows to the target pin. This is the only relaxation: identity + uniqueness
+    // + side exclusion are all preserved.
+    const shellSel='.agent-panel-conversation-shell[data-glass-agent-id]';
+    const promptSel='[aria-label="Prompt"]';
+    const editorId='data-sidebar-file-drop-editor-agent-id';
+    const sideSel='[data-chat-surface="side"],[data-chat-type="side"],[data-testid="side-chat"],[aria-label="Side Chat"],.side-chat,.sidechat';
+    const out=[];
+    for (const root of document.querySelectorAll(shellSel+',.agent-panel')) {{
+      if (root.closest(sideSel)) continue;
+      const prompts=[...root.querySelectorAll(promptSel)];
+      let pin;
+      if (root.matches(shellSel)) {{
+        pin=root.getAttribute('data-glass-agent-id');
+        if (prompts.some(e=>e.hasAttribute(editorId) && e.getAttribute(editorId)!==pin)) continue;
+      }} else {{
+        if (root.closest(shellSel) || root.querySelector(shellSel+',.agent-panel') || prompts.length!==1) continue;
+        const e=prompts[0];
+        if (!e.isContentEditable) continue;
+        pin=e.getAttribute(editorId);
+      }}
+      if (pin && pin!=='empty-state-draft' && pin===cursorPromptPin) out.push(root);
+    }}
+    return out;
+  }};
   const cursorPromptRoot = () => {{
     if(cursorPromptPin===null)return document;
-    const roots=[...document.querySelectorAll('.agent-panel-conversation-shell[data-glass-agent-id]')]
-      .filter(e=>e.getAttribute('data-glass-agent-id')===cursorPromptPin&&!e.closest('[data-keep-alive-hidden]'));
-    if(roots.length!==1)throw Error('cursor_selected_panel_ambiguous');
-    return roots[0];
+    const shells=cursorOwnShells();
+    return shells.length===1?shells[0]:null;
   }};
   const normalizeComposerText = (s) => String(s || '')
     .replace(/\uFEFF/g, '')
@@ -169,8 +237,17 @@ _CURSOR_COMPOSER_HELPERS_FMT = r"""
     }}
     return String(el.innerText != null ? el.innerText : (el.textContent || ''));
   }};
-  const editablePrompts = () => [...cursorPromptRoot().querySelectorAll('[aria-label="Prompt"]')]
-    .filter(el => !(String(el.className || '').includes('readonly')) && !el.closest?.('[data-keep-alive-hidden]') && (el.offsetWidth || el.offsetHeight));
+  const editablePrompts = () => {{
+    const root = cursorPromptRoot();
+    if (!root) return [];
+    // Pinned send targets a specific shell already resolved by identity, so visibility
+    // (offset size / keep-alive-hidden) is not required — the backgrounded chat is still
+    // the right one. Document scope (pin null) keeps the visibility guard.
+    const bg = cursorPromptPin !== null;
+    return [...root.querySelectorAll('[aria-label="Prompt"]')]
+      .filter(el => !(String(el.className || '').includes('readonly'))
+        && (bg || (!el.closest?.('[data-keep-alive-hidden]') && (el.offsetWidth || el.offsetHeight))));
+  }};
 """
 
 _CURSOR_COMPOSER_HELPERS = (
@@ -181,6 +258,10 @@ _INSERT_JS_TMPL = """
 (() => {{
 """ + _CURSOR_COMPOSER_HELPERS_FMT + """
   const text = {text};
+  if (cursorPromptPin !== null) {{
+    const shells = cursorOwnShells();
+    if (shells.length !== 1) return {{ ok: false, reason: shells.length ? 'panel_ambiguous' : 'panel_not_found' }};
+  }}
   const prompts = editablePrompts();
   if (!prompts.length) return {{ ok: false, reason: 'no editable Prompt' }};
   // Prefer an empty Prompt; if every editable Prompt has text, refuse (draft).
@@ -222,8 +303,27 @@ _CLICK_SEND_JS = r"""
     return { ok: false, reason: 'composer_changed_before_click', clicked: false, detail: 'missing_expected' };
   }
   const want = normalizeComposerText(expected);
-  const prompts = editablePrompts();
+  // Resolve the owning chat by identity (pin) and exact outbound text. A backgrounded
+  // Cursor agent panel is still the right chat; the click must NOT require foreground
+  // visibility (Cursor hides, and later evicts, non-active agent panels). It must still
+  // refuse any other pin, any side chat, the whole document, and a panel that Cursor has
+  // unmounted from the DOM entirely — never falling back to another composer.
+  let root;
+  if (cursorPromptPin === null) {
+    root = document; // legacy/test document scope (no pin supplied)
+  } else {
+    const shells = cursorOwnShells();
+    if (!shells.length) {
+      return { ok: false, reason: 'panel_absent_from_dom', clicked: false };
+    }
+    if (shells.length > 1) {
+      return { ok: false, reason: 'ambiguous_panel_before_click', clicked: false, count: shells.length };
+    }
+    root = shells[0];
+  }
   // Prefer the Prompt that still holds our outbound (node remount / Prompt order churn).
+  const prompts = [...root.querySelectorAll('[aria-label="Prompt"]')]
+    .filter(el => !(String(el.className || '').includes('readonly')));
   const matching = prompts.filter(el => normalizeComposerText(readPromptText(el)) === want);
   if (matching.length > 1) {
     return { ok: false, reason: 'ambiguous_prompt_before_click', clicked: false, count: matching.length };
@@ -239,10 +339,11 @@ _CLICK_SEND_JS = r"""
       got: samples,
     };
   }
-  const findSend = () => cursorPromptRoot().querySelector('button[aria-label="Send Now"]')
-    || [...cursorPromptRoot().querySelectorAll('button')].find(b => {
+  // Send button must belong to the same owning chat shell — never another panel.
+  const findSend = () => root.querySelector('button[aria-label="Send message"], button[aria-label="Send Now"]')
+    || [...root.querySelectorAll('button')].find(b => {
       const a = (b.getAttribute('aria-label') || '').toLowerCase();
-      return a === 'send' || a.startsWith('send ') || a.includes('send now');
+      return a === 'send' || a === 'send message' || a.startsWith('send ') || a.includes('send now');
     });
   let send = findSend();
   if (send && !send.disabled) {

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -93,8 +93,10 @@ def register_acp_pair_grant(authorization) -> None:
     """Exact GPT→ACP→GPT grant. Not a global/CDP/CLI permission."""
     from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
     caller = inspect.stack()[1]
-    if (type(authorization) is not AcpPairAuthorization or caller.function != 'start_acp_pair_live'
-            or Path(caller.filename).name != 'desktop_service.py'):
+    ordinary = caller.function == 'start_acp_pair_live' and Path(caller.filename).name == 'desktop_service.py'
+    preauthorized = (caller.function == 'bind_next_cursor_task' and Path(caller.filename).name == 'acp_pair.py'
+                      and bool(getattr(authorization, '_bound_command', None)))
+    if type(authorization) is not AcpPairAuthorization or not (ordinary or preauthorized):
         raise HostSendDenied(_DENIED)
     authorization.require_active()
     with _lock:
@@ -205,3 +207,28 @@ def assert_submit_open(payload: str) -> None:
     if binding and isinstance(binding.authorization, AnalysisAuthorization):
         if binding.authorization.transport != 'chrome' or not _is_live(binding.authorization):
             raise HostSendDenied(_DENIED)
+
+
+@contextmanager
+def cursor_process_launch(payload, workspace):
+    """Serialize the final ACP claim with Stop/state changes through Popen only.
+
+    Normal project providers retain their existing submit gate. ACP additionally
+    gets one actual CLI invocation, not an indefinitely reusable 'open' marker.
+    """
+    binding = _bound.get()
+    from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
+    if not binding or not isinstance(binding.authorization, AcpPairAuthorization):
+        yield
+        return
+    auth = binding.authorization
+    # Real engines own an RLock. A small per-auth lock supports legacy adapters
+    # without engine.lock and prevents two threads from claiming the same grant.
+    if not hasattr(auth, '_launch_lock'):
+        with _lock:
+            if not hasattr(auth, '_launch_lock'):
+                auth._launch_lock = threading.RLock()
+    with auth._launch_lock, getattr(auth.engine, 'lock', nullcontext()):
+        assert_submit_open(payload)
+        auth.claim_cli_launch(payload, workspace)
+        yield

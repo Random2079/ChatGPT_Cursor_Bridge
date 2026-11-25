@@ -71,6 +71,12 @@ def test_unsupported_or_ambiguous_address_rejected(text):
     with pytest.raises(ValueError):addressed_command(text)
 
 
+@pytest.mark.parametrize('header', ['@Cursor', '@cursor', '@CURSOR'])
+def test_address_header_case_does_not_change_the_body(header):
+    body = '  Exact Payload\nSecond line.  '
+    assert addressed_command(header + '\r\n' + body) == body
+
+
 @pytest.mark.parametrize('role,complete',[('user',True),('assistant',False)])
 def test_not_an_assistant_or_still_streaming(pair,role,complete):
     e,a,b=pair;allow(e);command(a,role=role,complete=complete)

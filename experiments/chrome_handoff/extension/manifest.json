@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Bridge — experimental GPT handoff",
+  "version": "0.1.4",
+  "minimum_chrome_version": "106",
+  "description": "Observe one explicitly selected GPT tab. Offline local capture only.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "nativeMessaging"
+  ],
+  "optional_host_permissions": [
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvJ44bu8H7jF1h2YngqkI/53NKm2ipQnORLTHlxfyFmGXFG9c6l88pI/20c8+lel/sJBltCgv/EmykT/fGPO4L1+CTaDZjE/fPw/thQPtYkXsG8+p9x1xBH41eNasHQz2HPHhnHhW2qk+tiQQzPLder5ZSPrltW7VaHk9fhQSsKrXBHPTHKpSzy2fDeX1cHwYLIqQx5508EyYh54yGvGGbJbkC7WPksPU7/duqwN1GfIZmuj/ZoPD7JCVNUbV4L30lrBuNJVBDg4otIox88QiZAr2M/cBv/aUAVqqO9QzCAGEFJQiAQs4mdNE6Wp5TB/tyiVYWN3OF4/vG35RBaw66wIDAQAB"
+}

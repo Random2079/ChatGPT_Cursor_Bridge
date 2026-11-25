@@ -708,6 +708,18 @@ def show_bridge_chrome_windows(
     return set_bridge_chrome_window_state(port, state="normal", log=log)
 
 
+_created_bridge_tab = None
+
+
+def created_bridge_tab(port, profile, browser_ws):
+    receipt = _created_bridge_tab
+    if (receipt and receipt['port'] == port
+            and receipt['profile'] == str(Path(profile).resolve())
+            and receipt['browser_ws'] == browser_ws):
+        return dict(receipt)
+    return None
+
+
 def start_bridge_chrome(
     *,
     port: int = CHROME_PORT,
@@ -822,7 +834,8 @@ def start_bridge_chrome(
             }
             if windowless:
                 from bridge.cdp.client import SyncCdp, browser_ws_url
-                client = SyncCdp(browser_ws_url(port), enable_runtime=False)
+                launch_browser_ws = browser_ws_url(port)
+                client = SyncCdp(launch_browser_ws, enable_runtime=False)
                 try:
                     target = client.call('Target.createTarget', {
                         'url': url, 'background': True, 'focus': False,
@@ -832,6 +845,9 @@ def start_bridge_chrome(
                 finally:
                     client.close()  # No visible/activation fallback.
                 out['background_target'] = target['targetId']
+                global _created_bridge_tab
+                _created_bridge_tab = dict(port=port, profile=str(Path(profile).resolve()),
+                    browser_ws=launch_browser_ws, target_id=target['targetId'], url=url)
             elif background:
                 time.sleep(0.6)
                 out["minimize"] = minimize_bridge_chrome_windows(port, log=_log)

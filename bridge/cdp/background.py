@@ -13,7 +13,8 @@ _init_lock = threading.Lock()
 
 
 @contextmanager
-def background_page(cdp):
+def background_page(cdp, *, timeout=None):
+    call_options = {} if timeout is None else {'timeout': timeout}
     with _init_lock:
         lock = getattr(cdp, '_bridge_background_lock', None)
         if lock is None:
@@ -22,11 +23,11 @@ def background_page(cdp):
         depth = getattr(cdp, '_bridge_background_depth', 0)
         if depth == 0:
             try:
-                cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': True})
+                cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': True}, **call_options)
             except Exception:
                 # A lost CDP response must not cause a retry of the operation.
                 try:
-                    cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': False})
+                    cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': False}, **call_options)
                 except Exception:
                     pass
                 raise
@@ -38,7 +39,7 @@ def background_page(cdp):
             if cdp._bridge_background_depth == 0:
                 pending_error = sys.exc_info()[0] is not None
                 try:
-                    cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': False})
+                    cdp.call('Emulation.setFocusEmulationEnabled', {'enabled': False}, **call_options)
                 except Exception:
                     if not pending_error:
                         raise

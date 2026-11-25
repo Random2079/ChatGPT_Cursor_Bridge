@@ -1,0 +1,139 @@
+import pytest
+from cli_dispatcher.window_behavior import fit_rect
+
+@pytest.mark.parametrize('rect,area,expected',[
+ ((-1000,2000,1375,975),(0,0,1920,1040),(0,65,1375,975)),
+ ((1900,100,1100,780),(0,0,1280,720),(180,0,1100,720)),
+ ((-1800,90,700,500),(-1920,0,0,1040),(-1800,90,700,500)),
+ ((6000,0,2200,1400),(0,40,1024,768),(0,40,1024,728)),
+ ((30,60,800,600),(0,0,1920,1040),(30,60,800,600)),
+])
+def test_fit_real_pixel_rect_for_dpi_missing_monitor_and_resize(rect,area,expected):
+ assert fit_rect(rect,area)==expected
+
+
+def test_production_edge_timer_never_expands_and_hides_tab_on_leave(monkeypatch):
+ import sys,threading
+ from types import SimpleNamespace
+ import win32api,win32gui
+ from cli_dispatcher.window_behavior import WindowBehavior
+ import cli_dispatcher.window_behavior as module
+ monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(Control=SimpleNamespace(MouseButtons=0)))
+ point=[(500,0)];events=[]
+ monkeypatch.setattr(win32api,'GetCursorPos',lambda:point[0])
+ monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
+ monkeypatch.setattr(win32gui,'GetWindowRect',lambda _: (425,0,575,35))
+ host=SimpleNamespace(closed=threading.Event(),collapsed=True,side='top',position=(335,0),
+  window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1)),
+  show_tab=lambda *p,**kw:events.append(('tab',p)),release_tab=lambda:events.append(('hide',)))
+ policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.tab=False;policy.pending=False;policy.leave_since=None
+ clock=[0.];monkeypatch.setattr(module.time,'monotonic',lambda:clock[0])
+ policy._clamp_main=lambda:None;policy.dispatch=lambda fn:fn()
+ policy._tick();assert events==[('tab',())] and host.collapsed
+ policy._tick();assert len(events)==1
+ point[0]=(500,20);policy._tick();assert len(events)==1  # Entering tab is not leaving it.
+ point[0]=(800,150);policy._tick();assert events[-1]==('tab',())
+ clock[0]=.7;policy._tick();assert events[-1]==('hide',) and host.collapsed
+ point[0]=(500,0);policy._tick();assert events[-1]==('tab',())
+
+
+@pytest.mark.parametrize('minimized',[False,True])
+def test_explicit_place_raises_normal_panel_without_focus_and_restores_hidden(monkeypatch,minimized):
+ import sys
+ from types import SimpleNamespace
+ import win32gui,win32con
+ import cli_dispatcher.window_behavior as module
+ events=[]
+ form=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1.25,
+     Hide=lambda:events.append('hide'),WindowState='minimized' if minimized else 'normal')
+ monkeypatch.setitem(sys.modules,'System.Drawing',SimpleNamespace(Size=lambda *a:a))
+ monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(FormWindowState=SimpleNamespace(Normal='normal')))
+ monkeypatch.setattr(module,'on_ui',lambda window,fn:fn())
+ monkeypatch.setattr('cli_dispatcher.mini_native.independent',lambda window:events.append(('independent',form.WindowState)))
+ monkeypatch.setattr(module,'monitor',lambda **kw:{'Work':(0,0,1920,1040)})
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:minimized)
+ monkeypatch.setattr(win32gui,'GetWindowRect',lambda _:(224,224,374,259))
+ monkeypatch.setattr(win32gui,'SetWindowPos',lambda hwnd,order,x,y,w,h,flags:events.append(('position',order,flags)))
+ def show(hwnd,cmd):
+  assert form.WindowState=='normal'
+  events.append(('show',cmd))
+ monkeypatch.setattr(win32gui,'ShowWindow',show)
+ module.place(SimpleNamespace(native=form),position=(224,224))
+ if minimized:assert events[0]=='hide'
+ assert ('show',win32con.SW_SHOWNOACTIVATE) in events
+ assert events[-1]==('position',win32con.HWND_TOP,
+     win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)
+ assert all(e[2]&win32con.SWP_NOACTIVATE for e in events if isinstance(e,tuple) and e[0]=='position')
+
+
+@pytest.mark.parametrize('side',["top","left","right"])
+@pytest.mark.parametrize('scale',[1,1.25,1.5,2])
+def test_three_dock_edges_are_inside_monitor_and_expand_toward_center(side,scale):
+ from cli_dispatcher.window_behavior import dock_rect
+ area=(-1920,40,0,1080);pos=(-1500,200)
+ panel=dock_rect(area,pos,side,scale)
+ tab=dock_rect(area,pos,side,scale,True)
+ for x,y,w,h in (panel,tab):
+  assert area[0]<=x and area[1]<=y and x+w<=area[2] and y+h<=area[3]
+ if side=='top':assert panel[1]==tab[1]==area[1]
+ if side=='left':assert panel[0]==tab[0]==area[0]
+ if side=='right':assert panel[0]+panel[2]==tab[0]+tab[2]==area[2]
+ assert tab==dock_rect(area,pos,side,scale,True)
+
+
+def test_snap_threshold_and_floating_placement_do_not_guess_side():
+ from cli_dispatcher.window_behavior import snapped_side,at_edge
+ area=(0,0,1920,1040)
+ assert snapped_side((5,400,330,420),area,24)=='left'
+ assert snapped_side((1580,300,330,420),area,24)=='right'
+ assert snapped_side((700,4,330,420),area,24)=='top'
+ assert snapped_side((700,300,330,420),area,24) is None
+ assert at_edge((1919,500),(0,0,1920,1080),'right')
+ assert not at_edge((700,0),(0,0,1920,1080),'left')
+
+
+@pytest.mark.parametrize('side',['top','left','right'])
+@pytest.mark.parametrize('scale',[1,1.25,1.5,2])
+def test_entire_selected_edge_reveals_handle_without_searching_saved_offset(side,scale):
+ from cli_dispatcher.window_behavior import dock_rect,handle_zone
+ bounds=(-1920,0,0,1080);area=(-1920,40,0,1080);pos=(-1500,200)
+ x,y,w,h=dock_rect(area,pos,side,scale,True)
+ hit=(x+w//2,bounds[1]) if side=='top' else (bounds[0],y+h//2) if side=='left' else (bounds[2]-1,y+h//2)
+ assert handle_zone(hit,bounds,area,pos,side,scale,approach=True)
+ assert handle_zone((x+w//2,y+h//2),bounds,area,pos,side,scale)
+ far=(bounds[2]-1,0) if side=='top' else (hit[0],bounds[3]-1)
+ assert handle_zone(far,bounds,area,pos,side,scale,approach=True)
+ assert not handle_zone((1000,100),bounds,area,pos,side,scale,approach=True)
+
+
+def test_snap_distance_is_named_and_scales_in_existing_drag_contract():
+ from cli_dispatcher.window_behavior import SNAP_DISTANCE_DIP,HANDLE_HIDE_DELAY_SECONDS
+ assert SNAP_DISTANCE_DIP==24 and .3<=HANDLE_HIDE_DELAY_SECONDS<=1
+
+
+@pytest.mark.parametrize('docked',[False,True])
+@pytest.mark.parametrize('from_handle',[False,True])
+def test_open_docked_panel_hides_after_real_leave_delay_floating_stays(monkeypatch,docked,from_handle):
+ import sys,threading
+ from types import SimpleNamespace
+ import win32gui,win32api
+ import cli_dispatcher.window_behavior as module
+ from cli_dispatcher.window_behavior import WindowBehavior,PANEL_HIDE_DELAY_SECONDS
+ monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(Control=SimpleNamespace(MouseButtons=0)))
+ point=[(100,200)];clock=[0.];calls=[]
+ monkeypatch.setattr(win32api,'GetCursorPos',lambda:point[0])
+ monkeypatch.setattr(win32gui,'IsWindowVisible',lambda _:True)
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:False)
+ monkeypatch.setattr(win32gui,'GetWindowRect',lambda _:(0,100,330,520))
+ monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
+ monkeypatch.setattr(module.time,'monotonic',lambda:clock[0])
+ host=SimpleNamespace(closed=threading.Event(),collapsed=False,docked=docked,side='left',view_revision=7,
+  dragging=False,from_handle=from_handle,remember_position=lambda *p:None,auto_hide=lambda rev:calls.append(rev),
+  window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1)))
+ policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.pending=False
+ policy._clamp_main=lambda:None;policy.dispatch=lambda fn:fn()
+ if from_handle:point[0]=(900,900)  # Cursor left before the first timer tick.
+ policy._tick();point[0]=(900,900);policy._tick()
+ clock[0]=PANEL_HIDE_DELAY_SECONDS-.1;policy._tick();assert calls==[]
+ clock[0]=PANEL_HIDE_DELAY_SECONDS+.1;policy._tick()
+ assert calls==([7] if docked else [])

@@ -172,7 +172,9 @@ def main() -> int:
 
     set_process_aumid()
     from cli_dispatcher.live_send_auth import disarm_live_send
+    from cli_dispatcher.automatic_send_auth import reset_process_state
     disarm_live_send()
+    reset_process_state()
     try:
         if any(arg.startswith('--live-send-confirm') for arg in sys.argv[1:]):
             raise ValueError('Safe R2 launcher stays DISARMED; use explicit desktop_main owner approval separately.')

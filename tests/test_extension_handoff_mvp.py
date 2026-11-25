@@ -1,0 +1,226 @@
+"""Isolated experimental extension tests. No Chrome installation or live agents."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import struct
+import subprocess
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from experiments.chrome_handoff.native_host import MAX_FRAME, read_message, serve
+from experiments.chrome_handoff.native_store import NativeStore
+from experiments.chrome_handoff.bridge_gate import dispatch_once
+from experiments.chrome_handoff.prepare_install import prepare
+from cli_dispatcher.automatic_send_auth import arm_once, reset_process_state, status, stop
+
+PIN='6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+EXTENSION='a'*32
+ROOT=Path(__file__).resolve().parents[1]
+EXT=ROOT/'experiments/chrome_handoff/extension'
+
+
+@pytest.fixture(autouse=True)
+def disarmed():
+    reset_process_state()
+    yield
+    reset_process_state()
+
+
+def inbox(tmp_path):
+    store=NativeStore(tmp_path/'inbox.sqlite3',PIN)
+    lease=store.receive(dict(kind='hello',chat_id=PIN,document_id='doc-a'))['lease']
+    now=int(time.time()*1000)
+    text='@cursor\nOnly offline test'
+    event=dict(kind='candidate',chat_id=PIN,document_id='doc-a',lease=lease,
+        response_id='response-a',anchor_id='anchor',text=text,complete=True,
+        transition='streaming_to_complete',completed_at_ms=now-600,detected_at_ms=now-100,
+        sha256=hashlib.sha256(text.encode()).hexdigest())
+    return store,event
+
+
+def pair():
+    return SimpleNamespace(journal=SimpleNamespace(find_blocking_operation=lambda:None),delivery_ledger=None)
+
+
+def gate(store,event_id,cursor,p,*,owner_live_go=False,approved_event_id=None):
+    return dispatch_once(store,event_id,cursor,journal=p.journal,ledger=p.delivery_ledger,
+        owner_live_go=owner_live_go,approved_event_id=approved_event_id)
+
+
+def test_capture_deduplicates_across_restart_and_invalidates_old_document(tmp_path):
+    store,event=inbox(tmp_path)
+    assert store.receive(event)['delivery']=='disabled'
+    restarted=NativeStore(store.path,PIN)
+    with pytest.raises(ValueError,match='duplicate'):restarted.receive(event)
+    restarted.receive(dict(kind='hello',chat_id=PIN,document_id='doc-b'))
+    with pytest.raises(ValueError,match='source_unverified'):
+        restarted.receive(dict(event,response_id='new'))
+
+
+@pytest.mark.parametrize('changes',[
+    dict(chat_id='different'),dict(complete=False),dict(sha256='wrong'),
+    dict(anchor_id='response-a'),dict(transition='unknown'),dict(lease='wrong'),
+    dict(response_id='bad id'),dict(text='ordinary discussion'),dict(detected_at_ms=0),
+    dict(cookies='must not accept extra data'),
+])
+def test_receiver_rejects_unproven_events(tmp_path,changes):
+    store,event=inbox(tmp_path)
+    with pytest.raises(ValueError):store.receive(dict(event,**changes))
+    with store.connect() as db:assert db.execute('SELECT COUNT(*) FROM events').fetchone()[0]==0
+
+
+def frame(data):
+    raw=json.dumps(data).encode();return struct.pack('<I',len(raw))+raw
+
+
+def test_native_protocol_origin_and_frame_bounds(tmp_path):
+    config=dict(extension_id=EXTENSION,pin=PIN,inbox=str(tmp_path/'native.sqlite3'))
+    with pytest.raises(ValueError,match='origin'):
+        serve(config,'chrome-extension://'+'b'*32+'/',io.BytesIO(),io.BytesIO())
+    assert not Path(config['inbox']).exists()
+    source=io.BytesIO(frame(dict(kind='hello',chat_id=PIN,document_id='doc')));target=io.BytesIO()
+    serve(config,'chrome-extension://'+EXTENSION+'/',source,target)
+    target.seek(0);assert read_message(target)['delivery']=='disabled'
+    for bad in [b'x',struct.pack('<I',MAX_FRAME+1),struct.pack('<I',10)+b'{}']:
+        with pytest.raises(ValueError):read_message(io.BytesIO(bad))
+
+
+def test_native_host_runs_isolated_as_real_framed_subprocess(tmp_path):
+    import sys
+    config=tmp_path/'config.json'
+    config.write_text(json.dumps(dict(extension_id=EXTENSION,pin=PIN,inbox=str(tmp_path/'native.sqlite3'))))
+    result=subprocess.run([sys.executable,'-I',str(ROOT/'experiments/chrome_handoff/native_host.py'),
+        str(config),'chrome-extension://'+EXTENSION+'/'],
+        input=frame(dict(kind='hello',chat_id=PIN,document_id='doc')),capture_output=True,check=True,timeout=10,
+        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    assert read_message(io.BytesIO(result.stdout))['delivery']=='disabled'
+
+
+def test_old_journal_uncertain_is_not_bypassed(tmp_path):
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id'];p=pair()
+    p.journal.find_blocking_operation=lambda:object();arm_once()
+    assert gate(store,event_id,object(),p,owner_live_go=True,approved_event_id=event_id)=='journal_pending_or_uncertain'
+
+
+def test_response_seen_by_the_shared_ledger_is_never_replayed(tmp_path):
+    from cli_dispatcher.delivery_dedupe import remember
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id'];p=pair()
+    p.delivery_ledger=tmp_path/'delivery_seen.json'
+    assert remember(p.delivery_ledger,PIN,event['response_id']) is True
+    arm_once()
+    assert gate(store,event_id,object(),p,owner_live_go=True,approved_event_id=event_id)=='already_seen_by_other_source'
+    assert status()['mode']=='once'
+
+
+def test_new_command_is_captured_locally_without_cursor_delivery(tmp_path):
+    """A command seen after baseline is archived. Cursor is not called without Live GO."""
+    store, event = inbox(tmp_path)
+    historical = 'anchor'
+    with store.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 0
+    recorded = store.receive(event)
+    assert recorded['delivery'] == 'disabled'
+    assert recorded['status'] == 'recorded_offline'
+    with store.connect() as db:
+        rows = db.execute('SELECT response_id, state FROM events').fetchall()
+    assert [(row['response_id'], row['state']) for row in rows] == [('response-a', 'captured')]
+    assert historical not in {row['response_id'] for row in rows}
+
+    class NeverCursor:
+        def verify(self):
+            pytest.fail('must not touch Cursor')
+
+        def deliver_auto(self, *_args, **_kwargs):
+            pytest.fail('must not deliver')
+
+    assert gate(store, recorded['event_id'], NeverCursor(), pair()) == 'offline_only'
+    with store.connect() as db:
+        assert db.execute('SELECT state FROM events').fetchone()['state'] == 'captured'
+    assert not (tmp_path / 'network_floor.json').exists()
+
+
+def test_delivery_stays_offline_until_one_shot_and_stop_blocks_it(tmp_path):
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id'];p=pair()
+    class NeverCursor:
+        def verify(self):pytest.fail('must not touch Cursor')
+    assert gate(store,event_id,NeverCursor(),p)=='offline_only'
+    stop()
+    assert gate(store,event_id,NeverCursor(),p,owner_live_go=True,approved_event_id=event_id)=='source_conflict_or_stop'
+    assert status()['mode']=='disarmed'
+
+
+@pytest.mark.parametrize('click,final,blocks',[
+    (dict(ok=True,clicked=True), 'sent', False),
+    # Eval threw / no structured reply: truly unknown -> blocking uncertain tombstone.
+    (RuntimeError('cdp lost'), 'uncertain', True),
+    # Structured clicked:false proves Send was never pressed -> non-blocking refused.
+    (dict(ok=False,clicked=False,reason='no Send Now after insert'), 'refused', False),
+])
+def test_production_cursor_gate_one_attempt_and_restart_tombstone(tmp_path,click,final,blocks):
+    from tests.test_automatic_cursor import cursor,chat
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id']
+    chosen,page,_=cursor(tmp_path/'cursor-choice.json',[chat()],
+        {'insert':dict(ok=True),'click':click})
+    chosen.select(chat()['key']);arm_once()
+    result=gate(store,event_id,chosen,pair(),owner_live_go=True,approved_event_id=event_id)
+    assert result==final
+    assert chosen.inserts==chosen.sends==1 and status()['mode']=='disarmed'
+    restarted=NativeStore(store.path,PIN);arm_once()
+    assert gate(restarted,event_id,chosen,pair(),owner_live_go=True,approved_event_id=event_id)=='duplicate_or_uncertain'
+    assert chosen.inserts==chosen.sends==1
+    if blocks:
+        with pytest.raises(ValueError,match='pending_or_uncertain'):
+            restarted.receive(dict(kind='hello',chat_id=PIN,document_id='new-doc'))
+    else:
+        # A proven not-sent (refused) never wedges the inbox: a new hello is accepted.
+        if final=='refused':
+            assert restarted.receive(dict(kind='hello',chat_id=PIN,document_id='new-doc'))['ok'] is True
+
+
+@pytest.mark.parametrize('condition',['pin','stop','reload','cursor','approval'])
+def test_bridge_rechecks_scope_stop_source_and_exact_approval(tmp_path,condition):
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id'];p=pair()
+    class Cursor:
+        def verify(self):return False
+        def deliver_auto(self,*_,**__):pytest.fail('no delivery allowed')
+    approved=event_id
+    if condition=='pin':
+        with store.connect() as db:
+            row=db.execute('SELECT envelope FROM events WHERE id=?',(event_id,)).fetchone()
+            event=json.loads(row['envelope']);event['chat_id']='different'
+            db.execute('UPDATE events SET envelope=? WHERE id=?',(json.dumps(event),event_id))
+    if condition=='stop':stop()
+    if condition=='reload':store.receive(dict(kind='hello',chat_id=PIN,document_id='doc-b'))
+    if condition=='approval':approved=event_id+1
+    if condition!='stop':arm_once()
+    assert gate(store,event_id,Cursor(),p,owner_live_go=True,approved_event_id=approved)!='sent'
+    with store.connect() as db:
+        assert db.execute('SELECT state FROM events').fetchone()[0]=='captured'
+
+
+def test_stop_invalidates_native_lease_without_removing_history(tmp_path):
+    store,event=inbox(tmp_path);event_id=store.receive(event)['event_id']
+    store.receive(dict(kind='stop',chat_id=PIN,document_id='doc-a',lease=event['lease']))
+    arm_once()
+    assert gate(store,event_id,object(),pair(),owner_live_go=True,approved_event_id=event_id)=='pin_content_or_age_unproven'
+
+
+def test_prepare_writes_only_reviewable_install_artifacts(tmp_path):
+    output=prepare(EXTENSION,PIN,tmp_path/'install')
+    manifest=json.loads((output/'native-host.json').read_text())
+    assert manifest['allowed_origins']==['chrome-extension://'+EXTENSION+'/']
+    assert not (output/'experimental-inbox.sqlite3').exists()
+    extension=json.loads((EXT/'manifest.json').read_text())
+    assert 'host_permissions' not in extension and 'content_scripts' not in extension
+    assert set(extension['permissions'])=={'activeTab','storage','scripting','nativeMessaging'}
+    assert 'HKEY_CURRENT_USER' in (output/'register-host.reg').read_text(encoding='utf-16')
+
+
+def test_extension_tracker_and_worker_offline():
+    script=ROOT/'experiments/chrome_handoff/test_extension.cjs'
+    subprocess.run(['node',str(script)],cwd=ROOT/'desktop_ui',check=True,timeout=20,
+        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))

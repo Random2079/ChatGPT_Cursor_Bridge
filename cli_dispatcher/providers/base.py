@@ -23,6 +23,7 @@ class TurnResult:
     model: str | None = None
     # ok | stopped | error | stalled | disconnect | uncertain
     outcome: str = "ok"
+    exit_code: int | None = None
 
 
 class ChatProvider(Protocol):

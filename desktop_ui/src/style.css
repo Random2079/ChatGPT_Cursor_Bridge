@@ -1,4 +1,29 @@
 /* Graphite: dark minimal shell. One teal accent; project colour only on avatar and project header. */
+.transfer-mini{height:100vh;min-height:0;width:100%;overflow:hidden;display:flex;flex-direction:column;padding:10px;box-sizing:border-box;max-width:100%;margin:0;border:1px solid var(--line-strong);border-radius:8px}
+.transfer-mini>.mini-heading,.transfer-mini>.mini-notices{flex:none;width:100%;margin:0}
+.transfer-mini>.mini-content{flex:1;min-height:0;width:100%;overflow:auto;overscroll-behavior:contain;margin:0;padding-right:4px}
+.transfer-mini .mini-content>section{padding:0;margin:8px 0;border:0;background:none;box-shadow:none}
+.mini-notices [role=alert],.transfer-error{overflow-wrap:anywhere;border-left:3px solid var(--danger,#e58c83);padding:6px 8px;margin:6px 0;background:var(--surface)}
+.mini-progress{font-size:12px;overflow-wrap:anywhere;margin:6px 0}
+.mini-notices .mini-state{margin:6px 0}
+.transfer-mini label,.bound-chat{min-width:0;max-width:100%}
+.transfer-mini select,.bound-chat select{display:block;width:0;min-width:100%;max-width:100%;box-sizing:border-box}
+.mini-heading{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.mini-drag{flex:1;cursor:move;user-select:none;font-weight:600;min-width:70px;outline-offset:2px}
+.mini-heading button{padding:4px 8px;min-height:30px}
+.mini-heading button[aria-pressed="true"]{color:var(--accent);background:var(--selected);border-color:var(--accent)}
+.mini-chat-actions{display:flex;gap:8px;margin-top:8px}
+.mini-chat-actions button{padding:4px 8px}
+.mini-agents{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.mini-agents>div{display:flex;min-width:0;flex-direction:column;padding:8px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface)}
+.mini-agents b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mini-agents strong{font:700 24px var(--mono);color:var(--accent)}
+.mini-agents small,.mini-project code{overflow-wrap:anywhere}
+.mini-state{font-size:18px;font-weight:600}
+.mini-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.mini-actions .primary{width:100%}
+.transfer-mini pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;font-family:var(--mono)}
+.mini-answer pre{max-height:260px}
 :root{
  color-scheme:dark;
  --bg:#0f1013;--sidebar:#121316;--surface:#16181c;--surface-2:#1b1e23;--hover:#1f2228;--selected:#1f2329;
@@ -234,3 +259,27 @@ dialog.drawer .history{animation:fadein .3s var(--ease) both}
  .work>.heading{top:-16px}
  dialog.drawer[open]{width:100vw}
 }
+.report-action{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.report-action [role=status]{font-size:.85rem}dialog .status-board p{font-size:1rem}dialog .status-board [role=status]{font-size:1.12rem}
+
+/* Mini is a tool surface, not the large app's card layout. */
+main.transfer-mini>section:not(.work):not(.connection-status){padding:0;margin:8px 0;border:0;border-radius:0;background:transparent;animation:none}
+.transfer-mini .mini-project{font-size:12px;margin:8px 0}
+.transfer-mini .mini-state{font-size:16px;margin:6px 0}
+.transfer-mini .mini-actions{gap:6px;margin:8px 0}
+.transfer-mini .mini-actions button{font-size:12px;padding:6px 9px;min-height:32px}
+.transfer-mini pre{padding:8px;margin:4px 0;max-height:90px;font-size:12px;line-height:1.4}
+.transfer-mini .mini-answer pre{max-height:220px}
+.transfer-mini small{font-size:11px}
+.mini-label{flex:1;font-weight:600}
+.mini-chat-actions label{flex:1;min-width:0;font-size:11px;color:var(--muted)}
+.mini-chat-actions select{display:block;width:100%;max-width:100%;font-size:12px;min-height:30px}
+.side-tab{width:100%;height:100%;margin:0;padding:0;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface);color:var(--accent);writing-mode:vertical-rl;letter-spacing:1px;font:600 13px var(--font);cursor:pointer}
+.side-chrome button{font-size:11px;padding:3px 7px;min-height:25px}
+
+.top-edge-tab{width:100vw;height:100vh;margin:0;border:1px solid #42555c;border-radius:0 0 8px 8px;background:#161b20;color:#cee9e7;font-weight:700;cursor:pointer}.transfer-mini .mini-heading{cursor:move}.transfer-mini .mini-label{flex:1}
+
+.top-edge-tab.edge-left,.top-edge-tab.edge-right{writing-mode:vertical-rl;border-radius:6px;letter-spacing:1px}
+
+.top-edge-tab{min-width:0;min-height:0;box-sizing:border-box;padding:0;display:flex;align-items:center;justify-content:center}
+
+.mini-placement{display:block;font-size:11px;font-weight:400;color:var(--muted);line-height:1.45}.transfer-mini .mini-heading{padding-bottom:7px;border-bottom:1px solid var(--line)}

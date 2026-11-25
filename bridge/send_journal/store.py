@@ -57,6 +57,7 @@ class SendResult(str, Enum):
     UNCERTAIN = "uncertain"
     ERROR = "error"
     NOT_ATTEMPTED = "not_attempted"
+    DRAFT_UNCONFIRMED = "draft_unconfirmed"  # Terminal draft-only result; NEVER successful delivery.
     ABANDONED = "abandoned"
     CONFIRMED_DELIVERED = "confirmed_delivered"
 
@@ -159,7 +160,7 @@ def _is_unresolved_row(phase: str, result: str) -> bool:
 
 
 def _is_tombstone(result: str, manual_outcome: str | None) -> bool:
-    if result in (SendResult.OK.value, SendResult.ABANDONED.value):
+    if result in (SendResult.OK.value, SendResult.ABANDONED.value, SendResult.DRAFT_UNCONFIRMED.value):
         return True
     if result == SendResult.CONFIRMED_DELIVERED.value:
         return True
@@ -470,6 +471,15 @@ class SendJournal:
             adapter_finished_at=now,
             clear_owner=True,
         )
+
+    def complete_draft_unconfirmed(self, operation_id: str, detail: str) -> None:
+        """Terminal Auto Transfer draft failure; no success claim and no retry.
+
+        Only the no-Send draft return calls this. Real Send uncertainty keeps
+        mark_unresolved and its existing blocking/manual-resolution rules.
+        """
+        self._finish(operation_id, phase=SendPhase.RESOLVED, result=SendResult.DRAFT_UNCONFIRMED,
+                     adapter_finished_at=time.time(), exception_text=detail, clear_owner=True)
 
     def mark_unresolved(
         self,
