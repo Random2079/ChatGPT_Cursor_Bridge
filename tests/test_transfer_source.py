@@ -164,3 +164,75 @@ def test_one_armed_poll_delivers_once_and_the_next_poll_does_not(tmp_path, monke
         assert second["dispatch"] == "disarmed"
     finally:
         set_journal_path(None)
+
+
+def test_switch_on_delivers_each_fresh_command_until_it_is_turned_off(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import time
+
+    from bridge.send_journal import set_journal_path
+    from cli_dispatcher.automatic_send_auth import reset_process_state, status
+    from cli_dispatcher.desktop_service import DesktopApi, DesktopService
+    from tests.test_extension_handoff_mvp import inbox
+
+    store, event = inbox(tmp_path)
+    store.receive(event)
+    stale = dict(event, response_id="response-old", text="@cursor\nOld command")
+    stale["sha256"] = hashlib.sha256(stale["text"].encode()).hexdigest()
+    stale_id = store.receive(stale)["event_id"]
+    with store.connect() as db:
+        row = db.execute("SELECT envelope FROM events WHERE id=?", (stale_id,)).fetchone()
+        envelope = json.loads(row["envelope"])
+        envelope["native_received_at_ms"] = int(time.time() * 1000) - 20000
+        db.execute("UPDATE events SET envelope=? WHERE id=?", (json.dumps(envelope), stale_id))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(dict(pin=PIN, inbox=str(store.path))), encoding="utf-8")
+    service = DesktopService(tmp_path / "state", [], lambda *_args: pytest.fail("provider"), "", is_fixture=True)
+    monkeypatch.setattr(service, "_extension_config", lambda: config)
+    calls = []
+
+    class Cursor:
+        pin = ""
+        _busy = False
+        checked = True
+        last_result = "sent"
+
+        def verify(self):
+            return True
+
+        def view(self):
+            return {"automatic_send": status()}
+
+        def deliver_auto(self, body, permit=None, trace_id=None):
+            calls.append((body, trace_id))
+            self.last_result = "sent"
+
+    monkeypatch.setattr(service, "_automatic", lambda: Cursor())
+    set_journal_path(tmp_path / "journal.sqlite3")
+    try:
+        assert DesktopApi(service).arm_automatic_send()["data"]["automatic_send"]["mode"] == "on"
+        first = service.get_auto_transfer_live_state()
+        assert calls == [("Only offline test", "response-a")]
+        assert first["dispatch"] == "pin_content_or_age_unproven"
+        assert status()["mode"] == "on"
+        now = int(time.time() * 1000)
+        fresh = dict(
+            event, response_id="response-b", text="@cursor\nSecond command",
+            completed_at_ms=now - 600, detected_at_ms=now - 100,
+        )
+        fresh["sha256"] = hashlib.sha256(fresh["text"].encode()).hexdigest()
+        store.receive(fresh)
+        second = service.get_auto_transfer_live_state()
+        assert calls == [("Only offline test", "response-a"), ("Second command", "response-b")]
+        assert second["dispatch"] == "sent" and status()["mode"] == "on"
+        stopped = DesktopApi(service).stop_automatic_send()
+        assert stopped["data"]["automatic_send"]["mode"] == "disarmed"
+        third = service.get_auto_transfer_live_state()
+        assert calls == [("Only offline test", "response-a"), ("Second command", "response-b")]
+        assert third["dispatch"] == "disarmed"
+        reset_process_state()
+        assert status()["mode"] == "disarmed"
+        assert service.get_auto_transfer_live_state()["dispatch"] == "disarmed"
+    finally:
+        set_journal_path(None)

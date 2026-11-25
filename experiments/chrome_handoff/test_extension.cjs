@@ -3,7 +3,25 @@ const jsdomPath=[process.cwd(),path.join(process.cwd(),'desktop_ui'),path.join(_
  .map(root=>path.join(root,'node_modules/jsdom')).find(candidate=>{try{require.resolve(candidate);return true;}catch(_){return false;}});
 if(!jsdomPath) throw Error('jsdom_missing');
 const {Tracker,pinOf}=require('./extension/core.js');
-const {snapshot}=require('./extension/core.js');
+const {snapshot,addressedBody,snapshotRetryable}=require('./extension/core.js');
+assert.equal(snapshotRetryable('composer_missing'),true);
+assert.equal(snapshotRetryable('page_not_ready'),true);
+assert.equal(snapshotRetryable('conversation_surface_missing'),true);
+assert.equal(snapshotRetryable('message_pin_mismatch'),false);
+assert.equal(snapshotRetryable('conversation_scope_pin_mismatch'),false);
+assert.equal(snapshotRetryable('not_gpt_conversation'),false);
+// Command detector parity with backend addressed_command.
+assert.equal(addressedBody('@cursor\nDo X'),'Do X');
+assert.equal(addressedBody('@CURSOR\r\n  payload  '),'  payload  ');
+assert.equal(addressedBody('Обычный разговор'),null);
+assert.equal(addressedBody('@cursor\nDo X\n@Sol\nDo Y'),null);
+assert.equal(addressedBody('@cursor\n'),null);
+assert.equal(addressedBody('text\n<<<CURSOR_TASK>>>\nОткрой файл\nи правь\n<<<END_CURSOR_TASK>>>\nbye'),'Открой файл\nи правь');
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\n   \n<<<END_CURSOR_TASK>>>'),null);       // empty
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\nno end'),null);                           // unclosed
+assert.equal(addressedBody('<<<CURSOR_TASK>>>a<<<CURSOR_TASK>>>b<<<END_CURSOR_TASK>>>'),null); // nested/dup
+assert.equal(addressedBody('<<<CURSOR_TASK>>>a<<<END_CURSOR_TASK>>>b<<<CURSOR_TASK>>>c<<<END_CURSOR_TASK>>>'),null); // two blocks
+assert.equal(addressedBody('@cursor prose\n<<<CURSOR_TASK>>>\nreal task\n<<<END_CURSOR_TASK>>>'),'real task'); // block precedence
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
@@ -47,6 +65,29 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  delete global.getComputedStyle;dom.window.close();
 }
 {
+ // Multiple visible <main>: pick the one that owns the pinned chat, ignore the foreign one.
+ const {JSDOM}=require(jsdomPath);
+ const other='00000000-0000-4000-8000-0000000000aa';
+ const mk=scope=>'<main><div data-chatgpt-conversation-selection-target="'+scope+'"><div class="thread-scroll-container">'+
+   '<div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="m-'+scope.slice(0,4)+'">hi</div></div></div></div></main>';
+ const dom=new JSDOM(mk(other)+mk(pin)+'<div id="prompt-textarea" contenteditable="true"></div>',{url:'https://chatgpt.com/c/'+pin});
+ const w=dom.window; w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
+ Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ const s=snapshot(w.document,w.location.href);
+ assert.equal(s.ok,true,s.reason);
+ assert.equal(s.rows.length,1);
+ assert.equal(s.rows[0].id,'m-'+pin.slice(0,4)); // pinned surface only, foreign ignored
+ // Two surfaces that both claim the pinned chat is genuinely ambiguous.
+ w.document.body.insertAdjacentHTML('afterbegin',mk(pin));
+ const amb=snapshot(w.document,w.location.href);
+ assert.equal(amb.reason,'conversation_surface_ambiguous');
+ assert.ok(String(amb.detail||'').includes('pinned=2'));
+ delete global.getComputedStyle;dom.window.close();
+}
+{
  const t=new Tracker(pin);t.seed(snap([old]));
  assert.deepEqual(t.update(snap([old,row('hydrated-old')]),100),[]);
  const streaming=row('new','in_progress');
@@ -56,6 +97,17 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.deepEqual(t.update(snap([old,row('new')]),1000),[]);
  const reload=new Tracker(pin);reload.seed(snap([old,row('new')]));
  assert.deepEqual(reload.update(snap([old,row('new')]),2000),[]);
+ // Late composer: the answer already on screen is baseline. Only a later stream emits.
+ const late=new Tracker(pin);
+ const shown=snap([old,row('resume','complete','<<<CURSOR_TASK>>>\nBRIDGE_AUTO_RESUME_OK\n<<<END_CURSOR_TASK>>>')]);
+ late.seed(shown);
+ assert.deepEqual(late.update(shown,1000),[]);
+ const fresh='<<<CURSOR_TASK>>>\nпосле восстановления\n<<<END_CURSOR_TASK>>>';
+ late.update(snap([old,row('resume'),row('next','in_progress',fresh)],true),1100);
+ late.update(snap([old,row('resume'),row('next','complete',fresh)]),1200);
+ const resumed=late.update(snap([old,row('resume'),row('next','complete',fresh)]),1600);
+ assert.equal(resumed.length,1);
+ assert.equal(resumed[0].response_id,'next');
 }
 {
  const t=new Tracker(pin);t.seed(snap([old]));
@@ -64,6 +116,24 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  t.update(snap([old,row('n','complete','@cursor\nB')]),300);
  assert.equal(t.update(snap([old,row('n','complete','@cursor\nB')]),500).length,0);
  assert.equal(t.update(snap([old,row('n','complete','@cursor\nB')]),600).length,1);
+}
+{
+ // CURSOR_TASK block answer streams then completes -> emits one command (full text).
+ const block='Вот план.\n<<<CURSOR_TASK>>>\nСделай рефактор\n<<<END_CURSOR_TASK>>>\nГотово.';
+ const t=new Tracker(pin);t.seed(snap([old]));
+ t.update(snap([old,row('n','in_progress',block)],true),0);
+ t.update(snap([old,row('n','complete',block)]),100);
+ const out=t.update(snap([old,row('n','complete',block)]),500);
+ assert.equal(out.length,1);
+ assert.equal(out[0].text,block); // full answer transmitted; backend extracts the block body
+}
+{
+ // Malformed block (unclosed) answer never emits — treated as ordinary conversation.
+ const bad='<<<CURSOR_TASK>>>\nнезакрытый';
+ const t=new Tracker(pin);t.seed(snap([old]));
+ t.update(snap([old,row('n','in_progress',bad)],true),0);
+ t.update(snap([old,row('n','complete',bad)]),100);
+ assert.deepEqual(t.update(snap([old,row('n','complete',bad)]),500),[]);
 }
 {
  const t=new Tracker(pin);t.seed(snap([old]));
@@ -127,7 +197,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
    session:{get:async key=>typeof key==='string'?{[key]:data[key]}:data,set:async patch=>Object.assign(data,patch),clear:async()=>{for(const k of Object.keys(data))delete data[k];}},
    local:{get:async key=>typeof key==='string'?{[key]:local[key]}:local,set:async patch=>Object.assign(local,patch)}},
   scripting:{executeScript:async target=>{injected.push(target);}},tabs:{query:async()=>[{id:1,url:'https://chatgpt.com/c/'+pin,status:'complete',active:true}],
-    get:async()=>({url:'https://chatgpt.com/c/'+pin}),sendMessage:async()=>{},onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}}};
+    get:async()=>({url:'https://chatgpt.com/c/'+pin}),sendMessage:async(_id,message)=>message&&message.kind==='ping'?{ok:true}:{},onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}}};
  const context=vm.createContext({chrome,crypto:require('node:crypto').webcrypto,TextEncoder,URL,console});
  context.importScripts=name=>vm.runInContext(fs.readFileSync(path.join(__dirname,'extension',name),'utf8'),context);
  vm.runInContext(fs.readFileSync(path.join(__dirname,'extension/worker.js'),'utf8'),context);
@@ -183,5 +253,19 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  await listeners.update(1,{status:'complete'});
  assert.equal(injected.length,held+1);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,before);
+ // Idempotent auto-resume: a live leased document for the saved chat must not re-inject
+ // (and reset the baseline) when the worker wakes again.
+ const steady=injected.length;
+ data.selected={tabId:1,pin}; data.session={pin,documentId:'doc-r',lease:'lease'};
+ await listeners.startup();
+ assert.equal(injected.length,steady);
+ chrome.tabs.sendMessage=async()=>{throw Error('no-receiver');};
+ const deadInjected=injected.length;
+ const deadCandidates=calls.filter(x=>x.kind==='candidate').length;
+ await listeners.startup();
+ assert.equal(injected.length,deadInjected+1);
+ assert.equal(calls.filter(x=>x.kind==='candidate').length,deadCandidates);
+ assert.equal(calls.at(-1).kind,'stop');
+ delete data.selected; delete data.session;
  console.log('Extension tracker/source isolation/dedupe: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});

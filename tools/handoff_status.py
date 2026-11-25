@@ -168,7 +168,7 @@ def collect() -> dict:
         inbox=inbox,
         ledger=_ledger(),
         live_detection_proven=detection_proven,
-        delivery_wired=True,  # the service poll calls dispatch_once only while one-shot send is armed
+        delivery_wired=True,  # the service poll calls dispatch_once only while auto-send is armed
     )
 
 
@@ -190,7 +190,7 @@ def _render(s: dict) -> str:
         lines.append(f"  - {e['response_id']} state={e['state']} transition={e['transition']} "
                      f"age_ms={e['age_ms']} dispatch_age_ok={e['dispatch_age_ok']}")
     lines.append(f"Dedup ledger         : exists={s['ledger']['exists']} per_pin={s['ledger']['per_pin']}")
-    lines.append("Delivery wired live  : yes, only while one-shot send is armed. Disarmed poll does not touch Cursor.")
+    lines.append("Delivery wired live  : yes, only while auto-send is armed. Disarmed poll does not touch Cursor.")
     lines.append("")
     if s["live_detection_proven"]:
         lines.append("VERDICT: LIVE DETECTION PROVEN — >=1 captured event for the recorded pin.")

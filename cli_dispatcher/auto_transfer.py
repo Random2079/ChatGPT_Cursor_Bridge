@@ -25,10 +25,43 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+CURSOR_TASK_START = '<<<CURSOR_TASK>>>'
+CURSOR_TASK_END = '<<<END_CURSOR_TASK>>>'
+
+
+def _extract_task_block(text: str) -> str | None:
+    """Content of exactly one closed <<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>> block.
+
+    Returns None when the answer contains no block markers at all (not a block —
+    the caller may still try the legacy @Cursor header). Raises ValueError for a
+    block that is malformed: empty, unclosed, out of order, nested, or more than
+    one — one answer carries at most one command. Normal prose without markers is
+    never a command.
+    """
+    starts = text.count(CURSOR_TASK_START)
+    ends = text.count(CURSOR_TASK_END)
+    if not starts and not ends:
+        return None
+    if starts != 1 or ends != 1:
+        raise ValueError('Ровно один закрытый блок CURSOR_TASK на ответ')
+    si = text.index(CURSOR_TASK_START)
+    ei = text.index(CURSOR_TASK_END)
+    if ei < si + len(CURSOR_TASK_START):
+        raise ValueError('Блок CURSOR_TASK незакрыт или END раньше START')
+    body = text[si + len(CURSOR_TASK_START):ei].strip()
+    if not body:
+        raise ValueError('Пустой блок CURSOR_TASK')
+    return body
+
+
 def addressed_command(text: str) -> str | None:
-    """Accept a standalone ASCII @Cursor header in any case; preserve the body."""
+    """One command per answer. Prefer a single closed CURSOR_TASK block; otherwise a
+    standalone ASCII @Cursor header on the first line. Body preserved; prose ignored."""
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
+    block = _extract_task_block(text)
+    if block is not None:
+        return block
     if not text.startswith('@'):
         return None
     match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)

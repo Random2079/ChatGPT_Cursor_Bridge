@@ -13,8 +13,8 @@ export function overallStatus(data:any,_acpMode?:boolean,_dirty?:boolean,offline
  if(!ext.installed)return {kind:'action',label:'Расширение Chrome',hint:'Расширение ещё не установлено в обычном Chrome.'};
  if(!ext.recording||!ext.pin_match)return {kind:'action',label:'Расширение Chrome',hint:'Откройте чат в обычном Chrome и нажмите «Наблюдать этот GPT-чат».'};
  if((ext.pending||0)+(ext.uncertain||0)>0)return {kind:'working',label:'Доставка не подтверждена',hint:'Повтор этой команды запрещён.'};
- if(data.automatic_send?.mode==='once')return {kind:'ready',label:'Одна отправка разрешена',hint:'Следующая новая команда уйдёт в выбранный чат Cursor.'};
- return {kind:'idle',label:'Наблюдение идёт',hint:'Запись локальная. Отправка выключена, пока нет отдельного разрешения.'};
+ if(data.automatic_send?.mode==='on'||data.automatic_send?.mode==='once')return {kind:'ready',label:'Автоотправка: ВКЛ',hint:'Каждая новая команда уходит в выбранный чат Cursor без повторного подтверждения.'};
+ return {kind:'idle',label:'Наблюдение идёт',hint:'Автоотправка: ВЫКЛ. Запись локальная.'};
 }
 
 export function AutoTransferLivePanel({call,onClose,sharedPolling=false}:{call:(method:string,...args:any[])=>Promise<any>;onClose:()=>void;sharedPolling?:boolean}){
@@ -44,7 +44,8 @@ export function AutoTransferLivePanel({call,onClose,sharedPolling=false}:{call:(
  const ext=data?.extension||{};
  const overall=overallStatus(data,true,false,offline);
  const cursorOptions=cursorChatOptions(data?.automatic_cursor_chats||[],data?.automatic_cursor);
- const active=data?.automatic_send?.mode==='once';
+ const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
+ const copyOn=data?.answer_auto_copy?.enabled!==false;
  return <dialog open aria-label="Автопередача">
   <div className="heading"><h2>Автопередача</h2><button onClick={onClose}>Закрыть</button></div>
   {error&&<p role="alert" className="transfer-error">{error}</p>}
@@ -65,9 +66,10 @@ export function AutoTransferLivePanel({call,onClose,sharedPolling=false}:{call:(
   <button disabled={pending} onClick={()=>void act('list_automatic_cursor_chats')}>Обновить чаты Cursor</button>
   <p className="muted">{data?.automatic_cursor?.detail||'Чат Cursor не выбран'}</p>
   <p className="muted">{data?.automatic_send?.detail||'Автоотправка выключена'}</p>
+  <p className="muted">{data?.answer_auto_copy?.detail||(copyOn?'Автокопирование ответа: ВКЛ':'Автокопирование ответа: ВЫКЛ')}</p>
   <div className="actions">
-   <button disabled={pending||active} onClick={()=>void act('arm_automatic_send_once')}>Разрешить одну автоотправку</button>
-   {active&&<button className="stop" aria-label="Остановить автоотправку" disabled={pending} onClick={()=>void act('stop_automatic_send')}>Stop</button>}
+   <button aria-pressed={sendOn} disabled={pending} onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>{sendOn?'Автоотправка: ВКЛ':'Автоотправка: ВЫКЛ'}</button>
+   <button aria-pressed={copyOn} disabled={pending} onClick={()=>void act('set_answer_auto_copy',!copyOn)}>{copyOn?'Автокопирование ответа: ВКЛ':'Автокопирование ответа: ВЫКЛ'}</button>
   </div>
   <details>
    <summary>Диагностика</summary>

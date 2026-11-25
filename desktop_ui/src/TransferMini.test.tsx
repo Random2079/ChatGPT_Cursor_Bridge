@@ -67,11 +67,18 @@ test.each([['docked-left','Слева'],['docked-right','Справа'],['docked
  expect(screen.getByText('Скопировать отчёт')).toBeTruthy();
 });
 
-test('one automatic send is armed only by its own button',async()=>{
+test('the auto-send switch stays off until the user turns it on',async()=>{
  const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?state():{});
  render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByText('Разрешить одну автоотправку'));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send_once'));
- expect(screen.queryByLabelText('Остановить автоотправку')).toBeNull();
- expect(call.mock.calls.some(c=>String(c[0]).startsWith('start_'))).toBe(false);
+ fireEvent.click(await screen.findByRole('button',{name:'Автоотправка: ВЫКЛ'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send'));
+ expect(call.mock.calls.some(c=>c[0]==='arm_automatic_send_once'||String(c[0]).startsWith('start_'))).toBe(false);
+});
+
+test('answer auto-copy defaults on and toggles without touching auto-send',async()=>{
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),answer_auto_copy:{enabled:true,detail:'Автокопирование ответа: ВКЛ'}}:{});
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Автокопирование ответа: ВКЛ'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_answer_auto_copy',false));
+ expect(call.mock.calls.some(c=>c[0]==='arm_automatic_send'||c[0]==='stop_automatic_send')).toBe(false);
 });

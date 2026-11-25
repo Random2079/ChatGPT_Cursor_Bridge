@@ -10,6 +10,28 @@ from pathlib import Path
 
 ID = re.compile(r'[A-Za-z0-9_-]{1,80}\Z')
 PIN = re.compile(r'[0-9a-f-]{36}\Z', re.I)
+_LEGACY_COMMAND = re.compile(r'(?ai:@cursor)\r?\n[\s\S]*\S[\s\S]*\Z')
+_TASK_START = '<<<CURSOR_TASK>>>'
+_TASK_END = '<<<END_CURSOR_TASK>>>'
+
+
+def _command_text_ok(text):
+    """Legacy @cursor header, or exactly one closed CURSOR_TASK block.
+
+    The block check matches the extension and addressed_command. A text with no
+    block markers still has to match the old header, unchanged.
+    """
+    starts = text.count(_TASK_START)
+    ends = text.count(_TASK_END)
+    if starts or ends:
+        if starts != 1 or ends != 1:
+            return False
+        start = text.index(_TASK_START)
+        end = text.index(_TASK_END)
+        if end < start + len(_TASK_START):
+            return False
+        return bool(text[start + len(_TASK_START):end].strip())
+    return _LEGACY_COMMAND.fullmatch(text) is not None
 
 
 class NativeStore:
@@ -78,7 +100,7 @@ class NativeStore:
                     or not isinstance(anchor,str) or not ID.fullmatch(anchor) or anchor==response_id
                     or message.get('complete') is not True or message.get('transition')!='streaming_to_complete'
                     or not isinstance(text,str) or len(text.encode('utf-8'))>20000
-                    or re.fullmatch(r'(?ai:@cursor)\r?\n[\s\S]*\S[\s\S]*',text) is None):
+                    or not _command_text_ok(text)):
                 raise ValueError('incomplete_or_invalid_command')
             digest=hashlib.sha256(text.encode('utf-8')).hexdigest()
             if message.get('sha256')!=digest:raise ValueError('digest_mismatch')

@@ -1,5 +1,27 @@
 /* Strict experiment: an explicit native streaming -> complete transition is required. */
 (function (root) {
+  // Shared command detector — same validity rules as the backend addressed_command:
+  // one closed <<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>> block (content extracted), else a
+  // standalone @cursor first line. Returns the body or null. Malformed/ambiguous/empty/
+  // nested blocks and ordinary conversation return null, so they are never emitted.
+  const CURSOR_TASK_START='<<<CURSOR_TASK>>>', CURSOR_TASK_END='<<<END_CURSOR_TASK>>>';
+  const addressedBody = text => {
+    const s = String(text==null?'':text);
+    const starts = s.split(CURSOR_TASK_START).length-1;
+    const ends = s.split(CURSOR_TASK_END).length-1;
+    if (starts || ends) {
+      if (starts!==1 || ends!==1) return null;
+      const si = s.indexOf(CURSOR_TASK_START), ei = s.indexOf(CURSOR_TASK_END);
+      if (ei < si+CURSOR_TASK_START.length) return null;
+      const body = s.slice(si+CURSOR_TASK_START.length, ei).trim();
+      return body || null;
+    }
+    const m = /^@cursor\r?\n([\s\S]+)$/i.exec(s);
+    if (!m) return null;
+    const body = m[1];
+    if (!body.trim() || /^@[A-Za-z]/m.test(body)) return null;
+    return body;
+  };
   const pinOf = value => {
     try {
       const u = new URL(value);
@@ -39,7 +61,7 @@
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }
         this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
-        const markerOk=/^@cursor\r?\n[^]*\S[^]*$/i.test(r.text);
+        const markerOk=addressedBody(r.text)!==null;
         if(this.anchor && this.anchor!==r.id && markerOk) {
           note('emitted',{id:r.id});
           events.push({chat_id:this.pin,response_id:r.id,text:r.text,complete:true,
@@ -52,18 +74,44 @@
       return events;
     }
   }
-  const fail=reason=>({ok:false,reason});
+  const fail=(reason,detail)=>detail?{ok:false,reason,detail}:{ok:false,reason};
+  // A late ChatGPT shell is not a foreign chat. Only a wrong page or another pin stops
+  // the watcher; composer and thread gaps are retried by the content script.
+  function snapshotRetryable(reason) {
+    return reason!=='not_gpt_conversation'
+      && reason!=='conversation_scope_pin_mismatch'
+      && reason!=='message_pin_mismatch';
+  }
   function snapshot(doc, url) {
     const pin=pinOf(url),visible=e=>!!e && e.getClientRects().length && !e.closest('[aria-hidden="true"],[inert]') &&
       getComputedStyle(e).display!=='none' && getComputedStyle(e).visibility!=='hidden';
     if(!pin) return fail('not_gpt_conversation');
     if(doc.readyState!=='complete') return fail('page_not_ready');
-    const mains=[...doc.querySelectorAll('main')].filter(visible);
-    if(mains.length!==1) return fail('conversation_surface_ambiguous');
-    const main=mains[0],scopes=[...main.querySelectorAll('[data-chatgpt-conversation-selection-target]')].filter(visible);
+    // ChatGPT can keep more than one <main> on screen at once: a view-transition snapshot,
+    // a freshly-mounted surface during SPA navigation, or a leftover from a chat we switched
+    // away from. "Exactly one <main>" then wrongly blocked a healthy pinned chat. Instead,
+    // pick the surface that positively owns the pinned conversation. Hidden mains are already
+    // excluded by visible(); a main carrying only another chat's id is ignored (not a failure);
+    // a main with no conversation identity is a transient/empty surface used only as a last
+    // resort when it is the lone candidate. The per-scope and per-message pin checks below are
+    // unchanged, so a foreign or mixed chat can never be observed.
+    const scopeAttr='data-chatgpt-conversation-selection-target',idAttr='data-chatgpt-selection-conversation-id';
+    const allMains=[...doc.querySelectorAll('main')].filter(visible);
+    const ownersOf=m=>{const vals=new Set();for(const e of m.querySelectorAll('['+scopeAttr+'],['+idAttr+']')){
+      const v=e.getAttribute(scopeAttr)||e.getAttribute(idAttr);if(v)vals.add(v);}return vals;};
+    const tagged=allMains.map(m=>({m,vals:ownersOf(m)}));
+    const candidates=tagged.filter(x=>!(x.vals.size && !x.vals.has(pin))); // drop other-chat surfaces
+    const pinned=candidates.filter(x=>x.vals.has(pin));
+    let main;
+    if(pinned.length===1) main=pinned[0].m;
+    else if(pinned.length>1) return fail('conversation_surface_ambiguous','mains='+allMains.length+' pinned='+pinned.length);
+    else if(candidates.length===1) main=candidates[0].m; // one unlabeled surface, no foreign main
+    else return fail(allMains.length?'conversation_surface_ambiguous':'conversation_surface_missing',
+      'mains='+allMains.length+' candidates='+candidates.length);
+    const scopes=[...main.querySelectorAll('['+scopeAttr+']')].filter(visible);
     if(scopes.length>1) return fail('conversation_scope_ambiguous');
-    if(scopes.length && scopes[0].getAttribute('data-chatgpt-conversation-selection-target')!==pin) return fail('conversation_scope_pin_mismatch');
-    if([...main.querySelectorAll('[data-chatgpt-selection-conversation-id]')].some(e=>e.getAttribute('data-chatgpt-selection-conversation-id')!==pin)) return fail('message_pin_mismatch');
+    if(scopes.length && scopes[0].getAttribute(scopeAttr)!==pin) return fail('conversation_scope_pin_mismatch');
+    if([...main.querySelectorAll('['+idAttr+']')].some(e=>e.getAttribute(idAttr)!==pin)) return fail('message_pin_mismatch');
     // Editors inside an answer are not the chat composer. The live page has several of them.
     const inMessage='[data-markdown-copy-content],[data-turn-key],[data-testid="chatgpt-writing-block"],[data-message-id],[data-user-message-bubble]';
     const raw=[...doc.querySelectorAll('#prompt-textarea,#mobile-composer-prompt,[data-composer-markdown][contenteditable="true"],.ProseMirror[contenteditable="true"][role="textbox"]')];
@@ -117,6 +165,6 @@
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
     return {ok:true,pin,rows,busy,atLatest};
   }
-  root.BridgeHandoff={pinOf,Tracker,snapshot};
+  root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody};
   if(typeof module!=='undefined') module.exports=root.BridgeHandoff;
 })(globalThis);

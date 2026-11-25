@@ -42,6 +42,15 @@ def set_topmost(window, enabled):
     else:apply()
 
 
+def focus_own_webview(form):
+    """Keyboard goes to this window's page, so a selection copies with Ctrl+C."""
+    control=getattr(getattr(form,'browser',None),'webview',None)
+    if control is None:
+        return False
+    control.Focus()
+    return True
+
+
 def activate_from_pointer(window):
     """Only an explicit pointer event enables keyboard input; never a timer."""
     from System import Action
@@ -59,6 +68,7 @@ def activate_from_pointer(window):
         style=user.GetWindowLongW(hwnd,-20)
         user.SetWindowLongW(hwnd,-20,style & ~0x08000000)
         form.Activate()
+        focus_own_webview(form)
     form=window.native
     if form.InvokeRequired:form.Invoke(Action(apply))
     else:apply()

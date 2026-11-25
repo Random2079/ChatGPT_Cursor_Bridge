@@ -1,7 +1,8 @@
 """One delivery gate for a captured extension event. No service Chrome and no old listener.
 
-The native host never imports this module. DesktopService calls it while a one-shot
-permit is armed. Without that permit the function returns before Cursor is touched.
+The native host never imports this module. DesktopService calls it while the
+auto-send switch is on, or while a leftover one-shot permit is armed. Without
+that permit the function returns before Cursor is touched.
 """
 import hashlib
 import json
@@ -19,7 +20,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         return 'exact_event_approval_required'
     if stopped():
         return 'source_conflict_or_stop'
-    if status()['mode'] != 'once':
+    if status()['mode'] not in ('once', 'on'):
         return 'one_shot_required'
     if journal is None:
         return 'journal_unavailable'

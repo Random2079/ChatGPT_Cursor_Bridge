@@ -34,8 +34,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   ||['uncertain','finalizing_delivered'].includes(data?.acp_live?.state);
  const active=['sending_cursor','waiting_cursor','sending_gpt'].includes(data?.state)||data?.acp_live?.state==='sending';
  const switching=!!requestedKey&&requestedKey!==data?.selected_gpt_key;
+ const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
+ const copyOn=data?.answer_auto_copy?.enabled!==false;
  const transferStatus=data?.extension?.recording&&data?.extension?.pin_match
-  ?'Источник: расширение · локальная запись, отправка выключена'
+  ?(sendOn?'Источник: расширение · автоотправка включена':'Источник: расширение · запись идёт, автоотправка выключена')
   :'Источник: расширение · наблюдение в обычном Chrome не начато';
  const placementLabel:Record<string,string>={'docked-left':'Слева','docked-right':'Справа','docked-top':'Сверху',floating:'Справа'};
  const placement=placementLabel[data?.mini_placement]||'Справа';
@@ -44,7 +46,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    const report=await call('copy_auto_transfer_diagnostics',build);await copyToClipboard(report.text);setFeedback('Отчёт скопирован');}
   catch(e){setFeedback('Ошибка копирования: '+String(e));}finally{doing.current=false;setPending(false);setPendingAction('');}}
  if(data?.mini_collapsed)return <button className={'top-edge-tab edge-'+(data?.mini_side||'top')} aria-label="Развернуть пульт" onClick={()=>void act('collapse_transfer_window',false)}>Bridge</button>;
- return <main className="transfer-mini" aria-label="Мини-окно автопередачи" onPointerDownCapture={()=>void call('activate_transfer_input').catch(()=>{})}
+ return <main className="transfer-mini" aria-label="Мини-окно автопередачи" onPointerUp={()=>void call('activate_transfer_input').catch(()=>{})}
   onPointerDown={e=>{if(e.button===0&&!(e.target as HTMLElement).closest('button,select,input,textarea,a,pre,label'))void call('begin_transfer_drag').catch(e=>setError(String(e)));}}>
   <div className="mini-heading"><span className="mini-label" title="Перетащите за корпус — пульт закрепится к ближайшей стороне">Bridge<small className="mini-placement">{placement} · скрываемый пульт</small></span><button disabled={pending} aria-label="Скрыть мини-окно" onClick={()=>void act('hide_transfer_window')}>×</button></div>
   <div className="mini-notices">{visibleError&&<p role="alert">{visibleError}</p>}<PendingAction action={pendingAction}/><p role="status" className="mini-state">{transferStatus}</p></div>
@@ -65,10 +67,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   <button disabled={pending||active} onClick={()=>void (data?.automatic_cursor?.key&&!data.automatic_cursor.available?act('select_automatic_cursor_chat',data.automatic_cursor.key):act('list_automatic_cursor_chats'))}>{data?.automatic_cursor?.key&&!data.automatic_cursor.available?'Открыть выбранный чат Cursor':'Обновить чаты Cursor'}</button>
   <p className="muted">{data?.automatic_cursor?.detail||'Чат Cursor не выбран'}</p>
   <p className="muted">{data?.automatic_send?.detail||'Автоотправка выключена'}</p>
+  <p className="muted">{data?.answer_auto_copy?.detail||(copyOn?'Автокопирование ответа: ВКЛ':'Автокопирование ответа: ВЫКЛ')}</p>
   <div className="mini-actions">
-   <button disabled={pending||active} onClick={()=>void act('arm_automatic_send_once')}>Разрешить одну автоотправку</button>
-   {data?.automatic_send?.mode&&data.automatic_send.mode!=='disarmed'&&
-    <button className="stop" aria-label="Остановить автоотправку" onClick={()=>void act('stop_automatic_send')}>Stop</button>}
+   <button aria-pressed={sendOn} disabled={pending} onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>{sendOn?'Автоотправка: ВКЛ':'Автоотправка: ВЫКЛ'}</button>
+   <button aria-pressed={copyOn} disabled={pending} onClick={()=>void act('set_answer_auto_copy',!copyOn)}>{copyOn?'Автокопирование ответа: ВКЛ':'Автокопирование ответа: ВЫКЛ'}</button>
   </div>
   <p className="mini-project" title={data?.mini_project}>Проект: <code>{data?.mini_project?.split(/[\\/]/).pop()||'Не закреплён'}</code></p>
   {data?.mini_cli_transfer_verified&&!blocked&&!active&&!switching&&data?.mini_chat_available&&

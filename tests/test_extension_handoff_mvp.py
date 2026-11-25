@@ -89,6 +89,67 @@ def test_native_protocol_origin_and_frame_bounds(tmp_path):
         with pytest.raises(ValueError):read_message(io.BytesIO(bad))
 
 
+def _host_frames(config, frames):
+    import sys
+    result = subprocess.run(
+        [sys.executable, '-I', str(ROOT / 'experiments/chrome_handoff/native_host.py'),
+         str(config), 'chrome-extension://' + EXTENSION + '/'],
+        input=b''.join(frame(item) for item in frames), capture_output=True, check=True, timeout=10,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    source = io.BytesIO(result.stdout)
+    replies = []
+    while True:
+        reply = read_message(source)
+        if reply is None:
+            return replies
+        replies.append(reply)
+
+
+def test_task_block_passes_native_messaging_and_is_delivered_to_cursor(tmp_path):
+    """The new format crosses the real host, then the same gate the backend uses."""
+    inbox_path = tmp_path / 'native.sqlite3'
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps(dict(extension_id=EXTENSION, pin=PIN, inbox=str(inbox_path))))
+    hello = _host_frames(config, [dict(kind='hello', chat_id=PIN, document_id='doc-a')])
+    assert hello[0]['delivery'] == 'disabled'
+    text = 'Привет\n<<<CURSOR_TASK>>>\nОткрой файл\nи правь\n<<<END_CURSOR_TASK>>>\nконец'
+    now = int(time.time() * 1000)
+    candidate = dict(
+        kind='candidate', chat_id=PIN, document_id='doc-a', lease=hello[0]['lease'],
+        response_id='response-block', anchor_id='anchor-block', text=text, complete=True,
+        transition='streaming_to_complete', completed_at_ms=now - 600, detected_at_ms=now - 100,
+        sha256=hashlib.sha256(text.encode()).hexdigest())
+    captured = _host_frames(config, [candidate])
+    assert captured[0]['ok'] is True and captured[0]['status'] == 'recorded_offline'
+    broken = dict(candidate, response_id='response-broken',
+                  text='<<<CURSOR_TASK>>>\nбез конца',
+                  sha256=hashlib.sha256('<<<CURSOR_TASK>>>\nбез конца'.encode()).hexdigest())
+    refused = _host_frames(config, [broken])
+    assert refused[0] == dict(ok=False, error='incomplete_or_invalid_command')
+    store = NativeStore(inbox_path, PIN)
+    with store.connect() as db:
+        rows = db.execute('SELECT response_id, state, envelope FROM events').fetchall()
+    assert [row['response_id'] for row in rows] == ['response-block']
+    assert json.loads(rows[0]['envelope'])['text'] == text
+
+    class Cursor:
+        last_result = 'sent'
+
+        def verify(self):
+            return True
+
+        def deliver_auto(self, body, permit=None, trace_id=None):
+            self.body = body
+            self.trace_id = trace_id
+            self.last_result = 'sent'
+
+    cursor = Cursor()
+    arm_once()
+    assert gate(store, captured[0]['event_id'], cursor, pair(),
+                owner_live_go=True, approved_event_id=captured[0]['event_id']) == 'sent'
+    assert cursor.body == 'Открой файл\nи правь' and cursor.trace_id == 'response-block'
+
+
 def test_native_host_runs_isolated_as_real_framed_subprocess(tmp_path):
     import sys
     config=tmp_path/'config.json'
@@ -216,7 +277,7 @@ def test_prepare_writes_only_reviewable_install_artifacts(tmp_path):
     assert not (output/'experimental-inbox.sqlite3').exists()
     extension=json.loads((EXT/'manifest.json').read_text())
     assert 'host_permissions' not in extension and 'content_scripts' not in extension
-    assert set(extension['permissions'])=={'activeTab','storage','scripting','nativeMessaging'}
+    assert set(extension['permissions'])=={'activeTab','storage','scripting','alarms','nativeMessaging'}
     assert 'HKEY_CURRENT_USER' in (output/'register-host.reg').read_text(encoding='utf-16')
 
 

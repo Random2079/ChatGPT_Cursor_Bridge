@@ -27,18 +27,35 @@ test('extension status does not call the old chrome route or send',async()=>{
  expect(call.mock.calls.some(c=>['auto_connect_auto_transfer_chats','start_auto_transfer_live','start_acp_pair_live','initialize_acp_gpt_baseline','select_transfer_source'].includes(c[0]))).toBe(false);
 });
 
-test('one-shot arm is explicit and stop is available only then',async()=>{
+test('the switch arms until it is turned off',async()=>{
  const call=backend();
  render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
  await screen.findByText('Наблюдение идёт');
- fireEvent.click(screen.getByRole('button',{name:'Разрешить одну автоотправку'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send_once'));
- expect(call.mock.calls.filter(c=>c[0]==='arm_automatic_send_once')).toHaveLength(1);
+ fireEvent.click(screen.getByRole('button',{name:'Автоотправка: ВЫКЛ'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send'));
+ expect(call.mock.calls.filter(c=>c[0]==='arm_automatic_send')).toHaveLength(1);
+ expect(call.mock.calls.some(c=>c[0]==='arm_automatic_send_once')).toBe(false);
+});
+
+test('turning the switch off stops the next send',async()=>{
+ const call=backend({automatic_send:{mode:'on',detail:'Автоотправка включена'}});
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Автоотправка: ВКЛ'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_automatic_send'));
+});
+
+test('answer auto-copy defaults on and toggles without send RPCs',async()=>{
+ const call=backend({answer_auto_copy:{enabled:true,detail:'Автокопирование ответа: ВКЛ'}});
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Автокопирование ответа: ВКЛ'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_answer_auto_copy',false));
+ expect(call.mock.calls.some(c=>c[0]==='arm_automatic_send'||c[0]==='stop_automatic_send')).toBe(false);
 });
 
 test('status names the extension and refuses a send while disarmed',()=>{
  expect(overallStatus(null).label).toBe('Проверяю…');
  expect(overallStatus({extension:{installed:false}}).hint).toMatch(/не установлено/);
- expect(overallStatus({extension,automatic_send:{mode:'once'}}).label).toBe('Одна отправка разрешена');
+ expect(overallStatus({extension,automatic_send:{mode:'on'}}).label).toBe('Автоотправка: ВКЛ');
+ expect(overallStatus({extension,automatic_send:{mode:'once'}}).label).toBe('Автоотправка: ВКЛ');
  expect(overallStatus({extension,project_busy:true}).hint).toMatch(/не отправляется/);
 });

@@ -229,6 +229,18 @@ test('report and full logs copy with one click without starting a task',async()=
  }finally{delete (navigator as any).clipboard;}
 });
 
+test('copy answer button copies the agent answer with confirmation',async()=>{
+ const writeText=vi.fn().mockResolvedValue(undefined);
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ try{
+  const calls=bridge(state());render(<App/>);
+  fireEvent.click(await screen.findByText('Копировать ответ'));
+  expect(await screen.findByText('Ответ скопирован ✓')).toBeTruthy();
+  expect(writeText).toHaveBeenCalledWith('FULL_REPORT_AND_LOGS');
+  expect(calls.filter(x=>x[0]==='export_text').map(x=>x[1])).toEqual(['answer']);
+ }finally{delete (navigator as any).clipboard;}
+});
+
 test('clipboard denied fallback restores focus and reports failure',async()=>{
  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:vi.fn().mockRejectedValue(Error('denied'))}});
  const command=vi.fn().mockReturnValue(false);

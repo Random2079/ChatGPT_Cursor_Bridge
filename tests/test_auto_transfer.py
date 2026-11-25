@@ -77,6 +77,39 @@ def test_address_header_case_does_not_change_the_body(header):
     assert addressed_command(header + '\r\n' + body) == body
 
 
+def test_cursor_task_block_extracts_only_inner_content():
+    text = ('Привет! Вот что надо сделать.\n\n<<<CURSOR_TASK>>>\n'
+            'Открой src/app.py и добавь логирование.\nВторая строка.\n'
+            '<<<END_CURSOR_TASK>>>\n\nУдачи!')
+    assert addressed_command(text) == 'Открой src/app.py и добавь логирование.\nВторая строка.'
+
+
+@pytest.mark.parametrize('text', [
+    'Обычный разговор без блока.',
+    'Просто упомянул END_CURSOR_TASK в тексте? Нет.',
+])
+def test_conversation_without_block_is_not_a_command(text):
+    assert addressed_command(text) is None
+
+
+@pytest.mark.parametrize('text', [
+    '<<<CURSOR_TASK>>>\nНезакрытый блок',                                   # unclosed
+    'конец без начала <<<END_CURSOR_TASK>>>',                               # no start
+    '<<<CURSOR_TASK>>>\n\n   \n<<<END_CURSOR_TASK>>>',                      # empty
+    '<<<CURSOR_TASK>>>a<<<CURSOR_TASK>>>b<<<END_CURSOR_TASK>>>',            # nested/duplicate start
+    '<<<CURSOR_TASK>>>a<<<END_CURSOR_TASK>>>b<<<CURSOR_TASK>>>c<<<END_CURSOR_TASK>>>',  # two blocks
+    '<<<END_CURSOR_TASK>>>a<<<CURSOR_TASK>>>',                              # out of order
+])
+def test_malformed_block_rejected(text):
+    with pytest.raises(ValueError):
+        addressed_command(text)
+
+
+def test_block_takes_precedence_over_at_cursor_prose():
+    text = '@cursor в обсуждении\n<<<CURSOR_TASK>>>\nРеальное задание\n<<<END_CURSOR_TASK>>>'
+    assert addressed_command(text) == 'Реальное задание'
+
+
 @pytest.mark.parametrize('role,complete',[('user',True),('assistant',False)])
 def test_not_an_assistant_or_still_streaming(pair,role,complete):
     e,a,b=pair;allow(e);command(a,role=role,complete=complete)

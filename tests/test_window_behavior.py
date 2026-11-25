@@ -137,3 +137,12 @@ def test_open_docked_panel_hides_after_real_leave_delay_floating_stays(monkeypat
  clock[0]=PANEL_HIDE_DELAY_SECONDS-.1;policy._tick();assert calls==[]
  clock[0]=PANEL_HIDE_DELAY_SECONDS+.1;policy._tick()
  assert calls==([7] if docked else [])
+
+
+def test_pointer_activation_focuses_this_windows_page():
+ from types import SimpleNamespace
+ from cli_dispatcher.mini_native import focus_own_webview
+ focused=[]
+ form=SimpleNamespace(browser=SimpleNamespace(webview=SimpleNamespace(Focus=lambda:focused.append(True))))
+ assert focus_own_webview(form) is True and focused==[True]
+ assert focus_own_webview(SimpleNamespace()) is False

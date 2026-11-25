@@ -11,7 +11,9 @@ const labels={streaming:'генерация (стриминг виден)',state
   stabilizing:'текст меняется',stabilizing_wait:'жду стабильности 300мс',
   no_streaming_seen:'без стриминга (старый/из истории)',is_baseline_anchor:'базовое сообщение, не команда',
   marker_missing:'нет маркера @cursor в 1-й строке',anchor_unset:'базовая точка не задана',
-  snapshot_unproven:'DOM не подтверждён',emitted:'распознано → передано в Bridge'};
+  snapshot_unproven:'DOM не подтверждён',emitted:'распознано → передано в Bridge',
+  conversation_surface_ambiguous:'несколько лент выбранного чата',
+  conversation_surface_missing:'лента выбранного чата не на экране'};
 function renderDiag(diag){
   const list=document.getElementById('diag');list.innerHTML='';
   for(const d of (diag||[]).slice().reverse()){

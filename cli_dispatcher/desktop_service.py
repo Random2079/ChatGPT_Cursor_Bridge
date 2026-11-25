@@ -1393,9 +1393,9 @@ class DesktopService:
             return self._extension_poll()
 
     def _dispatch_extension_inbox(self):
-        """Deliver one captured command only while a one-shot permit is already armed."""
+        """Deliver each still-fresh captured command while auto-send is armed."""
         from cli_dispatcher.automatic_send_auth import status
-        if status().get('mode') != 'once':
+        if status().get('mode') not in ('once', 'on'):
             return 'disarmed'
         config_path = self._extension_config()
         if not config_path.is_file():
@@ -1419,7 +1419,7 @@ class DesktopService:
         ledger = self.data_dir / 'delivery_seen.json'
         result = 'idle'
         for event_id in ids:
-            if status().get('mode') != 'once':
+            if status().get('mode') not in ('once', 'on'):
                 break
             result = dispatch_once(
                 store, event_id, cursor, journal=journal, ledger=ledger,
@@ -1432,12 +1432,42 @@ class DesktopService:
             state = self._extension_poll()
         state['project_busy'] = busy
         state['dispatch'] = 'project_busy' if busy else self._dispatch_extension_inbox()
+        # After command delivery: one completed-answer check. Does not arm send or touch inbox.
+        state.update(self._poll_answer_auto_copy(busy=busy))
         return state
+
+    def _answer_copy(self):
+        watcher = getattr(self, '_answer_auto_copy', None)
+        if watcher is None:
+            from cli_dispatcher.cursor_answer_copy import CursorAnswerCopy
+            watcher = CursorAnswerCopy(self.data_dir / 'answer_auto_copy.json')
+            self._answer_auto_copy = watcher
+        return watcher
+
+    def _poll_answer_auto_copy(self, *, busy=False):
+        watcher = self._answer_copy()
+        if busy:
+            return watcher.view()
+        # Only observe an already-bound Cursor chat. Never create/open CDP here —
+        # that would disturb disarmed polls and the command-delivery path.
+        cursor = getattr(self, '_automatic_cursor', None)
+        try:
+            return watcher.poll(cursor)
+        except Exception:
+            return watcher.view()
+
+    def set_answer_auto_copy(self, enabled):
+        """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
+        watcher = self._answer_copy()
+        view = watcher.set_enabled(bool(enabled))
+        view.update(self.automatic_cursor_view())
+        return view
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
         state = self._extension_poll()
         ext = state.get('extension') or {}
         recording = bool(ext.get('recording') and ext.get('pin_match'))
+        answer = self._answer_copy().view().get('answer_auto_copy') or {}
         lines_out = [
             'Автопередача: расширение Chrome',
             'Запись: ' + ('да' if recording else 'нет'),
@@ -1445,7 +1475,8 @@ class DesktopService:
             'Ожидает: ' + str(ext.get('pending') or 0),
             'Не подтверждено: ' + str(ext.get('uncertain') or 0),
             'Команды читает обычный Chrome. Служебный Chrome для автопередачи не используется.',
-            'Отправка только после отдельного разрешения одной команды.',
+            'Автоотправка включается переключателем и после перезапуска снова выключена.',
+            'Автокопирование ответа: ' + ('ВКЛ' if answer.get('enabled', True) else 'ВЫКЛ'),
             'Сборка: ' + str(ui_build or ''),
         ]
         return {'text': '\n'.join(lines_out)}
@@ -1714,7 +1745,9 @@ class DesktopService:
         elif not cursor.checked:
             cursor.checked = True
         self._bind_automatic_cursor(cursor)
-        return cursor.view()
+        view = cursor.view()
+        view.update(self._answer_copy().view())
+        return view
 
     def list_automatic_cursor_chats(self):
         cursor = self._automatic()
@@ -1752,7 +1785,7 @@ class DesktopService:
         return self.automatic_cursor_view()
 
     def arm_automatic_send(self):
-        """Explicit permanent automatic send. Not exposed to JavaScript. Stop turns it off."""
+        """Turn auto-send on. Each new valid command goes out until Stop. Not stored."""
         if self.busy:
             raise ValueError('Разрешение запрещено, пока Bridge занят')
         from cli_dispatcher.automatic_send_auth import arm_on
@@ -2737,7 +2770,7 @@ class DesktopService:
 
     def export_text(self, kind, task_id=None):
         """Local text export only. No provider calls, clipboard writes or arbitrary paths."""
-        if kind not in ('report', 'logs'):
+        if kind not in ('report', 'logs', 'answer'):
             raise ValueError('Неизвестный вид экспорта')
         with self.events.lock:
             events = [dict(row) for row in self.events.rows]
@@ -2748,6 +2781,15 @@ class DesktopService:
             task_id = self.current_task or next((r.id for r in reversed(self.store.list())
                 if r.project == self.catalog.selected), None)
         task = self.get_task(task_id) if task_id else None
+        if kind == 'answer':
+            # Only the agent's answer text — not the journal/metadata of the full report.
+            reports = (task.get('reports') if task else None) or []
+            text = '\n\n'.join(r['text'] for r in reports if r.get('text'))
+            if not task:
+                text = 'Задача не выбрана.'
+            elif not text:
+                text = task.get('reason') or task.get('error') or 'Ответ ещё не готов.'
+            return {'text': text, 'report_count': len(reports)}
         state = task['state'] if task else 'задача ещё не запущена'
         lines = ['Bridge R2 — отчёт',
                  'Режим: ' + ('fixture' if self.is_fixture else 'реальные адаптеры'),
@@ -2933,8 +2975,14 @@ class DesktopApi:
     def arm_automatic_send_once(self):
         return self._call('arm_automatic_send_once')
 
+    def arm_automatic_send(self):
+        return self._call('arm_automatic_send')
+
     def stop_automatic_send(self):
         return self._call('stop_automatic_send')
+
+    def set_answer_auto_copy(self, enabled):
+        return self._call('set_answer_auto_copy', enabled)
 
     def select_transfer_source(self, source):
         return self._call('select_transfer_source', source)

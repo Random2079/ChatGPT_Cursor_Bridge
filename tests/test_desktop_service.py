@@ -276,6 +276,9 @@ def test_export_full_logs_and_latest_task_with_provider_events(setup):
     report=s.export_text('report')['text']
     assert 'Задача: new' in report and 'Проверки: PASS' in report and 'HELLO_CHECK_PASS' in report
     assert 'PROVIDER_REPLY_WITHOUT_TASK_ID' in report and 'OTHER_TASK' not in report
+    answer=s.export_text('answer', task.id)
+    assert answer['text']=='HELLO_CHECK_PASS' and answer['report_count']==1
+    assert 'Задача: new' not in answer['text'] and 'Журнал' not in answer['text']
     assert not providers and not s.busy
     assert DesktopApi(s).export_text('report', '../../bad')['ok'] is False
     assert DesktopApi(s).export_text('invalid')['ok'] is False

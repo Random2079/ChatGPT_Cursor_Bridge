@@ -17,7 +17,7 @@ _stopped = False
 _DETAILS = {
     'disarmed': 'Автоотправка выключена',
     'once': 'Разрешена одна попытка — после неё снова выключено',
-    'on': 'Автоотправка включена до Stop',
+    'on': 'Автоотправка включена',
 }
 
 
@@ -72,7 +72,7 @@ def arm_once() -> None:
 
 
 def arm_on() -> None:
-    """Explicit permanent mode for a future user control. Stop turns it off."""
+    """Turn the auto-send switch on until Stop. Nothing is written to disk."""
     global _mode, _ticket, _stopped
     with _LOCK:
         _stopped = False

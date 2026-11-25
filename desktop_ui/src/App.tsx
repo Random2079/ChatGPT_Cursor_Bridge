@@ -143,11 +143,19 @@ const steps=['Проект','Задача','Разрешение','Резуль�
 const stepHints=['Добавьте папку проекта или выберите проект в списке.','Опишите задачу и подготовьте контекст.','Проверьте контекст и дайте разрешение на эту задачу.','Ход работы и итог — в блоке «Текущая работа» ниже.'];
 type AddState={phase:'choosing'|'adding'|'done'|'error',text:string,path?:string,op?:string};
 export async function copyToClipboard(text:string){
- if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return;}catch{/* WebView may deny browser clipboard. */}}
- const area=document.createElement('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';
+ if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return;}catch{/* WebView2 can deny the async clipboard; fall back to execCommand. */}}
+ // Live WebView2 bug: execCommand('copy') copies nothing from an opacity:0 / unfocused
+ // textarea (the previous Ctrl+C fix). Use a real, focusable off-screen textarea, focus it,
+ // and select the full range before copying so the selection the command copies is ours.
+ const area=document.createElement('textarea');area.value=text;area.setAttribute('readonly','');
+ area.style.position='fixed';area.style.top='0';area.style.left='-9999px';
  const focused=document.activeElement as HTMLElement|null;
  document.body.appendChild(area);
- try{area.select();if(!document.execCommand('copy'))throw Error('Не удалось скопировать. Буфер обмена недоступен.');}
+ try{
+  area.focus();area.select();
+  try{area.setSelectionRange(0,text.length);}catch{/* some engines reject on empty text */}
+  if(!document.execCommand('copy'))throw Error('Не удалось скопировать. Буфер обмена недоступен.');
+ }
  finally{area.remove();focused?.focus();}
 }
 function TransferReportButton(){
@@ -293,11 +301,12 @@ export function App(){
  async function addDraft(){const result=await act('add_task',snap.selected,goal);if(result?.task_id){dirtyGoal.current=false;setView(result.task_id);setDraftMode(false);}}
  async function removeTask(){if(!task||!window.confirm('Удалить эту задачу из истории? Файлы проекта останутся.'))return;
   const result=await act('delete_task',task.id,true);if(result){setView(null);setTask(null);}}
- async function copyExport(kind:'report'|'logs'){
+ async function copyExport(kind:'report'|'logs'|'answer'){
   setCopying(true);setCopied('');setError('');
-  try{const result=await rpc('export_text',kind,kind==='report'?(view||snap?.task_id||null):null);
-   await copyToClipboard(result.text);setCopied(kind==='report'?'Отчёт с журналом скопирован':'Все логи скопированы');
-  }catch(e){setError(String(e));}finally{setCopying(false);}
+  try{const result=await rpc('export_text',kind,kind==='logs'?null:(view||snap?.task_id||null));
+   await copyToClipboard(result.text);
+   setCopied(kind==='logs'?'Все логи скопированы':kind==='answer'?'Ответ скопирован ✓':'Отчёт с журналом скопирован');
+  }catch(e){setError('Не удалось скопировать: '+errorText(e));}finally{setCopying(false);}
  }
  if(!snap)return <main><h1>Bridge</h1><p>Запускаю Bridge…</p>{error&&<p role="alert">{error}</p>}</main>;
  const selected=snap.projects.find((p:any)=>p.id===snap.selected);
@@ -372,7 +381,7 @@ export function App(){
  {!selected&&<section className="empty-state"><h2>Подключите проект</h2><ol><li>Нажмите «+ Добавить проект» и выберите папку с кодом — Bridge сделает рабочую копию, оригинал не меняется.</li><li>Опишите задачу.</li><li>Проверьте контекст и разрешите запуск.</li><li>Смотрите результат и принимайте его.</li></ol>{snap.can_add_projects&&<div className="actions">{addButton()}{addBlocked&&<span className="reason">{addBlocked}</span>}</div>}{activeProjects.length>0&&<p className="muted">Уже подключённые проекты — в списке слева.</p>}</section>}
  {selected&&!snap.busy&&!preview&&!view&&<section><p className="task-project">Новая задача для <b>{selected.name}</b></p><label htmlFor="goal">Что нужно сделать?</label><textarea id="goal" disabled={pending} value={goal} maxLength={10000} onChange={e=>{goalInit.current=true;setGoal(e.target.value);dirtyGoal.current=true;}}/><div className="actions"><button className="primary" disabled={pending||!goal.trim()||!snap.selected} onClick={()=>{confirmId.current='';if(draftMode){void addDraft();}else{void prepareCurrent();}}}>{draftMode?'Добавить задачу':scopedFlow?'Подготовить контекст':'Начать работу'}</button>{snap.user_projects_only&&<button disabled={pending||!goal.trim()} onClick={()=>void addDraft()}>Сохранить черновик</button>}<span className="muted">Сначала подготовка и ваше подтверждение.</span></div></section>}
  {taskConsent}
- {(selected||snap.busy||view||task)&&<section className="work"><div className="heading"><h2>{view?'Задача из истории':'Текущая работа'}</h2><div className="actions">{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}<button disabled={copying} onClick={()=>void copyExport('report')}>Отчёт по задаче</button></div></div>
+ {(selected||snap.busy||view||task)&&<section className="work"><div className="heading"><h2>{view?'Задача из истории':'Текущая работа'}</h2><div className="actions">{snap.busy&&<button className="stop" disabled={snap.stopping} onClick={()=>{void rpc('stop_task',snap.operation_id).catch(e=>setError(String(e)));}}>{snap.stopping?'Останавливаю…':'Остановить'}</button>}<button disabled={copying} onClick={()=>void copyExport('answer')}>Копировать ответ</button><button disabled={copying} onClick={()=>void copyExport('report')}>Отчёт по задаче</button></div></div>
  {view&&<button onClick={()=>setView(null)}>Вернуться к текущей задаче</button>}<p role="status">{view?labels[task?.state]||'Загрузка задачи…':snap.message}</p>
  {task&&<><h3>{labels[task.state]||task.state}</h3><p>{task.title}</p>{view&&<p>{task.goal}</p>}
  <div className="actions">{task.state==='draft'&&!task.archived&&(task.project_id||task.project)===(selected?.project_id||selected?.path)&&!preview&&<button className="primary" disabled={snap.busy||pending} onClick={()=>{setView(null);void act('prepare_task',snap.selected,task.goal,task.id);}}>Подготовить запуск</button>}

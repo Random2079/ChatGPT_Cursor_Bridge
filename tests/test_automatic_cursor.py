@@ -372,7 +372,7 @@ def test_restart_clears_the_permit_and_does_not_store_it(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_permanent_mode_sends_until_stop_and_is_not_a_ui_method(tmp_path):
+def test_permanent_mode_sends_until_stop_and_is_the_ui_switch(tmp_path):
     chosen, _page, _opened = cursor(tmp_path / 'automatic_cursor.json', [chat()])
     chosen.select(chat()['key'])
     service = DesktopService(tmp_path / 'state', [], lambda *_args: pytest.fail('provider'), '', is_fixture=True)
@@ -385,8 +385,8 @@ def test_permanent_mode_sends_until_stop_and_is_not_a_ui_method(tmp_path):
     set_journal_path(journal)
     try:
         before = (chats.read_bytes(), state.read_bytes(), journal.exists())
-        service.arm_automatic_send()
-        assert not hasattr(DesktopApi, 'arm_automatic_send')
+        armed = DesktopApi(service).arm_automatic_send()
+        assert armed['ok'] is True and armed['data']['automatic_send']['mode'] == 'on'
         assert status()['mode'] == 'on'
         chosen.deliver_auto('раз')
         chosen.deliver_auto('два')

@@ -259,8 +259,10 @@ class TransferWindowHost:
         """Mini-pult fields for the Chrome-extension source. No CDP/anchor/floor."""
         ext = state.get('extension') or {}
         recording = bool(ext.get('recording') and ext.get('pin_match'))
-        if cursor:
-            state.update(cursor)
+        # Live state (incl. answer auto-copy poll) wins over the earlier cursor snapshot.
+        merged = dict(cursor or {})
+        merged.update(state)
+        state = merged
         state.update(
             mini_poll_error='', error='', connection_error='',
             gpt_cdp_available=None, gpt_pin_confirmed=recording, gpt_boundary_found=None,
