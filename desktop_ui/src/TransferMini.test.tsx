@@ -150,6 +150,24 @@ test('agent list shows status and queue, menu can stop and delete',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent','Bridge'));
 });
 
+test('home treats busy multi-agent as active activity card',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{
+   ...state(),
+   state:'watching',
+   multi_agents:{agents:[{alias:'Bridge Test',title:'Bridge test',chat_id:'15a1',status:'busy',busy:true,queue_length:1}]},
+  }:{};
+ });
+ render(<TransferMini call={call}/>);
+ const root=await screen.findByLabelText('Мини-окно автопередачи');
+ expect(root.className).toContain('is-busy');
+ const activity=screen.getByLabelText('Текущая работа');
+ expect(activity.className).toContain('is-run');
+ expect(within(activity).getByText(/BRIDGE TEST/)).toBeTruthy();
+ expect(activity.querySelector('.mini-matrix.is-active')).toBeTruthy();
+});
+
 test('plus agent registers an existing chat with real preset paths',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};

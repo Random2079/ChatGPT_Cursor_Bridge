@@ -150,7 +150,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   return()=>{live=false;};
  },[call,data?.multi_agents?.agents?.length]);
 
- const active=['sending_cursor','waiting_cursor','sending_gpt'].includes(data?.state)||data?.acp_live?.state==='sending';
+ const agentBusy=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
+ const active=['sending_cursor','waiting_cursor','sending_gpt'].includes(data?.state)||data?.acp_live?.state==='sending'||!!agentBusy;
  useEffect(()=>{
   if(active){
    if(activeSince.current==null)activeSince.current=Date.now();
@@ -193,7 +194,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const size=data?.mini_size||[338,560];
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
- const agentBusy=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
  const activityWho=(agentBusy?.alias||data?.automatic_cursor?.title||'CURSOR').toString().toUpperCase();
  const activityWhere='BRIDGE';
 
