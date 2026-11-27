@@ -423,7 +423,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='agents'&&<div className="mini-page mini-agents-page" onPointerDown={stopProp}>
-   <section className="mini-add-form" aria-label="Ручная отправка">
+   <section className="mini-add-form mini-manual-form" aria-label="Ручная отправка">
     <label>Исполнитель
      <select value={manualAgent?manualAlias:''} disabled={pending}
       onChange={e=>setManualAlias(e.target.value)}>

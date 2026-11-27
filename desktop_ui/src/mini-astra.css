@@ -130,6 +130,7 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-settings-row small{font-size:11.5px;color:var(--a-muted)}
 .transfer-mini.mini-astra .mini-empty{margin:4px 0;color:var(--a-muted);font-size:12.5px}
 .transfer-mini.mini-astra .mini-add-form{padding:10px}
+.transfer-mini.mini-astra .mini-manual-form{flex:none}
 .transfer-mini.mini-astra .mini-add-form label{display:block;margin-bottom:6px;font-size:12.5px;color:var(--a-muted);font-weight:600}
 .transfer-mini.mini-astra .mini-add-form input,.transfer-mini.mini-astra .mini-add-form select,
 .transfer-mini.mini-astra input,.transfer-mini.mini-astra select,.transfer-mini.mini-astra textarea{
