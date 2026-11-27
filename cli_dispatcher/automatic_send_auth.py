@@ -14,6 +14,21 @@ _LOCK = threading.RLock()
 _mode = 'disarmed'  # disarmed | once | on
 _ticket: str | None = None
 _stopped = False
+_stop_epoch = 0
+
+
+class ManualPermit:
+    """One manual submission, held only by the queued task."""
+    def __init__(self, epoch: int):
+        self.epoch = epoch
+        self.used = False
+
+
+def authorize_manual() -> ManualPermit:
+    global _stopped
+    with _LOCK:
+        _stopped = False
+        return ManualPermit(_stop_epoch)
 
 _DETAILS = {
     'disarmed': 'Автоотправка выключена',
@@ -34,11 +49,12 @@ def status() -> dict:
 
 def reset_process_state() -> None:
     """Launcher default. A restart cannot inherit a permit from the previous process."""
-    global _mode, _ticket, _stopped
+    global _mode, _ticket, _stopped, _stop_epoch
     with _LOCK:
         _mode = 'disarmed'
         _ticket = None
         _stopped = False
+        _stop_epoch += 1
 
 
 def disarm() -> None:
@@ -51,11 +67,12 @@ def disarm() -> None:
 
 def stop() -> None:
     """Forbid this attempt and every later one until the user arms again."""
-    global _mode, _ticket, _stopped
+    global _mode, _ticket, _stopped, _stop_epoch
     with _LOCK:
         _mode = 'disarmed'
         _ticket = None
         _stopped = True
+        _stop_epoch += 1
 
 
 def stopped() -> bool:
@@ -100,6 +117,11 @@ def redeem(ticket) -> bool:
         if _stopped:
             _ticket = None
             return False
+        if isinstance(ticket, ManualPermit):
+            if ticket.used or ticket.epoch != _stop_epoch:
+                return False
+            ticket.used = True
+            return True
         if not isinstance(ticket, str) or not ticket or ticket != _ticket:
             return False
         _ticket = None
@@ -107,8 +129,8 @@ def redeem(ticket) -> bool:
 
 
 @contextmanager
-def cursor_cli_launch():
+def cursor_cli_launch(manual_permit=None):
     """Serialize a single process launch with STOP and disarm."""
     with _LOCK:
-        ticket = claim()
+        ticket = manual_permit if manual_permit is not None else claim()
         yield ticket is not None and redeem(ticket)

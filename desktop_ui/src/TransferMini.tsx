@@ -116,6 +116,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [regChatKey,setRegChatKey]=useState('');
  const [regExecutor,setRegExecutor]=useState<'cursor'|'codex'>('cursor');
  const [adding,setAdding]=useState(false);
+ const [manualAlias,setManualAlias]=useState(''),[manualTask,setManualTask]=useState('');
  const [gptChats,setGptChats]=useState<any>(null);
  const [gptBusy,setGptBusy]=useState(false);
  const [menuFor,setMenuFor]=useState('');
@@ -186,6 +187,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const codexOk=!!codexAgent&&(codexAgent.availability==='available'||codexAgent.status==='available'||codexAgent.busy===true);
  const defaultAlias=String(data?.multi_agents?.default_alias||'');
  const defaultAgent=agents.find((a:any)=>a.alias===defaultAlias);
+ const manualAgent=agents.find((a:any)=>a.alias===manualAlias);
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
@@ -421,6 +423,22 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='agents'&&<div className="mini-page mini-agents-page" onPointerDown={stopProp}>
+   <section className="mini-add-form" aria-label="Ручная отправка">
+    <label>Исполнитель
+     <select value={manualAgent?manualAlias:''} disabled={pending}
+      onChange={e=>setManualAlias(e.target.value)}>
+      <option value="">Выберите исполнителя</option>
+      {agents.map((a:any)=><option key={a.alias} value={a.alias}>{a.alias}</option>)}
+     </select>
+    </label>
+    <label>Задание
+     <textarea rows={3} value={manualTask} disabled={pending} onChange={e=>setManualTask(e.target.value)}/>
+    </label>
+    <button type="button" className="primary" disabled={pending||!manualAgent||!manualTask.trim()}
+     onClick={()=>void act('send_manual_agent_task',manualAlias,manualTask).then(ok=>{
+      if(ok){setManualTask('');setFeedback('Задание поставлено в очередь');}
+     })}>Отправить</button>
+   </section>
    <p className="mini-section-label">Исполнители</p>
    <label>Исполнитель по умолчанию
     <select aria-label="Исполнитель по умолчанию" disabled={pending||active} value={defaultAlias}

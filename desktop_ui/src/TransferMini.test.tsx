@@ -15,6 +15,31 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+test('manual send uses the selected agent and clears only an accepted draft',async()=>{
+ let reject=true;
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_transfer_window_state')return {...state(),multi_agents:{agents:[{alias:'CursorCLI'}]}};
+  if(method==='send_manual_agent_task'&&reject)throw new Error('Исполнитель недоступен');
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ const form=within(screen.getByRole('region',{name:'Ручная отправка'}));
+ const send=form.getByRole('button',{name:'Отправить'}) as HTMLButtonElement;
+ const draft=form.getByLabelText('Задание') as HTMLTextAreaElement;
+ fireEvent.change(draft,{target:{value:'Тестовое задание'}});
+ expect(send.disabled).toBe(true);
+ fireEvent.change(form.getByLabelText('Исполнитель'),{target:{value:'CursorCLI'}});
+ fireEvent.click(send);
+ await screen.findByText(/Исполнитель недоступен/);
+ expect(draft.value).toBe('Тестовое задание');
+ reject=false;
+ fireEvent.click(send);
+ await waitFor(()=>expect(draft.value).toBe(''));
+ expect(call).toHaveBeenCalledWith('send_manual_agent_task','CursorCLI','Тестовое задание');
+ expect(call.mock.calls.some(([method])=>method.startsWith('arm_'))).toBe(false);
+});
+
 test('shows live Codex separately and selects the default without hiding Cursor failure',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
@@ -186,9 +211,9 @@ test('agent list shows status and queue, menu can stop and delete',async()=>{
  });
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
- expect(await screen.findByText('Bridge')).toBeTruthy();
+ const card=screen.getByRole('button',{name:'Меню Bridge'}).closest('.mini-card') as HTMLElement;
+ expect(within(card).getByText('Bridge')).toBeTruthy();
  expect(screen.getByText('Выполняет задачу')).toBeTruthy();
- const card=screen.getByText('Bridge').closest('.mini-card') as HTMLElement;
  expect(within(card).getByText('Очередь')).toBeTruthy();
  expect(within(card).getByText('3')).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Меню Bridge'}));

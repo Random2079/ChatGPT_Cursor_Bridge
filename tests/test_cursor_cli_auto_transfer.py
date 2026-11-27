@@ -13,6 +13,36 @@ from cli_dispatcher.providers import cursor_cli
 SESSION = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
 
+def test_manual_task_uses_same_lane_and_stop_revokes_waiting_permits(tmp_path):
+    auth.reset_process_state()
+    try:
+        hub = MultiAgentHub(tmp_path / 'agents',
+                            probe_executor=lambda _: dict(available=True),
+                            deliver=lambda task: dict(status='sent', text='answer')
+                            if auth.redeem(task.manual_permit) else dict(status='stopped'))
+        hub.register(alias=CURSOR_CLI_ALIAS, chat_id=SESSION, repo=str(tmp_path),
+                     executor='cursor_cli', bound_at_ms=10)
+        command = ParsedCommand(body='test', target=CURSOR_CLI_ALIAS)
+        hub.route(command, source_id='auto', received_at_ms=11)
+        permit = auth.authorize_manual()
+        hub.route(command, source_id='manual', manual_permit=permit)
+        report = hub.process_ready(manual_only=True)[0]
+        assert report['answer'] == 'answer'
+        assert report['task']['manual']
+        assert hub.history(CURSOR_CLI_ALIAS)['items'][0]['text'] == 'answer'
+        assert hub.activity_snapshot()['agents'][0]['queue_length'] == 1
+        assert not auth.redeem(permit)
+        pending = auth.authorize_manual()
+        hub.stop_all()
+        auth.stop()
+        auth.authorize_manual()
+        assert not auth.redeem(pending)
+        assert auth.status()['mode'] == 'disarmed'
+        assert hub.activity_snapshot()['agents'][0]['queue_length'] == 0
+    finally:
+        auth.reset_process_state()
+
+
 def test_cursor_cli_lane_persists_binding_and_refuses_old_or_duplicate_commands(tmp_path):
     agents = tmp_path / 'agents'
     MultiAgentHub(agents).register(alias=CURSOR_CLI_ALIAS, chat_id=SESSION, repo=str(tmp_path),

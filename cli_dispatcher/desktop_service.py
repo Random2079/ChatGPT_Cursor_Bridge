@@ -1452,6 +1452,9 @@ class DesktopService:
 
         def _on_lane_done(reports):
             try:
+                reports = [report for report in reports if not (report.get('task') or {}).get('manual')]
+                if not reports:
+                    return
                 config_path = self._extension_config()
                 if config_path.is_file():
                     import json as _json
@@ -1464,6 +1467,9 @@ class DesktopService:
                     self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
             except Exception:
                 pass
+            finally:
+                if not self.closed and not self.busy:
+                    hub.process_ready(wait=False, manual_only=True)
 
         hub.on_completion(_on_lane_done)
         self._multi_agent_hub = hub
@@ -1505,7 +1511,8 @@ class DesktopService:
         model = ModelPrefs().effective('Cursor') or 'auto'
         provider = CursorCliProvider(workspace, model=model)
         try:
-            with host_send_gate.bound_automatic_cursor_cli(task.body, workspace, task.chat_id):
+            with host_send_gate.bound_automatic_cursor_cli(
+                    task.body, workspace, task.chat_id, manual_permit=task.manual_permit):
                 result = provider.send(task.body, session_id=task.chat_id, force=False, should_stop=should_stop)
         except host_send_gate.HostSendDenied:
             return dict(status='stopped' if should_stop() else 'disarmed')
@@ -1519,9 +1526,9 @@ class DesktopService:
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
         from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
-        if stopped() or status().get('mode') not in ('once', 'on'):
+        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
             return dict(status='stopped', text='')
-        permit = claim()
+        permit = task.manual_permit or claim()
         if permit is None or not redeem(permit):
             return dict(status='disarmed', text='')
         hub = self._multi_agent()
@@ -1536,9 +1543,9 @@ class DesktopService:
     def _deliver_worker_task(self, task):
         """Run one targeted task through local Direct Worker or Ollama Worker AI."""
         from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
-        if stopped() or status().get('mode') not in ('once', 'on'):
+        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
             return dict(status='stopped', text='')
-        permit = claim()
+        permit = task.manual_permit or claim()
         if permit is None or not redeem(permit):
             return dict(status='disarmed', text='')
         hub = self._multi_agent()
@@ -1554,9 +1561,9 @@ class DesktopService:
         """Send to the routed chat_id only. Does not replace the default AutomaticCursor pin."""
         from cli_dispatcher.automatic_cursor import AutomaticCursor
         from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
-        if stopped() or status().get('mode') not in ('once', 'on'):
+        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
             return 'stopped'
-        permit = claim()
+        permit = task.manual_permit or claim()
         if permit is None:
             return 'disarmed'
         cursor = self._automatic()
@@ -1669,6 +1676,9 @@ class DesktopService:
             state = self._extension_poll()
         state['project_busy'] = busy
         state['dispatch'] = 'project_busy' if busy else self._dispatch_extension_inbox()
+        hub = getattr(self, '_multi_agent_hub', None)
+        if hub is not None and not busy and not self.closed:
+            hub.process_ready(wait=False, manual_only=True)
         # After command delivery: one completed-answer check. Does not arm send or touch inbox.
         state.update(self._poll_answer_auto_copy(busy=busy))
         state.update(self._poll_gpt_return(busy=busy, extension=state.get('extension') or {}))
@@ -1808,7 +1818,7 @@ class DesktopService:
         service = self._gpt_return()
         for report in reports:
             task = report.get('task') if isinstance(report, dict) else None
-            if not isinstance(task, dict):
+            if not isinstance(task, dict) or task.get('manual'):
                 continue
             if report.get('result') != 'sent' and task.get('status') != 'sent':
                 continue
@@ -2336,15 +2346,42 @@ class DesktopService:
         self._multi_agent().unregister(alias)
         return self.automatic_cursor_view(refresh=False)
 
+    def send_manual_agent_task(self, alias, text):
+        from cli_dispatcher.automatic_send_auth import authorize_manual
+        from cli_dispatcher.multi_agent import ParsedCommand
+
+        if not isinstance(alias, str) or not alias or not isinstance(text, str) or not text.strip():
+            raise ValueError('Выберите исполнителя и введите задание')
+        with self.lock:
+            if self.closed or self.is_fixture or self.busy:
+                raise ValueError('Отправка недоступна, пока Bridge занят или закрыт')
+            hub = self._multi_agent()
+            try:
+                hub.registry.get(alias)
+            except KeyError as exc:
+                raise ValueError('Исполнитель не найден') from exc
+            if hub.global_stop.is_set():
+                if any(row['busy'] for row in hub.activity_snapshot()['agents']):
+                    raise ValueError('Дождитесь остановки текущей задачи')
+                hub.clear_global_stop()
+            result = hub.route(ParsedCommand(target=alias, body=text.strip()),
+                               source_id='manual-' + uuid.uuid4().hex,
+                               manual_permit=authorize_manual())
+            if not result['ok']:
+                raise ValueError('Задание не поставлено в очередь')
+        hub.process_ready(wait=False, manual_only=True)
+        return result
+
     def stop_multi_agent(self, alias=''):
-        hub = self._multi_agent()
-        if alias:
-            hub.stop_agent(alias)
-        else:
-            hub.stop_all()
         from cli_dispatcher.automatic_send_auth import stop
+        with self.lock:
+            hub = self._multi_agent()
+            if alias:
+                hub.stop_agent(alias)
+            else:
+                hub.stop_all()
+                stop()
         if not alias:
-            stop()
             try:
                 self._gpt_return().stop()
             except Exception:
@@ -2489,13 +2526,14 @@ class DesktopService:
     def stop_automatic_send(self):
         """User Stop for automatic sends. Does not rewrite the GPT baseline or the journal."""
         from cli_dispatcher.automatic_send_auth import stop
-        stop()
+        with self.lock:
+            stop()
+            try:
+                self._multi_agent().stop_all()
+            except Exception:
+                pass
         from cli_dispatcher import transfer_mode_prefs as mode_prefs
         mode_prefs.save(self._transfer_mode_prefs_path(), auto_send=False, auto_return=False)
-        try:
-            self._multi_agent().stop_all()
-        except Exception:
-            pass
         try:
             self._gpt_return().stop()
         except Exception:
@@ -3723,6 +3761,9 @@ class DesktopApi:
 
     def stop_multi_agent(self, alias=''):
         return self._call('stop_multi_agent', alias)
+
+    def send_manual_agent_task(self, alias, text):
+        return self._call('send_manual_agent_task', alias, text)
 
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)

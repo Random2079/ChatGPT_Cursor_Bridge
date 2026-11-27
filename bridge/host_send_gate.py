@@ -27,9 +27,9 @@ _automatic_cli: ContextVar[tuple | None] = ContextVar("bridge_automatic_cursor_c
 
 
 @contextmanager
-def bound_automatic_cursor_cli(payload, workspace, session_id):
+def bound_automatic_cursor_cli(payload, workspace, session_id, *, manual_permit=None):
     """Bind the routed task to the one CLI invocation that can use auto-send."""
-    token = _automatic_cli.set((payload, Path(workspace).resolve(), session_id))
+    token = _automatic_cli.set((payload, Path(workspace).resolve(), session_id, manual_permit))
     try:
         yield
     finally:
@@ -40,7 +40,7 @@ def is_automatic_cursor_cli(payload, workspace, session_id):
     binding = _automatic_cli.get()
     if binding is None:
         return False
-    if not session_id or binding != (payload, Path(workspace).resolve(), session_id):
+    if not session_id or binding[:3] != (payload, Path(workspace).resolve(), session_id):
         raise HostSendDenied(_DENIED)
     return True
 
@@ -238,9 +238,10 @@ def cursor_process_launch(payload, workspace, session_id=None):
     """
     if is_automatic_cursor_cli(payload, workspace, session_id):
         from cli_dispatcher.automatic_send_auth import cursor_cli_launch
+        manual_permit = _automatic_cli.get()[3]
         # A bound task cannot consume a second authorization, even in mode on.
         _automatic_cli.set(None)
-        with cursor_cli_launch() as allowed:
+        with cursor_cli_launch(manual_permit) as allowed:
             if not allowed:
                 raise HostSendDenied(_DENIED)
             yield

@@ -213,6 +213,7 @@ class QueuedTask:
     executor: str = 'cursor'
     repo: str = ''
     enqueued_at: float = field(default_factory=time.time)
+    manual_permit: object | None = None
 
 
 class AgentResultStore:
@@ -400,12 +401,17 @@ class AgentLane:
             self.queue.append(task)
             return 'queued'
 
-    def take(self) -> QueuedTask | None:
+    def take(self, *, manual_only=False) -> QueuedTask | None:
         with self.lock:
             if self.stop.is_set() or self.busy or not self.queue:
                 return None
+            index = 0
+            if manual_only:
+                index = next((i for i, task in enumerate(self.queue) if task.manual_permit is not None), None)
+                if index is None:
+                    return None
             self.busy = True
-            self.current = self.queue.pop(0)
+            self.current = self.queue.pop(index)
             return self.current
 
     def finish(self, ok: bool, detail: str = ''):
@@ -664,7 +670,8 @@ class MultiAgentHub:
         text = (body or '').strip()
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
-    def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0) -> dict:
+    def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
+              manual_permit=None) -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
@@ -675,7 +682,7 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
-        if agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
+        if manual_permit is None and agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
             return dict(ok=False, result='executor_retargeted', reason='executor_retargeted')
         lane = self._lane(agent)
         if lane.agent.chat_id != agent.chat_id:
@@ -690,6 +697,7 @@ class MultiAgentHub:
             source_id=source_id,
             executor=agent.executor,
             repo=agent.repo,
+            manual_permit=manual_permit,
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -707,14 +715,15 @@ class MultiAgentHub:
             self._worker_reports.clear()
         return reports
 
-    def process_ready(self, *, max_tasks=8, wait: bool = True, join_timeout: float | None = None) -> list[dict]:
+    def process_ready(self, *, max_tasks=8, wait: bool = True, join_timeout: float | None = None,
+                      manual_only=False) -> list[dict]:
         """Start at most one turn per ready lane.
 
         wait=True keeps the historical synchronous API used by offline tests.
         wait=False starts bounded per-lane workers so a stalled Cursor/CLI turn
         cannot head-of-line-block another executor or the polling loop.
         """
-        finished = self.drain_completions()
+        finished = [] if manual_only else self.drain_completions()
         workers: list[threading.Thread] = []
         started = 0
         with self._lock:
@@ -727,7 +736,7 @@ class MultiAgentHub:
             lane = self._lanes.get(alias)
             if lane is None or lane.stop.is_set():
                 continue
-            task = lane.take()
+            task = lane.take(manual_only=manual_only)
             if task is None:
                 continue
             started += 1
@@ -858,4 +867,6 @@ class MultiAgentHub:
             alias=task.alias, status=status, detail=result_detail if not ok else '',
             request_text=task.body, delivery='sent' if ok else status, text=answer)
         self.contexts.note_result(task.project_id, task.task_id, status)
+        if task.manual_permit is not None:
+            payload['manual'] = True
         return dict(ok=ok, result=status, task=payload, answer=answer)
