@@ -1427,6 +1427,8 @@ class DesktopService:
 
         def deliver(task):
             executor = getattr(task, 'executor', 'cursor')
+            if executor == 'cursor_cli':
+                return self._deliver_cursor_cli_task(task)
             if executor == 'codex':
                 return self._deliver_codex_task(task)
             if executor in ('worker', 'worker_ai'):
@@ -1434,6 +1436,8 @@ class DesktopService:
             return self._deliver_multi_agent_task(task)
 
         def probe_executor(agent):
+            if agent.executor == 'cursor_cli':
+                return self._probe_cursor_cli_task(agent)
             if getattr(agent, 'executor', '') in ('worker', 'worker_ai'):
                 return worker.probe(agent)
             return codex.probe(agent)
@@ -1464,6 +1468,53 @@ class DesktopService:
         hub.on_completion(_on_lane_done)
         self._multi_agent_hub = hub
         return hub
+
+    def _probe_cursor_cli_task(self, task):
+        from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
+        from cli_dispatcher.providers.cursor_cli import find_agent_cmd
+
+        store = self._cursor_cli_store()
+        if (not store.cwd or store.session_id != task.chat_id
+                or Path(store.cwd).resolve() != Path(task.repo)):
+            return dict(available=False, detail='cursor_cli_binding_changed')
+        rows = list_cli_sessions(session_id_filter=task.chat_id)
+        if (len(rows) != 1 or rows[0].get('selectable') is not True or not rows[0].get('cwd')
+                or Path(rows[0]['cwd']).resolve() != Path(task.repo) or not Path(task.repo).is_dir()):
+            return dict(available=False, detail='cursor_cli_session_unavailable')
+        available = bool(find_agent_cmd())
+        return dict(available=available, detail='cursor_cli_ready' if available else 'cursor_cli_missing')
+
+    def _deliver_cursor_cli_task(self, task):
+        from bridge import host_send_gate
+        from cli_dispatcher.automatic_send_auth import stopped
+        from cli_dispatcher.model_prefs import ModelPrefs
+        from cli_dispatcher.providers.cursor_cli import CursorCliProvider
+
+        if self.closed or self.is_fixture:
+            return dict(status='refused', detail='live_bridge_required')
+        hub = self._multi_agent()
+        lane = hub._lanes.get(task.alias)
+
+        def should_stop():
+            return self.closed or stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set()
+
+        probe = self._probe_cursor_cli_task(task)
+        if not probe['available']:
+            return dict(status='unavailable', detail=probe['detail'])
+        workspace = Path(task.repo)
+        model = ModelPrefs().effective('Cursor') or 'auto'
+        provider = CursorCliProvider(workspace, model=model)
+        try:
+            with host_send_gate.bound_automatic_cursor_cli(task.body, workspace, task.chat_id):
+                result = provider.send(task.body, session_id=task.chat_id, force=False, should_stop=should_stop)
+        except host_send_gate.HostSendDenied:
+            return dict(status='stopped' if should_stop() else 'disarmed')
+        if result.stopped or should_stop():
+            return dict(status='stopped')
+        if result.outcome == 'ok' and result.session_id == task.chat_id and result.text:
+            return dict(status='sent', text=result.text)
+        return dict(status='error' if result.outcome == 'error' else 'uncertain',
+                    detail=result.error or 'cursor_cli_result_unconfirmed')
 
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
@@ -1771,7 +1822,11 @@ class DesktopService:
                 gpt_binding=gpt_binding,
             )
             if answer:
-                service.note_answer(chat_id, answer)
+                from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
+                if task.get('alias') == CURSOR_CLI_ALIAS:
+                    service.note_answer(chat_id, answer, task_id=task['task_id'])
+                else:
+                    service.note_answer(chat_id, answer)
 
     def set_answer_auto_copy(self, enabled):
         """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
@@ -2319,6 +2374,8 @@ class DesktopService:
         """Desktop CDP rows stay separate from official CLI/ACP sessions."""
         from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
         cli = self._cursor_cli_store().view(rows=list_cli_sessions())
+        from cli_dispatcher.model_prefs import ModelPrefs
+        cli['model'] = ModelPrefs().effective('Cursor') or 'auto'
         view['cursor_cli_sessions'] = cli
         auto = dict(view.get('automatic_cursor') or {})
         auto.setdefault('source', 'desktop-cdp')
@@ -2351,14 +2408,36 @@ class DesktopService:
         return view
 
     def select_cursor_cli_session(self, session_id=''):
-        """Persist an official CLI/ACP session id. Never creates a new session."""
-        if self.busy:
-            raise ValueError('Смена CLI-сессии запрещена, пока Bridge занят')
+        """Bind the existing CLI picker to the CursorCLI lane."""
         from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
-        store = self._cursor_cli_store()
-        store.select(str(session_id or ''), rows=list_cli_sessions())
-        view = self.automatic_cursor_view(refresh=False)
-        return view
+        from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
+
+        session_id = str(session_id or '')
+        rows = list_cli_sessions(session_id_filter=session_id) if session_id else []
+        with self.lock:
+            hub = self._multi_agent()
+            existing = next((agent for agent in hub.activity_snapshot()['agents']
+                             if agent['alias'] == CURSOR_CLI_ALIAS), None)
+            if self.busy or (existing and (existing['busy'] or existing['queue_length'])):
+                raise ValueError('Смена CLI-сессии запрещена, пока Bridge занят')
+            if existing and existing['executor'] != 'cursor_cli':
+                raise ValueError('Alias CursorCLI уже занят')
+            store = self._cursor_cli_store()
+            if not session_id:
+                if existing:
+                    hub.unregister(CURSOR_CLI_ALIAS)
+                store.clear()
+            else:
+                if (len(rows) != 1 or rows[0]['selectable'] is not True or not rows[0]['cwd']
+                        or not Path(rows[0]['cwd']).is_dir()):
+                    raise ValueError('CLI-сессия или её папка недоступна')
+                repo = str(Path(rows[0]['cwd']).resolve())
+                store.select(session_id, rows=rows)
+                if not existing or (existing['chat_id'], existing['repo']) != (session_id, repo):
+                    hub.register(alias=CURSOR_CLI_ALIAS, chat_id=session_id, repo=repo,
+                                 title=store.title, executor='cursor_cli',
+                                 bound_at_ms=time.time_ns() // 1_000_000)
+        return self.automatic_cursor_view(refresh=False)
 
     def select_automatic_cursor_chat(self, key):
         """Save one existing Cursor chat. Does not change the GPT pin, baseline or journal."""

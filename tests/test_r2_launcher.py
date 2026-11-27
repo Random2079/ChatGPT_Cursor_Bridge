@@ -37,6 +37,22 @@ def test_real_startup_error_remains_visible(isolated_launcher, monkeypatch):
     assert 'missing WebView' in launcher._LOG.read_text(encoding='utf-8')
 
 
+def test_desktop_start_leaves_chrome_for_manual_connect(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import desktop_main
+
+    opened = []
+    service = SimpleNamespace(get_snapshot=lambda: {},
+                              ensure_connection=lambda: pytest.fail('Chrome launch at startup'))
+    monkeypatch.setattr(sys, 'argv', ['desktop_main.py', '--data-dir', str(tmp_path)])
+    monkeypatch.setattr(desktop_main, 'set_r2_aumid', lambda: None)
+    monkeypatch.setattr(desktop_main, 'make_r3_service', lambda *args, **kwargs: service)
+    monkeypatch.setattr(desktop_main, 'launch', lambda obj, *_args, **_kw: opened.append(obj))
+    desktop_main.main()
+    assert opened == [service]
+    assert service.connection.snapshot()['state'] == 'idle'
+
+
 def test_window_command_must_use_current_checkout(monkeypatch,tmp_path):
     monkeypatch.setattr(launcher,'_ROOT',tmp_path/'main bridge')
     current=tmp_path/'main bridge'/'launch_react_r2.py'

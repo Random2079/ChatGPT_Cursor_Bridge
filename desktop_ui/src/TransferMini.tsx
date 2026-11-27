@@ -448,7 +448,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       <div className="mini-kv"><span>{agent.executor==='codex'?'CLI':'Чат'}</span><b>{agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
       <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
       {menuFor===agent.alias&&<div className="mini-menu" role="menu">
-       <button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setRegExecutor(agent.executor==='codex'?'codex':'cursor');setAdding(true);setMenuFor('');}}>Изменить привязку</button>
+       {agent.executor!=='cursor_cli'&&<button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setRegExecutor(agent.executor==='codex'?'codex':'cursor');setAdding(true);setMenuFor('');}}>Изменить привязку</button>}
        <button role="menuitem" disabled={pending} onClick={()=>void openHistory(agent.alias)}>История</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('stop_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Остановить</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('unregister_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Удалить</button>
@@ -544,8 +544,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     {data?.automatic_cursor?.reason==='panel_not_found'?'Открыть выбранный чат':'Обновить чаты Cursor'}
    </button>
    {!!(data?.cursor_cli_sessions?.sessions||[]).length&&<>
-    <p className="muted">CLI/ACP сессии (не IDE DOM): сохранён {String(data?.cursor_cli_sessions?.selected_session_id||'—').slice(0,12) || '—'}
-     {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · найдена в каталоге, resume не проверен':' · не выбрана'}</p>
+    <p className="muted">target: CursorCLI · модель {data.cursor_cli_sessions.model||'auto'}
+     {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · сессия найдена':' · выберите сессию'}</p>
     <CursorChatPicker label="CLI-сессия Cursor" listLabel="CLI-сессии Cursor"
      value={data.cursor_cli_sessions.selected_session_id||''} disabled={pending||active}
      rows={data.cursor_cli_sessions.sessions.map((row:any)=>({

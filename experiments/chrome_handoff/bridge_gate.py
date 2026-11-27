@@ -68,7 +68,8 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         elif target is not None:
             if multi_agent is None:
                 return 'unknown_target'
-            routed = multi_agent.route(parsed, source_id=event['response_id'])
+            routed = multi_agent.route(parsed, source_id=event['response_id'],
+                                       received_at_ms=event['native_received_at_ms'])
             if not routed.get('ok'):
                 return routed.get('result') or 'unknown_target'
         elif not cursor.verify():

@@ -154,14 +154,21 @@ class CursorCliProvider:
             return TurnResult(text="", error=err, model=UNKNOWN, outcome="error")
 
         cwd = workspace or self.workspace
-        cwd.mkdir(parents=True, exist_ok=True)
+        from bridge import host_send_gate
+        automatic = host_send_gate.is_automatic_cursor_cli(prompt, cwd, session_id)
+        if automatic and not cwd.is_dir():
+            return TurnResult(text="", error="Cursor CLI workspace unavailable", outcome="error")
+        if not automatic:
+            cwd.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
         mode_key = (mode or "ask").strip().lower()
         is_execute = mode_key in ("execute", "agent", "edit")
         # Execute/edit never uses --force / yolo; ask/plan keep caller force flag.
         use_force = bool(force) and not is_execute
-        if is_execute and os.name == "nt" and Path(base[0]).name.lower() in ("cmd.exe", "powershell.exe", "pwsh.exe"):
-            return TurnResult(text="", error="Direct Cursor runtime required for safe edit-mode arguments", outcome="error")
+        if (is_execute or automatic) and os.name == "nt" and Path(base[0]).name.lower() in ("cmd.exe", "powershell.exe", "pwsh.exe"):
+            return TurnResult(text="", error="Direct Cursor runtime required", outcome="error")
+        if automatic and (mode_key != "ask" or force or auto_review):
+            return TurnResult(text="", error="Cursor CLI auto-transfer requires Ask mode", outcome="error")
         pass_model = (model or "").strip() or self.model_override
         if is_execute and not pass_model:
             pass_model = "auto"
@@ -182,7 +189,7 @@ class CursorCliProvider:
         cmd = [
             *base,
             "-p",
-            "--trust",
+            *([] if automatic else ["--trust"]),
             "--output-format",
             "stream-json",
             "--workspace",
@@ -191,9 +198,7 @@ class CursorCliProvider:
         # Default CLI agent/edit = omit --mode (do not invent --mode agent).
         if not is_execute:
             use_mode = mode_key if mode_key in ("ask", "plan") else "ask"
-            # Insert after --trust so flags stay contiguous before prompt.
-            trust_i = cmd.index("--trust")
-            cmd[trust_i + 1 : trust_i + 1] = ["--mode", use_mode]
+            cmd.extend(["--mode", use_mode])
         else:
             use_mode = "default-agent"
 
@@ -212,13 +217,15 @@ class CursorCliProvider:
             from cli_dispatcher.cursor_cli_sessions import require_resume_session_id
             resume_id = require_resume_session_id(session_id)
             cmd.extend(["--resume", resume_id])
+        if automatic:
+            cmd.append("--")
         cmd.append(prompt)
-        from bridge import host_send_gate
         # ACP pair may already have consumed the permit (acp_pair.py) before agent -p.
-        if host_send_gate.submit_already_open(prompt):
-            host_send_gate.assert_submit_open(prompt)
-        else:
-            host_send_gate.assert_granted_submit(prompt)
+        if not automatic:
+            if host_send_gate.submit_already_open(prompt):
+                host_send_gate.assert_submit_open(prompt)
+            else:
+                host_send_gate.assert_granted_submit(prompt)
 
         if on_status:
             on_status(
@@ -236,8 +243,16 @@ class CursorCliProvider:
         result_text = ""
         code = None
         outcome = "ok"
+        got_result = False
+        process_options = {}
+        launch = host_send_gate.cursor_process_launch(prompt, cwd)
+        if automatic:
+            launch = host_send_gate.cursor_process_launch(prompt, cwd, resume_id)
+            process_options["env"] = {k: v for k, v in os.environ.items()
+                                      if k.upper() not in ("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN")}
+            process_options["stdin"] = subprocess.DEVNULL
 
-        with host_send_gate.cursor_process_launch(prompt, cwd):
+        with launch:
             if should_stop and should_stop():
                 return TurnResult(text='', session_id=resume_id, stopped=True, outcome='stopped')
             if on_process_start:
@@ -245,6 +260,7 @@ class CursorCliProvider:
             proc = subprocess.Popen(
                 cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW,
+                **process_options,
             )
         with self._lock:
             self._proc = proc
@@ -318,8 +334,13 @@ class CursorCliProvider:
                                 if on_delta:
                                     on_delta(t)
                 elif et == "result":
+                    got_result = True
                     if ev.get("session_id"):
                         chat_id = str(ev["session_id"])
+                        if automatic and chat_id != resume_id:
+                            outcome = "error"
+                            self.stop()
+                            break
                     if ev.get("result"):
                         result_text = str(ev["result"])
                     if ev.get("is_error"):
@@ -372,6 +393,9 @@ class CursorCliProvider:
             text = ""
         if stopped:
             outcome = "stopped"
+        elif automatic and outcome == "ok" and (not got_result or not text):
+            outcome = "uncertain"
+            err = "Cursor CLI did not return a completed answer"
         elif outcome == "ok" and err and not text:
             outcome = "error"
         if on_event:

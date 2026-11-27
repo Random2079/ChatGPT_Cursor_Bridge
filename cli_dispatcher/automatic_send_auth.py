@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import contextmanager
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _mode = 'disarmed'  # disarmed | once | on
 _ticket: str | None = None
 _stopped = False
@@ -103,3 +104,11 @@ def redeem(ticket) -> bool:
             return False
         _ticket = None
         return True
+
+
+@contextmanager
+def cursor_cli_launch():
+    """Serialize a single process launch with STOP and disarm."""
+    with _LOCK:
+        ticket = claim()
+        yield ticket is not None and redeem(ticket)

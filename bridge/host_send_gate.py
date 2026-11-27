@@ -23,6 +23,26 @@ _lock = threading.Lock()
 _live_ids: set[int] = set()
 _bound: ContextVar[_Binding | None] = ContextVar("bridge_host_submit", default=None)
 _opened: ContextVar[str | None] = ContextVar("bridge_host_submit_open", default=None)
+_automatic_cli: ContextVar[tuple | None] = ContextVar("bridge_automatic_cursor_cli", default=None)
+
+
+@contextmanager
+def bound_automatic_cursor_cli(payload, workspace, session_id):
+    """Bind the routed task to the one CLI invocation that can use auto-send."""
+    token = _automatic_cli.set((payload, Path(workspace).resolve(), session_id))
+    try:
+        yield
+    finally:
+        _automatic_cli.reset(token)
+
+
+def is_automatic_cursor_cli(payload, workspace, session_id):
+    binding = _automatic_cli.get()
+    if binding is None:
+        return False
+    if not session_id or binding != (payload, Path(workspace).resolve(), session_id):
+        raise HostSendDenied(_DENIED)
+    return True
 
 
 class _Binding:
@@ -210,12 +230,21 @@ def assert_submit_open(payload: str) -> None:
 
 
 @contextmanager
-def cursor_process_launch(payload, workspace):
+def cursor_process_launch(payload, workspace, session_id=None):
     """Serialize the final ACP claim with Stop/state changes through Popen only.
 
     Normal project providers retain their existing submit gate. ACP additionally
     gets one actual CLI invocation, not an indefinitely reusable 'open' marker.
     """
+    if is_automatic_cursor_cli(payload, workspace, session_id):
+        from cli_dispatcher.automatic_send_auth import cursor_cli_launch
+        # A bound task cannot consume a second authorization, even in mode on.
+        _automatic_cli.set(None)
+        with cursor_cli_launch() as allowed:
+            if not allowed:
+                raise HostSendDenied(_DENIED)
+            yield
+        return
     binding = _bound.get()
     from cli_dispatcher.auto_transfer_authorization import AcpPairAuthorization
     if not binding or not isinstance(binding.authorization, AcpPairAuthorization):

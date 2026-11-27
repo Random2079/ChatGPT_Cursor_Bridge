@@ -171,14 +171,15 @@ class GptReturnQueue:
                     seen.append(chat)
             return seen
 
-    def match_answer(self, chat_id: str, text: str) -> dict | None:
+    def match_answer(self, chat_id: str, text: str, *, task_id=None) -> dict | None:
         """FIFO expect for this chat → durable return item. Concurrent chats independent."""
         body = sanitize_answer(text)
         if not body or looks_like_bridge_result(text):
             return None
         with self._lock:
             idx = next((i for i, item in enumerate(self._data['expects'])
-                        if item.get('chat_id') == chat_id), None)
+                        if item.get('chat_id') == chat_id
+                        and (task_id is None or item.get('task_id') == task_id)), None)
             if idx is None:
                 return None
             expect = self._data['expects'].pop(idx)
@@ -302,8 +303,8 @@ class GptReturnService:
         return self.queue.expect(
             project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias, gpt_binding=gpt_binding)
 
-    def note_answer(self, chat_id: str, text: str) -> dict | None:
-        item = self.queue.match_answer(chat_id, text)
+    def note_answer(self, chat_id: str, text: str, *, task_id=None) -> dict | None:
+        item = self.queue.match_answer(chat_id, text, task_id=task_id)
         if item and item.get('status') not in ('duplicate_sent',) and not item.get('duplicate'):
             callback = self.on_answered
             if callable(callback):

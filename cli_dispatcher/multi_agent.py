@@ -22,7 +22,8 @@ CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 TARGET_LINE = re.compile(r'(?ai)^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$')
 STATUSES = ('available', 'busy', 'queued', 'unavailable', 'error')
 # Executors that never touch Cursor DOM / CDP send.
-LOCAL_EXECUTORS = frozenset({'codex', 'worker', 'worker_ai'})
+CURSOR_CLI_ALIAS = 'CursorCLI'
+LOCAL_EXECUTORS = frozenset({'codex', 'worker', 'worker_ai', 'cursor_cli'})
 
 
 def sha(text: str) -> str:
@@ -64,10 +65,14 @@ class AgentRecord:
     chat_id: str
     project_id: str
     executor: str = 'cursor'
+    bound_at_ms: int = 0
 
     def public(self):
-        return dict(alias=self.alias, title=self.title, repo=self.repo,
-                    chat_id=self.chat_id, project_id=self.project_id, executor=self.executor)
+        result = dict(alias=self.alias, title=self.title, repo=self.repo,
+                      chat_id=self.chat_id, project_id=self.project_id, executor=self.executor)
+        if self.executor == 'cursor_cli':
+            result['bound_at_ms'] = self.bound_at_ms
+        return result
 
 
 class AgentRegistry:
@@ -103,6 +108,7 @@ class AgentRegistry:
                     chat_id=raw.get('chat_id') or '',
                     project_id=raw.get('project_id') or alias,
                     executor=raw.get('executor') or 'cursor',
+                    bound_at_ms=raw.get('bound_at_ms', 0),
                 )
             except ValueError:
                 continue
@@ -117,16 +123,21 @@ class AgentRegistry:
         write_state(self.path, payload)
 
     @staticmethod
-    def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor'):
+    def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
-        if executor not in ('cursor', 'codex', 'worker', 'worker_ai'):
+        if executor != 'cursor' and executor not in LOCAL_EXECUTORS:
             raise ValueError('Неизвестный исполнитель')
         if executor == 'cursor':
             if not isinstance(chat_id, str) or not CHAT.fullmatch(chat_id) or chat_id.startswith('bc-'):
                 raise ValueError('Некорректный Cursor chat ID')
             if chat_id == 'empty-state-draft':
                 raise ValueError('Черновик нового чата нельзя привязать')
+        elif executor == 'cursor_cli':
+            from cli_dispatcher.cursor_cli_sessions import SESSION_RE
+            if (alias != CURSOR_CLI_ALIAS or not SESSION_RE.fullmatch(chat_id or '')
+                    or type(bound_at_ms) is not int or bound_at_ms <= 0):
+                raise ValueError('Неверная привязка Cursor CLI')
         elif chat_id not in ('', None):
             raise ValueError('Локальный исполнитель не использует Cursor chat ID')
         chat_id = str(chat_id or '')
@@ -138,13 +149,16 @@ class AgentRegistry:
         if len(project_id) > 128 or not re.fullmatch(r'[A-Za-z0-9_.-]+', project_id):
             raise ValueError('Некорректный project_id')
         return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id,
-                           project_id=project_id, executor=executor)
+                           project_id=project_id, executor=executor, bound_at_ms=bound_at_ms)
 
-    def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor'):
+    def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0):
         with self._lock:
             record = self._validate(
                 alias=alias, title=title or alias, repo=repo,
-                chat_id=chat_id, project_id=project_id or alias, executor=executor)
+                chat_id=chat_id, project_id=project_id or alias, executor=executor, bound_at_ms=bound_at_ms)
+            prior = self.agents.get(alias)
+            if prior and (prior.executor == 'cursor_cli') != (executor == 'cursor_cli'):
+                raise ValueError('Alias уже используется другим исполнителем')
             for other in self.agents.values():
                 if (record.executor == 'cursor' and other.executor == 'cursor'
                         and other.alias != record.alias and other.chat_id == record.chat_id):
@@ -513,9 +527,10 @@ class MultiAgentHub:
                 lane.agent = agent
             return lane
 
-    def register(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor'):
+    def register(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0):
         agent = self.registry.upsert(alias=alias, chat_id=chat_id, repo=repo,
-                                     title=title, project_id=project_id, executor=executor)
+                                     title=title, project_id=project_id, executor=executor,
+                                     bound_at_ms=bound_at_ms)
         self._lane(agent)
         self.contexts.link_state_file(agent.project_id, str(self.root / 'agents.json'))
         return agent.public()
@@ -649,7 +664,7 @@ class MultiAgentHub:
         text = (body or '').strip()
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
-    def route(self, parsed: ParsedCommand, *, source_id: str) -> dict:
+    def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0) -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
@@ -660,6 +675,8 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
+        if agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
+            return dict(ok=False, result='executor_retargeted', reason='executor_retargeted')
         lane = self._lane(agent)
         if lane.agent.chat_id != agent.chat_id:
             return dict(ok=False, result='chat_mismatch', reason='registry_chat_mismatch')

@@ -27,6 +27,7 @@ def list_cli_sessions(
     root: Path | None = None,
     limit: int = 80,
     cwd_filter: str = '',
+    session_id_filter: str = '',
 ) -> list[dict]:
     """Scan ``~/.cursor/chats/*/meta.json`` for resume-capable session IDs."""
     base = Path(root) if root is not None else default_chats_root()
@@ -36,7 +37,7 @@ def list_cli_sessions(
     rows: list[dict] = []
     for meta in base.glob('*/*/meta.json'):
         session_id = meta.parent.name
-        if not SESSION_RE.fullmatch(session_id):
+        if not SESSION_RE.fullmatch(session_id) or (session_id_filter and session_id != session_id_filter):
             continue
         try:
             data = json.loads(meta.read_text(encoding='utf-8'))

@@ -64,7 +64,6 @@ def main():
         return
     from cli_dispatcher.chrome_connection import ChromeConnection
     service.connection = ChromeConnection(args.pin, args.port)
-    service.ensure_connection()  # Read-only bootstrap; never grants task/send permission.
     launch(
         service,
         args.data_dir,
