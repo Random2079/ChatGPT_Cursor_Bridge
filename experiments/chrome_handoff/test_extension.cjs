@@ -139,6 +139,51 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.deepEqual(t.update(snap([old,row('new')]),300),[]);
  assert.equal(t.update(snap([old,row('new')]),600).length,1);
  assert.deepEqual(t.update(snap([old,row('new')]),1000),[]);
+}
+{
+ // Live regression 2026-11-28: in_progress without global busy must still enter started.
+ // Otherwise the popup shows "streaming" and completion is discarded as no_streaming_seen.
+ const miss=new Tracker(pin);miss.seed(snap([old]));
+ const body='<<<CURSOR_TASK>>>\ntarget: WorkerDirect\nWORKER_DIRECT\n{"tool":"read_file","args":{"path":"hello.txt"}}\n<<<END_CURSOR_TASK>>>';
+ assert.deepEqual(miss.update(snap([old,row('live','in_progress',body)],false),100),[]);
+ assert.equal(miss.lastNote.reason,'streaming');
+ assert.ok(miss.started.has('live'));
+ miss.update(snap([old,row('live','complete',body)],false),200);
+ const caught=miss.update(snap([old,row('live','complete',body)],false),600);
+ assert.equal(caught.length,1);
+ assert.equal(caught[0].response_id,'live');
+ assert.equal(caught[0].transition,'streaming_to_complete');
+ assert.equal(addressedBody(caught[0].text),'WORKER_DIRECT\n{"tool":"read_file","args":{"path":"hello.txt"}}');
+}
+{
+ // Lingering Stop tip must not keep busy after the turn is complete (streaming bug).
+ const stuck=new Tracker(pin);stuck.seed(snap([old]));
+ const body='<<<CURSOR_TASK>>>\nDo X\n<<<END_CURSOR_TASK>>>';
+ stuck.update(snap([old,row('n','in_progress',body)],true),100);
+ stuck.update(snap([old,row('n','complete',body)],true),200);
+ const out=stuck.update(snap([old,row('n','complete',body)],true),600);
+ assert.equal(out.length,1,'complete turn must emit even if global busy stays true');
+}
+{
+ // Snapshot busy ignores human-message Stop Ctrl tips; real stop-button still counts.
+ const {JSDOM}=require(jsdomPath);
+ const tip='<button aria-label="Stop Ctrl+⏎">Stop</button>';
+ const stop='<button data-testid="stop-button" aria-label="Stop generating">Stop</button>';
+ const shell=(extra)=>'<main><div class="thread-scroll-container"><div data-talvt-turn-state="complete">'+
+  '<div data-message-author-role="assistant" data-message-id="a1">hi</div></div>'+extra+
+  '</div></main><div id="prompt-textarea" contenteditable="true"></div>';
+ const dom=new JSDOM(shell(tip),{url:'https://chatgpt.com/c/'+pin});
+ const w=dom.window; w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
+ Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ assert.equal(snapshot(w.document,w.location.href).busy,false);
+ w.document.querySelector('main').insertAdjacentHTML('beforeend',stop);
+ assert.equal(snapshot(w.document,w.location.href).busy,true);
+ delete global.getComputedStyle;dom.window.close();
+}
+{
  const reload=new Tracker(pin);reload.seed(snap([old,row('new')]));
  assert.deepEqual(reload.update(snap([old,row('new')]),2000),[]);
  // Late composer: the answer already on screen is baseline. Only a later stream emits.

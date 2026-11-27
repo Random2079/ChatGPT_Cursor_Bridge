@@ -62,8 +62,13 @@
       for(const r of s.rows) {
         if(this.seen.has(r.id)) continue;
         if(r.role!=='assistant') { this.seen.add(r.id); continue; }
-        if(r.state==='in_progress') { if(s.busy) this.started.add(r.id); note('streaming',{id:r.id}); continue; }
-        if(r.state!=='complete' || s.busy) { note('state_pending',{id:r.id,state:r.state,busy:!!s.busy}); continue; }
+        // A new in_progress turn is itself proof of live streaming. Do not require the
+        // global Stop/busy flag: ChatGPT can show data-talvt-turn-state=in_progress while
+        // the Stop control is briefly absent, and that used to skip started → no emit.
+        if(r.state==='in_progress') { this.started.add(r.id); note('streaming',{id:r.id,busy:!!s.busy}); continue; }
+        if(r.state!=='complete') { note('state_pending',{id:r.id,state:r.state,busy:!!s.busy}); continue; }
+        // Per-turn complete is the source of truth. A lingering "Stop …" tip elsewhere on
+        // the page must not keep busy=true and block capture after generation ends.
         if(!this.started.has(r.id)) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id,prefix:prefix(r.text)}); continue; }
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
@@ -203,8 +208,14 @@
       lastContent=content;
     }
     if(!rows.length) return fail('no_turns');
+    // Real generation only. Do not treat human-message "Stop Ctrl+…" tips or other
+    // Stop* labels as busy — that regression kept complete answers uncaptured.
     const busy=[...main.querySelectorAll('[data-testid="stop-button"],[data-is-streaming="true"]')].some(visible)||
-      [...main.querySelectorAll('button')].some(e=>visible(e)&&!e.disabled&&/^(stop|остановить)/i.test(e.getAttribute('aria-label')||''));
+      [...main.querySelectorAll('button')].some(e=>{
+        if(!visible(e)||e.disabled) return false;
+        const a=(e.getAttribute('aria-label')||'').trim();
+        return /^(stop generation|stop streaming|остановить генерацию)$/i.test(a);
+      });
     const view=lastContent.closest('.thread-scroll-container');
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
     return {ok:true,pin,rows,busy,atLatest};

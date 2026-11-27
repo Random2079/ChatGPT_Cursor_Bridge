@@ -2,6 +2,12 @@
 
 Обновлено: **2026-11-28**.
 
+### ✅ Extension capture: streaming → complete — 2026-11-28
+- 🐛 После Direct Worker попап залипал на «генерация (стриминг виден)», новые ответы не захватывались.
+- 🎯 Причина: `in_progress` без глобального `busy` не попадал в `started` → complete = `no_streaming_seen`; плюс ложный `busy` от кнопок `Stop*` (регрессия streaming-бага).
+- 📁 `experiments/chrome_handoff/extension/core.js` (+ content note при snapshot fail, label CURSOR_TASK). Worker/Codex/Cursor/UI не трогали.
+- 🧪 Offline: `test_extension.cjs` PASS; handoff mvp 32 PASS. Нужен Reload расширения в Chrome. Старые inbox-команды не переигрываются.
+
 ### 🟡 Local Worker executor (Direct + Ollama) — 2026-11-28
 - 🎯 Checkpoint до слоя: `69f9af9`. Новый локальный исполнитель в существующем multi-agent транспорте: `worker` (Direct) и `worker_ai` (Qwen3:4b-instruct через Ollama). Без shell и без платных API.
 - 📁 `cli_dispatcher/bridge_worker.py` — пути/аргументы/контент, journal+rollback, dedupe мутаций; `worker_executor.py` — lane; wiring в `multi_agent` / `desktop_service` (`register_worker_agent`).

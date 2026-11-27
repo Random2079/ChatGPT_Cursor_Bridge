@@ -23,6 +23,15 @@
     const shot=snapshot(document,location.href);
     if(!shot.ok) {
       if(!globalThis.BridgeHandoff.snapshotRetryable(shot.reason)) { block(shot.reason,shot.detail); return; }
+      // Keep the last diagnostic visible while a transient DOM gap is retried; otherwise
+      // the popup freezes on "streaming" and looks like capture died.
+      if(seeded) {
+        const key='snapshot_unproven:'+(shot.reason||'');
+        if(key!==lastNoteKey){
+          lastNoteKey=key;
+          chrome.runtime.sendMessage({kind:'note',note:{reason:'snapshot_unproven',detail:shot.reason||'',at:Date.now()}}).catch(()=>{});
+        }
+      }
       // The composer mounts after document complete. Keep this document and try again.
       if(doubt) return;
       doubt=setTimeout(()=>{ doubt=null; if(!closed) scan(); },1000);
