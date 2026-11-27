@@ -45,6 +45,22 @@ test('Codex session selection keeps known session identifiers',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('select_codex_session','Codex','other-session'));
 });
 
+test('Cursor CLI catalog opens during unrelated activity and leaves selection blocked',async()=>{
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{
+  ...state(),multi_agents:{agents:[{alias:'Codex',busy:true}]},
+  cursor_cli_sessions:{sessions:[{session_id:'test-cli-id',title:'Project CLI',selectable:true}]},
+ }:{});
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
+ const picker=await screen.findByRole('button',{name:'CLI-сессия Cursor'});
+ fireEvent.click(picker);
+ expect((within(screen.getByRole('listbox',{name:'CLI-сессии Cursor'}))
+   .getByRole('option',{name:/Project CLI/}) as HTMLButtonElement).disabled).toBe(true);
+ fireEvent.click(picker);
+ expect(screen.queryByRole('listbox',{name:'CLI-сессии Cursor'})).toBeNull();
+});
+
 test('reveal immediately refreshes shared state without waiting for the one second timer',async()=>{
  let collapsed=true;
  const call=vi.fn(async(method:string)=>{

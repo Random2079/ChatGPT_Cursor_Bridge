@@ -61,8 +61,11 @@ def list_cli_sessions(
         if want_cwd and str(Path(cwd)).casefold() != want_cwd:
             continue
         has_conversation = data.get('hasConversation') is True
-        created = int(data.get('createdAtMs') or 0)
-        updated = int(data.get('updatedAtMs') or created or 0)
+        # A partially written or newer meta.json must not break the entire picker.
+        created = data.get('createdAtMs')
+        created = created if type(created) is int and created >= 0 else 0
+        updated = data.get('updatedAtMs')
+        updated = updated if type(updated) is int and updated >= 0 else created
         available = has_conversation
         reason = '' if available else 'no_conversation'
         title = Path(cwd).name if cwd else session_id[:12]

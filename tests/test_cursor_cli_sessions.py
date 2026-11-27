@@ -52,6 +52,18 @@ def test_store_persists_and_refuses_missing(tmp_path):
         store.select(SID2, rows=list_cli_sessions(root=tmp_path))
 
 
+def test_unexpected_timestamp_does_not_hide_other_sessions(tmp_path):
+    _write_meta(tmp_path, SID, cwd=str(tmp_path), updated=100)
+    _write_meta(tmp_path, SID2, cwd=str(tmp_path), updated=200)
+    meta = tmp_path / 'hash' / SID / 'meta.json'
+    data = json.loads(meta.read_text(encoding='utf-8'))
+    data.update(createdAtMs='unknown', updatedAtMs={})
+    meta.write_text(json.dumps(data), encoding='utf-8')
+    rows = list_cli_sessions(root=tmp_path)
+    assert [row['session_id'] for row in rows] == [SID2, SID]
+    assert rows[1]['updated_at_ms'] == 0
+
+
 def test_require_resume_fail_closed():
     assert require_resume_session_id(SID) == SID
     assert require_resume_session_id('sess-1') == 'sess-1'

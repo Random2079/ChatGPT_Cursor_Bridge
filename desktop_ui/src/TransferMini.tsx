@@ -545,17 +545,14 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </button>
    {!!(data?.cursor_cli_sessions?.sessions||[]).length&&<>
     <p className="muted">CLI/ACP сессии (не IDE DOM): сохранён {String(data?.cursor_cli_sessions?.selected_session_id||'—').slice(0,12) || '—'}
-     {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · доступна':' · не выбрана'}</p>
-    <label>CLI-сессия
-     <select aria-label="CLI-сессия Cursor" value={data?.cursor_cli_sessions?.selected_session_id||''} disabled={pending||active}
-      onChange={e=>void act('select_cursor_cli_session',e.target.value)}>
-      <option value="">Не выбрана · без авто-new</option>
-      {(data?.cursor_cli_sessions?.sessions||[]).map((row:any)=>
-       <option key={row.key||row.session_id} value={row.session_id} disabled={row.selectable===false}>
-        {(row.title||row.session_id||'').toString().slice(0,48)}{row.available?'':' · недоступна'}
-       </option>)}
-     </select>
-    </label>
+     {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · найдена в каталоге, resume не проверен':' · не выбрана'}</p>
+    <CursorChatPicker label="CLI-сессия Cursor" listLabel="CLI-сессии Cursor"
+     value={data.cursor_cli_sessions.selected_session_id||''} disabled={pending||active}
+     rows={data.cursor_cli_sessions.sessions.map((row:any)=>({
+      key:row.session_id, selectable:row.selectable===true,
+      label:`${row.title||'CLI'} · ${row.session_id.slice(0,8)}${row.selectable?'':' · недоступна'}`,
+     }))}
+     onSelect={id=>void act('select_cursor_cli_session',id)}/>
    </>}
    <details className="mini-tech"><summary>Восстановление Cursor и диагностика</summary>
     <button type="button" disabled={pending||active||data?.cursor_recovery?.state==='desktop_cdp_unsupported'} onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
