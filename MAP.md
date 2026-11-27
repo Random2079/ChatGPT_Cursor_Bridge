@@ -2,6 +2,12 @@
 
 Обновлено: **2026-11-27**.
 
+### 🟡 Mini Astra · Галька + Матрица — 2026-11-27
+- 🎯 Гибрид по макетам пользователя: персиковая activity-карточка при busy, точечная матрица, чипы GPT/Cursor, switches label-left, nav История/Агенты/Логи, широкий STOP footer, внутренние страницы компактнее.
+- 📁 `UI_PLAN.md`; `TransferMini.tsx` (`.mini-astra`, DotMatrix, elapsed, clamp 280–400); `style.css` токены scoped; превью `docs/design-previews/sidebar-study/astra-hybrid.html`.
+- 🚫 Транспорт/extension/host/pin/gpt_return queue **не трогали** (якорь `5b5f151`). Без новых фич.
+- 🧪 TransferMini **15 PASS**; build `index-Bfrc82Yd.js` + `main-Cddypiem.css`. Нужен рестарт Bridge + визуальная приёмка 280/338/400.
+
 ### ✅ gpt_return: залипание streaming=true — 2026-11-27
 - 🐛 `_READ_ANSWER_JS` считал любой `Stop…` (в т.ч. human-message «Stop Ctrl+…») → ложный `streaming` после ответа. Пока агентский ход жив, в composer реально висит `Stop generation` — это штатно; после конца хода канал уже доставлял промежуточные ответы в GPT.
 - 📁 `cursor_answer_copy.py`: Stop только в composer submit (как `cdp_cursor`); плюс `sendReady`. Tracker/copy: `streaming && !sendReady` = генерация; Send уже виден → completed (без таймаут-хака).

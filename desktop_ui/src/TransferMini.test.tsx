@@ -141,8 +141,10 @@ test('agent list shows status and queue, menu can stop and delete',async()=>{
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
  expect(await screen.findByText('Bridge')).toBeTruthy();
- expect(screen.getByText('Подключён')).toBeTruthy();
- expect(screen.getByText(/задач:\s*3/)).toBeTruthy();
+ expect(screen.getByText('Выполняет задачу')).toBeTruthy();
+ const card=screen.getByText('Bridge').closest('.mini-card') as HTMLElement;
+ expect(within(card).getByText('Очередь')).toBeTruthy();
+ expect(within(card).getByText('3')).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Меню Bridge'}));
  fireEvent.click(screen.getByRole('menuitem',{name:'Остановить'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent','Bridge'));
@@ -183,7 +185,7 @@ test('history is a separate page and expanding a row does not hide it',async()=>
  expect(screen.getByLabelText('История задач')).toBeTruthy();
  expect(screen.queryByLabelText('Подключение')).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'Назад'}));
- fireEvent.click(screen.getByRole('button',{name:'STOP'}));
+ fireEvent.click(screen.getByRole('button',{name:/STOP/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
 });
 
@@ -233,9 +235,28 @@ test('home has no close button and settings pages do not stack overlays',async()
  });
  render(<TransferMini call={call}/>);
  expect(screen.queryByRole('button',{name:'Скрыть мини-окно'})).toBeNull();
+ expect((await screen.findByLabelText('Мини-окно автопередачи')).className).toContain('mini-astra');
+ expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  expect(screen.getByText('Автоматизация')).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:/Автоматизация/}));
  expect(screen.getByText(/запоминаются между обычными запусками/)).toBeTruthy();
  expect(screen.queryByLabelText('Подключение')).toBeNull();
+});
+
+test('logs page shows timeline and keeps sticky STOP',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_transfer_window_state')return state();
+  if(method==='list_multi_agent_history')return {alias:null,items:[{task_id:'t1',alias:'Bridge',status:'sent',title:'Проверка логов',stored_at:1730000000}]};
+  if(method==='copy_auto_transfer_diagnostics')return {text:'DIAG'};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Логи'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('list_multi_agent_history','',20));
+ expect(await screen.findByLabelText('Лента событий')).toBeTruthy();
+ expect(screen.getByText(/Проверка логов/)).toBeTruthy();
+ expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Скопировать диагностику'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('copy_auto_transfer_diagnostics',expect.anything()));
 });

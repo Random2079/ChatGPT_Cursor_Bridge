@@ -4,7 +4,7 @@ import {cursorChatOptions} from './cursorChatOptions';
 import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
 
-type Page='home'|'history'|'agents'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
+type Page='home'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
 const PRESETS=[
  {alias:'Bridge',repo:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge'},
@@ -37,6 +37,13 @@ function formatTime(ts:any){
  catch{return '';}
 }
 
+function formatElapsed(ms:number){
+ const s=Math.max(0,Math.floor(ms/1000));
+ const m=Math.floor(s/60);
+ const r=s%60;
+ return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+}
+
 function historyTitle(item:any){
  const raw=String(item?.title||item?.request_text||item?.text||item?.detail||item?.status||'Задача').trim();
  const first=raw.split(/\r?\n/).map(s=>s.trim()).find(Boolean)||'Задача';
@@ -54,14 +61,50 @@ function deliveryStatus(item:any){
  return DELIVERY_LABEL[key]||key;
 }
 
-function workModeLabel(data:any,active:boolean){
- if(active)return 'Идёт передача';
- if(data?.multi_agents?.global_stop)return 'STOP';
- if(data?.state==='watching'||data?.state==='observing')return 'Ожидание задачи';
- return String(data?.state||'Ожидание');
+function deliveryLabel(item:any){
+ if(!item)return 'Нет записей';
+ const del=deliveryStatus(item);
+ if(del==='доставлено'||item.status==='answered'||item.status==='done')return 'Ответ доставлен';
+ if(item.status==='sent')return 'Отправлено в Cursor';
+ return execStatus(item)+(del?' · '+del:'');
 }
 
-const INTERACTIVE='button,select,input,textarea,a,pre,label,.mini-resize,.mini-menu,.mini-page,.mini-card,.mini-nav,.mini-toggle-row,.mini-history-card,.mini-settings-row';
+function workHeadline(data:any,active:boolean){
+ if(active){
+  if(data?.state==='sending_cursor')return 'Передаёт в Cursor';
+  if(data?.state==='waiting_cursor')return 'Ждёт ответ Cursor';
+  if(data?.state==='sending_gpt')return 'Возвращает в GPT';
+  return 'Выполняет задачу';
+ }
+ if(data?.multi_agents?.global_stop)return 'Остановлено';
+ return 'Ожидание задачи';
+}
+
+function workSubline(data:any,active:boolean,lastTitle:string){
+ if(active){
+  const agent=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
+  return (agent?.title||agent?.alias||data?.automatic_cursor?.title||'Bridge')+' · '+(lastTitle!=='—'?lastTitle:'текущая передача');
+ }
+ return 'Нет активной передачи';
+}
+
+const INTERACTIVE='button,select,input,textarea,a,pre,label,.mini-resize,.mini-menu,.mini-page,.mini-card,.mini-nav,.mini-toggle-row,.mini-history-card,.mini-settings-row,.mini-activity,.mini-stop-bar,.mini-switch-row';
+
+function DotMatrix({active}:{active:boolean}){
+ return <svg className={'mini-matrix'+(active?' is-active':'')} viewBox="0 0 72 40" aria-hidden focusable="false">
+  {Array.from({length:6},(_,row)=>Array.from({length:12},(_,col)=>{
+   const wave=Math.sin((col/11)*Math.PI*2+(row/5)*1.2);
+   const on=active?wave> -0.15:((col+row)%3!==0);
+   return <circle key={row+'-'+col} className={on?'on':''} cx={3+col*6} cy={4+row*6} r={1.35}/>;
+  }))}
+ </svg>;
+}
+
+function BridgeMark(){
+ return <span className="mini-logo-mark" aria-hidden>
+  <i/><i/><i/><i/>
+ </span>;
+}
 
 export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Promise<any>}){
  const [data,setData]=useState<any>(null),[error,setError]=useState(''),[feedback,setFeedback]=useState('');
@@ -78,12 +121,16 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [history,setHistory]=useState<any>(null);
  const [expanded,setExpanded]=useState('');
  const [rebindAlias,setRebindAlias]=useState('');
+ const [elapsedMs,setElapsedMs]=useState(0);
+ const [hiddenDoc,setHiddenDoc]=useState(()=>typeof document!=='undefined'&&document.hidden);
  const doing=useRef(false),generation=useRef(0),mounted=useRef(true);
+ const activeSince=useRef<number|null>(null);
  const [pendingAction,setPendingAction]=useState('');
  const [fitsPanel,setFitsPanel]=useState(()=>{const w=window.innerWidth,h=window.innerHeight;return w<1||h<1||(w>=100&&h>=70);});
  const resizeRef=useRef<{x:number,y:number,w:number,h:number}|null>(null);
 
  useEffect(()=>{const check=()=>{const w=window.innerWidth,h=window.innerHeight;setFitsPanel(w<1||h<1||(w>=100&&h>=70));};check();window.addEventListener('resize',check);const id=window.setInterval(check,200);return()=>{window.removeEventListener('resize',check);window.clearInterval(id);};},[]);
+ useEffect(()=>{const onVis=()=>setHiddenDoc(document.hidden);document.addEventListener('visibilitychange',onVis);return()=>document.removeEventListener('visibilitychange',onVis);},[]);
  useEffect(()=>{mounted.current=true;let live=true,timer:ReturnType<typeof setTimeout>;
   async function poll(){const revision=generation.current;try{if(doing.current)return;const value=await call('get_transfer_window_state');if(live&&revision===generation.current&&!doing.current){setData(value);setPollError('');}}
    catch(e){if(live&&revision===generation.current&&!doing.current)setPollError(String(e));}
@@ -103,6 +150,22 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   return()=>{live=false;};
  },[call,data?.multi_agents?.agents?.length]);
 
+ const active=['sending_cursor','waiting_cursor','sending_gpt'].includes(data?.state)||data?.acp_live?.state==='sending';
+ useEffect(()=>{
+  if(active){
+   if(activeSince.current==null)activeSince.current=Date.now();
+  }else{
+   activeSince.current=null;setElapsedMs(0);
+  }
+ },[active]);
+ useEffect(()=>{
+  if(!active||hiddenDoc)return;
+  const tick=()=>{if(activeSince.current!=null)setElapsedMs(Date.now()-activeSince.current);};
+  tick();
+  const id=window.setInterval(tick,1000);
+  return()=>window.clearInterval(id);
+ },[active,hiddenDoc]);
+
  async function act(method:string,...args:any[]){
   if(doing.current)return false;
   doing.current=true;generation.current++;setPending(true);setPendingAction(method);setError('');
@@ -118,22 +181,30 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const cursorOptions=cursorChatOptions(data?.automatic_cursor_chats||[],data?.automatic_cursor);
  const agents=data?.multi_agents?.agents||[];
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
- const active=['sending_cursor','waiting_cursor','sending_gpt'].includes(data?.state)||data?.acp_live?.state==='sending';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
  const cursorOk=data?.automatic_cursor?.reason==='same_chat'||data?.automatic_cursor?.available===true;
  const cursorLabel=data?.automatic_cursor?.status||data?.automatic_cursor?.detail||'не найден';
- const size=data?.mini_size||[330,480];
+ const size=data?.mini_size||[338,520];
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
+ const agentBusy=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
+ const activityWho=(agentBusy?.alias||data?.automatic_cursor?.title||'CURSOR').toString().toUpperCase();
+ const activityWhere='BRIDGE';
 
  async function openHistory(alias=''){
   try{
    const result=await call('list_multi_agent_history',alias,30);
    setHistory(result);setMenuFor('');setExpanded('');setPage('history');
   }catch(e){setError(String(e));}
+ }
+ async function openLogs(){
+  try{
+   const result=await call('list_multi_agent_history','',20);
+   setHistory(result);setPage('logs');
+  }catch(e){setError(String(e));setPage('logs');}
  }
  async function copyLogs(){
   try{
@@ -153,11 +224,11 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  function beginResize(e:React.PointerEvent){
   e.preventDefault();e.stopPropagation();
   (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-  resizeRef.current={x:e.clientX,y:e.clientY,w:Number(size[0])||330,h:Number(size[1])||480};
+  resizeRef.current={x:e.clientX,y:e.clientY,w:Number(size[0])||338,h:Number(size[1])||520};
  }
  function moveResize(e:React.PointerEvent){
   if(!resizeRef.current)return;
-  const nextW=Math.max(280,Math.min(720,resizeRef.current.w+(e.clientX-resizeRef.current.x)));
+  const nextW=Math.max(280,Math.min(400,resizeRef.current.w+(e.clientX-resizeRef.current.x)));
   const nextH=Math.max(320,Math.min(900,resizeRef.current.h+(e.clientY-resizeRef.current.y)));
   void call('resize_transfer_window',nextW,nextH).then(r=>{
    if(mounted.current&&r)setData((prev:any)=>({...(prev||{}),mini_size:r.size||[nextW,nextH]}));
@@ -169,37 +240,40 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  }
  function goHome(){setPage('home');setAdding(false);setMenuFor('');}
  function stopProp(e:React.SyntheticEvent){e.stopPropagation();}
-
  async function copyText(label:string,text:string){
   try{await copyToClipboard(text||'');setFeedback(label);}catch(e){setFeedback(String(e));}
  }
 
  if(!fitsPanel)return <button className={'top-edge-tab edge-'+(data?.mini_side||'top')} aria-label="Развернуть пульт" onClick={()=>void act('collapse_transfer_window',false)}>Bridge</button>;
 
- const pageTitle=page==='history'?'История задач'
+ const innerTitle=page==='history'?'История'
   :page==='agents'?'Агенты'
-  :page.startsWith('settings')?'Настройки'
+  :page==='logs'?'Логи'
+  :page==='settings'?'Настройки'
+  :page==='settings-connections'?'Подключения'
+  :page==='settings-automation'?'Автоматизация'
+  :page==='settings-appearance'?'Внешний вид'
+  :page==='settings-context'?'Контекст'
+  :page==='settings-diagnostics'?'Диагностика'
   :'Bridge';
 
- return <main className={'transfer-mini mini-v2 mini-pages page-'+page} aria-label="Мини-окно автопередачи"
+ return <main className={'transfer-mini mini-astra page-'+page+(active?' is-busy':'')+(hiddenDoc?' is-hidden':'')}
+  aria-label="Мини-окно автопередачи"
   onPointerUp={e=>{const node=e.target as HTMLElement;if(node?.closest?.(INTERACTIVE))return;void call('activate_transfer_input').catch(()=>{});}}
   onPointerDown={e=>{if(e.button===0&&!(e.target as HTMLElement).closest(INTERACTIVE))void call('begin_transfer_drag').catch(err=>setError(String(err)));}}>
 
   <header className="mini-top">
    {page==='home'
-    ?<div className="mini-brand" title="Перетащите пульт — закрепится к краю">Bridge</div>
+    ?<div className="mini-brand" title="Перетащите пульт — закрепится к краю"><BridgeMark/><span>Bridge</span></div>
     :<div className="mini-brand mini-page-title">
       <button type="button" className="mini-back" aria-label="Назад" onPointerDown={stopProp}
        onClick={e=>{stopProp(e);if(page.startsWith('settings-')&&page!=='settings')setPage('settings');else goHome();}}>←</button>
-      <span>{page==='settings'||page.startsWith('settings-')?(page==='settings'?'Настройки'
-        :page==='settings-connections'?'Подключения'
-        :page==='settings-automation'?'Автоматизация'
-        :page==='settings-appearance'?'Внешний вид'
-        :page==='settings-context'?'Контекст'
-        :'Диагностика'):pageTitle}</span>
+      <span className="mini-crumb">Пульт</span>
      </div>}
-   {page==='home'&&<button type="button" className="mini-icon" aria-label="Настройки" disabled={pending}
-    onPointerDown={stopProp} onClick={e=>{stopProp(e);setPage('settings');}}>⚙</button>}
+   {page==='home'
+    ?<button type="button" className="mini-icon" aria-label="Настройки" disabled={pending}
+      onPointerDown={stopProp} onClick={e=>{stopProp(e);setPage('settings');}}>⚙</button>
+    :<strong className="mini-page-heading">{innerTitle}</strong>}
    {page==='history'&&<button type="button" className="mini-icon" aria-label="Обновить историю" disabled={pending}
     onPointerDown={stopProp} onClick={e=>{stopProp(e);void openHistory(history?.alias||'');}}>↻</button>}
    {page==='agents'&&<button type="button" className="mini-icon" aria-label="Добавить агента" disabled={pending}
@@ -213,40 +287,60 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='home'&&<div className="mini-page" onPointerDown={stopProp}>
+   <section className={'mini-activity'+(active?' is-run':'')} aria-label="Текущая работа">
+    <div className="mini-activity-top">
+     <span className="mini-activity-meta">{activityWho} / {activityWhere}</span>
+     {active&&<span className="mini-activity-time">{formatElapsed(elapsedMs)}</span>}
+    </div>
+    <div className="mini-activity-body">
+     <div className="mini-activity-copy">
+      <b>{workHeadline(data,active)}</b>
+      <small>{workSubline(data,active,lastTitle)}</small>
+     </div>
+     <DotMatrix active={active&&!hiddenDoc}/>
+    </div>
+    <div className="mini-activity-foot">
+     <span>{active?'Выполняется':'Ожидание'}</span>
+     {active&&<span className="mini-activity-bar" aria-hidden/>}
+    </div>
+   </section>
+
    <div className="mini-status-row" aria-label="Подключение">
-    <span className={'mini-chip '+(gptOk?'ok':'warn')} title={data?.extension?.pin||''}>● GPT {gptOk?'онлайн':'нет наблюдения'}</span>
-    <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={data?.automatic_cursor?.pin||''}>● Cursor {cursorOk?'онлайн':cursorLabel}</span>
+    <span className={'mini-chip '+(gptOk?'ok':'warn')} title={data?.extension?.pin||''}><i/>GPT {gptOk?'онлайн':'нет наблюдения'}</span>
+    <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={data?.automatic_cursor?.pin||''}><i/>Cursor {cursorOk?'онлайн':cursorLabel}</span>
    </div>
 
-   <div className="mini-toggle-row" aria-label="Режимы">
-    <button type="button" className={'mini-switch '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
+   <div className="mini-toggle-card" aria-label="Режимы">
+    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
      onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
-     <span className="mini-switch-track" aria-hidden><i/></span>
      <span>Автоотправка</span>
+     <span className="mini-switch-track" aria-hidden><i/></span>
     </button>
-    <button type="button" className={'mini-switch '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
+    <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
      title={data?.gpt_return?.detail||''}
      onClick={()=>void act(returnOn?'stop_gpt_return':'arm_gpt_return')}>
-     <span className="mini-switch-track" aria-hidden><i/></span>
      <span>Автовозврат</span>
+     <span className="mini-switch-track" aria-hidden><i/></span>
     </button>
    </div>
 
-   <section className="mini-work" aria-label="Текущая работа">
-    <div className="mini-work-row"><span className="muted">Режим</span><b className={active?'run':'ok'}>{workModeLabel(data,active)}</b></div>
-    <div className="mini-work-row"><span className="muted">Последняя задача</span><b className="mini-clamp">{lastTitle}</b></div>
-    {lastItem&&<small className="muted">{lastItem.alias||'Cursor'} · {execStatus(lastItem)}</small>}
+   <section className="mini-last" aria-label="Последняя задача">
+    <span className="mini-last-label">Последняя задача</span>
+    <b className="mini-clamp">{lastTitle}</b>
+    <small className={lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent')?'ok':''}>
+     {lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent')?'✓ ':''}{deliveryLabel(lastItem)}
+    </small>
    </section>
 
    <nav className="mini-nav" aria-label="Разделы">
-    <button type="button" disabled={pending} onClick={()=>void openHistory('')}>История</button>
-    <button type="button" disabled={pending} onClick={()=>setPage('agents')}>Агенты</button>
-    <button type="button" disabled={pending} onClick={()=>void copyLogs()}>Логи</button>
-    <button type="button" className="stop" disabled={pending} onClick={()=>void act('stop_multi_agent','')}>STOP</button>
+    <button type="button" disabled={pending} onClick={()=>void openHistory('')}><span className="mini-nav-ico" aria-hidden>◷</span>История</button>
+    <button type="button" disabled={pending} onClick={()=>setPage('agents')}><span className="mini-nav-ico" aria-hidden>⌘</span>Агенты</button>
+    <button type="button" disabled={pending} onClick={()=>void openLogs()}><span className="mini-nav-ico" aria-hidden>&gt;_</span>Логи</button>
    </nav>
   </div>}
 
   {page==='history'&&<div className="mini-page mini-history-page" onPointerDown={stopProp} onClick={stopProp}>
+   <p className="mini-section-label">Сегодня</p>
    {(history?.items||[]).length===0&&<p className="mini-empty">Записей нет</p>}
    <ul className="mini-history-list" aria-label="История задач">
     {(history?.items||[]).map((item:any)=>{
@@ -259,12 +353,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       <button type="button" className="mini-history-head" aria-expanded={open}
        onPointerDown={stopProp}
        onClick={e=>{stopProp(e);setExpanded(open?'':id);}}>
-       <span className={'mini-dot '+(item.status==='error'||item.status==='refused'?'bad':item.status==='sent'||item.status==='answered'||item.status==='done'?'ok':'run')}>●</span>
        <span className="mini-history-meta">
+        <small>{formatTime(item.stored_at)} · {item.alias||'Cursor'}</small>
         <b>{historyTitle(item)}</b>
-        <small>{formatTime(item.stored_at)} · {item.alias||'Cursor'} · {execStatus(item)}{del?' · '+del:''}</small>
+        <small className={'mini-dot '+statusClass(item.status==='error'||item.status==='refused'?'error':item.status==='busy'?'busy':'available')}>{execStatus(item)}{del?' · '+del:''}</small>
        </span>
-       <span className="mini-chevron" aria-hidden>{open?'▴':'▾'}</span>
+       <span className="mini-chevron" aria-hidden>{open?'▴':'›'}</span>
       </button>
       {open&&<div className="mini-history-body" onPointerDown={stopProp} onClick={stopProp}>
        <div className="mini-block">
@@ -278,7 +372,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <button type="button" disabled={!answer} onClick={()=>void copyText('Ответ скопирован',answer)}>Копировать ответ</button>
        </div>
        <button type="button" className="primary" onClick={()=>void copyText('Запись скопирована',
-        ['# '+historyTitle(item),formatTime(item.stored_at),item.alias||'',execStatus(item),del, '', '## Задание',request||'—','','## Ответ',answer||'—'].join('\n'))}>Копировать всё</button>
+        ['# '+historyTitle(item),formatTime(item.stored_at),item.alias||'',execStatus(item),del,'','## Задание',request||'—','','## Ответ',answer||'—'].join('\n'))}>Копировать всё</button>
        <details className="mini-tech">
         <summary>Технические детали</summary>
         <p><code>task_id</code> {id||'—'}</p>
@@ -293,7 +387,25 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </ul>
   </div>}
 
+  {page==='logs'&&<div className="mini-page mini-logs-page" onPointerDown={stopProp}>
+   <p className="mini-section-label">События · Bridge</p>
+   <button type="button" className="primary mini-wide" disabled={pending} onClick={()=>void copyLogs()}>Скопировать диагностику</button>
+   <ul className="mini-log-timeline" aria-label="Лента событий">
+    {(history?.items||[]).length===0&&<li className="mini-empty">Пока пусто — события появятся после задач</li>}
+    {(history?.items||[]).slice(0,12).map((item:any,idx:number)=>
+     <li key={String(item.task_id||idx)} className={idx===0?'is-now':''}>
+      <span className="mini-log-dot" aria-hidden/>
+      <div>
+       <small>{formatTime(item.stored_at)||'—'}</small>
+       <b>{execStatus(item)}</b>
+       <small>{item.alias||'Cursor'} · {historyTitle(item)}</small>
+      </div>
+     </li>)}
+   </ul>
+  </div>}
+
   {page==='agents'&&<div className="mini-page mini-agents-page" onPointerDown={stopProp}>
+   <p className="mini-section-label">Исполнители</p>
    {agents.length===0&&!adding&&<p className="mini-empty">Нет зарегистрированных агентов</p>}
    <ul className="mini-agent-cards">
     {agents.map((agent:any)=>{
@@ -305,10 +417,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        <button type="button" className="mini-icon" aria-label={'Меню '+agent.alias} disabled={pending}
         onClick={()=>setMenuFor(menuFor===agent.alias?'':agent.alias)}>⚙</button>
       </div>
-      <div className={'mini-dot '+statusClass(agent.status)}>{connected?'Подключён':(STATUS_LABEL[agent.status]||agent.status)}</div>
-      <small>Проект: {String(agent.repo||'').split(/[/\\]/).filter(Boolean).slice(-1)[0]||'—'}</small>
-      <small>Чат: {agent.chat_title||agent.chat_id||'—'}</small>
-      <small>задач: {tasks}</small>
+      <div className={'mini-dot '+statusClass(agent.status)}>{agent.busy?'Выполняет задачу':connected?'Подключён':(STATUS_LABEL[agent.status]||agent.status)}</div>
+      <div className="mini-kv"><span>Проект</span><b>{String(agent.repo||'').split(/[/\\]/).filter(Boolean).slice(-1)[0]||'—'}</b></div>
+      <div className="mini-kv"><span>Чат</span><b>{agent.chat_title||agent.chat_id||'—'}</b></div>
+      <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
       {menuFor===agent.alias&&<div className="mini-menu" role="menu">
        <button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setAdding(true);setMenuFor('');}}>Изменить привязку</button>
        <button role="menuitem" disabled={pending} onClick={()=>void openHistory(agent.alias)}>История</button>
@@ -320,7 +432,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </ul>
    <div className="mini-card mini-card-muted" aria-label="Codex позже">
     <b>Codex</b>
-    <small className="muted">Скоро · пока не подключаем</small>
+    <small className="muted">Планируется · пока не подключаем</small>
    </div>
    {!adding&&<button type="button" className="primary mini-wide" disabled={pending}
     onClick={()=>{setAdding(true);setRebindAlias('');}}>+ Добавить исполнителя</button>}
@@ -391,19 +503,19 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
-   <button type="button" className={'mini-switch '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
+   <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
     onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
-    <span className="mini-switch-track" aria-hidden><i/></span><span>Автоотправка</span>
+    <span>Автоотправка</span><span className="mini-switch-track" aria-hidden><i/></span>
    </button>
-   <button type="button" className={'mini-switch '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
+   <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
     onClick={()=>void act(returnOn?'stop_gpt_return':'arm_gpt_return')}>
-    <span className="mini-switch-track" aria-hidden><i/></span><span>Автовозврат в GPT</span>
+    <span>Автовозврат в GPT</span><span className="mini-switch-track" aria-hidden><i/></span>
    </button>
    <button type="button" aria-pressed={copyOn} disabled={pending} onClick={()=>void act('set_answer_auto_copy',!copyOn)}>Буфер ответа: {copyOn?'ВКЛ':'ВЫКЛ'}</button>
   </div>}
 
   {page==='settings-appearance'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <p className="muted">Размер: {size[0]}×{size[1]} · край: {data?.mini_placement||'—'}</p>
+   <p className="muted">Размер: {size[0]}×{size[1]} · край: {data?.mini_placement||'—'} · целевой диапазон 280–400 CSS px</p>
    <p className="muted">Автоскрытие: курсор ушёл с панели → свернуть к краю. Клики внутри панели скрытие не запускают.</p>
    <button type="button" disabled={pending} onClick={()=>void act('hide_transfer_window')}>Скрыть пульт сейчас</button>
   </div>}
@@ -419,6 +531,13 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <p className="muted">gpt_return: {data?.gpt_return?.mode||'—'} · pending {data?.gpt_return?.pending??'—'}</p>
    <button type="button" disabled={pending} onClick={()=>void copyLogs()}>Скопировать диагностику</button>
   </div>}
+
+  <button type="button" className="mini-stop-bar" disabled={pending}
+   onPointerDown={stopProp}
+   onClick={()=>void act('stop_multi_agent','')}>
+   <span className="mini-stop-left"><i aria-hidden/><b>STOP</b></span>
+   <span>Остановить</span>
+  </button>
 
   <div className="mini-resize" aria-label="Изменить размер" title="Потяните угол"
    onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}/>

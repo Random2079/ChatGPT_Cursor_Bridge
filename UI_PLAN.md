@@ -1,41 +1,57 @@
-# UI_PLAN — мини-окно Bridge (рефактор по макетам)
+# UI_PLAN — Bridge mini (Галька + Матрица)
 
-Обновлено: **2026-11-27**. Канон статуса — MAP.md.
+Обновлено: **2026-11-27**. Канон статуса — MAP.md.  
+Транспортный якорь: **не трогать** код на/после `5b5f151` (extension, native-host, streaming, pin, gpt_return queue).
 
 ## Источники
 
-- Пользовательские макеты: основной пульт / История / Агенты / Настройки (скрины в чате).
-- Pinterest-пины: открытие дало только метаданные (403/login). По названиям и общим dark-app паттернам:
-  - тёмный tool-UI, минимальные emoji/иконки;
-  - soft glow на активных toggle (двойной box-shadow, 200–300 ms);
-  - spring thumb / hover press без постоянного GPU-шума;
-  - `prefers-reduced-motion` → без glow/spring.
+- Согласованный гибрид Astra: «Галька» (формы/карточки) + «Матрица» (точечная графика Nothing OS).
+- Макеты: `docs/design-previews/sidebar-study/` + скрины пользователя в чате.
+- Шрифт: один современный sans (без Georgia).
 
-## Навигация
+## Палитра
 
-Одна страница за раз (`page`): `home` | `history` | `agents` | `settings` | settings-sub.
+| Токен | Hex |
+|-------|-----|
+| Фон | `#202320` |
+| Карточки | `#303530` |
+| Текст | `#F5F2E9` |
+| Вторичный | `#B7BDB2` |
+| Акцент | `#F3B692` |
+| Подключение | `#B7D5A8` |
+| STOP текст | `#FFAD9F` |
+| STOP фон | `#422F2B` |
 
-- Home: статусы, toggle, режим/последняя задача, footer История/Агенты/Логи/STOP, ⚙ в шапке.
-- История / Агенты / Настройки — отдельные экраны с «←», не overlay на home.
-- Клики внутри панели: `stopPropagation` + no-drag зоны; autohide не от клика по записи.
+## Home
 
-## Функции
+- Logo Bridge слева · ⚙ справа.
+- Карточка активности: графит в ожидании, персик при работе; точечная графика; **реальное** состояние + elapsed (без фейкового %).
+- Компактные GPT/Cursor.
+- Автоотправка / автовозврат: подпись слева, switch справа.
+- Последняя задача + статус доставки.
+- Nav: История / Агенты / Логи.
+- Широкий STOP снизу (всегда в зоне видимости footer).
 
-| Зона | Поведение |
-|------|-----------|
-| Toggle автоотправка/автовозврат | Prefs на диск + process auth; gates (pin/draft/STOP) без ослабления |
-| История | Название, время, исполнитель, статус; expand задание/ответ; copy; ID в details |
-| Агенты | Карточки alias/status/repo/chat; + исполнитель; Codex — только placeholder |
-| Настройки | Подключения (GPT/Cursor), Автоматизация, Внешний вид, Контекст, Диагностика |
+## Внутренние страницы
 
-## Не трогать
+Компоновка «Гальки», компактнее заголовки/отступы. Функции history / agents / settings / logs без потерь.
 
-Расширение, native-host, pin, inbox, CDP transport, gpt_return очередь/формат, multi-agent routing, текущие привязки агентов.
+## Адаптив
+
+- База **338 CSS px**, диапазон **280–400**.
+- `min-width:0`, `box-sizing:border-box`, flex/grid без горизонтального overflow.
+- Скролл только у `.mini-page`; STOP в footer.
+- Проверка WebView2 + DPI Windows при скриншотах 280 / 338 / 400.
+
+## Motion
+
+Hover 100 ms · press 70 ms · toggle 140 ms · page 150 ms.  
+Точечная анимация только при `active`. Pause при `document.hidden`. `prefers-reduced-motion`.
 
 ## Порядок
 
-1. ✅ Checkpoint `9827a0f` (транспорт WIP)
-2. ✅ Компоновка + навигация (`page` shell)
-3. ✅ История + настройки (5 подразделов) + prefs режимов
-4. ✅ CSS polish / soft glow toggle / reduced-motion
-5. 🟡 Vitest PASS → build → отчёт в GPT; ручная приёмка в живом мини
+1. ✅ UI_PLAN
+2. ✅ TransferMini + CSS astra (`.mini-astra`, палитра, STOP footer, DotMatrix)
+3. ✅ Vitest 15 PASS + build `index-Bfrc82Yd.js` / `main-Cddypiem.css`
+4. 🟡 Превью `docs/design-previews/sidebar-study/astra-hybrid.html` (280/338/400 + inner pages); живые скрины WebView после рестарта Bridge
+5. ⬜ Ручная визуальная приёмка (без новых фич)

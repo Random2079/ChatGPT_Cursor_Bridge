@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Bridge mini · Astra hybrid (Галька + Матрица)</title>
+<style>
+:root{--a-bg:#202320;--a-card:#303530;--a-ink:#F5F2E9;--a-muted:#B7BDB2;--a-accent:#F3B692;--a-ok:#B7D5A8;--a-stop:#FFAD9F;--a-stop-bg:#422F2B;--a-r:18px;--a-r-sm:14px;--a-font:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;padding:24px;background:#121412;color:var(--a-ink);font:13px/1.4 var(--a-font)}
+h1{font-size:18px;margin:0 0 6px}
+.lead{color:var(--a-muted);margin:0 0 18px;max-width:920px}
+.row{display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start}
+.col{display:flex;flex-direction:column;gap:8px}
+.col label{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--a-muted)}
+.frame{background:var(--a-bg);border-radius:20px;overflow:hidden;box-shadow:0 12px 40px #0008;display:flex;flex-direction:column;height:560px;padding:10px 12px 8px;gap:8px}
+.w280{width:280px}.w338{width:338px}.w400{width:400px}
+.mini-top{display:flex;align-items:center;gap:8px;flex:none}
+.mini-brand{flex:1;display:flex;align-items:center;gap:8px;font-weight:700}
+.mini-logo-mark{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
+.mini-logo-mark i{display:block;width:3px;border-radius:2px;background:var(--a-ink)}
+.mini-logo-mark i:nth-child(1){height:6px}.mini-logo-mark i:nth-child(2){height:9px}
+.mini-logo-mark i:nth-child(3){height:12px}.mini-logo-mark i:nth-child(4){height:14px}
+.mini-icon{min-width:32px;min-height:32px;border:0;border-radius:12px;background:transparent;color:var(--a-ink)}
+.mini-page{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.mini-activity{position:relative;padding:12px 14px;border-radius:var(--a-r);background:var(--a-card);overflow:hidden}
+.mini-activity.is-run{background:var(--a-accent);color:#202320}
+.mini-activity-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.mini-activity-meta{font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mini-activity-time{font-variant-numeric:tabular-nums;font-weight:700}
+.mini-activity-body{display:flex;gap:8px;align-items:flex-start;margin-top:8px}
+.mini-activity-copy{flex:1;min-width:0}
+.mini-activity-copy b{display:block;font-size:18px;line-height:1.2;letter-spacing:-.3px}
+.mini-activity-copy small{display:block;margin-top:4px;opacity:.78}
+.mini-matrix{flex:none;width:64px;height:36px;opacity:.85}
+.mini-matrix circle{fill:currentColor;opacity:.22}
+.mini-matrix circle.on{opacity:.9}
+.mini-activity-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 18%,transparent);font-size:12px}
+.mini-activity-bar{flex:1;max-width:42%;height:2px;border-radius:2px;background:color-mix(in srgb,currentColor 35%,transparent);position:relative;overflow:hidden}
+.mini-activity-bar::after{content:"";position:absolute;inset:0 auto 0 0;width:40%;background:currentColor}
+.mini-status-row{display:flex;flex-wrap:wrap;gap:6px}
+.mini-chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:5px 10px;border-radius:999px;background:var(--a-card);color:var(--a-muted)}
+.mini-chip i{width:7px;height:7px;border-radius:50%;background:currentColor}
+.mini-chip.ok{color:var(--a-ok)}
+.mini-toggle-card{background:var(--a-card);border-radius:var(--a-r);padding:4px 6px}
+.mini-switch-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:40px;padding:6px 8px;border:0;border-radius:12px;background:transparent;color:var(--a-ink);font-weight:560}
+.mini-switch-track{position:relative;width:40px;height:22px;border-radius:999px;background:var(--a-accent);flex:none}
+.mini-switch-track i{position:absolute;top:2px;left:20px;width:18px;height:18px;border-radius:50%;background:#202320}
+.mini-last{display:flex;flex-direction:column;gap:3px}
+.mini-last-label{color:var(--a-muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.mini-clamp{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mini-last small.ok{color:var(--a-ok)}
+.mini-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:auto}
+.mini-nav button{min-width:0;min-height:52px;padding:8px 6px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border:0;border-radius:var(--a-r-sm);background:var(--a-card);color:var(--a-ink);font-size:11.5px;font-weight:600}
+.mini-nav-ico{font-size:14px;opacity:.85}
+.mini-stop-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:46px;margin-top:4px;padding:0 14px;border:0;border-radius:var(--a-r-sm);background:var(--a-stop-bg);color:var(--a-stop);font-weight:700}
+.mini-stop-left{display:inline-flex;align-items:center;gap:8px}
+.mini-stop-left i{width:12px;height:12px;border-radius:2px;background:currentColor}
+.pages{margin-top:28px;display:flex;flex-wrap:wrap;gap:18px}
+.inner .mini-page-heading{font-size:22px;font-weight:700;letter-spacing:-.4px;margin:0}
+.mini-crumb{color:var(--a-muted);font-weight:560;font-size:12.5px}
+.mini-section-label{color:var(--a-muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin:0}
+.mini-history-card,.mini-card{border-radius:var(--a-r-sm);background:var(--a-card);padding:12px;display:flex;flex-direction:column;gap:5px}
+.mini-kv{display:flex;justify-content:space-between;gap:8px;font-size:12px}
+.mini-kv span{color:var(--a-muted)}
+.dot{color:var(--a-accent)}
+.ok{color:var(--a-ok)}
+.mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;border:0;border-bottom:1px solid #3a403a;background:transparent;text-align:left;color:inherit}
+.mini-settings-row small{display:block;color:var(--a-muted);font-size:11.5px;font-weight:400}
+.mini-log-timeline{list-style:none;margin:0;padding:0 0 0 10px;border-left:1px solid #3a403a}
+.mini-log-timeline li{position:relative;padding:0 0 14px 12px}
+.mini-log-dot{position:absolute;left:-5px;top:4px;width:9px;height:9px;border-radius:50%;background:#5a635a}
+.mini-log-timeline li.is-now .mini-log-dot{background:var(--a-accent)}
+.mini-log-timeline small{display:block;color:var(--a-muted)}
+</style>
+</head>
+<body>
+<h1>Astra hybrid · Галька + Матрица</h1>
+<p class="lead">Статическое превью разметки мини-пульта под ширины 280 / 338 / 400 CSS px. Палитра и компоновка как в рабочем <code>TransferMini</code> (<code>mini-astra</code>). Транспорт не затронут.</p>
+
+<div class="row" id="home-widths">
+  <div class="col"><label>280</label><div class="frame w280" data-width="280"></div></div>
+  <div class="col"><label>338 · база</label><div class="frame w338" data-width="338"></div></div>
+  <div class="col"><label>400</label><div class="frame w400" data-width="400"></div></div>
+</div>
+
+<div class="pages">
+  <div class="col"><label>История · 338</label>
+    <div class="frame w338 inner">
+      <header class="mini-top"><div class="mini-brand"><button class="mini-icon" type="button">←</button><span class="mini-crumb">Пульт</span></div><strong class="mini-page-heading">История</strong></header>
+      <div class="mini-page">
+        <p class="mini-section-label">Сегодня</p>
+        <div class="mini-history-card">
+          <small style="color:var(--a-muted)">14:32 · Cursor</small>
+          <b>Исправить сортировку</b>
+          <small class="dot">Ответ агента</small>
+          <div>Задачи отсортированы по дате. Все 12 тестов прошли.</div>
+          <small class="ok">✓ Сохранён локально</small>
+        </div>
+      </div>
+      <button class="mini-stop-bar" type="button"><span class="mini-stop-left"><i></i><b>STOP</b></span><span>Остановить</span></button>
+    </div>
+  </div>
+  <div class="col"><label>Агенты · 338</label>
+    <div class="frame w338 inner">
+      <header class="mini-top"><div class="mini-brand"><button class="mini-icon" type="button">←</button><span class="mini-crumb">Пульт</span></div><strong class="mini-page-heading">Агенты</strong></header>
+      <div class="mini-page">
+        <p class="mini-section-label">Исполнители</p>
+        <div class="mini-card">
+          <b>Cursor</b>
+          <div class="dot">● Выполняет задачу</div>
+          <div class="mini-kv"><span>Проект</span><b>Bridge</b></div>
+          <div class="mini-kv"><span>Чат</span><b>Bridge test</b></div>
+          <div class="mini-kv"><span>Подключение</span><b>Подтверждено</b></div>
+        </div>
+        <div class="mini-card" style="opacity:.72"><b>Codex</b><small style="color:var(--a-muted)">Планируется</small></div>
+      </div>
+      <button class="mini-stop-bar" type="button"><span class="mini-stop-left"><i></i><b>STOP</b></span><span>Остановить</span></button>
+    </div>
+  </div>
+  <div class="col"><label>Настройки · 338</label>
+    <div class="frame w338 inner">
+      <header class="mini-top"><div class="mini-brand"><button class="mini-icon" type="button">←</button><span class="mini-crumb">Пульт</span></div><strong class="mini-page-heading">Настройки</strong></header>
+      <div class="mini-page">
+        <button class="mini-settings-row" type="button"><span><b>Подключения</b><small>GPT · M_1 / Cursor · Bridge test</small></span><span>›</span></button>
+        <button class="mini-settings-row" type="button"><span><b>Автоматизация</b><small>Автоотправка и возврат</small></span><span>›</span></button>
+        <button class="mini-settings-row" type="button"><span><b>Внешний вид</b><small>Тема, сторона, сворачивание</small></span><span>›</span></button>
+        <button class="mini-settings-row" type="button"><span><b>Контекст</b><small>Проект и рабочая копия</small></span><span>›</span></button>
+        <button class="mini-settings-row" type="button"><span><b>Диагностика</b><small>Состояния и отчёт</small></span><span>›</span></button>
+      </div>
+      <button class="mini-stop-bar" type="button"><span class="mini-stop-left"><i></i><b>STOP</b></span><span>Остановить</span></button>
+    </div>
+  </div>
+  <div class="col"><label>Логи · 338</label>
+    <div class="frame w338 inner">
+      <header class="mini-top"><div class="mini-brand"><button class="mini-icon" type="button">←</button><span class="mini-crumb">Пульт</span></div><strong class="mini-page-heading">Логи</strong></header>
+      <div class="mini-page">
+        <p class="mini-section-label">Сегодня / Bridge test</p>
+        <ul class="mini-log-timeline">
+          <li><span class="mini-log-dot"></span><div><small>14:38:12</small><b>Команда принята</b><small>Источник · GPT M_1</small></div></li>
+          <li><span class="mini-log-dot"></span><div><small>14:38:13</small><b>Получатель подтверждён</b><small>Cursor · Bridge test</small></div></li>
+          <li><span class="mini-log-dot"></span><div><small>14:38:14</small><b>Задача передана</b><small>Доставка подтверждена</small></div></li>
+          <li class="is-now"><span class="mini-log-dot"></span><div><small>14:38:15</small><b>Начато выполнение</b><small>Проверка тестов</small></div></li>
+        </ul>
+      </div>
+      <button class="mini-stop-bar" type="button"><span class="mini-stop-left"><i></i><b>STOP</b></span><span>Остановить</span></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const matrix=`<svg class="mini-matrix is-active" viewBox="0 0 72 40" aria-hidden="true">${
+  Array.from({length:6},(_,row)=>Array.from({length:12},(_,col)=>{
+    const wave=Math.sin((col/11)*Math.PI*2+(row/5)*1.2);
+    const on=wave>-0.15;
+    return `<circle class="${on?'on':''}" cx="${3+col*6}" cy="${4+row*6}" r="1.35"/>`;
+  }).join('')).join('')
+}</svg>`;
+
+function homeMarkup(){
+  return `
+  <header class="mini-top">
+    <div class="mini-brand"><span class="mini-logo-mark"><i></i><i></i><i></i><i></i></span><span>Bridge</span></div>
+    <button class="mini-icon" type="button" aria-label="Настройки">⚙</button>
+  </header>
+  <div class="mini-page">
+    <section class="mini-activity is-run">
+      <div class="mini-activity-top">
+        <span class="mini-activity-meta">CURSOR / BRIDGE</span>
+        <span class="mini-activity-time">00:18</span>
+      </div>
+      <div class="mini-activity-body">
+        <div class="mini-activity-copy">
+          <b>Проверяет тесты</b>
+          <small>Обновление интерфейса</small>
+        </div>
+        ${matrix}
+      </div>
+      <div class="mini-activity-foot">
+        <span>Выполняется</span>
+        <span class="mini-activity-bar" aria-hidden="true"></span>
+      </div>
+    </section>
+    <div class="mini-status-row">
+      <span class="mini-chip ok"><i></i>GPT онлайн</span>
+      <span class="mini-chip ok"><i></i>Cursor онлайн</span>
+    </div>
+    <div class="mini-toggle-card">
+      <button class="mini-switch-row on" type="button"><span>Автоотправка</span><span class="mini-switch-track"><i></i></span></button>
+      <button class="mini-switch-row on" type="button"><span>Автовозврат</span><span class="mini-switch-track"><i></i></span></button>
+    </div>
+    <section class="mini-last">
+      <span class="mini-last-label">Последняя задача</span>
+      <b class="mini-clamp">Исправление обратного канала</b>
+      <small class="ok">✓ Ответ доставлен</small>
+    </section>
+    <nav class="mini-nav">
+      <button type="button"><span class="mini-nav-ico">◷</span>История</button>
+      <button type="button"><span class="mini-nav-ico">⌘</span>Агенты</button>
+      <button type="button"><span class="mini-nav-ico">&gt;_</span>Логи</button>
+    </nav>
+  </div>
+  <button class="mini-stop-bar" type="button"><span class="mini-stop-left"><i></i><b>STOP</b></span><span>Остановить</span></button>`;
+}
+document.querySelectorAll('#home-widths .frame').forEach(el=>{el.innerHTML=homeMarkup();});
+</script>
+</body>
+</html>
