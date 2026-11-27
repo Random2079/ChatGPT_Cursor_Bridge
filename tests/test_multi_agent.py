@@ -196,6 +196,23 @@ def test_registry_persists(tmp_path):
     assert 'alpha' in data['agents']
 
 
+def test_codex_executor_skips_cursor_dom_and_stores_answer(tmp_path):
+    delivered = []
+    router = MultiAgentHub(
+        tmp_path / 'multi', list_chats=lambda: (_ for _ in ()).throw(AssertionError('no Cursor probe')),
+        probe_executor=lambda agent: {'available': True, 'detail': 'chatgpt_login'},
+        deliver=lambda item: delivered.append(item) or {'status': 'sent', 'text': 'CODEX_OK'},
+    )
+    router.register(alias='Codex', repo=str(tmp_path), executor='codex', project_id='bridge')
+    routed = router.route(parse_addressed_command(task('Codex', 'Проверь проект')), source_id='codex-1')
+    assert routed['ok'] is True
+    report = router.process_ready()[0]
+    assert report['result'] == 'sent' and report['answer'] == 'CODEX_OK'
+    stored = router.results.get('bridge', routed['task_id'])
+    assert stored['text'] == 'CODEX_OK'
+    assert delivered[0].executor == 'codex' and delivered[0].chat_id == ''
+
+
 def test_stop_one_agent_leaves_others(hub):
     router, sends, chats = hub
     chats['chat-c'] = row('chat-c', available=True)

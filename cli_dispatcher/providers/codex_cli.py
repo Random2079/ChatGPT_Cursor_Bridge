@@ -44,11 +44,17 @@ class CodexCliProvider:
         timeout: float = 600.0,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
         model: str | None = None,
+        sandbox: str = "read-only",
+        approve_for_me: bool = False,
     ) -> None:
         self.workspace = workspace
         self.timeout = timeout
         self.idle_timeout = idle_timeout
         self.model_override: str | None = (model or "").strip() or None
+        if sandbox not in ("read-only", "workspace-write"):
+            raise ValueError("Unsupported Codex sandbox")
+        self.sandbox = sandbox
+        self.approve_for_me = bool(approve_for_me)
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
         self.last_model: str | None = None
@@ -123,11 +129,13 @@ class CodexCliProvider:
             "--color",
             "never",
             "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
             "-C",
             str(cwd),
         ]
+        if self.approve_for_me:
+            exec_opts.append("--approve-for-me")
+        else:
+            exec_opts.extend(["--sandbox", self.sandbox])
         if pass_model:
             exec_opts.extend(["-m", pass_model])
         if session_id:

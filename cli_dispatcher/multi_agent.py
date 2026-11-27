@@ -61,10 +61,11 @@ class AgentRecord:
     repo: str
     chat_id: str
     project_id: str
+    executor: str = 'cursor'
 
     def public(self):
         return dict(alias=self.alias, title=self.title, repo=self.repo,
-                    chat_id=self.chat_id, project_id=self.project_id)
+                    chat_id=self.chat_id, project_id=self.project_id, executor=self.executor)
 
 
 class AgentRegistry:
@@ -93,6 +94,7 @@ class AgentRegistry:
                     repo=raw.get('repo') or '',
                     chat_id=raw.get('chat_id') or '',
                     project_id=raw.get('project_id') or alias,
+                    executor=raw.get('executor') or 'cursor',
                 )
             except ValueError:
                 continue
@@ -105,13 +107,19 @@ class AgentRegistry:
         write_state(self.path, payload)
 
     @staticmethod
-    def _validate(*, alias, title, repo, chat_id, project_id):
+    def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor'):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
-        if not isinstance(chat_id, str) or not CHAT.fullmatch(chat_id) or chat_id.startswith('bc-'):
-            raise ValueError('Некорректный Cursor chat ID')
-        if chat_id == 'empty-state-draft':
-            raise ValueError('Черновик нового чата нельзя привязать')
+        if executor not in ('cursor', 'codex'):
+            raise ValueError('Неизвестный исполнитель')
+        if executor == 'cursor':
+            if not isinstance(chat_id, str) or not CHAT.fullmatch(chat_id) or chat_id.startswith('bc-'):
+                raise ValueError('Некорректный Cursor chat ID')
+            if chat_id == 'empty-state-draft':
+                raise ValueError('Черновик нового чата нельзя привязать')
+        elif chat_id not in ('', None):
+            raise ValueError('Codex не использует Cursor chat ID')
+        chat_id = str(chat_id or '')
         if not isinstance(repo, str) or not repo.strip():
             raise ValueError('Нужен путь репозитория')
         repo_path = str(Path(repo))
@@ -119,15 +127,17 @@ class AgentRegistry:
         project_id = str(project_id or alias).strip() or alias
         if len(project_id) > 128 or not re.fullmatch(r'[A-Za-z0-9_.-]+', project_id):
             raise ValueError('Некорректный project_id')
-        return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id, project_id=project_id)
+        return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id,
+                           project_id=project_id, executor=executor)
 
-    def upsert(self, *, alias, chat_id, repo, title='', project_id=''):
+    def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor'):
         with self._lock:
             record = self._validate(
                 alias=alias, title=title or alias, repo=repo,
-                chat_id=chat_id, project_id=project_id or alias)
+                chat_id=chat_id, project_id=project_id or alias, executor=executor)
             for other in self.agents.values():
-                if other.alias != record.alias and other.chat_id == record.chat_id:
+                if (record.executor == 'cursor' and other.executor == 'cursor'
+                        and other.alias != record.alias and other.chat_id == record.chat_id):
                     raise ValueError('Этот Cursor-чат уже привязан к другому агенту')
             self.agents[record.alias] = record
             self._save()
@@ -168,6 +178,8 @@ class QueuedTask:
     body: str
     digest: str
     source_id: str
+    executor: str = 'cursor'
+    repo: str = ''
     enqueued_at: float = field(default_factory=time.time)
 
 
@@ -397,7 +409,8 @@ def probe_chat_availability(rows, chat_id: str) -> tuple[str, str]:
 class MultiAgentHub:
     """Registry + independent lanes + result/context stores."""
 
-    def __init__(self, root: Path, *, list_chats=None, deliver=None, open_chat=None):
+    def __init__(self, root: Path, *, list_chats=None, deliver=None, open_chat=None,
+                 probe_executor=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.registry = AgentRegistry(self.root / 'agents.json')
@@ -406,6 +419,7 @@ class MultiAgentHub:
         self.list_chats = list_chats
         self.deliver = deliver
         self.open_chat = open_chat
+        self.probe_executor = probe_executor
         self._lanes: dict[str, AgentLane] = {}
         self._lock = threading.RLock()
         self.global_stop = threading.Event()
@@ -422,9 +436,9 @@ class MultiAgentHub:
                 lane.agent = agent
             return lane
 
-    def register(self, *, alias, chat_id, repo, title='', project_id=''):
+    def register(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor'):
         agent = self.registry.upsert(alias=alias, chat_id=chat_id, repo=repo,
-                                     title=title, project_id=project_id)
+                                     title=title, project_id=project_id, executor=executor)
         self._lane(agent)
         self.contexts.link_state_file(agent.project_id, str(self.root / 'agents.json'))
         return agent.public()
@@ -468,7 +482,15 @@ class MultiAgentHub:
         with self._lock:
             lanes = list(self._lanes.values())
         for lane in sorted(lanes, key=lambda item: item.agent.alias):
-            availability, detail = ('unavailable', chat_error or 'cdp_down') if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
+            if lane.agent.executor == 'codex':
+                try:
+                    probe = self.probe_executor(lane.agent) if callable(self.probe_executor) else {}
+                except Exception as exc:
+                    probe = dict(available=False, detail=type(exc).__name__)
+                availability = 'available' if probe.get('available') is True else 'unavailable'
+                detail = str(probe.get('detail') or ('codex_ready' if availability == 'available' else 'codex_unavailable'))
+            else:
+                availability, detail = ('unavailable', chat_error or 'cdp_down') if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
             status = lane.status(
                 chat_available=(availability == 'available'),
                 chat_error=detail if availability == 'error' else (chat_error or ''),
@@ -540,6 +562,8 @@ class MultiAgentHub:
             body=parsed.body,
             digest=sha(agent.alias + '\0' + source_id + '\0' + parsed.body),
             source_id=source_id,
+            executor=agent.executor,
+            repo=agent.repo,
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -571,7 +595,8 @@ class MultiAgentHub:
 
     def _run_task(self, lane: AgentLane, task: QueuedTask) -> dict:
         # Re-check destination before any side effect.
-        if task.chat_id != lane.agent.chat_id or task.alias != lane.agent.alias:
+        if (task.chat_id != lane.agent.chat_id or task.alias != lane.agent.alias
+                or task.executor != lane.agent.executor or task.repo != lane.agent.repo):
             lane.finish(False, 'chat_mismatch')
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
@@ -587,29 +612,38 @@ class MultiAgentHub:
                 request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'stopped')
             return dict(ok=False, result='stopped', task=payload)
-        try:
-            rows = list(self.list_chats()) if callable(self.list_chats) else []
-        except Exception as exc:
-            lane.finish(False, type(exc).__name__)
-            payload = self.results.store(
-                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='unavailable', detail=type(exc).__name__,
-                request_text=task.body)
-            self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
-            return dict(ok=False, result='unavailable', task=payload)
-        availability, detail = probe_chat_availability(rows, task.chat_id)
-        if availability == 'needs_open' and callable(self.open_chat):
-            row = next((item for item in rows if item.get('pin') == task.chat_id
-                        and item.get('selectable') is True and item.get('ws_url')), None)
-            if row is None:
-                availability, detail = 'unavailable', 'panel_absent_from_dom'
-            else:
-                try:
-                    self.open_chat(row)
-                    rows = list(self.list_chats()) if callable(self.list_chats) else rows
-                    availability, detail = probe_chat_availability(rows, task.chat_id)
-                except Exception as exc:
-                    availability, detail = 'unavailable', str(exc)[:160] or 'open_failed'
+        rows = []
+        if task.executor == 'codex':
+            try:
+                probe = self.probe_executor(lane.agent) if callable(self.probe_executor) else {}
+            except Exception as exc:
+                probe = dict(available=False, detail=type(exc).__name__)
+            availability = 'available' if probe.get('available') is True else 'unavailable'
+            detail = str(probe.get('detail') or 'codex_unavailable')
+        else:
+            try:
+                rows = list(self.list_chats()) if callable(self.list_chats) else []
+            except Exception as exc:
+                lane.finish(False, type(exc).__name__)
+                payload = self.results.store(
+                    project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                    alias=task.alias, status='unavailable', detail=type(exc).__name__,
+                    request_text=task.body)
+                self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
+                return dict(ok=False, result='unavailable', task=payload)
+            availability, detail = probe_chat_availability(rows, task.chat_id)
+            if availability == 'needs_open' and callable(self.open_chat):
+                row = next((item for item in rows if item.get('pin') == task.chat_id
+                            and item.get('selectable') is True and item.get('ws_url')), None)
+                if row is None:
+                    availability, detail = 'unavailable', 'panel_absent_from_dom'
+                else:
+                    try:
+                        self.open_chat(row)
+                        rows = list(self.list_chats()) if callable(self.list_chats) else rows
+                        availability, detail = probe_chat_availability(rows, task.chat_id)
+                    except Exception as exc:
+                        availability, detail = 'unavailable', str(exc)[:160] or 'open_failed'
         if availability != 'available':
             lane.finish(False, detail)
             payload = self.results.store(
@@ -628,12 +662,15 @@ class MultiAgentHub:
             return dict(ok=False, result='error', task=payload)
         try:
             # Final identity check immediately before send.
-            availability, detail = probe_chat_availability(
-                list(self.list_chats()) if callable(self.list_chats) else rows, task.chat_id)
-            if availability != 'available' or task.chat_id != lane.agent.chat_id:
-                raise RuntimeError(detail or 'chat_mismatch')
+            if task.executor == 'cursor':
+                availability, detail = probe_chat_availability(
+                    list(self.list_chats()) if callable(self.list_chats) else rows, task.chat_id)
+                if availability != 'available' or task.chat_id != lane.agent.chat_id:
+                    raise RuntimeError(detail or 'chat_mismatch')
             result = self.deliver(task)
-            status = result if isinstance(result, str) else 'uncertain'
+            status = result if isinstance(result, str) else str((result or {}).get('status') or 'uncertain')
+            answer = str((result or {}).get('text') or '') if isinstance(result, dict) else ''
+            result_detail = str((result or {}).get('detail') or detail) if isinstance(result, dict) else detail
         except Exception as exc:
             lane.finish(False, str(exc)[:160])
             payload = self.results.store(
@@ -646,7 +683,7 @@ class MultiAgentHub:
         lane.finish(ok, '' if ok else status)
         payload = self.results.store(
             project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-            alias=task.alias, status=status, detail=detail if not ok else '',
-            request_text=task.body, delivery='sent' if ok else status)
+            alias=task.alias, status=status, detail=result_detail if not ok else '',
+            request_text=task.body, delivery='sent' if ok else status, text=answer)
         self.contexts.note_result(task.project_id, task.task_id, status)
-        return dict(ok=ok, result=status, task=payload)
+        return dict(ok=ok, result=status, task=payload, answer=answer)

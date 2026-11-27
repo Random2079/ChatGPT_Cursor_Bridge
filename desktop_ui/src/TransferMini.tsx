@@ -114,6 +114,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [regAlias,setRegAlias]=useState('Bridge');
  const [regRepo,setRegRepo]=useState(PRESETS[0].repo);
  const [regChatKey,setRegChatKey]=useState('');
+ const [regExecutor,setRegExecutor]=useState<'cursor'|'codex'>('cursor');
  const [adding,setAdding]=useState(false);
  const [gptChats,setGptChats]=useState<any>(null);
  const [gptBusy,setGptBusy]=useState(false);
@@ -217,6 +218,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   }catch(e){setFeedback(String(e));}
  }
  function registerAgent(){
+  if(regExecutor==='codex'){
+   void act('register_codex_agent',regAlias.trim(),regRepo.trim(),regAlias.trim(),regAlias.trim()).then(ok=>{
+    if(ok){setAdding(false);setRebindAlias('');setRegChatKey('');}
+   });
+   return;
+  }
   const row=cursorOptions.rows.find(r=>r.key===regChatKey)||{pin:regChatKey.split(':').slice(2).join(':')};
   const pin=String((row as any).pin||'');
   if(!pin){setError('Нужен существующий Cursor-чат');return;}
@@ -422,10 +429,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       </div>
       <div className={'mini-dot '+statusClass(agent.status)}>{agent.busy?'Выполняет задачу':connected?'Подключён':(STATUS_LABEL[agent.status]||agent.status)}</div>
       <div className="mini-kv"><span>Проект</span><b>{String(agent.repo||'').split(/[/\\]/).filter(Boolean).slice(-1)[0]||'—'}</b></div>
-      <div className="mini-kv"><span>Чат</span><b>{agent.chat_title||agent.chat_id||'—'}</b></div>
+      <div className="mini-kv"><span>{agent.executor==='codex'?'CLI':'Чат'}</span><b>{agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
       <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
       {menuFor===agent.alias&&<div className="mini-menu" role="menu">
-       <button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setAdding(true);setMenuFor('');}}>Изменить привязку</button>
+       <button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setRegExecutor(agent.executor==='codex'?'codex':'cursor');setAdding(true);setMenuFor('');}}>Изменить привязку</button>
        <button role="menuitem" disabled={pending} onClick={()=>void openHistory(agent.alias)}>История</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('stop_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Остановить</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('unregister_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Удалить</button>
@@ -433,26 +440,26 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
      </li>;
     })}
    </ul>
-   <div className="mini-card mini-card-muted" aria-label="Codex позже">
-    <b>Codex</b>
-    <small className="muted">Планируется · пока не подключаем</small>
-   </div>
    {!adding&&<button type="button" className="primary mini-wide" disabled={pending}
-    onClick={()=>{setAdding(true);setRebindAlias('');}}>+ Добавить исполнителя</button>}
+    onClick={()=>{setAdding(true);setRebindAlias('');setRegExecutor('cursor');}}>+ Добавить исполнителя</button>}
    {adding&&<section className="mini-add-form" aria-label={rebindAlias?'Изменить привязку':'Новый агент'}>
     <div className="mini-agent-head"><strong>{rebindAlias?'Привязка: '+rebindAlias:'+ Исполнитель'}</strong>
      <button type="button" className="mini-icon" onClick={()=>{setAdding(false);setRebindAlias('');}}>×</button></div>
-    <p className="muted">Только существующий локальный Cursor-чат. Новые чаты не создаём.</p>
+    <p className="muted">Cursor использует существующий чат. Codex запускается официальным CLI через вход ChatGPT.</p>
+    <div className="mini-actions">
+     <button type="button" aria-pressed={regExecutor==='cursor'} onClick={()=>setRegExecutor('cursor')}>Cursor</button>
+     <button type="button" aria-pressed={regExecutor==='codex'} onClick={()=>setRegExecutor('codex')}>Codex</button>
+    </div>
     <div className="mini-actions">{PRESETS.map(p=>
      <button key={p.alias} type="button" disabled={pending} onClick={()=>{setRegAlias(p.alias);setRegRepo(p.repo);}}>{p.alias}</button>)}</div>
     <label>Название<input aria-label="Alias агента" value={regAlias} disabled={pending||!!rebindAlias} onChange={e=>setRegAlias(e.target.value)}/></label>
     <label>Путь проекта<input aria-label="Путь репозитория агента" value={regRepo} disabled={pending} onChange={e=>setRegRepo(e.target.value)}/></label>
-    <label>Cursor-чат<select aria-label="Cursor-чат для агента" disabled={pending} value={regChatKey} onChange={e=>setRegChatKey(e.target.value)}>
+    {regExecutor==='cursor'&&<label>Cursor-чат<select aria-label="Cursor-чат для агента" disabled={pending} value={regChatKey} onChange={e=>setRegChatKey(e.target.value)}>
      <option value="">Выберите из списка</option>
      {cursorOptions.rows.filter(r=>r.selectable||r.available||r.saved).map(r=>
       <option key={r.key} value={r.key}>{r.label||r.title}</option>)}
-    </select></label>
-    <button type="button" className="primary" disabled={pending||!regAlias.trim()||!regRepo.trim()||!regChatKey} onClick={registerAgent}>Сохранить</button>
+    </select></label>}
+    <button type="button" className="primary" disabled={pending||!regAlias.trim()||!regRepo.trim()||(regExecutor==='cursor'&&!regChatKey)} onClick={registerAgent}>Сохранить</button>
    </section>}
   </div>}
 
@@ -471,6 +478,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-connections'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
+   <button type="button" className="primary mini-wide" disabled={pending||active}
+    onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
+   {data?.cursor_recovery?.message&&<p className="muted">{String(data.cursor_recovery.message)}</p>}
    <div className="mini-agent-head"><strong>GPT-чат</strong>
     <button type="button" disabled={pending||gptBusy} onClick={()=>void (async()=>{
      setGptBusy(true);setError('');

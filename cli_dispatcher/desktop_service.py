@@ -1400,11 +1400,17 @@ class DesktopService:
             return hub
         from cli_dispatcher.automatic_cursor import open_cursor_chat
         from cli_dispatcher.multi_agent import MultiAgentHub
+        from cli_dispatcher.codex_executor import CodexAutomaticExecutor
+
+        codex = CodexAutomaticExecutor(self.data_dir / 'multi_agent' / 'codex_sessions.json')
+        self._codex_auto_executor = codex
 
         def list_chats():
             return self._automatic().refresh_list()
 
         def deliver(task):
+            if getattr(task, 'executor', 'cursor') == 'codex':
+                return self._deliver_codex_task(task)
             return self._deliver_multi_agent_task(task)
 
         hub = MultiAgentHub(
@@ -1412,9 +1418,27 @@ class DesktopService:
             list_chats=list_chats,
             deliver=deliver,
             open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
+            probe_executor=codex.probe,
         )
         self._multi_agent_hub = hub
         return hub
+
+    def _deliver_codex_task(self, task):
+        """Run one targeted task through the official Codex CLI and ChatGPT login."""
+        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
+        if stopped() or status().get('mode') not in ('once', 'on'):
+            return dict(status='stopped', text='')
+        permit = claim()
+        if permit is None or not redeem(permit):
+            return dict(status='disarmed', text='')
+        hub = self._multi_agent()
+        lane = hub._lanes.get(task.alias)
+        should_stop = lambda: (
+            stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
+        executor = getattr(self, '_codex_auto_executor', None)
+        if executor is None:
+            return dict(status='error', text='', detail='codex_executor_missing')
+        return executor.run(task, should_stop=should_stop)
 
     def _deliver_multi_agent_task(self, task):
         """Send to the routed chat_id only. Does not replace the default AutomaticCursor pin."""
@@ -1676,13 +1700,17 @@ class DesktopService:
                 continue
             if report.get('result') != 'sent' and task.get('status') != 'sent':
                 continue
+            answer = str(report.get('answer') or task.get('text') or '').strip()
+            chat_id = task.get('chat_id') or ('codex-' + str(task.get('alias') or 'executor'))
             service.expect(
                 project_id=task.get('project_id') or '',
-                chat_id=task.get('chat_id') or '',
+                chat_id=chat_id,
                 task_id=task.get('task_id') or '',
                 alias=task.get('alias') or '',
                 gpt_binding=gpt_binding,
             )
+            if answer:
+                service.note_answer(chat_id, answer)
 
     def set_answer_auto_copy(self, enabled):
         """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
@@ -2042,6 +2070,19 @@ class DesktopService:
             cursor.checked = True
         self._bind_automatic_cursor(cursor)
         view = cursor.view()
+        try:
+            from bridge.cdp.launch import diagnose_cursor
+            cursor_diag = diagnose_cursor(9226)
+        except Exception as exc:
+            cursor_diag = dict(state='unknown', action=None, message=type(exc).__name__)
+        if cursor_diag.get('state') == 'wrong_install' and cursor.reason != 'same_chat':
+            cursor.available = False
+            cursor.reason = 'wrong_install'
+            view = cursor.view()
+        view['cursor_recovery'] = {
+            field: cursor_diag.get(field)
+            for field in ('state', 'action', 'message', 'preferred_exe', 'running_exes')
+        }
         view.update(self._answer_copy().view())
         try:
             view.update(self._gpt_return().view())
@@ -2054,12 +2095,51 @@ class DesktopService:
             view['multi_agents'] = dict(agents=[], global_stop=False, error=type(exc).__name__)
         return view
 
+    def recover_connections(self):
+        """One safe recovery action: start preferred Cursor only when none is running.
+
+        Existing Cursor processes are never closed or killed. GPT pin, extension lease,
+        journal and saved Cursor chat are read/verified but never rewritten here.
+        """
+        from bridge.cdp.launch import diagnose_cursor, start_cursor_with_cdp
+        diag = diagnose_cursor(9226)
+        started = None
+        if diag.get('action') == 'offer_start':
+            started = start_cursor_with_cdp(port=9226)
+            diag = diagnose_cursor(9226)
+        cursor = self._automatic()
+        try:
+            cursor.verify()
+        except Exception:
+            cursor.available = False
+            cursor.reason = 'cdp_down'
+        if diag.get('state') == 'wrong_install' and cursor.reason != 'same_chat':
+            cursor.available = False
+            cursor.reason = 'wrong_install'
+        view = cursor.view()
+        view.update(self._extension_poll())
+        view['cursor_recovery'] = {
+            field: diag.get(field)
+            for field in ('state', 'action', 'message', 'preferred_exe', 'running_exes')
+        }
+        if started is not None:
+            view['cursor_recovery']['start'] = started
+        return view
+
     def list_multi_agents(self):
         return self._multi_agent().snapshot()
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         agent = self._multi_agent().register(
             alias=alias, chat_id=chat_id, repo=repo, title=title, project_id=project_id)
+        view = self.automatic_cursor_view(refresh=False)
+        view['registered'] = agent
+        return view
+
+    def register_codex_agent(self, alias, repo, title='', project_id=''):
+        agent = self._multi_agent().register(
+            alias=alias, repo=repo, title=title or alias,
+            project_id=project_id or alias, executor='codex')
         view = self.automatic_cursor_view(refresh=False)
         view['registered'] = agent
         return view
@@ -3356,6 +3436,9 @@ class DesktopApi:
     def list_automatic_cursor_chats(self):
         return self._call('list_automatic_cursor_chats')
 
+    def recover_connections(self):
+        return self._call('recover_connections')
+
     def select_automatic_cursor_chat(self, key):
         return self._call('select_automatic_cursor_chat', key)
 
@@ -3379,6 +3462,9 @@ class DesktopApi:
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         return self._call('register_multi_agent', alias, chat_id, repo, title, project_id)
+
+    def register_codex_agent(self, alias, repo, title='', project_id=''):
+        return self._call('register_codex_agent', alias, repo, title, project_id)
 
     def unregister_multi_agent(self, alias):
         return self._call('unregister_multi_agent', alias)

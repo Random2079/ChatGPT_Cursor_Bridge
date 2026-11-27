@@ -68,13 +68,13 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       }
       if(message.kind!=='select' && message.kind!=='rebind') throw Error('unknown_action');
       const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
-      const pinStarted=performance.now();
+      const pinStarted=Date.now();
       const pin=BridgeHandoff.pinOf(tab?.url); if(!pin) throw Error('not_GPT_conversation');
-      const pinMs=performance.now()-pinStarted;
+      const pinMs=Date.now()-pinStarted;
       if(message.kind==='rebind') {
-        const nativeStarted=performance.now();
+        const nativeStarted=Date.now();
         const result=await native({kind:'rebind',chat_id:pin});
-        const nativeMs=performance.now()-nativeStarted;
+        const nativeMs=Date.now()-nativeStarted;
         if(!result?.ok || result.pin!==pin) throw Error(result?.error||'native_binding_unconfirmed');
         const {selected}=await chrome.storage.session.get('selected');
         await chrome.storage.local.set({watch:{pin,enabled:true}});
@@ -83,9 +83,9 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
           await chrome.tabs.sendMessage(selected.tabId,{kind:'stop'}).catch(()=>{});
         if(BridgeHandoff.pinOf((await chrome.tabs.get(tab.id)).url)!==pin)
           throw Error('source_mismatch_url_pin');
-        const attachStarted=performance.now();
+        const attachStarted=Date.now();
         await attach(tab.id,pin);
-        console.debug('Bridge rebind stages', {pinMs:Math.round(pinMs),nativeMs:Math.round(nativeMs),attachMs:Math.round(performance.now()-attachStarted),cdpMs:0});
+        console.debug('Bridge rebind stages', {pinMs:Math.round(pinMs),nativeMs:Math.round(nativeMs),attachMs:Math.round(Date.now()-attachStarted),cdpMs:0});
         return {ok:true};
       }
       await chrome.storage.local.set({watch:{pin,enabled:true}});
@@ -102,14 +102,14 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     }
     if(message.kind==='hello') {
       if(message.chat_id!==selected.pin) throw Error('pin_mismatch');
-      const nativeStarted=performance.now();
+      const nativeStarted=Date.now();
       const result=await native({kind:'hello',chat_id:selected.pin,tab_id:sender.tab.id,document_id:sender.documentId});
       if(!result.ok) throw Error(result.error||'native_refused');
       await chrome.storage.session.set({session:{...selected,documentId:sender.documentId,lease:result.lease}});
       // Native pin and this document are verified now. DOM readiness is a separate step:
       // a reply can still be streaming and must not delay chat confirmation.
       await setStatus('Чат подтверждён · проверяю наблюдение');
-      console.debug('Bridge hello native', {nativeMs:Math.round(performance.now()-nativeStarted)});
+      console.debug('Bridge hello native', {nativeMs:Math.round(Date.now()-nativeStarted)});
       return {ok:true};
     }
     if(message.kind==='blocked') {

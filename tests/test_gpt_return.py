@@ -15,6 +15,7 @@ from cli_dispatcher.gpt_return import (
     format_return,
     sanitize_answer,
 )
+from cli_dispatcher.desktop_service import DesktopService
 
 
 @pytest.fixture(autouse=True)
@@ -203,3 +204,20 @@ def test_durable_queue_file_shape(tmp_path: Path):
     assert raw['expects'][0]['project_id'] == 'proj'
     assert raw['expects'][0]['chat_id'] == 'chat'
     assert raw['expects'][0]['task_id'] == 'task'
+
+
+def test_codex_synchronous_answer_enters_existing_gpt_return_queue(tmp_path: Path):
+    service = DesktopService(tmp_path / 'state', [], lambda *_args: None, '', is_fixture=True)
+    service._note_gpt_return_expects([{
+        'result': 'sent',
+        'answer': 'CODEX_RESULT_OK',
+        'task': {
+            'project_id': 'bridge', 'chat_id': '', 'task_id': 'codex-task',
+            'alias': 'Codex', 'status': 'sent', 'text': 'CODEX_RESULT_OK',
+        },
+    }], gpt_binding='binding')
+    ready = service._gpt_return().queue.ready_items()
+    assert len(ready) == 1
+    assert ready[0]['chat_id'] == 'codex-Codex'
+    assert ready[0]['text'] == 'CODEX_RESULT_OK'
+    assert service._gpt_return().queue.snapshot()['expects'] == []

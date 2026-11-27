@@ -1,9 +1,9 @@
 document.getElementById('select').onclick=async()=>{
-  const started=performance.now();
+  const started=Date.now();
   try { await chrome.permissions.request({origins:['https://chatgpt.com/*']}); } catch(_) {}
-  const permissionMs=performance.now()-started;
+  const permissionMs=Date.now()-started;
   const result=await chrome.runtime.sendMessage({kind:'rebind'});
-  console.debug('Bridge chat check', {permissionMs:Math.round(permissionMs),bindMs:Math.round(performance.now()-started-permissionMs)});
+  console.debug('Bridge chat check', {permissionMs:Math.round(permissionMs),bindMs:Math.round(Date.now()-started-permissionMs)});
   document.getElementById('status').textContent=result.ok?'Привязка сохранена. Проверяю наблюдение…':result.error;
 };
 document.getElementById('stop').onclick=async()=>{

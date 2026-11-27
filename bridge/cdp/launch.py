@@ -443,7 +443,7 @@ def list_cursor_processes() -> list[dict[str, Any]]:
         ps = (
             "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
             "Where-Object { $_.Name -match '^Cursor(\\.exe)?$' } | "
-            "Select-Object ProcessId, Name, CommandLine | "
+            "Select-Object ProcessId, Name, ExecutablePath, CommandLine | "
             "ConvertTo-Json -Compress"
         )
         creation = _CREATE_NO_WINDOW
@@ -481,6 +481,7 @@ def list_cursor_processes() -> list[dict[str, Any]]:
                 {
                     "pid": pid_i,
                     "name": str(row.get("Name") or "Cursor.exe"),
+                    "executable": str(row.get("ExecutablePath") or ""),
                     "commandline": cmd,
                     "has_cdp_flag": bool(
                         re.search(r"--remote-debugging-port\s*=?\s*9226", cmd, re.I)
@@ -506,14 +507,46 @@ def diagnose_cursor(port: int = CURSOR_PORT) -> dict[str, Any]:
     procs = list_cursor_processes()
     running = len(procs) > 0
     with_flag = [p for p in procs if p.get("has_cdp_flag")]
+    preferred = find_cursor_exe()
+    preferred_key = str(preferred.resolve()).casefold() if preferred else ""
+    running_exes = sorted({
+        str(Path(p["executable"]).resolve())
+        for p in procs if p.get("executable")
+    }, key=str.casefold)
+    main_exes = sorted({
+        str(Path(p["executable"]).resolve())
+        for p in procs
+        if p.get("executable") and "--type=" not in str(p.get("commandline") or "")
+    }, key=str.casefold)
+    wrong_install = bool(
+        preferred_key and main_exes
+        and all(item.casefold() != preferred_key for item in main_exes)
+    )
 
     if probe.get("cdp_ok"):
+        if wrong_install:
+            return {
+                "probe": probe,
+                "processes": procs,
+                "running": running,
+                "state": "wrong_install",
+                "action": "offer_restart",
+                "preferred_exe": str(preferred),
+                "running_exes": running_exes,
+                "message": (
+                    "CDP отвечает, но запущена другая установка Cursor. "
+                    "Закрой Cursor обычным способом и нажми «Восстановить подключения» — "
+                    "Bridge запустит актуальную пользовательскую установку с CDP."
+                ),
+            }
         return {
             "probe": probe,
             "processes": procs,
             "running": running,
             "state": "ready",
             "action": None,
+            "preferred_exe": str(preferred) if preferred else "",
+            "running_exes": running_exes,
             "message": f"Cursor CDP OK :{port}",
         }
 
@@ -524,6 +557,8 @@ def diagnose_cursor(port: int = CURSOR_PORT) -> dict[str, Any]:
             "running": False,
             "state": "not_running",
             "action": "offer_start",
+            "preferred_exe": str(preferred) if preferred else "",
+            "running_exes": running_exes,
             "message": (
                 f"Cursor не запущен. Можно стартовать с --remote-debugging-port={port} "
                 "(откроется окно Cursor)."
@@ -549,6 +584,8 @@ def diagnose_cursor(port: int = CURSOR_PORT) -> dict[str, Any]:
         "running": True,
         "state": "running_without_cdp",
         "action": "offer_restart",
+        "preferred_exe": str(preferred) if preferred else "",
+        "running_exes": running_exes,
         "message": msg,
     }
 

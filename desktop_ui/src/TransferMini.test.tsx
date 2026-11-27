@@ -186,6 +186,24 @@ test('plus agent registers an existing chat with real preset paths',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('register_multi_agent','Bridge','15a1','C:\\Dev\\DS\\ChatGPT_Cursor_Bridge','Bridge','Bridge'));
 });
 
+test('Codex executor registers through ChatGPT CLI without Cursor chat',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='get_transfer_window_state')return state();
+  if(method==='register_codex_agent')return {multi_agents:{agents:[{alias:'Codex',executor:'codex',repo:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge',status:'available'}]}};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ fireEvent.click(screen.getByRole('button',{name:'+ Добавить исполнителя'}));
+ fireEvent.click(screen.getByRole('button',{name:'Codex'}));
+ fireEvent.change(screen.getByLabelText('Alias агента'),{target:{value:'Codex'}});
+ fireEvent.change(screen.getByLabelText('Путь репозитория агента'),{target:{value:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge'}});
+ expect(screen.queryByLabelText('Cursor-чат для агента')).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Сохранить'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('register_codex_agent','Codex','C:\\Dev\\DS\\ChatGPT_Cursor_Bridge','Codex','Codex'));
+});
+
 test('history is a separate page and expanding a row does not hide it',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='get_transfer_window_state')return state();

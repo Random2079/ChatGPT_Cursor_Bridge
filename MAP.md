@@ -2,6 +2,13 @@
 
 Обновлено: **2026-11-27**.
 
+### 🟡 Daily stabilization: Cursor recovery + Codex executor — 2026-11-27
+- Checkpoint до изменений: `f9cb5e4`.
+- Живая причина «Cursor недоступен»: на `:9226` работала системная `C:\Program Files\cursor\Cursor.exe` **3.9.16**, а актуальная пользовательская установка — `AppData\Local\Programs\cursor\Cursor.exe` **3.32.10**. CDP старой версии отвечал, но DOM `Cursor Agents` не содержал pin/editor атрибутов: штатный список чатов был пуст, сохранённый `Bridge test` не перепривязывался вслепую.
+- Backend теперь отличает доступный CDP от `wrong_install`; кнопка **«Восстановить подключения»** запускает актуальный Cursor с `:9226` только когда Cursor полностью закрыт. Процессы не убивает, pin/journal/history не меняет. Пользовательские Cursor-ярлыки и Start Menu Bridge переведены на актуальные пути; Program Files и данные не удалялись.
+- Codex добавлен как второй target-исполнитель существующего multi-agent пути. Используется официальный `codex exec --approve-for-me` с ChatGPT login, рабочая папка ограничена выбранным repo; Stop/dedup/очередь/результат и автовозврат GPT общие с текущим Bridge. Живой CLI smoke: `BRIDGE_CODEX_CLI_OK`, без изменения файлов и API key.
+- Проверки: 111 профильных Python PASS, 24 mini UI PASS, build/CSS isolation PASS. Полный GPT → Bridge → Codex → GPT остаётся живой приёмкой: нужен запуск нового Bridge и одна новая команда из наблюдаемого GPT-чата. Для Cursor-пути сначала обычным способом закрыть текущую старую Cursor; затем одна кнопка восстановления запускает 3.32.10.
+
 ### ✅ Mini Astra WebView parity — 2026-11-27
 - 🎯 Изоляция CSS/entrypoints, единый DIP 280–400 / Home 560, короткий Cursor status, browser+WebView2 visual checks.
 - 📁 `mini.html` → `mini-main.tsx` + `mini-astra.css`; app `main.tsx` + `style.css` без Astra; `bridgeRpc.ts`; build-guard `scripts/check-css-isolation.mjs`.

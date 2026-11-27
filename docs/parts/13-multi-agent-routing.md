@@ -8,11 +8,18 @@ GPT обращается к нескольким агентам Cursor по `tar
 `<<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>>`. Без `target` поведение прежнее:
 дефолтный `AutomaticCursor`.
 
+Зарегистрированный исполнитель может быть `cursor` или `codex`. Codex запускается
+официальным `codex exec --approve-for-me` через текущий ChatGPT login, в рабочей
+папке выбранного репозитория. API key Bridge не использует. Его готовый ответ сразу
+попадает в существующую durable очередь автовозврата GPT; Cursor по-прежнему ждёт
+ответ в закреплённом чате.
+
 ## Реестр
 
 Файл `state/multi_agent/agents.json`:
 
 - `alias` — уникальный ключ маршрута
+- `executor` — `cursor` (по умолчанию) или `codex`
 - `title`, `repo`, `chat_id`, `project_id`
 - Один Cursor chat ID — не больше чем у одного агента
 

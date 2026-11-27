@@ -48,6 +48,20 @@ def test_diagnose_ready(monkeypatch):
     assert d["action"] is None
 
 
+def test_diagnose_reports_different_running_install(monkeypatch):
+    monkeypatch.setattr(launch, "probe_cdp", lambda _p: {"cdp_ok": True, "listening": True})
+    monkeypatch.setattr(launch, "find_cursor_exe", lambda: launch.Path(r"C:\Users\Me\Cursor.exe"))
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [{
+        "pid": 42, "name": "Cursor.exe", "executable": r"C:\Program Files\Cursor\Cursor.exe",
+        "commandline": r'"C:\Program Files\Cursor\Cursor.exe" --remote-debugging-port=9226',
+        "has_cdp_flag": True,
+    }])
+    d = launch.diagnose_cursor()
+    assert d["state"] == "wrong_install"
+    assert d["action"] == "offer_restart"
+    assert "пользовательскую установку" in d["message"]
+
+
 def test_start_cursor_refuses_if_still_running(monkeypatch):
     monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: None)
     monkeypatch.setattr(

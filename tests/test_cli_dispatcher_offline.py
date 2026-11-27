@@ -127,6 +127,21 @@ def test_codex_resume_uses_session(tmp_path: Path) -> None:
     assert cmd.index("--json") < cmd.index("resume")
 
 
+def test_codex_workspace_executor_uses_official_auto_review(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, sandbox="workspace-write", approve_for_me=True)
+    with (
+        patch("cli_dispatcher.providers.codex_cli.find_codex_exe", return_value=Path("C:/fake/codex.exe")),
+        patch("cli_dispatcher.providers.codex_cli.subprocess.Popen") as popen,
+    ):
+        popen.return_value = _fake_popen_lines([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+        ])
+        provider.send("task", session_id=None)
+    cmd = popen.call_args[0][0]
+    assert "--approve-for-me" in cmd
+    assert "--sandbox" not in cmd  # current official CLI chooses workspace-write for this flag
+
+
 def test_codex_missing_exe(tmp_path: Path) -> None:
     provider = CodexCliProvider(tmp_path)
     with patch(
