@@ -3,7 +3,7 @@ from cli_dispatcher.cursor_answer_copy import CursorAnswerCopy, _digest
 
 
 class FakeCursor:
-    def __init__(self, pin='pin-a', text='OLD', streaming=False):
+    def __init__(self, pin='pin-a', text='OLD', streaming=False, send_ready=False):
         self.pin = pin
         self.target_id = 'target-a'
         self.available = True
@@ -13,6 +13,7 @@ class FakeCursor:
         self._snaps = []
         self.text = text
         self.streaming = streaming
+        self.send_ready = send_ready
 
     def open_client(self, row):
         cursor = self
@@ -21,8 +22,8 @@ class FakeCursor:
             def evaluate(self, script, **kwargs):
                 if cursor._snaps:
                     return cursor._snaps.pop(0)
-                return dict(ok=True, streaming=cursor.streaming, last=cursor.text,
-                            lastLen=len(cursor.text))
+                return dict(ok=True, streaming=cursor.streaming, sendReady=cursor.send_ready,
+                            last=cursor.text, lastLen=len(cursor.text))
 
             def close(self):
                 return None
@@ -103,6 +104,20 @@ def test_streaming_then_stable_new_answer_copies_once(tmp_path):
     assert watcher.poll(cursor) and copies == ['NEW complete']  # no repeat
     assert watcher.view()['return_text'] == 'NEW complete'
     assert watcher.view()['answer_auto_copy']['clipboard_status'] == 'copied'
+
+
+def test_stuck_stop_with_send_ready_copies_once(tmp_path):
+    watcher, copies, cursor = make(tmp_path, FakeCursor(text='OLD'))
+    watcher.poll(cursor)
+    cursor.streaming = True
+    cursor.send_ready = False
+    cursor.text = 'partial'
+    assert watcher.poll(cursor) and copies == []
+    cursor.send_ready = True
+    cursor.text = 'DONE'
+    assert watcher.poll(cursor) and copies == []
+    assert watcher.poll(cursor) and copies == ['DONE']
+    assert watcher.poll(cursor) and copies == ['DONE']
 
 
 def test_disabled_toggle_never_reads_or_copies(tmp_path):

@@ -47,12 +47,32 @@ _READ_ANSWER_JS = r'''(()=>{
     }
     return true;
   };
-  const stops=[...root.querySelectorAll('button')].filter(e=>{
-    if (e.disabled||!stopVisible(e)) return false;
-    const a=(e.getAttribute('aria-label')||'').trim();
-    return /^(stop|остановить)/i.test(a) || /^stop (generation|streaming)$/i.test(a);
-  });
+  // Real generation Stop only (composer submit). Human-message "Stop Ctrl+…"
+  // action slots linger after the reply and must NOT keep streaming=true.
+  const inComposerSubmit=b=>!!b.closest(
+    '.ui-prompt-input, .agent-prompt-input-root, .ui-prompt-input-submit-button');
+  const isActiveGenerationStop=b=>{
+    if (!b||b.disabled||b.getAttribute('aria-disabled')==='true'||!stopVisible(b)) return false;
+    const a=(b.getAttribute('aria-label')||'').trim();
+    if (!a) return false;
+    if (b.closest('.human-message-action-slot, .composer-human-message, .human-message-with-todos-wrapper')) {
+      return false;
+    }
+    if (!inComposerSubmit(b)) return false;
+    if (/^stop generation$/i.test(a)||/^stop streaming$/i.test(a)) return true;
+    if (/^stop\b/i.test(a)&&/ctrl|generat|stream/i.test(a)) return true;
+    if (/^остановить/i.test(a)&&/генерац|stream|ctrl/i.test(a)) return true;
+    return false;
+  };
+  const stops=[...root.querySelectorAll('button')].filter(isActiveGenerationStop);
   const streaming=stops.length>0;
+  // Idle composer shows Send (or localized equivalent), not Stop.
+  const sendReady=[...root.querySelectorAll('button')].some(b=>{
+    if (b.disabled||b.getAttribute('aria-disabled')==='true'||!stopVisible(b)) return false;
+    if (!inComposerSubmit(b)) return false;
+    const a=(b.getAttribute('aria-label')||'').trim();
+    return /^(send|отправить|send message|send now)$/i.test(a);
+  });
   let candidates=[...root.querySelectorAll('[data-message-role="assistant"], [data-role="assistant"]')];
   if (!candidates.length) candidates=[...root.querySelectorAll('.agent-transcript-row-markdown')];
   if (!candidates.length) candidates=[...root.querySelectorAll('.anysphere-markdown-container-root')];
@@ -60,7 +80,7 @@ _READ_ANSWER_JS = r'''(()=>{
   let last='';
   if (candidates.length) last=(candidates[candidates.length-1].innerText||'').trim();
   last=last.split(/\nNew Chat\n/)[0].trim();
-  return {ok:true,streaming,last,lastLen:last.length};
+  return {ok:true,streaming,sendReady,visibleStopCount:stops.length,last,lastLen:last.length};
 })()'''
 
 
@@ -168,7 +188,10 @@ class CursorAnswerCopy:
             self._copied_digest = digest
             self.detail = 'Автокопирование ответа: ВКЛ · ожидает новый ответ'
             return self.view()
-        if snap.get('streaming'):
+        # Same generation gate as gpt_return.AnswerTracker: composer Stop alone
+        # is not enough when Send is already back (stuck Stop after completion).
+        still_generating = bool(snap.get('streaming')) and snap.get('sendReady') is not True
+        if still_generating:
             self._pending_text = ''
             self._pending_digest = ''
             self.detail = 'Автокопирование ответа: ВКЛ · генерация'

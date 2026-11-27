@@ -64,6 +64,22 @@ class AnswerTracker:
     def reset_pin(self, pin: str):
         self._state.pop(pin, None)
 
+    @staticmethod
+    def _still_generating(snap: dict) -> bool:
+        """True only while Cursor is actually generating.
+
+        ``streaming`` comes from a composer Stop control. After completion Cursor
+        sometimes leaves a Stop-looking control while Send is already back —
+        that must not block the return queue. Never cleared by a bare timeout.
+        """
+        if not snap.get('streaming'):
+            return False
+        # Send visible in the same composer ⇒ generation finished even if a
+        # Stop node still matches the loose DOM filter.
+        if snap.get('sendReady') is True:
+            return False
+        return True
+
     def observe(self, pin: str, snap: dict) -> str | None:
         if not pin or not isinstance(snap, dict) or snap.get('ok') is not True:
             return None
@@ -73,7 +89,7 @@ class AnswerTracker:
         if row is None:
             self._state[pin] = dict(seeded=digest, pending='', pending_digest='', done=digest)
             return None
-        if snap.get('streaming'):
+        if self._still_generating(snap):
             row['pending'] = ''
             row['pending_digest'] = ''
             return None

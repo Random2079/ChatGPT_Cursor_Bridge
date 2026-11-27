@@ -139,6 +139,24 @@ def test_answer_tracker_requires_stable_snap():
     assert tracker.observe('p', dict(ok=True, streaming=False, last='new')) is None
 
 
+def test_answer_tracker_stuck_stop_clears_when_send_ready():
+    """Composer Stop linger after completion must not block queueing."""
+    tracker = AnswerTracker()
+    assert tracker.observe('p', dict(ok=True, streaming=False, last='seed')) is None
+    # Real generation: Stop without Send → ignore growing/partial text.
+    assert tracker.observe('p', dict(ok=True, streaming=True, sendReady=False, last='partial')) is None
+    assert tracker.observe('p', dict(ok=True, streaming=True, sendReady=False, last='partial more')) is None
+    # Stuck Stop but Send is back → treat as completed; still need two stable snaps.
+    assert tracker.observe(
+        'p', dict(ok=True, streaming=True, sendReady=True, last='BRIDGE_STREAMING_FIX_OK')) is None
+    assert tracker.observe(
+        'p', dict(ok=True, streaming=True, sendReady=True, last='BRIDGE_STREAMING_FIX_OK')) == (
+        'BRIDGE_STREAMING_FIX_OK')
+    # No duplicate emit for the same completed answer.
+    assert tracker.observe(
+        'p', dict(ok=True, streaming=True, sendReady=True, last='BRIDGE_STREAMING_FIX_OK')) is None
+
+
 def test_poll_answers_then_process(tmp_path: Path):
     snaps = {
         'a': dict(ok=True, streaming=False, last='seed-a'),

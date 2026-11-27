@@ -2,6 +2,12 @@
 
 Обновлено: **2026-11-27**.
 
+### 🟡 gpt_return: залипание streaming=true — 2026-11-27
+- 🐛 `_READ_ANSWER_JS` считал любой `Stop…` (в т.ч. human-message «Stop Ctrl+…») → `streaming` не сбрасывался после ответа → AnswerTracker не ставил в очередь.
+- 📁 `cursor_answer_copy.py`: Stop только в composer submit (как `cdp_cursor`); плюс `sendReady`. Tracker/copy: `streaming && !sendReady` = генерация; Send уже виден → completed (без таймаут-хака).
+- 🧪 `test_cursor_answer_streaming_js` + copy + gpt_return. UI/extension/pin не трогали.
+- ⬜ Живая: рестарт Bridge → новый маркер → ровно один return в GPT.
+
 ### 🟡 UI-рефактор мини-пульта — 2026-11-27
 - 🎯 Страницы `home` / `history` / `agents` / `settings(+subs)` вместо overlay. Макеты: home (чипы+switch+работа+nav), история (expand+copy, ID в details), агенты (карточки+Codex stub), настройки (5 разделов).
 - 📁 `UI_PLAN.md`; `TransferMini.tsx` + `style.css` (soft glow toggle, `prefers-reduced-motion`); `transfer_mode_prefs.py` — запоминание автоотправки/автовозврата между запусками без ослабления gates; history store + `request_text`/`title`/`delivery`.
