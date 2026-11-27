@@ -18,3 +18,12 @@ test('equal titles and ambiguous native IDs remain distinct and visibly identifi
   expect.stringContaining('ID a · target t1'),expect.stringContaining('ID b · target t2'),
  ]));
 });
+test('a saved chat missing from the current window shows its reason',()=>{
+ const live={key:'cursor-chat:new:other',pin:'other',title:'Other',status:'Открыт',selectable:true,available:true};
+ const saved={key:'cursor-chat:old:gone',pin:'gone',title:'Bridge_test_1',status:'нет в текущем окне',reason:'not_in_window'};
+ const result=cursorChatOptions([live],saved);
+ expect(result.value).toBe(saved.key);
+ expect(result.rows.map(r=>r.label)).toEqual(['Bridge_test_1 · нет в текущем окне','Other · Открыт']);
+ expect(result.rows[0].saved).toBe(true);
+ expect(result.rows[1].selectable).toBe(true);
+});

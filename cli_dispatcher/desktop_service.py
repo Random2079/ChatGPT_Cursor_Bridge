@@ -25,6 +25,21 @@ from cli_dispatcher.task_plan import host_plan_verdict, scope_key, validate_plan
 from cli_dispatcher.connection_metrics import connection_trace, measured_lock, stage, public_trace
 
 
+def _agent_log(hypothesis_id, location, message, data):
+    # #region agent log
+    try:
+        line = json.dumps({
+            'sessionId': '06e71f', 'runId': 'pre', 'hypothesisId': hypothesis_id,
+            'location': location, 'message': message, 'data': data,
+            'timestamp': int(time.time() * 1000),
+        }, ensure_ascii=False)
+        with Path(r'c:\Dev\DS\ChatGPT_Cursor_Bridge\.cursor\debug-06e71f.log').open('a', encoding='utf-8') as handle:
+            handle.write(line + '\n')
+    except Exception:
+        pass
+    # #endregion
+
+
 def task_title(goal: str) -> str:
     if 'hello_dispatcher.txt' in goal and 'GPT_CURSOR_BRIDGE_OK' in goal:
         return 'Проверка связки GPT → Cursor'
@@ -1237,68 +1252,55 @@ class DesktopService:
         return self.auto_connect_auto_transfer_chats(gpt_key,cursor_key)
 
     def propose_gpt_chat_rebind(self):
-        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
+        """List open GPT chats from Bridge Chrome CDP. Does not change the pin."""
+        from cli_dispatcher.extension_gpt_bind import propose
+        found = propose(config_path=self._extension_config(), port=9222)
+        view = self.automatic_cursor_view(refresh=False)
+        view.update(found)
+        view['extension'] = (self._extension_poll() or {}).get('extension') or {}
+        return view
 
-    def _propose_gpt_chat_rebind(self):
-        """List other open Bridge chats. Does not change the saved pin or send."""
-        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
-        from cli_dispatcher.auto_transfer_chats import ChatUnavailable
-        from cli_dispatcher.gpt_rebind import INSTRUCTION, discover_rebind
-        catalog=self._get_auto_chat_catalog()
-        current=(catalog.data.get('selection') or {}).get('gpt_pin') or ''
-        project=self.catalog.selected
+    def confirm_gpt_chat_rebind(self, pin, target_id=''):
+        """Switch the extension native-host pin. Keeps agents/history; does not replay old commands."""
+        from cli_dispatcher.extension_gpt_bind import confirm
+        if self.busy:
+            raise ValueError('Смена чата запрещена, пока Bridge занят')
+        if self._rebind_still_busy():
+            raise ValueError('Смена чата запрещена, пока идёт операция')
+        # Pause outbound sends so a race cannot dispatch against the old pin mid-switch.
+        from cli_dispatcher.automatic_send_auth import disarm as disarm_send, status as send_status
+        was_armed = send_status().get('mode') in ('once', 'on')
+        disarm_send()
         try:
-            catalog.ensure_profile()
-            found=discover_rebind(current)
-        except ChatUnavailable as exc:
-            found=dict(proposal='none', chats=[], instruction=str(exc)+' '+INSTRUCTION)
-        return dict(found, current_pin=current, project=project, live_available=False, acp_live_armed=False)
-
-    def confirm_gpt_chat_rebind(self, pin, target_id):
-        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
-
-    def _confirm_gpt_chat_rebind(self, pin, target_id):
-        """Replace the saved GPT pin. Live Send stays disarmed; drafts are not copied."""
-        raise ValueError('Чат GPT для автопередачи выбирается расширением в обычном Chrome.')
-        from cli_dispatcher.gpt_rebind import discover_rebind
-        if not isinstance(pin, str) or not isinstance(target_id, str) or not pin or not target_id:
-            raise ValueError('Выберите чат из списка')
-        catalog=self._get_auto_chat_catalog()
-        current=(catalog.data.get('selection') or {}).get('gpt_pin') or ''
-        project=self.catalog.selected
-        self._refuse_unresolved_rebind()
-        catalog.ensure_profile()
-        found=discover_rebind(current)
-        chosen=[row for row in found['chats'] if row['pin']==pin and row['target_id']==target_id]
-        if len(chosen)!=1:
-            raise ValueError('Выбранный чат больше не открыт. Запросите список ещё раз.')
-        self._halt_auto_send_for_rebind()
-        if self._rebind_still_busy():
-            raise ValueError('Смена чата запрещена, пока идёт операция')
-        row=chosen[0]
-        cursor_key=(self.auto_transfer_binding or {}).get('selected_cursor_key') or ''
-        # Drop the old watch before the pin changes. A failed stop leaves the old pin.
-        self._close_transfer_after_rebind()
-        if self._rebind_still_busy():
-            raise ValueError('Смена чата запрещена, пока идёт операция')
-        selection=catalog.data['selection']
-        if pin not in catalog.data['chats']:
-            catalog.data['chats'][pin]=dict(pin=pin, url=row['url'], title=row['title'], owner_named=False)
-        selection['gpt_pin']=pin
-        selection['gpt_target_id']=target_id
-        catalog._save()
-        self._clear_permission()
-        self.auto_transfer_binding=dict(selected_gpt_key=row['key'], selected_cursor_key=cursor_key,
-            opened_gpt_target_id=target_id, selected_gpt_pin=pin, confirmed_gpt_pin=pin,
-            confirmed_cursor_pin=None, connection_state='gpt_rebound', connection_error='')
-        if self.catalog.selected!=project:
-            self.catalog.set_selected(project)
-        view=catalog.view()
-        return dict(cursor_transport=self._cursor_transport(), state='disconnected', preview=None,
-            permitted=False, live_available=False, acp_live_armed=False, observing=False,
-            gpt_pin=pin, confirmed_gpt_pin=pin, opened_gpt_target_id=target_id,
-            gpt_status='rebound_disarmed', project=self.catalog.selected,
-            chat_list=view, selection=view.get('selected') or dict(gpt_key=row['key'], cursor_key=cursor_key))
+            # Drop expects/pending for the previous chat; on-screen history becomes
+            # baseline only after the owner re-observes the new tab.
+            self._gpt_return().queue.cancel_all('gpt_rebound')
+        except Exception:
+            pass
+        result = confirm(
+            config_path=self._extension_config(),
+            pin=str(pin or ''),
+            target_id=str(target_id or ''),
+            port=9222,
+        )
+        binding = dict(self.auto_transfer_binding or {})
+        binding.update(
+            selected_gpt_key=result.get('key') or '',
+            selected_gpt_pin=result['pin'],
+            confirmed_gpt_pin=result['pin'],
+            opened_gpt_target_id=result.get('target_id') or '',
+            connection_state='gpt_rebound_observe_required',
+            connection_error='',
+        )
+        self.auto_transfer_binding = binding
+        view = self.automatic_cursor_view(refresh=False)
+        view.update(result)
+        view['extension'] = (self._extension_poll() or {}).get('extension') or {}
+        view['observe_required'] = True
+        view['send_was_armed'] = was_armed
+        view['detail'] = result.get('detail') or ''
+        # Do not auto-rearm: owner confirms the new tab with «Наблюдать», then arms again.
+        return view
 
     def _refuse_unresolved_rebind(self):
         path=self.data_dir/'auto_transfer_cdp'/'state.json'
@@ -1392,6 +1394,95 @@ class DesktopService:
             write_source(self.data_dir / 'transfer_source.json', 'extension')
             return self._extension_poll()
 
+    def _multi_agent(self):
+        hub = getattr(self, '_multi_agent_hub', None)
+        if hub is not None:
+            return hub
+        from cli_dispatcher.automatic_cursor import open_cursor_chat
+        from cli_dispatcher.multi_agent import MultiAgentHub
+
+        def list_chats():
+            return self._automatic().refresh_list()
+
+        def deliver(task):
+            return self._deliver_multi_agent_task(task)
+
+        hub = MultiAgentHub(
+            self.data_dir / 'multi_agent',
+            list_chats=list_chats,
+            deliver=deliver,
+            open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
+        )
+        self._multi_agent_hub = hub
+        return hub
+
+    def _deliver_multi_agent_task(self, task):
+        """Send to the routed chat_id only. Does not replace the default AutomaticCursor pin."""
+        from cli_dispatcher.automatic_cursor import AutomaticCursor
+        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
+        if stopped() or status().get('mode') not in ('once', 'on'):
+            return 'stopped'
+        permit = claim()
+        if permit is None:
+            return 'disarmed'
+        cursor = self._automatic()
+        scratch = AutomaticCursor(
+            self.data_dir / 'multi_agent' / '.deliver_scratch.json',
+            list_chats=cursor.list_chats,
+            open_client=cursor.open_client,
+            settle=cursor.settle,
+        )
+        try:
+            rows = scratch.refresh_list()
+        except Exception:
+            redeem(permit)
+            return 'unavailable'
+        matches = [row for row in rows if row.get('pin') == task.chat_id and row.get('available') is True and row.get('ws_url')]
+        if len(matches) != 1:
+            redeem(permit)
+            return 'refused'
+        if matches[0]['pin'] != task.chat_id:
+            redeem(permit)
+            return 'refused'
+        scratch.pin = task.chat_id
+        scratch.target_id = matches[0]['target_id']
+        scratch.title = matches[0].get('title') or task.alias
+        scratch.available = True
+        scratch.reason = 'same_chat'
+        scratch.checked = True
+        scratch.deliver_auto(task.body, permit=permit, trace_id=task.source_id)
+        return scratch.last_result if scratch.last_result else 'uncertain'
+
+    def _reconcile_multi_agent_pending(self, store, reports):
+        if not reports:
+            return
+        by_task = {
+            item['task']['task_id']: item
+            for item in reports
+            if isinstance(item.get('task'), dict) and item['task'].get('task_id')
+        }
+        if not by_task:
+            return
+        with store.connect() as db:
+            rows = db.execute("SELECT id, result FROM events WHERE state='pending'").fetchall()
+            for row in rows:
+                try:
+                    meta = json.loads(row['result'] or '{}')
+                except (TypeError, ValueError):
+                    continue
+                task_id = meta.get('route_task_id')
+                item = by_task.get(task_id)
+                if not item:
+                    continue
+                outcome = item.get('result') if item.get('result') in (
+                    'sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate') else 'uncertain'
+                db.execute(
+                    'UPDATE events SET state=?, result=? WHERE id=?',
+                    (outcome, json.dumps(dict(meta, result=outcome,
+                         delivery_returned_at_ms=int(time.time() * 1000),
+                         reason=str((item.get('task') or {}).get('detail') or item.get('reason') or '')),
+                     ensure_ascii=False), row['id']))
+
     def _dispatch_extension_inbox(self):
         """Deliver each still-fresh captured command while auto-send is armed."""
         from cli_dispatcher.automatic_send_auth import status
@@ -1412,18 +1503,28 @@ class DesktopService:
         with store.connect() as db:
             ids = [row['id'] for row in db.execute(
                 "SELECT id FROM events WHERE state='captured' ORDER BY id")]
-        if not ids:
-            return 'idle'
         cursor = self._automatic()
         journal = SendJournal(get_journal_path())
         ledger = self.data_dir / 'delivery_seen.json'
+        hub = self._multi_agent()
         result = 'idle'
         for event_id in ids:
             if status().get('mode') not in ('once', 'on'):
                 break
+            def on_cursor_sent(task):
+                self._note_gpt_return_expects([dict(result='sent', task=task)], gpt_binding=config.get('binding_id', ''))
+
             result = dispatch_once(
                 store, event_id, cursor, journal=journal, ledger=ledger,
-                owner_live_go=True, approved_event_id=event_id)
+                owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
+                on_cursor_sent=on_cursor_sent)
+        # Drain ready lanes (including tasks left pending on a busy same-agent queue).
+        if status().get('mode') in ('once', 'on'):
+            reports = hub.process_ready()
+            self._reconcile_multi_agent_pending(store, reports)
+            self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
+            if reports and result == 'idle':
+                result = reports[-1].get('result') or result
         return result
 
     def get_auto_transfer_live_state(self, *, status_timeout=None):
@@ -1434,6 +1535,7 @@ class DesktopService:
         state['dispatch'] = 'project_busy' if busy else self._dispatch_extension_inbox()
         # After command delivery: one completed-answer check. Does not arm send or touch inbox.
         state.update(self._poll_answer_auto_copy(busy=busy))
+        state.update(self._poll_gpt_return(busy=busy, extension=state.get('extension') or {}))
         return state
 
     def _answer_copy(self):
@@ -1443,6 +1545,103 @@ class DesktopService:
             watcher = CursorAnswerCopy(self.data_dir / 'answer_auto_copy.json')
             self._answer_auto_copy = watcher
         return watcher
+
+    def _gpt_return(self):
+        service = getattr(self, '_gpt_return_service', None)
+        if service is not None:
+            return service
+        from cli_dispatcher.gpt_return import GptReturnService
+        from cli_dispatcher.gpt_return_deliver import deliver_via_cdp, inspect_extension_gpt
+
+        def read_answer(chat_id):
+            return self._read_cursor_answer_for_return(chat_id)
+
+        def inspect_gpt():
+            ext = (self._extension_poll() or {}).get('extension') or {}
+            return inspect_extension_gpt(ext, page_probe=self._probe_gpt_composer_for_return)
+
+        def deliver(payload, item=None, ticket=None):
+            from cli_dispatcher.extension_gpt_bind import read_config
+            config = read_config(self._extension_config())
+            if (item or {}).get('gpt_binding', '') != config.get('binding_id', ''):
+                return 'gpt_rebound'
+            ext = (self._extension_poll() or {}).get('extension') or {}
+            pin = ext.get('pin') if (ext.get('recording') and ext.get('pin_match')) else ''
+            if not pin:
+                return 'pin_missing'
+            if pin != config.get('pin'):
+                return 'pin_mismatch'
+            return deliver_via_cdp(
+                payload,
+                pin=pin,
+                open_page=lambda pinned: self._open_gpt_page_for_return(pinned),
+            )
+
+        def on_answered(item):
+            try:
+                hub = self._multi_agent()
+                hub.results.store(
+                    project_id=item.get('project_id') or '',
+                    chat_id=item.get('chat_id') or '',
+                    task_id=item.get('task_id') or '',
+                    alias=item.get('alias') or '',
+                    status='answered',
+                    text=item.get('text') or '',
+                    detail='gpt_return_queued',
+                )
+            except Exception:
+                pass
+
+        service = GptReturnService(
+            self.data_dir / 'gpt_return',
+            read_answer=read_answer,
+            inspect_gpt=inspect_gpt,
+            deliver=deliver,
+            on_answered=on_answered,
+        )
+        self._gpt_return_service = service
+        return service
+
+    def _read_cursor_answer_for_return(self, chat_id: str) -> dict:
+        from cli_dispatcher.gpt_return import read_cursor_answer_js
+        cursor = self._automatic()
+        rows = list(cursor.refresh_list() if hasattr(cursor, 'refresh_list') else [])
+        row = next((item for item in rows
+                    if item.get('pin') == chat_id and item.get('available') is True and item.get('ws_url')), None)
+        if row is None:
+            return dict(ok=False, reason='panel_not_found')
+        open_client = cursor.open_client
+        from bridge.cdp.background import background_page
+        client = open_client(row)
+        try:
+            with background_page(client):
+                return client.evaluate(read_cursor_answer_js(chat_id), await_promise=False, timeout=4)
+        finally:
+            closer = getattr(client, 'close', None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+    def _probe_gpt_composer_for_return(self, pin: str) -> dict:
+        from cli_dispatcher.gpt_return_deliver import probe_composer_js
+        client = self._open_gpt_page_for_return(pin)
+        from bridge.cdp.background import background_page
+        try:
+            with background_page(client):
+                return client.evaluate(probe_composer_js(pin), await_promise=False, timeout=6)
+        finally:
+            closer = getattr(client, 'close', None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+    def _open_gpt_page_for_return(self, pin: str):
+        from cli_dispatcher.gpt_return_deliver import open_chatgpt_page_for_pin
+        return open_chatgpt_page_for_pin(pin, port=9222)
 
     def _poll_answer_auto_copy(self, *, busy=False):
         watcher = self._answer_copy()
@@ -1456,11 +1655,54 @@ class DesktopService:
         except Exception:
             return watcher.view()
 
+    def _poll_gpt_return(self, *, busy=False, extension=None):
+        service = self._gpt_return()
+        if busy:
+            return service.view()
+        try:
+            return service.poll()
+        except Exception as exc:
+            view = service.view()
+            view['gpt_return'] = dict(view.get('gpt_return') or {}, last_error=str(exc)[:200])
+            return view
+
+    def _note_gpt_return_expects(self, reports, *, gpt_binding=''):
+        if not reports:
+            return
+        service = self._gpt_return()
+        for report in reports:
+            task = report.get('task') if isinstance(report, dict) else None
+            if not isinstance(task, dict):
+                continue
+            if report.get('result') != 'sent' and task.get('status') != 'sent':
+                continue
+            service.expect(
+                project_id=task.get('project_id') or '',
+                chat_id=task.get('chat_id') or '',
+                task_id=task.get('task_id') or '',
+                alias=task.get('alias') or '',
+                gpt_binding=gpt_binding,
+            )
+
     def set_answer_auto_copy(self, enabled):
         """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
         watcher = self._answer_copy()
         view = watcher.set_enabled(bool(enabled))
         view.update(self.automatic_cursor_view())
+        return view
+
+    def arm_gpt_return(self):
+        """Turn auto-return on until Stop. Not stored on disk; restart starts disarmed."""
+        if self.busy:
+            raise ValueError('Разрешение запрещено, пока Bridge занят')
+        view = self._gpt_return().arm()
+        view.update(self.automatic_cursor_view(refresh=False))
+        return view
+
+    def stop_gpt_return(self):
+        """User Stop for automatic GPT returns. Also clears pending return queue expects."""
+        view = self._gpt_return().stop()
+        view.update(self.automatic_cursor_view(refresh=False))
         return view
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
@@ -1477,9 +1719,21 @@ class DesktopService:
             'Команды читает обычный Chrome. Служебный Chrome для автопередачи не используется.',
             'Автоотправка включается переключателем и после перезапуска снова выключена.',
             'Автокопирование ответа: ' + ('ВКЛ' if answer.get('enabled', True) else 'ВЫКЛ'),
+            'Автовозврат в GPT: ' + (
+                'ВКЛ' if (self._gpt_return().view().get('gpt_return') or {}).get('armed') else 'ВЫКЛ'),
             'Сборка: ' + str(ui_build or ''),
         ]
+        try:
+            lines_out.append('')
+            lines_out.append(self._multi_agent().roster_text())
+        except Exception as exc:
+            lines_out.append('BRIDGE_AGENTS: error ' + type(exc).__name__)
         return {'text': '\n'.join(lines_out)}
+
+    def copy_multi_agent_roster(self):
+        """Clipboard paste for GPT. Does not send to Cursor and does not arm auto-send."""
+        text = self._multi_agent().roster_text()
+        return {'text': text, 'multi_agents': self._multi_agent().snapshot()}
 
     def _diagnostic_memory(self):
         raise ValueError('Старый маршрут автопередачи удалён.')
@@ -1732,10 +1986,15 @@ class DesktopService:
         if callable(choose):
             choose(cursor if cursor.available else None)
 
-    def automatic_cursor_view(self):
-        """Read the current Cursor identity independently of the GPT observer."""
+    def automatic_cursor_view(self, *, refresh=True):
+        """Read the current Cursor identity independently of the GPT observer.
+
+        ``refresh=False`` returns the choice and the auto-send switch already in
+        memory. A poll that spent its time in CDP must use that, or it publishes
+        the switch and the pin from before the user's click.
+        """
         cursor = self._automatic()
-        if cursor.pin and not self.busy and not cursor._busy:
+        if refresh and cursor.pin and not self.busy and not cursor._busy:
             try:
                 cursor.verify()
             except Exception:
@@ -1747,7 +2006,51 @@ class DesktopService:
         self._bind_automatic_cursor(cursor)
         view = cursor.view()
         view.update(self._answer_copy().view())
+        try:
+            view.update(self._gpt_return().view())
+        except Exception as exc:
+            view['gpt_return'] = dict(armed=False, mode='disarmed', detail='Автовозврат недоступен',
+                                      pending=0, expects=0, sent=0, last_error=type(exc).__name__)
+        try:
+            view['multi_agents'] = self._multi_agent().snapshot()
+        except Exception as exc:
+            view['multi_agents'] = dict(agents=[], global_stop=False, error=type(exc).__name__)
         return view
+
+    def list_multi_agents(self):
+        return self._multi_agent().snapshot()
+
+    def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
+        agent = self._multi_agent().register(
+            alias=alias, chat_id=chat_id, repo=repo, title=title, project_id=project_id)
+        view = self.automatic_cursor_view(refresh=False)
+        view['registered'] = agent
+        return view
+
+    def unregister_multi_agent(self, alias):
+        self._multi_agent().unregister(alias)
+        return self.automatic_cursor_view(refresh=False)
+
+    def stop_multi_agent(self, alias=''):
+        hub = self._multi_agent()
+        if alias:
+            hub.stop_agent(alias)
+        else:
+            hub.stop_all()
+        from cli_dispatcher.automatic_send_auth import stop
+        if not alias:
+            stop()
+            try:
+                self._gpt_return().stop()
+            except Exception:
+                pass
+        return self.automatic_cursor_view(refresh=False)
+
+    def multi_agent_handoff(self, project_id):
+        return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
+
+    def list_multi_agent_history(self, alias='', limit=30):
+        return self._multi_agent().history(alias or None, limit=limit)
 
     def list_automatic_cursor_chats(self):
         cursor = self._automatic()
@@ -1759,22 +2062,45 @@ class DesktopService:
             else:
                 cursor.available = False
                 cursor.reason = 'not_selected'
-        except Exception:
+        except Exception as exc:
             cursor.rows = []
             cursor.available = False
             cursor.reason = 'cdp_down'
             cursor.checked = True
+            _agent_log('B', 'desktop_service.py:list', 'failed', {'error': type(exc).__name__})
         self._bind_automatic_cursor(cursor)
+        _agent_log('B', 'desktop_service.py:list', 'roster', {
+            'rows': len(cursor.rows),
+            'selectable': sum(1 for row in cursor.rows if row.get('selectable')),
+            'available': sum(1 for row in cursor.rows if row.get('available')),
+            'reason': cursor.reason,
+        })
         return cursor.view()
 
     def select_automatic_cursor_chat(self, key):
         """Save one existing Cursor chat. Does not change the GPT pin, baseline or journal."""
         if self.busy:
+            _agent_log('E', 'desktop_service.py:select', 'busy', {})
             raise ValueError('Смена чата запрещена, пока Bridge занят')
         cursor = self._automatic()
-        cursor.select('' if key is None else key)
+        previous = cursor.pin
+        _agent_log('E', 'desktop_service.py:select', 'enter', {'keyLen': len(key or ''), 'previousLen': len(previous or '')})
+        try:
+            cursor.select('' if key is None else key)
+        except Exception as exc:
+            _agent_log('E', 'desktop_service.py:select', 'raise', {'error': str(exc)[:160]})
+            raise
+        if cursor.pin != previous:
+            self._answer_copy().rebind()
         self._bind_automatic_cursor(cursor)
-        return cursor.view()
+        view = cursor.view()
+        view.update(self._answer_copy().view())
+        _agent_log('E', 'desktop_service.py:select', 'saved', {
+            'changed': cursor.pin != previous,
+            'available': cursor.available is True,
+            'reason': cursor.reason,
+        })
+        return view
 
     def arm_automatic_send_once(self):
         """Explicit one automatic attempt. Does not arm Live Send or write pin, baseline, or journal."""
@@ -1790,12 +2116,24 @@ class DesktopService:
             raise ValueError('Разрешение запрещено, пока Bridge занят')
         from cli_dispatcher.automatic_send_auth import arm_on
         arm_on()
+        try:
+            self._multi_agent().clear_global_stop()
+        except Exception:
+            pass
         return self.automatic_cursor_view()
 
     def stop_automatic_send(self):
         """User Stop for automatic sends. Does not rewrite the GPT baseline or the journal."""
         from cli_dispatcher.automatic_send_auth import stop
         stop()
+        try:
+            self._multi_agent().stop_all()
+        except Exception:
+            pass
+        try:
+            self._gpt_return().stop()
+        except Exception:
+            pass
         return self.automatic_cursor_view()
 
     def _attach_automatic_cursor(self, pair):
@@ -2905,6 +3243,9 @@ class DesktopApi:
     def begin_transfer_drag(self):
         return self._window_call('begin_drag')
 
+    def resize_transfer_window(self, width, height):
+        return self._window_call('resize_panel', width, height)
+
     def move_transfer_window(self, dx, dy):
         return self._window_call('move',dx,dy)
 
@@ -2957,7 +3298,7 @@ class DesktopApi:
     def propose_gpt_chat_rebind(self):
         return self._call('propose_gpt_chat_rebind')
 
-    def confirm_gpt_chat_rebind(self, pin, target_id):
+    def confirm_gpt_chat_rebind(self, pin, target_id=''):
         return self._call('confirm_gpt_chat_rebind', pin, target_id)
 
     def discover_auto_transfer(self):
@@ -2980,6 +3321,33 @@ class DesktopApi:
 
     def stop_automatic_send(self):
         return self._call('stop_automatic_send')
+
+    def arm_gpt_return(self):
+        return self._call('arm_gpt_return')
+
+    def stop_gpt_return(self):
+        return self._call('stop_gpt_return')
+
+    def list_multi_agents(self):
+        return self._call('list_multi_agents')
+
+    def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
+        return self._call('register_multi_agent', alias, chat_id, repo, title, project_id)
+
+    def unregister_multi_agent(self, alias):
+        return self._call('unregister_multi_agent', alias)
+
+    def stop_multi_agent(self, alias=''):
+        return self._call('stop_multi_agent', alias)
+
+    def multi_agent_handoff(self, project_id):
+        return self._call('multi_agent_handoff', project_id)
+
+    def list_multi_agent_history(self, alias='', limit=30):
+        return self._call('list_multi_agent_history', alias, limit)
+
+    def copy_multi_agent_roster(self):
+        return self._call('copy_multi_agent_roster')
 
     def set_answer_auto_copy(self, enabled):
         return self._call('set_answer_auto_copy', enabled)

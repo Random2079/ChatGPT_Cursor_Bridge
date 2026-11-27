@@ -1,6 +1,64 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-11-26**.
+Обновлено: **2026-11-27**.
+
+### Перепривязка GPT через расширение 0.1.7 — 2026-11-27
+
+- «Подключить этот чат» берёт pin из URL активной вкладки. Native-host обновляет конфиг и отзывает старую аренду наблюдения. Расширение сохраняет новый выбор, затем начинает наблюдение с новой границей истории.
+- `source_mismatch` сообщает конкретное несовпадение вкладки, фрейма, документа, состояния документа или pin из URL. Старые события остаются в inbox. Шлюз доставки сверяет текущий pin и аренду, а автовозврат сверяет идентификатор привязки.
+- Живой круг ожидает запуска штатного окружения Chrome, Bridge и Cursor. Для возврата нужен единственный CDP-target того же GPT-чата на `:9222`.
+
+### 🟡 GPT-чат: rebind + ⚙ настройки — 2026-11-27
+- 🎯 Pin native-host: `6afdc505…` (M_1) → `6ad9065a…` («Dispatcher setup readiness», CDP :9222 target `42BB6BC7…`). Старые inbox-события старого pin не диспатчатся; gpt_return expects сброшены.
+- 📁 `extension_gpt_bind.py`; RPC `propose_gpt_chat_rebind` / `confirm_gpt_chat_rebind` снова рабочие (не ValueError). В ⚙: список CDP-чатов по кнопке, выбор → смена pin, агенты/история не трогаются, автоотправка disarm, без replay.
+- 👀 Наблюдение: `recording=false` до «Наблюдать» на вкладке нового чата в обычном Chrome. История UX отложена.
+- 🧪 `test_extension_gpt_bind` 3 PASS; TransferMini 13 PASS; build `index-jpq53z5C.js`. Commit/push нет.
+
+### ✅ GetCursorPos Access Denied — UI ≠ транспорт — 2026-11-27
+- 🐛 Мини: `(5, 'GetCursorPos', 'Отказано в доступе.')` из `WindowBehavior._tick` (edge/autohide каждые 200 мс). Не CDP.
+- 📁 `cursor_pos()` soft-fail; tick не latch'ит ошибку в `mini_window_error`; snapshot фильтрует GetCursorPos. Dock clamp без указателя ок.
+- 👀 gpt_return: E2E `BRIDGE_FULL_ROUNDTRIP_OK_2711` был `answered`→queued, затем `cancelled/stopped` (STOP), `sent_digests=0`. GetCursorPos очередь не отменял.
+- 🧪 `test_window_behavior` 41 PASS. Commit/push нет. Нужен рестарт Bridge для подхвата.
+
+### ✅ Extension 0.1.6 — переносы DOM / захват команд — 2026-11-27
+- 🐛 `textContent` склеивал абзацы → `@cursor`+тело и `Обычный текст<<<CURSOR_TASK>>>`. Счётчик «8» = старые `captured` в inbox.
+- 📁 `extractMessageText` в `core.js` (block/BR/pre, без Copy-кнопок); manifest **0.1.6**.
+- 🧪 Offline `test_extension.cjs` + handoff mvp. Live: inbox id=45 `sent`, текст `Обычный текст\n<<<CURSOR_TASK>>>\nBRIDGE_CAPTURE_FIX_2711\n…`, delay≈728 ms, без склейки. Commit/push нет.
+
+### 🟡 Автовозврат Cursor→GPT — 2026-11-27
+- 🎯 Обратный канал поверх multi-agent: after `sent` → expect FIFO/`chat_id` → durable queue → auto-deliver в закреплённый GPT.
+- 📁 `cli_dispatcher/gpt_return.py`, `gpt_return_auth.py`, `gpt_return_deliver.py`; RPC `arm_gpt_return`/`stop_gpt_return`; мини-переключатель; общий STOP гасит возврат.
+- 🚫 Hold при draft/streaming/pin; payload `<<<BRIDGE_RESULT>>>` без `CURSOR_TASK`; dedupe digests; очередь на диске, arm нет; host_send_gate Project Loop не трогали.
+- 🧪 Offline `tests/test_gpt_return.py` 10 PASS; TransferMini 12 PASS; build `index-D-uRxGLa.js`. Живая приёмка ещё не запускалась. Commit/push нет.
+
+### 🟡 Мини-панель = пульт multi-agent — 2026-11-26
+- 🎨 Мини-Bridge: компактные GPT/Cursor чипы, автоотправка, автовозврат в GPT (переключатель), список агентов (статус/задачи), «+ Агент», меню (привязка/история/стоп/удалить), История/Логи/STOP, настройки со старым default-чатом, resize с сохранением `size` в prefs, hide/reveal сохранены. Один скролл списка агентов, без вложенных pre-scroll.
+- 📁 Presets: Bridge → `ChatGPT_Cursor_Bridge`, SubRipper → `YouTube_Translator`, TV_Bot → `Инвестиции/trading`. Большой AutoTransferLivePanel не трогали (резерв). Транспорт/gates не ломались.
+- 🧪 TransferMini 12 PASS, prefs/multi/transfer_window 61 PASS, build `index-DlrSQ1yN.js`. Commit/push нет.
+
+### 🟡 Multi-agent routing V1 — подготовка к живой приёмке — 2026-11-26
+- 🎯 UI регистрации агента из существующих Cursor-чатов (presets Bridge/SubRipper/TV_Bot), «Скопировать адресатов для GPT», roster в диагностике, локальная команда `bridge: agents` без Send в Cursor (диск + best-effort clipboard).
+- 👀 RO Cursor :9226: есть `Bridge test` (открыт) и ещё локальные Bridge_* / Mount Blade; **чатов SubRipper/TV_Bot нет**, пути `C:\Dev\DS\SubRipper` и `C:\Dev\DS\TV_Bot` не найдены — лишние чаты не создавались.
+- 🚫 GPT сам реестр из канала наблюдения не читает; только paste roster или `bridge: agents`. Live рабочие задачи / E2E не запускались. Commit/push нет.
+- 🧪 `test_multi_agent` 16 PASS; TransferMini 16 PASS; build `index-*.js`. Инструкция: `docs/reports/2026-11-26-multi-agent-live-prep.md`.
+
+### 🟡 Multi-agent routing V1 — 2026-11-26
+- 🎯 GPT → несколько Cursor-агентов по имени: реестр `alias/repo/chat_id`, необязательный `target: <alias>` в `<<<CURSOR_TASK>>>`, независимые очереди, результаты по `project_id+chat_id+task_id`, компактный handoff, UI-список статусов + Stop агента / общий STOP.
+- 📁 `cli_dispatcher/multi_agent.py`, `docs/parts/13-multi-agent-routing.md`; парсер в `auto_transfer.parse_addressed_command`; `bridge_gate.dispatch_once(..., multi_agent=)`; RPC в DesktopService; мини-пульт рисует `multi_agents`.
+- 🚫 Без `target` — прежний дефолтный `AutomaticCursor`. Неизвестный target не уходит в другой чат. Скрытый/выгруженный DOM (`panel_absent_from_dom`) не считается доступным без проверки; open только явным sidebar click без фокуса ОС. Live Send / ARM / E2E в реальные проекты не запускались. Задержки расширения и автоочистка черновика — следующие задачи.
+- 🧪 Offline: `tests/test_multi_agent.py` (3 адресата, busy isolation, duplicate, unknown, unavailable, open-then-send, results, handoff, mismatch). Commit/push нет — до согласования.
+
+### 🟡 Переключение чата в живом пульте — 2026-11-26
+- 🐛 Узкая вкладка «Bridge» иногда рисовала панель настроек в окне ~28px: текст вставал столбиком. Следующая правка залипла: скрытое окно один раз померилось как 0×0, и пульт больше не показывал настройки. Теперь вкладка только когда пульт свёрнут или окно реально узкое; подпись прибита к окну и не схлопывается.
+- 🎯 Отпускание мыши на самом списке чатов больше не забирает фокус у выпадающего меню.
+- 🐛 Две причины. Явный выбор сохранял pin только после подтверждённой панели, поэтому клик, который не открыл панель за 6 с, оставлял исчезнувший чат. Пульт после клика читал снимок опроса, снятый до клика, и снова рисовал ВЫКЛ и старый pin.
+- 🎯 Если закреплённый чат уже не подтверждён, явный выбор из списка сохраняется даже без открытой панели. Отправка ждёт именно эту панель. Черновик и подтверждённый чат по-прежнему не подменяются неудачным открытием. Команда, захваченная до смены pin, в новый чат не уходит. Снимок после медленного опроса берёт текущие pin и переключатель. Результат клика важнее старого снимка.
+- 🧪 Офлайн: панели vitest 20. Сборка `desktop_ui/dist/assets/index-TX8H3fPu.js`. Чат Cursor открывается кликом по строке списка, а не когда пульт закрывается. Живой процесс эту сборку ещё не загружал — выход из трея и ярлык. Commit/push нет.
+
+### 🟡 Чат Cursor после смены окна — список и причина — 2026-11-26
+- 🐛 В текущем окне Agents нет закреплённого `Bridge_test_1` (в DOM 0 узлов). Пульт показывал только «не подтверждён», а кнопка снова открывала этот исчезнувший ключ. Команды в чужой чат не уходили, но выбрать другой чат этой кнопкой было нельзя.
+- 🎯 Опрос по-прежнему сам перечитывает боковую панель. Мёртвое окно прошлого репозитория больше не стирает список живого. Нет чата в окне — причина «нет в текущем окне», кнопка обновляет список. Явный выбор кликает внутреннюю кнопку строки и перепривязывает отправку и автокопирование. Команда, захваченная до смены pin, в новый чат не отправляется и из inbox не удаляется.
+- 🧪 Офлайн: список, открытие, шлюз, автокопирование, подписи пульта. Сборка `desktop_ui/dist/assets/index-DMglGKS2.js`. Живой процесс этой правкой ещё не перезапускался. Commit/push нет.
 
 ### ✅ Этап Bridge зафиксирован — живые проверки закрыты — 2026-11-26
 - ✅ Владелец подтвердил рабочее состояние end-to-end. Inbox `experimental-inbox.sqlite3`: 17 событий, `sent=11`, `refused=1`, `captured=5` (только устаревшие, `dispatch_age_ok=False`), `pending`/`uncertain` = 0. `journal.find_blocking_operation()` = None. Дублей нет: `response_id` и `digest` уникальны (17/17); `delivery_seen.json` под pin `6afdc505…` — 12 уникальных id, без повторов.

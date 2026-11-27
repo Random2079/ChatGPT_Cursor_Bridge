@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import {afterEach,expect,test,vi} from 'vitest';
-import {cleanup,render,screen,fireEvent,waitFor} from '@testing-library/react';
+import {act,cleanup,render,screen,fireEvent,waitFor} from '@testing-library/react';
 import {AutoTransferLivePanel,overallStatus} from './AutoTransferLivePanel';
 
 afterEach(()=>cleanup());
@@ -35,6 +35,25 @@ test('the switch arms until it is turned off',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send'));
  expect(call.mock.calls.filter(c=>c[0]==='arm_automatic_send')).toHaveLength(1);
  expect(call.mock.calls.some(c=>c[0]==='arm_automatic_send_once')).toBe(false);
+});
+
+test('a poll that started before arm cannot turn the switch back off',async()=>{
+ let release:(value:any)=>void=()=>{};
+ let polls=0;
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_auto_transfer_live_state'){
+   polls+=1;
+   if(polls===1)return new Promise(resolve=>{release=resolve;});
+   return {transfer_source:'extension',extension,automatic_send:{mode:'on',detail:'Автоотправка включена'}};
+  }
+  if(method==='arm_automatic_send')return {automatic_send:{mode:'on',detail:'Автоотправка включена'}};
+  return {transfer_source:'extension',extension};
+ });
+ render(<AutoTransferLivePanel call={call} onClose={vi.fn()}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Автоотправка: ВЫКЛ'}));
+ expect(await screen.findByRole('button',{name:'Автоотправка: ВКЛ'})).toBeTruthy();
+ await act(async()=>{release({transfer_source:'extension',extension,automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'}});});
+ expect(screen.getByRole('button',{name:'Автоотправка: ВКЛ'})).toBeTruthy();
 });
 
 test('turning the switch off stops the next send',async()=>{

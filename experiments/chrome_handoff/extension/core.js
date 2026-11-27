@@ -5,6 +5,14 @@
   // standalone @cursor first line. Returns the body or null. Malformed/ambiguous/empty/
   // nested blocks and ordinary conversation return null, so they are never emitted.
   const CURSOR_TASK_START='<<<CURSOR_TASK>>>', CURSOR_TASK_END='<<<END_CURSOR_TASK>>>';
+  const peelTarget = body => {
+    const lines = String(body||'').split(/\r?\n/);
+    if (!lines.length) return null;
+    const m = /^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$/i.exec(lines[0].trim());
+    if (!m) return body.trim() ? body : null;
+    const rest = lines.slice(1).join('\n').trim();
+    return rest || null;
+  };
   const addressedBody = text => {
     const s = String(text==null?'':text);
     const starts = s.split(CURSOR_TASK_START).length-1;
@@ -14,7 +22,7 @@
       const si = s.indexOf(CURSOR_TASK_START), ei = s.indexOf(CURSOR_TASK_END);
       if (ei < si+CURSOR_TASK_START.length) return null;
       const body = s.slice(si+CURSOR_TASK_START.length, ei).trim();
-      return body || null;
+      return peelTarget(body);
     }
     const m = /^@cursor\r?\n([\s\S]+)$/i.exec(s);
     if (!m) return null;
@@ -75,6 +83,42 @@
     }
   }
   const fail=(reason,detail)=>detail?{ok:false,reason,detail}:{ok:false,reason};
+  // ChatGPT renders each markdown block as its own element. textContent concatenates
+  // siblings without breaks, so "@cursor" + next <p> becomes "@cursorDo X" and the
+  // legacy header regex fails; CURSOR_TASK fences lose line boundaries the same way.
+  // Walk the visible message DOM and restore newlines at block/BR/pre boundaries.
+  // Buttons (Copy code, etc.) stay out of the captured text.
+  const BLOCK_TAGS=new Set(['P','DIV','LI','UL','OL','PRE','H1','H2','H3','H4','H5','H6',
+    'TR','TABLE','THEAD','TBODY','BLOCKQUOTE','SECTION','ARTICLE','HEADER','FOOTER',
+    'FIGURE','FIGCAPTION','HR']);
+  function extractMessageText(root) {
+    if(!root) return '';
+    const parts=[];
+    const pushBreak=()=>{ if(!parts.length) return; if(!parts[parts.length-1].endsWith('\n')) parts.push('\n'); };
+    const walk=(node, inPre)=>{
+      if(!node) return;
+      if(node.nodeType===3) { // text
+        const value=node.nodeValue||'';
+        if(value) parts.push(inPre?value:value.replace(/\u00a0/g,' '));
+        return;
+      }
+      if(node.nodeType!==1) return;
+      const el=node;
+      const tag=el.tagName;
+      if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT'||tag==='SVG'||tag==='IMG') return;
+      if(el.getAttribute('aria-hidden')==='true'||el.hasAttribute('inert')) return;
+      if(el.matches && el.matches('button, [role="button"], [data-testid*="copy"]')) return;
+      if(tag==='BR') { parts.push('\n'); return; }
+      if(tag==='HR') { pushBreak(); parts.push('\n'); return; }
+      const nextPre=inPre || tag==='PRE' || (tag==='CODE' && el.closest && el.closest('pre'));
+      const block=!nextPre && BLOCK_TAGS.has(tag);
+      if(block) pushBreak();
+      for(const child of el.childNodes) walk(child, nextPre);
+      if(block) pushBreak();
+    };
+    walk(root, false);
+    return parts.join('').replace(/\r\n/g,'\n').replace(/\r/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
+  }
   // A late ChatGPT shell is not a foreign chat. Only a wrong page or another pin stops
   // the watcher; composer and thread gaps are retried by the content script.
   function snapshotRetryable(reason) {
@@ -155,7 +199,7 @@
         }
         if(!content) return fail('message_content_missing');
       }
-      rows.push({id:unique[0],role,state,text:(content.textContent||'').trim()});
+      rows.push({id:unique[0],role,state,text:extractMessageText(content)});
       lastContent=content;
     }
     if(!rows.length) return fail('no_turns');
@@ -165,6 +209,6 @@
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
     return {ok:true,pin,rows,busy,atLatest};
   }
-  root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody};
+  root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText};
   if(typeof module!=='undefined') module.exports=root.BridgeHandoff;
 })(globalThis);

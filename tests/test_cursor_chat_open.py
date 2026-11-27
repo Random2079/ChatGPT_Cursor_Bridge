@@ -1,6 +1,7 @@
 """Offline sidebar open + exact editor identity. No real CDP, input or send."""
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -79,6 +80,30 @@ def row(pin='wanted', available=False):
                 available=available, selectable=True, ws_url='ws://offline')
 
 
+def test_sidebar_open_clicks_the_inner_button_once():
+    harness = r'''
+const {JSDOM}=require('jsdom'),assert=require('node:assert/strict');
+const open=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const dom=new JSDOM('<div data-sidebar-file-drop-agent-id="wanted"><div role="button">Chat</div></div><main></main>',{runScripts:'outside-only'});
+const w=dom.window,proto=w.HTMLElement.prototype;
+proto.getClientRects=()=>[{}];
+Object.defineProperty(proto,'isContentEditable',{get(){return this.getAttribute('contenteditable')==='true'}});
+let clicks=0;
+w.document.querySelector('[role="button"]').addEventListener('click',()=>{
+ clicks++;
+ w.document.querySelector('main').innerHTML='<div class="agent-panel"><div aria-label="Prompt" contenteditable="true" data-sidebar-file-drop-editor-agent-id="wanted"></div></div>';
+});
+w.document.querySelector('[data-sidebar-file-drop-agent-id]').addEventListener('click',()=>{throw Error('wrapper')});
+assert.equal(w.eval(open).reason,'opening');
+assert.equal(clicks,1);
+assert.equal(w.eval(open.replace('const openChat=true','const openChat=false')).pin,'wanted');
+dom.window.close();
+'''
+    subprocess.run(['node', '-e', harness], input=json.dumps(cursor_open_script('wanted', click=True)),
+        text=True, check=True, cwd=Path(__file__).resolve().parents[1] / 'desktop_ui', timeout=20,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
 def test_bounded_opener_clicks_once_checks_exact_pin_and_closes_client(monkeypatch):
     monkeypatch.setattr('cli_dispatcher.automatic_cursor.time.sleep', lambda _: None)
     page = OpenPage([dict(ok=False, reason='opening'), dict(ok=False, reason='panel_not_found'),
@@ -122,6 +147,45 @@ def test_select_inactive_opens_then_verifies_roster_without_touching_other_files
     assert chosen.pin == 'wanted' and chosen.available and not chosen._busy
     assert chosen.inserts == chosen.sends == 0
     assert set(p.name for p in tmp_path.iterdir()) == {'choice.json'}
+
+
+def test_missing_chat_keeps_an_explicit_choice_when_the_panel_does_not_mount(tmp_path, monkeypatch):
+    monkeypatch.setattr('cli_dispatcher.automatic_cursor.time.sleep', lambda _: None)
+    calls = {'n': 0}
+
+    def monotonic():
+        calls['n'] += 1
+        return 0 if calls['n'] == 1 else 100
+
+    monkeypatch.setattr('cli_dispatcher.automatic_cursor.time.monotonic', monotonic)
+    path = tmp_path / 'choice.json'
+    page = OpenPage([dict(ok=False, reason='panel_not_found')])
+    chosen = AutomaticCursor(path, list_chats=lambda: [row('wanted')], open_client=lambda _: page)
+    chosen.pin = 'missing'
+    chosen.target_id = 'old-window'
+    chosen.title = 'Bridge_test_1'
+    chosen.available = False
+    chosen.reason = 'not_in_window'
+    before = int(time.time() * 1000)
+    chosen.select(row('wanted')['key'])
+    assert chosen.pin == 'wanted' and chosen.target_id == 'wb' and chosen.title == 'wanted'
+    assert chosen.available is False and chosen.reason == 'panel_not_found'
+    assert chosen.bound_at_ms >= before and chosen.inserts == chosen.sends == 0
+    assert json.loads(path.read_text(encoding='utf-8'))['pin'] == 'wanted'
+    assert chosen.verify() is False and len(page.scripts) == 1
+
+
+def test_draft_still_refuses_to_replace_a_missing_chat(tmp_path):
+    path = tmp_path / 'choice.json'
+    page = OpenPage([dict(ok=False, reason='draft_exists')])
+    chosen = AutomaticCursor(path, list_chats=lambda: [row('wanted')], open_client=lambda _: page)
+    chosen.pin = 'missing'
+    chosen.target_id = 'old-window'
+    chosen.available = False
+    chosen.reason = 'not_in_window'
+    with pytest.raises(ValueError, match='draft_exists'):
+        chosen.select(row('wanted')['key'])
+    assert chosen.pin == 'missing' and not path.exists() and len(page.scripts) == 1
 
 
 def test_failed_open_does_not_replace_saved_pin_or_repeat_on_verify(tmp_path):

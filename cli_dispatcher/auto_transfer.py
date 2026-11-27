@@ -54,14 +54,19 @@ def _extract_task_block(text: str) -> str | None:
     return body
 
 
-def addressed_command(text: str) -> str | None:
-    """One command per answer. Prefer a single closed CURSOR_TASK block; otherwise a
-    standalone ASCII @Cursor header on the first line. Body preserved; prose ignored."""
+def parse_addressed_command(text: str):
+    """Parse one command. Optional ``target: <alias>`` only inside CURSOR_TASK.
+
+    Returns ``ParsedCommand(body, target)`` or None when the answer is ordinary
+    prose. ``addressed_command`` stays body-only for callers that ignore routing.
+    """
+    from cli_dispatcher.multi_agent import ParsedCommand, peel_target
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
     block = _extract_task_block(text)
     if block is not None:
-        return block
+        target, body = peel_target(block)
+        return ParsedCommand(body=body, target=target)
     if not text.startswith('@'):
         return None
     match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)
@@ -70,7 +75,15 @@ def addressed_command(text: str) -> str | None:
     body = match[1]
     if not body.strip() or re.search(r'(?m)^@[A-Za-z]', body):
         raise ValueError('Пустое задание или несколько адресатов')
-    return body
+    return ParsedCommand(body=body, target=None)
+
+
+def addressed_command(text: str) -> str | None:
+    """One command per answer. Prefer a single closed CURSOR_TASK block; otherwise a
+    standalone ASCII @Cursor header on the first line. Body preserved; prose ignored.
+    Routing metadata ``target:`` is stripped from the body returned here."""
+    parsed = parse_addressed_command(text)
+    return None if parsed is None else parsed.body
 
 
 @dataclass(frozen=True)

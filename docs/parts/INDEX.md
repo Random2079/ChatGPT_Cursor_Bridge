@@ -21,3 +21,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [10-compact-workflow.md](10-compact-workflow.md) — компактное представление существующего проектного цикла; те же preview, single-grant, Stop, история и логи.
 - [11-auto-transfer-offline.md](11-auto-transfer-offline.md) — автопередача одной пары: CDP, выбор сохранённых GPT/Cursor чатов и сохранённый offline-прототип для регрессий.
 - [12-result-promotion.md](12-result-promotion.md) — подтверждённый перенос результата в оригинал: конфликт, backup, проверки, открытие и откат.
+- [13-multi-agent-routing.md](13-multi-agent-routing.md) — несколько Cursor-агентов по `target: <alias>`, реестр, очереди, results/handoff; без Live в этом слое.

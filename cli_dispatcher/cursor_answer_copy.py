@@ -118,6 +118,18 @@ class CursorAnswerCopy:
             out['return_text'] = self._last_text
         return out
 
+    def rebind(self):
+        """The pinned chat changed. Seed the new one later; do not copy either history."""
+        self._seeded_pin = ''
+        self._seeded_digest = ''
+        self._pending_text = ''
+        self._pending_digest = ''
+        self._copied_digest = ''
+        self._last_text = ''
+        self.clipboard_error = ''
+        self.detail = 'Автокопирование ответа: ВКЛ · ждёт подтверждения чата' if self.enabled else 'Автокопирование ответа: ВЫКЛ'
+        return self.view()
+
     def set_enabled(self, enabled: bool):
         self.enabled = bool(enabled)
         _write_pref(self.path, self.enabled)

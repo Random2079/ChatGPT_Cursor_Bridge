@@ -1,0 +1,416 @@
+"""Automatic GPT return of completed Cursor answers (multi-agent reverse channel).
+
+Independent durable queue + expect FIFO per chat_id. Delivery is gated by
+process-local gpt_return_auth (not Project Loop host_send_gate). Restart keeps
+queued/expected items; the arm switch itself stays disarmed.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from cli_dispatcher.atomic_state import write_state
+
+RESULT_OPEN = '<<<BRIDGE_RESULT>>>'
+RESULT_CLOSE = '<<<END_BRIDGE_RESULT>>>'
+_CURSOR_OPEN = '<<<CURSOR_TASK>>>'
+_CURSOR_CLOSE = '<<<END_CURSOR_TASK>>>'
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def sanitize_answer(text: str) -> str:
+    """Neutralize markers that would be re-captured as Bridge commands."""
+    body = (text or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+    body = body.replace(_CURSOR_OPEN, '‹CURSOR_TASK›').replace(_CURSOR_CLOSE, '‹END_CURSOR_TASK›')
+    body = body.replace(RESULT_OPEN, '‹BRIDGE_RESULT›').replace(RESULT_CLOSE, '‹END_BRIDGE_RESULT›')
+    return body
+
+
+def format_return(*, project_id: str, chat_id: str, task_id: str, alias: str, text: str) -> str:
+    body = sanitize_answer(text)
+    if not body:
+        raise ValueError('пустой ответ Cursor')
+    return (
+        f'{RESULT_OPEN}\n'
+        f'project_id: {project_id}\n'
+        f'chat_id: {chat_id}\n'
+        f'task_id: {task_id}\n'
+        f'alias: {alias}\n'
+        f'---\n'
+        f'{body}\n'
+        f'{RESULT_CLOSE}'
+    )
+
+
+def looks_like_bridge_result(text: str) -> bool:
+    sample = text or ''
+    return RESULT_OPEN in sample or RESULT_CLOSE in sample
+
+
+class AnswerTracker:
+    """Per-pin stability tracker. Startup/rebind seeds; never emits history."""
+
+    def __init__(self):
+        self._state: dict[str, dict] = {}
+
+    def reset_pin(self, pin: str):
+        self._state.pop(pin, None)
+
+    def observe(self, pin: str, snap: dict) -> str | None:
+        if not pin or not isinstance(snap, dict) or snap.get('ok') is not True:
+            return None
+        text = str(snap.get('last') or '').strip()
+        digest = sha(text) if text else ''
+        row = self._state.get(pin)
+        if row is None:
+            self._state[pin] = dict(seeded=digest, pending='', pending_digest='', done=digest)
+            return None
+        if snap.get('streaming'):
+            row['pending'] = ''
+            row['pending_digest'] = ''
+            return None
+        if not text:
+            return None
+        if digest == row.get('done') or digest == row.get('seeded'):
+            return None
+        if digest != row.get('pending_digest'):
+            row['pending'] = text
+            row['pending_digest'] = digest
+            return None
+        row['done'] = digest
+        row['seeded'] = digest
+        row['pending'] = ''
+        row['pending_digest'] = ''
+        return text
+
+
+class GptReturnQueue:
+    """Durable expect list + result queue + sent digests."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = self.root / 'queue.json'
+        self._lock = threading.RLock()
+        self._data = self._load()
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault('version', 1)
+        data.setdefault('expects', [])
+        data.setdefault('items', [])
+        data.setdefault('sent_digests', [])
+        return data
+
+    def _save(self):
+        write_state(self.path, json.dumps(self._data, ensure_ascii=False, indent=2))
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(
+                expects=list(self._data['expects']),
+                items=list(self._data['items']),
+                pending=sum(1 for item in self._data['items'] if item.get('status') in (
+                    'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')),
+                sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
+            )
+
+    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
+        with self._lock:
+            for item in self._data['expects']:
+                if item.get('task_id') == task_id and item.get('chat_id') == chat_id:
+                    return dict(item, duplicate=True)
+            row = dict(
+                expect_id=uuid.uuid4().hex,
+                project_id=project_id,
+                chat_id=chat_id,
+                task_id=task_id,
+                alias=alias or '',
+                gpt_binding=gpt_binding,
+                at=time.time(),
+            )
+            self._data['expects'].append(row)
+            self._save()
+            return dict(row, duplicate=False)
+
+    def pending_chats(self) -> list[str]:
+        with self._lock:
+            seen = []
+            for item in self._data['expects']:
+                chat = item.get('chat_id')
+                if chat and chat not in seen:
+                    seen.append(chat)
+            return seen
+
+    def match_answer(self, chat_id: str, text: str) -> dict | None:
+        """FIFO expect for this chat → durable return item. Concurrent chats independent."""
+        body = sanitize_answer(text)
+        if not body or looks_like_bridge_result(text):
+            return None
+        with self._lock:
+            idx = next((i for i, item in enumerate(self._data['expects'])
+                        if item.get('chat_id') == chat_id), None)
+            if idx is None:
+                return None
+            expect = self._data['expects'].pop(idx)
+            digest = sha(expect['task_id'] + '\0' + expect['chat_id'] + '\0' + body)
+            if digest in self._data['sent_digests']:
+                self._save()
+                return dict(status='duplicate_sent', digest=digest, **expect)
+            for item in self._data['items']:
+                if item.get('digest') == digest and item.get('status') not in ('error', 'cancelled'):
+                    self._save()
+                    return dict(item, duplicate=True)
+            payload = format_return(
+                project_id=expect['project_id'], chat_id=expect['chat_id'],
+                task_id=expect['task_id'], alias=expect.get('alias') or '', text=body)
+            item = dict(
+                item_id=uuid.uuid4().hex,
+                project_id=expect['project_id'],
+                chat_id=expect['chat_id'],
+                task_id=expect['task_id'],
+                alias=expect.get('alias') or '',
+                gpt_binding=expect.get('gpt_binding', ''),
+                text=body,
+                payload=payload,
+                digest=digest,
+                status='pending',
+                detail='',
+                created_at=time.time(),
+                updated_at=time.time(),
+            )
+            self._data['items'].append(item)
+            self._save()
+            return dict(item)
+
+    def ready_items(self) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._data['items']
+                    if item.get('status') in (
+                        'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')]
+
+    def mark(self, item_id: str, status: str, detail: str = '') -> dict | None:
+        with self._lock:
+            for item in self._data['items']:
+                if item.get('item_id') != item_id:
+                    continue
+                item['status'] = status
+                item['detail'] = detail[:240]
+                item['updated_at'] = time.time()
+                if status == 'sent':
+                    digest = item.get('digest')
+                    if digest and digest not in self._data['sent_digests']:
+                        self._data['sent_digests'] = ([digest] + list(self._data['sent_digests']))[:500]
+                self._save()
+                return dict(item)
+            return None
+
+    def cancel_all(self, detail='stopped'):
+        with self._lock:
+            self._data['expects'] = []
+            for item in self._data['items']:
+                if item.get('status') in (
+                        'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy', 'sending'):
+                    item['status'] = 'cancelled'
+                    item['detail'] = detail
+                    item['updated_at'] = time.time()
+            self._save()
+
+
+class GptReturnService:
+    """Observe Cursor answers for expected chats and deliver to pinned GPT."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        read_answer=None,
+        inspect_gpt=None,
+        deliver=None,
+        on_answered=None,
+    ):
+        self.root = Path(root)
+        self.queue = GptReturnQueue(self.root)
+        self.tracker = AnswerTracker()
+        self.read_answer = read_answer
+        self.inspect_gpt = inspect_gpt
+        self.deliver = deliver
+        self.on_answered = on_answered
+        self._lock = threading.RLock()
+        self.detail = 'Автовозврат в GPT выключен'
+        self.last_error = ''
+
+    def view(self) -> dict:
+        from cli_dispatcher import gpt_return_auth
+        auth = gpt_return_auth.status()
+        snap = self.queue.snapshot()
+        return dict(
+            gpt_return=dict(
+                armed=bool(auth.get('armed')),
+                mode=auth.get('mode') or 'disarmed',
+                detail=auth.get('detail') or self.detail,
+                pending=snap['pending'],
+                expects=len(snap['expects']),
+                sent=snap['sent'],
+                last_error=self.last_error,
+            )
+        )
+
+    def arm(self) -> dict:
+        from cli_dispatcher import gpt_return_auth
+        gpt_return_auth.arm_on()
+        self.detail = 'Автовозврат в GPT включён'
+        return self.view()
+
+    def stop(self) -> dict:
+        from cli_dispatcher import gpt_return_auth
+        gpt_return_auth.stop()
+        self.queue.cancel_all('stopped')
+        self.detail = 'Автовозврат в GPT выключен'
+        return self.view()
+
+    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
+        return self.queue.expect(
+            project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias, gpt_binding=gpt_binding)
+
+    def note_answer(self, chat_id: str, text: str) -> dict | None:
+        item = self.queue.match_answer(chat_id, text)
+        if item and item.get('status') not in ('duplicate_sent',) and not item.get('duplicate'):
+            callback = self.on_answered
+            if callable(callback):
+                try:
+                    callback(item)
+                except Exception:
+                    pass
+        return item
+
+    def poll_answers(self) -> list[dict]:
+        """Read each expected chat once. Concurrent expects on different chats are safe."""
+        out = []
+        if not callable(self.read_answer):
+            return out
+        for chat_id in self.queue.pending_chats():
+            try:
+                snap = self.read_answer(chat_id)
+            except Exception as exc:
+                self.last_error = str(exc)[:200]
+                continue
+            text = self.tracker.observe(chat_id, snap if isinstance(snap, dict) else {})
+            if not text:
+                continue
+            item = self.note_answer(chat_id, text)
+            if item:
+                out.append(item)
+        return out
+
+    def process_ready(self, *, max_items=4) -> list[dict]:
+        """Deliver pending returns when GPT is idle, pinned, and draft-free."""
+        from cli_dispatcher import gpt_return_auth
+        reports = []
+        if gpt_return_auth.stopped() or not gpt_return_auth.status().get('armed'):
+            self.detail = gpt_return_auth.status().get('detail') or self.detail
+            return reports
+        for item in self.queue.ready_items()[:max_items]:
+            report = self._deliver_one(item)
+            reports.append(report)
+            if report.get('held'):
+                # Keep later items; GPT is not ready — do not burn the queue.
+                break
+        return reports
+
+    def poll(self) -> dict:
+        self.poll_answers()
+        self.process_ready()
+        return self.view()
+
+    def _deliver_one(self, item: dict) -> dict:
+        from cli_dispatcher import gpt_return_auth
+        item_id = item['item_id']
+        if not gpt_return_auth.status().get('armed') or gpt_return_auth.stopped():
+            return dict(ok=False, held=True, reason='disarmed', item_id=item_id)
+        gate = self._gpt_gate()
+        if gate.get('ok') is not True:
+            status = {
+                'composer_draft': 'held_draft',
+                'busy': 'held_streaming',
+                'streaming': 'held_streaming',
+                'pin_mismatch': 'held_pin',
+                'pin_missing': 'held_pin',
+                'not_ready': 'held_busy',
+            }.get(gate.get('reason'), 'held_busy')
+            self.queue.mark(item_id, status, gate.get('reason') or status)
+            self.detail = 'Автовозврат: ждёт GPT (' + str(gate.get('reason') or status) + ')'
+            return dict(ok=False, held=True, reason=gate.get('reason'), item_id=item_id)
+        if not callable(self.deliver):
+            self.queue.mark(item_id, 'held_busy', 'deliver_unconfigured')
+            return dict(ok=False, held=True, reason='deliver_unconfigured', item_id=item_id)
+        ticket = gpt_return_auth.claim()
+        if ticket is None:
+            return dict(ok=False, held=True, reason='disarmed', item_id=item_id)
+        self.queue.mark(item_id, 'sending', '')
+        try:
+            result = self.deliver(item['payload'], item=item, ticket=ticket)
+        except Exception as exc:
+            if not gpt_return_auth.redeem(ticket):
+                pass
+            self.queue.mark(item_id, 'pending', str(exc)[:160])
+            self.last_error = str(exc)[:200]
+            return dict(ok=False, held=False, reason='error', item_id=item_id, error=str(exc)[:160])
+        if not gpt_return_auth.redeem(ticket):
+            self.queue.mark(item_id, 'pending', 'ticket_revoked')
+            return dict(ok=False, held=False, reason='ticket_revoked', item_id=item_id)
+        status = result if isinstance(result, str) else 'sent'
+        if status == 'sent':
+            self.queue.mark(item_id, 'sent', '')
+            self.detail = 'Автовозврат: ответ передан в GPT'
+            self.last_error = ''
+            return dict(ok=True, result='sent', item_id=item_id)
+        hold = {
+            'composer_draft': 'held_draft',
+            'busy': 'held_streaming',
+            'streaming': 'held_streaming',
+            'pin_mismatch': 'held_pin',
+        }.get(status)
+        if hold:
+            self.queue.mark(item_id, hold, status)
+            return dict(ok=False, held=True, reason=status, item_id=item_id)
+        self.queue.mark(item_id, 'pending', status)
+        return dict(ok=False, held=False, reason=status, item_id=item_id)
+
+    def _gpt_gate(self) -> dict:
+        if not callable(self.inspect_gpt):
+            return dict(ok=True, reason='inject_skip')
+        try:
+            snap = self.inspect_gpt()
+        except Exception as exc:
+            return dict(ok=False, reason='inspect_error', detail=str(exc)[:160])
+        if not isinstance(snap, dict):
+            return dict(ok=False, reason='not_ready')
+        if snap.get('ok') is True:
+            return dict(ok=True, reason=snap.get('reason') or 'ready')
+        reason = str(snap.get('reason') or 'not_ready')
+        return dict(ok=False, reason=reason)
+
+
+_READ_ANSWER_JS = None
+
+
+def read_cursor_answer_js(pin: str) -> str:
+    global _READ_ANSWER_JS
+    if _READ_ANSWER_JS is None:
+        from cli_dispatcher.cursor_answer_copy import _READ_ANSWER_JS as script
+        _READ_ANSWER_JS = script
+    return _READ_ANSWER_JS.replace('PIN', json.dumps(pin), 1)

@@ -3,7 +3,7 @@ const jsdomPath=[process.cwd(),path.join(process.cwd(),'desktop_ui'),path.join(_
  .map(root=>path.join(root,'node_modules/jsdom')).find(candidate=>{try{require.resolve(candidate);return true;}catch(_){return false;}});
 if(!jsdomPath) throw Error('jsdom_missing');
 const {Tracker,pinOf}=require('./extension/core.js');
-const {snapshot,addressedBody,snapshotRetryable}=require('./extension/core.js');
+const {snapshot,addressedBody,snapshotRetryable,extractMessageText}=require('./extension/core.js');
 assert.equal(snapshotRetryable('composer_missing'),true);
 assert.equal(snapshotRetryable('page_not_ready'),true);
 assert.equal(snapshotRetryable('conversation_surface_missing'),true);
@@ -62,6 +62,50 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.deepEqual(running.update(current,1000),[]);
  live.querySelector('[data-composer-markdown]').insertAdjacentHTML('afterend','<div class="ProseMirror" role="textbox" contenteditable="true"></div>');
  assert.equal(snapshot(live,w.location.href).reason,'composer_ambiguous');
+ delete global.getComputedStyle;dom.window.close();
+}
+{
+ // Live ChatGPT bug: each markdown paragraph is its own <p>. textContent glued
+ // "@cursor" to the next paragraph and both command formats failed to capture.
+ const {JSDOM}=require(jsdomPath);
+ const body=
+  '<main><div class="thread-scroll-container">'+
+  '<div data-talvt-turn-state="complete"><h4 data-conversation-role="assistant"></h4>'+
+  '<div data-markdown-copy-content data-chatgpt-selection-message-id="e3c1b247-6910-4000-8000-0000000000aa" data-dil-message-id="e3c1b247-6910-4000-8000-0000000000aa">'+
+  '<p>@cursor</p><p>BRIDGE_CAPTURE_NEWLINE_OK</p>'+
+  '</div></div></div></main><div id="prompt-textarea" contenteditable="true"></div>';
+ const dom=new JSDOM(body,{url:'https://chatgpt.com/c/'+pin});
+ const w=dom.window; w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
+ Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ const glued=w.document.querySelector('[data-markdown-copy-content]');
+ assert.equal((glued.textContent||'').trim(),'@cursorBRIDGE_CAPTURE_NEWLINE_OK'); // old bug
+ assert.equal(extractMessageText(glued),'@cursor\nBRIDGE_CAPTURE_NEWLINE_OK');
+ const shot=snapshot(w.document,w.location.href);
+ assert.equal(shot.ok,true,shot.reason);
+ assert.equal(shot.rows[0].text,'@cursor\nBRIDGE_CAPTURE_NEWLINE_OK');
+ assert.equal(addressedBody(shot.rows[0].text),'BRIDGE_CAPTURE_NEWLINE_OK');
+ // CURSOR_TASK across paragraphs + fenced code keeps newlines and fence body.
+ // Markers must be text nodes (innerHTML would eat '<').
+ glued.textContent='';
+ const add=(tag,text)=>{ const el=w.document.createElement(tag); if(text!=null) el.textContent=text; glued.appendChild(el); return el; };
+ add('p','plan'); add('p','<<<CURSOR_TASK>>>'); add('p','target: Bridge');
+ const pre=add('pre'); const code=w.document.createElement('code'); code.textContent='line1\nline2'; pre.appendChild(code);
+ const copy=w.document.createElement('button'); copy.textContent='Copy code'; glued.appendChild(copy);
+ add('p','<<<END_CURSOR_TASK>>>');
+ const taskText=extractMessageText(glued);
+ assert.equal(taskText.includes('\n'),true);
+ assert.equal(taskText.includes('Copy code'),false);
+ assert.match(taskText,/<<<CURSOR_TASK>>>/);
+ assert.match(taskText,/target: Bridge\nline1\nline2/);
+ // peelTarget strips the first target: line — body kept for routing.
+ assert.equal(addressedBody(taskText),'line1\nline2');
+ const shot2=snapshot(w.document,w.location.href);
+ assert.equal(addressedBody(shot2.rows[0].text),'line1\nline2');
+ assert.match(shot2.rows[0].text,/<<<CURSOR_TASK>>>/);
+ assert.match(shot2.rows[0].text,/target: Bridge/);
  delete global.getComputedStyle;dom.window.close();
 }
 {
@@ -191,7 +235,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  let granted=true;
  const chrome={runtime:{id:'a'.repeat(32),getURL:p=>'chrome-extension://'+'a'.repeat(32)+'/'+p,
    onMessage:{addListener:f=>listeners.message=f},onStartup:{addListener:f=>listeners.startup=f},
-   sendNativeMessage:async(host,message)=>{calls.push(message);return {ok:true,lease:'lease',delivery:'disabled'};}},
+   sendNativeMessage:async(host,message)=>{calls.push(message);return {ok:true,pin:message.chat_id,lease:'lease',delivery:'disabled'};}},
   permissions:{contains:async()=>granted},
   storage:{
    session:{get:async key=>typeof key==='string'?{[key]:data[key]}:data,set:async patch=>Object.assign(data,patch),clear:async()=>{for(const k of Object.keys(data))delete data[k];}},
@@ -267,5 +311,18 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,deadCandidates);
  assert.equal(calls.at(-1).kind,'stop');
  delete data.selected; delete data.session;
+ const newPin='6ad9065a-8d94-83ed-82dd-f713b472d8df';
+ const newUrl='https://chatgpt.com/c/'+newPin;
+ chrome.tabs.query=async()=>[{id:2,url:newUrl}];
+ chrome.tabs.get=async()=>({url:newUrl});
+ assert.equal((await send({kind:'rebind'},sender)).ok,false);
+ assert.equal((await send({kind:'rebind'},popup)).ok,true);
+ assert.equal(calls.at(-1).kind,'rebind');
+ assert.equal(calls.at(-1).chat_id,newPin);
+ assert.equal(data.selected.pin,newPin);
+ assert.equal(data.session,null);
+ assert.equal((await send({kind:'candidate',event},sender)).error,'source_mismatch:tab_id');
+ assert.equal((await send({kind:'hello',chat_id:newPin},{...sender,tab:{id:2},url:newUrl,documentId:'doc-b'})).ok,true);
+ assert.equal(data.session.pin,newPin);
  console.log('Extension tracker/source isolation/dedupe: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});

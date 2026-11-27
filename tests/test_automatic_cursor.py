@@ -120,7 +120,8 @@ def test_selection_survives_restart_only_for_the_same_chat(tmp_path):
 
     # A genuinely different chat (different pin) is still refused.
     foreign, page, _opened = cursor(path, [chat('wb', 'cur-z', ws='ws://z', title='Different')])
-    assert foreign.verify() is False and foreign.reason == 'not_same_chat'
+    assert foreign.verify() is False and foreign.reason == 'not_in_window'
+    assert 'текущем окне' in foreign.view()['automatic_cursor']['detail']
     foreign.deliver_auto('нельзя')
     assert page.js == [] and foreign.last_result == 'no_destination'
 
@@ -263,6 +264,37 @@ def test_list_reads_cursor_rows_without_activating_a_target(monkeypatch):
     assert rows[0]['key'] == 'cursor-chat:wb:cur-a'
 
 
+def test_a_dead_window_does_not_hide_the_live_repository(monkeypatch):
+    class Target:
+        def __init__(self, target_id, ws):
+            self.target_id = target_id
+            self.ws_url = ws
+
+    class Client:
+        def __init__(self, ws, enable_runtime=True):
+            self.ws = ws
+
+        def evaluate(self, expression, await_promise=False, timeout=4):
+            if self.ws == 'ws://old':
+                raise RuntimeError('window closed')
+            return {'rows': [{'pin': 'cur-b', 'title': 'New repo'}], 'active': ['cur-b'], 'cached': []}
+
+        def call(self, method, params=None, timeout=None):
+            assert method == 'Emulation.setFocusEmulationEnabled'
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(
+        'bridge.cdp.discover.list_cursor_workbenches',
+        lambda port=9226: [Target('old', 'ws://old'), Target('new', 'ws://new')],
+    )
+    monkeypatch.setattr('bridge.cdp.client.SyncCdp', Client)
+    rows = cursor_chat_rows()
+    assert [row['pin'] for row in rows] == ['cur-b']
+    assert rows[0]['target_id'] == 'new' and rows[0]['available'] is True
+
+
 def test_service_saves_the_choice_without_gpt_pin_baseline_or_journal(tmp_path):
     journal = tmp_path / 'journal.sqlite3'
     set_journal_path(journal)
@@ -284,8 +316,75 @@ def test_service_saves_the_choice_without_gpt_pin_baseline_or_journal(tmp_path):
         assert (chats.read_bytes(), state.read_bytes(), journal.exists()) == before
         reloaded = AutomaticCursor(service.data_dir / 'automatic_cursor.json', list_chats=lambda: [chat()], open_client=lambda _row: Page({}), settle=0)
         assert reloaded.verify() is True and reloaded.target_id == 'wb' and reloaded.pin == 'cur-a'
+        watcher = service._answer_copy()
+        watcher._seeded_pin = 'cur-a'
+        watcher._pending_text = 'old answer'
+        service._automatic_cursor = AutomaticCursor(
+            service.data_dir / 'automatic_cursor.json',
+            list_chats=lambda: [chat(), chat('wb', 'cur-b', title='Second')],
+            open_client=lambda _row: Page({}), settle=0,
+        )
+        switched = service.select_automatic_cursor_chat(chat('wb', 'cur-b', title='Second')['key'])
+        assert switched['automatic_cursor']['pin'] == 'cur-b'
+        assert watcher._seeded_pin == '' and watcher._pending_text == ''
+        assert 'ждёт подтверждения' in switched['answer_auto_copy']['detail']
     finally:
         set_journal_path(None)
+
+
+def test_unmounted_choice_is_saved_and_does_not_send_or_disarm(tmp_path, monkeypatch):
+    monkeypatch.setattr('cli_dispatcher.automatic_cursor.time.sleep', lambda _: None)
+    ticks = {'n': 0}
+
+    def monotonic():
+        ticks['n'] += 1
+        return 0 if ticks['n'] == 1 else 100
+
+    monkeypatch.setattr('cli_dispatcher.automatic_cursor.time.monotonic', monotonic)
+
+    class QuietPage:
+        def __init__(self):
+            self.scripts = []
+            self.closed = False
+
+        def evaluate(self, expression, await_promise=False, timeout=None):
+            self.scripts.append(expression)
+            return {'ok': False, 'reason': 'panel_not_found'}
+
+        def call(self, method, params=None, timeout=None):
+            assert method == 'Emulation.setFocusEmulationEnabled'
+
+        def close(self):
+            self.closed = True
+
+    service = DesktopService(tmp_path / 'state', [], lambda *_args: pytest.fail('provider'), '', is_fixture=True)
+    wanted = dict(chat('wb', 'cur-b', title='Second'), available=False, selectable=True, status='Доступен в Cursor')
+    page = QuietPage()
+    chosen = AutomaticCursor(
+        service.data_dir / 'automatic_cursor.json',
+        list_chats=lambda: [wanted],
+        open_client=lambda _row: page,
+        settle=0,
+    )
+    chosen.pin = 'missing'
+    chosen.target_id = 'old-window'
+    chosen.title = 'Bridge_test_1'
+    chosen.available = False
+    chosen.reason = 'not_in_window'
+    service._automatic_cursor = chosen
+    watcher = service._answer_copy()
+    watcher._seeded_pin = 'missing'
+    watcher._pending_text = 'old answer'
+    arm_on()
+    switched = service.select_automatic_cursor_chat(wanted['key'])
+    assert switched['automatic_cursor']['pin'] == 'cur-b'
+    assert switched['automatic_cursor']['available'] is False
+    assert watcher._seeded_pin == '' and watcher._pending_text == ''
+    assert 'ждёт подтверждения' in switched['answer_auto_copy']['detail']
+    assert status()['mode'] == 'on'
+    chosen.deliver_auto('старая команда не уходит')
+    assert chosen.sends == 0 and chosen.inserts == 0 and status()['mode'] == 'on'
+    assert chosen.bound_at_ms > 0
 
 
 def test_saved_choice_is_attached_when_the_pair_starts(tmp_path):
@@ -437,7 +536,7 @@ def test_view_reverifies_until_the_chat_recovers(tmp_path):
     service._automatic_cursor = AutomaticCursor(
         path, list_chats=lambda: list(listing['rows']), open_client=lambda _row: Page({}), settle=0)
     first = service.automatic_cursor_view()
-    assert first['automatic_cursor']['reason'] == 'not_same_chat'
+    assert first['automatic_cursor']['reason'] == 'not_in_window'
     # The window target comes back under a new id: the next view recovers without a restart.
     listing['rows'] = [chat('new-wb', ws='ws://new')]
     recovered = service.automatic_cursor_view()
@@ -445,7 +544,7 @@ def test_view_reverifies_until_the_chat_recovers(tmp_path):
     assert service._automatic_cursor.target_id == 'new-wb'
     listing['rows'] = []
     lost = service.automatic_cursor_view()['automatic_cursor']
-    assert lost['reason'] == 'not_same_chat' and not lost['verified']
+    assert lost['reason'] == 'not_in_window' and not lost['verified']
 
 
 def test_one_shot_service_arm_does_not_touch_protected_files(tmp_path):

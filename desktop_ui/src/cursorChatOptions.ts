@@ -10,6 +10,6 @@ export function cursorChatOptions(rows:any[], selected:any){
   const identity=names.length>1?` · ID ${pin(row)} · target ${row.target_id||String(row.key).split(':')[1]}`:'';
   return {...row,label:`${row.title}${identity} · ${row.status||'Не подтверждён'}`};
  });
- if(selected?.key&&!current)options.unshift({...selected,saved:true,label:`${selected.title||'Сохранённый чат'} · не подтверждён`});
+ if(selected?.key&&!current)options.unshift({...selected,saved:true,label:`${selected.title||'Сохранённый чат'} · ${selected.status||'не подтверждён'}`});
  return {value:current?.key||selected?.key||'',rows:options};
 }

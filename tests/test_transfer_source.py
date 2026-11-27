@@ -92,6 +92,46 @@ def test_extension_gate_ignores_a_missing_floor_and_uses_the_shared_ledger(tmp_p
     ) == "already_seen_by_other_source"
 
 
+def test_command_from_before_a_chat_switch_is_not_delivered_to_the_new_chat(tmp_path):
+    import time
+    from cli_dispatcher.automatic_send_auth import arm_on
+    from experiments.chrome_handoff.bridge_gate import dispatch_once
+    from tests.test_extension_handoff_mvp import inbox, pair
+
+    store, event = inbox(tmp_path)
+    event_id = store.receive(event)["event_id"]
+    sent = []
+
+    class Cursor:
+        bound_at_ms = 0
+
+        def verify(self):
+            return True
+
+        def deliver_auto(self, text, permit=None, trace_id=""):
+            sent.append(text)
+            self.last_result = "sent"
+
+    cursor = Cursor()
+    chosen = pair()
+    arm_on()
+    cursor.bound_at_ms = int(time.time() * 1000) + 5000
+    assert dispatch_once(
+        store, event_id, cursor, journal=chosen.journal, ledger=chosen.delivery_ledger,
+        owner_live_go=True, approved_event_id=event_id,
+    ) == "cursor_retargeted"
+    assert sent == []
+    with store.connect() as db:
+        state = db.execute("SELECT state FROM events WHERE id=?", (event_id,)).fetchone()["state"]
+    assert state == "captured"
+    cursor.bound_at_ms = 1
+    assert dispatch_once(
+        store, event_id, cursor, journal=chosen.journal, ledger=chosen.delivery_ledger,
+        owner_live_go=True, approved_event_id=event_id,
+    ) == "sent"
+    assert sent == ["Only offline test"]
+
+
 def test_saved_label_does_not_open_service_chrome(tmp_path):
     from cli_dispatcher.auto_transfer_chats import AutoChatCatalog
 

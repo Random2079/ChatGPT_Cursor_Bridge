@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {copyToClipboard} from './App';
 import {cursorChatOptions} from './cursorChatOptions';
+import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
 
 type Overall = 'ready'|'action'|'working'|'idle';
@@ -22,15 +23,16 @@ export function AutoTransferLivePanel({call,onClose,sharedPolling=false}:{call:(
  const [pendingAction,setPendingAction]=useState('');
  const [error,setError]=useState(''),[pending,setPending]=useState(false),[offline,setOffline]=useState(false);
  const [diag,setDiag]=useState('');
- const doing=useRef(false),live=useRef(true);
+ const doing=useRef(false),live=useRef(true),generation=useRef(0);
  useEffect(()=>{live.current=true;let timer:ReturnType<typeof setTimeout>;
   async function poll(){
-   try{if(doing.current)return;const s=await call(sharedPolling?'get_transfer_window_state':'get_auto_transfer_live_state');if(live.current&&!doing.current){setData(s);setOffline(false);}}
-   catch(e){if(live.current){setError(String(e));setOffline(true);}}
+   const revision=generation.current;
+   try{if(doing.current)return;const s=await call(sharedPolling?'get_transfer_window_state':'get_auto_transfer_live_state');if(live.current&&!doing.current&&revision===generation.current){setData(s);setOffline(false);}}
+   catch(e){if(live.current&&revision===generation.current){setError(String(e));setOffline(true);}}
    finally{if(live.current)timer=setTimeout(poll,1500);}}
   void poll();return()=>{live.current=false;clearTimeout(timer);};
  },[call,sharedPolling]);
- async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;setPending(true);setPendingAction(method);setError('');
+ async function act(method:string,...args:any[]){if(doing.current)return;doing.current=true;generation.current++;setPending(true);setPendingAction(method);setError('');
   try{const r=await call(method,...args);if(live.current)setData((current:any)=>({...(current||{}),...(r||{})}));}
   catch(e){if(live.current)setError(String(e));}
   finally{doing.current=false;if(live.current){setPending(false);setPendingAction('');}}}
@@ -59,10 +61,7 @@ export function AutoTransferLivePanel({call,onClose,sharedPolling=false}:{call:(
   <section aria-label="Статусы" className="status-board">
    <p role="status"><b>{overall.label}</b> · {overall.hint}</p>
   </section>
-  <label className="bound-chat">Чат Cursor для автоотправки<select aria-label="Чат Cursor для автоотправки" disabled={pending} value={cursorOptions.value} onChange={e=>void act('select_automatic_cursor_chat',e.target.value)}>
-   <option value="">Не выбран</option>
-   {cursorOptions.rows.map(c=><option key={c.key} value={c.key} disabled={c.saved?false:!(c.selectable??c.available)}>{c.label}</option>)}
-  </select></label>
+  <CursorChatPicker rows={cursorOptions.rows} value={cursorOptions.value} disabled={pending} onSelect={key=>{void act('select_automatic_cursor_chat',key);}}/>
   <button disabled={pending} onClick={()=>void act('list_automatic_cursor_chats')}>Обновить чаты Cursor</button>
   <p className="muted">{data?.automatic_cursor?.detail||'Чат Cursor не выбран'}</p>
   <p className="muted">{data?.automatic_send?.detail||'Автоотправка выключена'}</p>

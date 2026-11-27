@@ -29,6 +29,27 @@ def monitor(point=None,hwnd=None):
     return win32api.GetMonitorInfo(handle)
 
 
+def cursor_pos(fallback=None):
+    """Pointer for edge-tab / auto-hide only. Never required for CDP / gpt_return.
+
+    Windows can return Access Denied (5) under UIPI, locked input desktop, or when
+    another elevated surface owns the cursor. Fail soft: skip mouse-driven UI.
+    """
+    try:
+        import win32api
+        return win32api.GetCursorPos()
+    except Exception:
+        return fallback
+
+
+def _is_cursor_pos_error(exc) -> bool:
+    text = str(exc or '')
+    if 'GetCursorPos' in text:
+        return True
+    args = getattr(exc, 'args', ())
+    return bool(args) and args[0] == 5 and len(args) > 1 and args[1] == 'GetCursorPos'
+
+
 def fit_rect(rect, area):
     x,y,w,h=rect;left,top,right,bottom=area
     w=max(1,min(w,right-left));h=max(1,min(h,bottom-top))
@@ -44,9 +65,16 @@ def on_ui(window, action):
     else:physical()
 
 
-def dock_rect(area,position,side,scale,collapsed=False):
+def dock_rect(area,position,side,scale,collapsed=False,size=None):
     x,y=position or (area[0],area[1])
-    w,h=int(330*scale),int(420*scale)
+    dip_w,dip_h=(330,420)
+    if isinstance(size,(list,tuple)) and len(size)==2:
+        try:
+            dip_w,dip_h=int(size[0]),int(size[1])
+        except (TypeError,ValueError):
+            dip_w,dip_h=330,420
+    dip_w=max(280,min(720,dip_w));dip_h=max(320,min(900,dip_h))
+    w,h=int(dip_w*scale),int(dip_h*scale)
     if side=='top':y=area[1]
     elif side=='left':x=area[0]
     elif side=='right':x=area[2]-w
@@ -107,7 +135,7 @@ def capture_position(window):
     return result[0]
 
 
-def place(window, *, position=None, tab_at=None, side=None, collapsed=False, attention=False, raise_window=True, handle_point=None):
+def place(window, *, position=None, tab_at=None, side=None, collapsed=False, attention=False, raise_window=True, handle_point=None, size=None):
     def apply():
         import win32gui,win32con
         from cli_dispatcher.mini_native import independent
@@ -123,7 +151,7 @@ def place(window, *, position=None, tab_at=None, side=None, collapsed=False, att
             pos=(tab_at[0]-int(165*scale),tab_at[1]) if side in (None,'top') else (tab_at[0],tab_at[1]-int(210*scale))
         effective_side=side or ('top' if tab_at is not None else None)
         is_tab=collapsed or tab_at is not None
-        rect=dock_rect(area,pos,effective_side,scale,is_tab)
+        rect=dock_rect(area,pos,effective_side,scale,is_tab,size=None if is_tab else size)
         if is_tab and handle_point is not None:
             x,y,w,h=rect
             x=handle_point[0]-w//2 if effective_side=='top' else x
@@ -186,15 +214,21 @@ class WindowBehavior:
     def tick(self,*_):
         try:
             with pixels():self._tick()
-        except Exception as exc:self.host.window_error=str(exc)
+        except Exception as exc:
+            # Pointer Access Denied is UI-only; never latch it as a transport fault.
+            if _is_cursor_pos_error(exc):
+                if _is_cursor_pos_error(getattr(self.host,'window_error','')):
+                    self.host.window_error=''
+                return
+            self.host.window_error=str(exc)
 
     def _tick(self):
         from System.Windows.Forms import Control
-        import win32gui,win32api,win32con
+        import win32gui,win32con
         self._clamp_main()
         host=self.host
         if host.closed.is_set():self.timer.Stop();return
-        point=win32api.GetCursorPos()
+        point=cursor_pos()
         mini=host.window
         revision=getattr(host,'view_revision',0)
         if revision!=getattr(self,'view_revision',None):
@@ -211,6 +245,11 @@ class WindowBehavior:
                     fixed=dock_rect(area,rect[:2],host.side,mini.native._scale) if getattr(host,'docked',False) else fit_rect(rect,area)
                     if rect!=fixed:win32gui.SetWindowPos(hwnd,0,*fixed,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)
                     host.remember_position(fixed[0],fixed[1])
+                    # No pointer → keep dock clamp, skip hover auto-hide (CDP unaffected).
+                    if point is None:
+                        if _is_cursor_pos_error(getattr(host,'window_error','')):
+                            host.window_error=''
+                        return
                     x,y,w,h=fixed
                     if x<=point[0]<x+w and y<=point[1]<y+h:
                         self.panel_entered=True;self.panel_leave_since=None
@@ -220,6 +259,13 @@ class WindowBehavior:
                             self.panel_leave_since=None
                             self.dispatch(lambda:host.auto_hide(revision))
             return
+        # Collapsed edge tab needs a real pointer. Without it, do nothing quietly.
+        if point is None:
+            if _is_cursor_pos_error(getattr(host,'window_error','')):
+                host.window_error=''
+            return
+        if _is_cursor_pos_error(getattr(host,'window_error','')):
+            host.window_error=''
         native=getattr(mini,'native',None)
         scale=native._scale if native is not None else self.main.native._scale
         saved=monitor(point=host.position or point)

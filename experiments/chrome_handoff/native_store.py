@@ -18,8 +18,8 @@ _TASK_END = '<<<END_CURSOR_TASK>>>'
 def _command_text_ok(text):
     """Legacy @cursor header, or exactly one closed CURSOR_TASK block.
 
-    The block check matches the extension and addressed_command. A text with no
-    block markers still has to match the old header, unchanged.
+    The block check matches the extension and addressed_command. Optional first
+    line ``target: <alias>`` is allowed; a target-only body is not a command.
     """
     starts = text.count(_TASK_START)
     ends = text.count(_TASK_END)
@@ -30,7 +30,14 @@ def _command_text_ok(text):
         end = text.index(_TASK_END)
         if end < start + len(_TASK_START):
             return False
-        return bool(text[start + len(_TASK_START):end].strip())
+        body = text[start + len(_TASK_START):end].strip()
+        if not body:
+            return False
+        # Keep this file free of cli_dispatcher imports: native_host runs isolated (-I).
+        lines = body.splitlines()
+        if lines and re.fullmatch(r'(?ai)target:\s*[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\s*', lines[0].strip()):
+            return bool('\n'.join(lines[1:]).strip())
+        return True
     return _LEGACY_COMMAND.fullmatch(text) is not None
 
 

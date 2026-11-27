@@ -47,6 +47,31 @@ def test_lifecycle_diagnostics_distinguish_autohide_load_and_creation(monkeypatc
     host.shutdown();worker.join(1)
 
 
+def test_poll_publishes_an_arm_that_happened_during_the_slow_read():
+    class Service:
+        def __init__(self):
+            self.mode = 'disarmed'
+            self.pin = 'old'
+
+        def automatic_cursor_view(self, *, refresh=True):
+            return {
+                'automatic_send': {'mode': self.mode},
+                'automatic_cursor': {'pin': self.pin},
+            }
+
+        def get_auto_transfer_live_state(self):
+            self.mode = 'on'
+            self.pin = 'cur-b'
+            return {'transfer_source': 'extension', 'state': 'watching', 'extension': {}}
+
+    host = TransferWindowHost(Service(), lambda: None)
+    host.poll_once()
+    snap = host.snapshot()
+    assert snap['automatic_send']['mode'] == 'on'
+    assert snap['automatic_cursor']['pin'] == 'cur-b'
+    assert snap['state'] == 'watching'
+
+
 def test_observer_runs_before_slow_catalog_refresh(monkeypatch):
     clock=[100.0];order=[]
     monkeypatch.setattr('cli_dispatcher.transfer_window.time.monotonic',lambda:clock[0])

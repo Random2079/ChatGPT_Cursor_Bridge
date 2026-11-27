@@ -110,6 +110,15 @@ def test_block_takes_precedence_over_at_cursor_prose():
     assert addressed_command(text) == 'Реальное задание'
 
 
+def test_cursor_task_target_stripped_from_body():
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+    text = '<<<CURSOR_TASK>>>\ntarget: alpha\nСделай файл\n<<<END_CURSOR_TASK>>>'
+    parsed = parse_addressed_command(text)
+    assert parsed.target == 'alpha'
+    assert parsed.body == 'Сделай файл'
+    assert addressed_command(text) == 'Сделай файл'
+
+
 @pytest.mark.parametrize('role,complete',[('user',True),('assistant',False)])
 def test_not_an_assistant_or_still_streaming(pair,role,complete):
     e,a,b=pair;allow(e);command(a,role=role,complete=complete)

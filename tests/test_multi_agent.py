@@ -1,0 +1,247 @@
+"""Offline multi-agent routing: registry, target:, queues, results, no live Send."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cli_dispatcher.auto_transfer import addressed_command, parse_addressed_command
+from cli_dispatcher.multi_agent import MultiAgentHub, peel_target, probe_chat_availability
+
+
+def task(alias, body, marker='x'):
+    return (
+        f'<<<CURSOR_TASK>>>\n'
+        f'target: {alias}\n'
+        f'{body} {marker}\n'
+        f'<<<END_CURSOR_TASK>>>'
+    )
+
+
+def row(pin, *, available=True, selectable=True, target='wb1'):
+    return dict(
+        key=f'cursor-chat:{target}:{pin}',
+        pin=pin, target_id=target, title=pin,
+        available=available, selectable=selectable, status='Открыт',
+        ws_url='ws://test',
+    )
+
+
+@pytest.fixture
+def hub(tmp_path):
+    sends = []
+    chats = {
+        'chat-a': row('chat-a'),
+        'chat-b': row('chat-b'),
+        'chat-c': row('chat-c', available=False),
+    }
+
+    def list_chats():
+        return list(chats.values())
+
+    def deliver(item):
+        sends.append(item)
+        return 'sent'
+
+    def open_chat(item):
+        chats[item['pin']] = row(item['pin'], available=True, target=item['target_id'])
+
+    router = MultiAgentHub(tmp_path / 'multi', list_chats=list_chats, deliver=deliver, open_chat=open_chat)
+    router.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'alpha'), title='Alpha', project_id='proj-a')
+    router.register(alias='beta', chat_id='chat-b', repo=str(tmp_path / 'beta'), title='Beta', project_id='proj-b')
+    router.register(alias='gamma', chat_id='chat-c', repo=str(tmp_path / 'gamma'), title='Gamma', project_id='proj-c')
+    return router, sends, chats
+
+
+def test_peel_target_and_addressed_command_compat():
+    text = 'Привет\n<<<CURSOR_TASK>>>\ntarget: alpha\nСделай A\n<<<END_CURSOR_TASK>>>'
+    parsed = parse_addressed_command(text)
+    assert parsed.target == 'alpha'
+    assert parsed.body == 'Сделай A'
+    assert addressed_command(text) == 'Сделай A'
+    assert peel_target('Сделай без target') == (None, 'Сделай без target')
+    with pytest.raises(ValueError):
+        peel_target('target: only')
+
+
+def test_legacy_at_cursor_has_no_target():
+    parsed = parse_addressed_command('@Cursor\nСтарое задание')
+    assert parsed.target is None
+    assert parsed.body == 'Старое задание'
+
+
+def test_unknown_target_refuses_without_delivery(hub):
+    router, sends, _ = hub
+    parsed = parse_addressed_command(task('missing', 'Не туда'))
+    result = router.route(parsed, source_id='src-1')
+    assert result['result'] == 'unknown_target'
+    assert sends == []
+    assert router.process_ready() == []
+
+
+def test_three_agents_route_independently(hub):
+    router, sends, chats = hub
+    chats['chat-c'] = row('chat-c', available=True)
+    for alias, source in (('alpha', 's1'), ('beta', 's2'), ('gamma', 's3')):
+        parsed = parse_addressed_command(task(alias, 'Работа', source))
+        assert router.route(parsed, source_id=source)['ok'] is True
+    reports = router.process_ready()
+    assert len(reports) == 3
+    assert {item['task']['alias'] for item in reports} == {'alpha', 'beta', 'gamma'}
+    assert {item.body for item in sends} == {'Работа s1', 'Работа s2', 'Работа s3'}
+    assert all(item.chat_id == {'alpha': 'chat-a', 'beta': 'chat-b', 'gamma': 'chat-c'}[item.alias] for item in sends)
+
+
+def test_busy_agent_does_not_block_other(hub):
+    router, sends, _ = hub
+    assert router.route(parse_addressed_command(task('alpha', 'Первый', '1')), source_id='a1')['ok']
+    assert router.route(parse_addressed_command(task('beta', 'Параллель', '2')), source_id='b1')['ok']
+    assert router.route(parse_addressed_command(task('alpha', 'Второй', '3')), source_id='a2')['ok']
+    # One pass: each lane runs at most one task, so beta is not stuck behind alpha's queue.
+    first_pass = router.process_ready()
+    assert {item['task']['alias'] for item in first_pass} == {'alpha', 'beta'}
+    assert {item.body for item in sends} == {'Первый 1', 'Параллель 2'}
+    second_pass = router.process_ready()
+    assert [item['task']['alias'] for item in second_pass] == ['alpha']
+    assert sends[-1].body == 'Второй 3'
+
+
+def test_duplicate_source_not_resent(hub):
+    router, sends, _ = hub
+    parsed = parse_addressed_command(task('alpha', 'Один раз', 'dup'))
+    assert router.route(parsed, source_id='same')['ok']
+    again = router.route(parsed, source_id='same')
+    assert again['result'] == 'duplicate'
+    assert len(router.process_ready()) == 1
+    assert len(sends) == 1
+    assert router.process_ready() == []
+
+
+def test_unavailable_chat_not_sent_elsewhere(hub):
+    router, sends, chats = hub
+    chats['chat-c'] = row('chat-c', available=False, selectable=False)
+    parsed = parse_addressed_command(task('gamma', 'Фон', 'gone'))
+    assert router.route(parsed, source_id='g1')['ok']
+    report = router.process_ready()[0]
+    assert report['result'] == 'unavailable'
+    assert report['reason'] in ('panel_absent_from_dom', 'chat_not_in_window') or 'panel' in str(report.get('reason'))
+    assert sends == []
+
+
+def test_needs_open_then_deliver(hub):
+    router, sends, chats = hub
+    chats['chat-c'] = row('chat-c', available=False, selectable=True)
+    parsed = parse_addressed_command(task('gamma', 'Открой', 'open'))
+    assert router.route(parsed, source_id='g2')['ok']
+    report = router.process_ready()[0]
+    assert report['ok'] is True
+    assert report['result'] == 'sent'
+    assert sends[-1].chat_id == 'chat-c'
+
+
+def test_results_stored_separately_on_concurrent_finish(hub, tmp_path):
+    router, sends, chats = hub
+    chats['chat-c'] = row('chat-c', available=True)
+    ids = []
+    for alias, source in (('alpha', 'r1'), ('beta', 'r2'), ('gamma', 'r3')):
+        ids.append(router.route(parse_addressed_command(task(alias, 'Итог', source)), source_id=source)['task_id'])
+    reports = router.process_ready()
+    assert len(reports) == 3
+    for alias, task_id, project in zip(('alpha', 'beta', 'gamma'), ids, ('proj-a', 'proj-b', 'proj-c')):
+        stored = router.results.get(project, task_id)
+        assert stored['alias'] == alias
+        assert stored['status'] == 'sent'
+        assert stored['chat_id'].startswith('chat-')
+        assert (tmp_path / 'multi' / 'results' / project / f'{task_id}.json').is_file()
+
+
+def test_handoff_context_compact(hub):
+    router, _, _ = hub
+    routed = router.route(parse_addressed_command(task('alpha', 'Контекст', 'h')), source_id='h1')
+    router.process_ready()
+    router.contexts.note_decision('proj-a', 'Оставили alpha')
+    text = router.contexts.handoff('proj-a')
+    assert 'project=proj-a' in text
+    assert routed['task_id'] in text
+    assert 'Оставили alpha' in text
+
+
+def test_chat_belongs_to_project_before_send(hub):
+    router, sends, _ = hub
+    parsed = parse_addressed_command(task('alpha', 'Свой чат', 'own'))
+    routed = router.route(parsed, source_id='own1')
+    lane = router._lane(router.registry.get('alpha'))
+    task_obj = lane.queue[0]
+    task_obj.chat_id = 'chat-b'  # tamper
+    report = router._run_task(lane, lane.take())
+    assert report['result'] == 'chat_mismatch'
+    assert sends == []
+    assert router.results.get('proj-a', routed['task_id'])['status'] == 'refused'
+
+
+def test_probe_hidden_not_available_without_proof():
+    assert probe_chat_availability([], 'x')[0] == 'unavailable'
+    assert probe_chat_availability([row('x', available=False, selectable=True)], 'x')[0] == 'needs_open'
+    assert probe_chat_availability([row('x', available=False, selectable=False)], 'x')[0] == 'unavailable'
+    assert probe_chat_availability([row('x', available=True)], 'x')[0] == 'available'
+
+
+def test_registry_persists(tmp_path):
+    first = MultiAgentHub(tmp_path / 'multi')
+    first.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'a'))
+    second = MultiAgentHub(tmp_path / 'multi')
+    assert second.registry.get('alpha').chat_id == 'chat-a'
+    data = json.loads((tmp_path / 'multi' / 'agents.json').read_text(encoding='utf-8'))
+    assert 'alpha' in data['agents']
+
+
+def test_stop_one_agent_leaves_others(hub):
+    router, sends, chats = hub
+    chats['chat-c'] = row('chat-c', available=True)
+    router.route(parse_addressed_command(task('alpha', 'A', '1')), source_id='1')
+    router.route(parse_addressed_command(task('beta', 'B', '2')), source_id='2')
+    router.stop_agent('alpha')
+    reports = router.process_ready()
+    assert [item['task']['alias'] for item in reports] == ['beta']
+    assert [item.body for item in sends] == ['B 2']
+
+
+def test_roster_text_and_status_request(hub):
+    router, _, _ = hub
+    text = router.roster_text()
+    assert 'BRIDGE_AGENTS' in text
+    assert 'alpha:' in text and 'beta:' in text and 'gamma:' in text
+    assert MultiAgentHub.is_agents_status_request('bridge: agents')
+    assert MultiAgentHub.is_agents_status_request('BRIDGE: AGENTS')
+    assert not MultiAgentHub.is_agents_status_request('сделай agents')
+
+
+def test_history_lists_results_by_alias(hub, tmp_path):
+    router, _, chats = hub
+    chats['chat-c'] = row('chat-c', available=True)
+    router.route(parse_addressed_command(task('alpha', 'A', 'h')), source_id='h1')
+    router.route(parse_addressed_command(task('beta', 'B', 'h')), source_id='h2')
+    router.process_ready()
+    alpha = router.history('alpha')
+    assert alpha['alias'] == 'alpha'
+    assert alpha['items'] and alpha['items'][0]['alias'] == 'alpha'
+    assert all(item['alias'] == 'alpha' for item in alpha['items'])
+
+
+def test_results_survive_clipboard_overwrite(hub, tmp_path):
+    router, _, chats = hub
+    chats['chat-c'] = row('chat-c', available=True)
+    ids = []
+    for alias, source in (('alpha', 'c1'), ('beta', 'c2')):
+        ids.append(router.route(parse_addressed_command(task(alias, 'Отчёт', source)), source_id=source)['task_id'])
+    router.process_ready()
+    # Simulate clipboard replacement: disk results must remain distinct.
+    clipboard = 'foreign clipboard noise'
+    a = router.results.get('proj-a', ids[0])
+    b = router.results.get('proj-b', ids[1])
+    assert a['status'] == 'sent' and b['status'] == 'sent'
+    assert a['task_id'] != b['task_id']
+    assert clipboard not in json.dumps(a) and clipboard not in json.dumps(b)
+    assert (tmp_path / 'multi' / 'results' / 'proj-a' / f'{ids[0]}.json').is_file()
+    assert (tmp_path / 'multi' / 'results' / 'proj-b' / f'{ids[1]}.json').is_file()

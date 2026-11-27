@@ -61,6 +61,24 @@ def test_default_enabled_and_persists_toggle(tmp_path):
     assert other.view()['answer_auto_copy']['enabled'] is False
 
 
+def test_rebind_drops_the_previous_chat_and_does_not_copy_the_new_history(tmp_path):
+    watcher, copies, cursor = make(tmp_path, FakeCursor(text='OLD'))
+    watcher.poll(cursor)
+    watcher._pending_text = 'half'
+    watcher.rebind()
+    cursor.pin = 'pin-b'
+    cursor.rows[0]['pin'] = 'pin-b'
+    cursor.text = 'already there'
+    assert watcher.poll(cursor) and copies == []
+    assert watcher.poll(cursor) and copies == []
+    cursor.streaming = True
+    cursor.text = 'fresh'
+    watcher.poll(cursor)
+    cursor.streaming = False
+    watcher.poll(cursor)
+    assert watcher.poll(cursor) and copies == ['fresh']
+
+
 def test_startup_seeds_history_without_clipboard(tmp_path):
     watcher, copies, cursor = make(tmp_path)
     view = watcher.poll(cursor)

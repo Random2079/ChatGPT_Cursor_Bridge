@@ -146,3 +146,56 @@ def test_pointer_activation_focuses_this_windows_page():
  form=SimpleNamespace(browser=SimpleNamespace(webview=SimpleNamespace(Focus=lambda:focused.append(True))))
  assert focus_own_webview(form) is True and focused==[True]
  assert focus_own_webview(SimpleNamespace()) is False
+
+
+def test_getcursorpos_access_denied_is_ui_only_and_clears_window_error(monkeypatch):
+ """Access Denied on GetCursorPos must not latch mini_window_error or raise.
+
+ CDP / gpt_return poll on a different thread; the edge timer only drives mouse UI.
+ """
+ import sys,threading
+ from types import SimpleNamespace
+ import pywintypes,win32api,win32gui
+ import cli_dispatcher.window_behavior as module
+ from cli_dispatcher.window_behavior import WindowBehavior,cursor_pos,_is_cursor_pos_error
+
+ def boom():
+  raise pywintypes.error(5,'GetCursorPos','Отказано в доступе.')
+
+ monkeypatch.setattr(win32api,'GetCursorPos',boom)
+ assert cursor_pos() is None
+ assert cursor_pos(fallback=(1,2))==(1,2)
+ assert _is_cursor_pos_error(pywintypes.error(5,'GetCursorPos','Отказано в доступе.'))
+ assert _is_cursor_pos_error("(5, 'GetCursorPos', 'Отказано в доступе.')")
+
+ monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(Control=SimpleNamespace(MouseButtons=0)))
+ monkeypatch.setattr(win32gui,'IsWindowVisible',lambda _:True)
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:False)
+ monkeypatch.setattr(win32gui,'GetWindowRect',lambda _:(0,100,330,520))
+ monkeypatch.setattr(win32gui,'SetWindowPos',lambda *a:None)
+ monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
+ host=SimpleNamespace(closed=threading.Event(),collapsed=False,docked=True,side='left',view_revision=1,
+  dragging=False,from_handle=False,window_error="(5, 'GetCursorPos', 'Отказано в доступе.')",
+  remember_position=lambda *p:None,auto_hide=lambda rev:None,
+  window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1)))
+ policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.pending=False
+ policy._clamp_main=lambda:None;policy.dispatch=lambda fn:fn()
+ policy.tick()  # must not raise; must clear the GetCursorPos latch
+ assert host.window_error==''
+ # Collapsed path also soft-fails without revealing a tab.
+ host.collapsed=True;host.window_error="(5, 'GetCursorPos', 'Отказано в доступе.')"
+ host.position=(100,0);host.side='top';host.show_tab=lambda *a,**k:(_ for _ in ()).throw(AssertionError('no tab'))
+ host.release_tab=lambda:(_ for _ in ()).throw(AssertionError('no release'))
+ policy.main=SimpleNamespace(native=SimpleNamespace(_scale=1))
+ policy.tab=False;policy.leave_since=None;policy.pending=False
+ policy.tick()
+ assert host.window_error==''
+
+
+def test_transfer_poll_extension_path_ignores_window_cursor_errors():
+ """Regression: extension mini poll must not call GetCursorPos / depend on mouse."""
+ import inspect
+ from cli_dispatcher import transfer_window as tw
+ src=inspect.getsource(tw.TransferWindowHost.poll_once)+inspect.getsource(tw.TransferWindowHost._publish_extension_mini)
+ assert 'GetCursorPos' not in src
+ assert 'cursor_pos' not in src

@@ -1,0 +1,87 @@
+# Multi-agent routing V1
+
+Канон статуса — MAP.md. Этот part — техника вертикального среза.
+
+## Цель
+
+GPT обращается к нескольким агентам Cursor по `target: <alias>` внутри
+`<<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>>`. Без `target` поведение прежнее:
+дефолтный `AutomaticCursor`.
+
+## Реестр
+
+Файл `state/multi_agent/agents.json`:
+
+- `alias` — уникальный ключ маршрута
+- `title`, `repo`, `chat_id`, `project_id`
+- Один Cursor chat ID — не больше чем у одного агента
+
+RPC: `list_multi_agents`, `register_multi_agent`, `unregister_multi_agent`,
+`stop_multi_agent`, `multi_agent_handoff`.
+
+## Маршрутизация
+
+`parse_addressed_command` / `peel_target`:
+
+```
+<<<CURSOR_TASK>>>
+target: alpha
+тело задания
+<<<END_CURSOR_TASK>>>
+```
+
+- Неизвестный `target` → `unknown_target`, без отправки в другой чат
+- Тело без строки `target:` уходит в Cursor
+- Legacy `@Cursor` target не поддерживает
+
+## Очереди и доставка
+
+`MultiAgentHub`: независимые `AgentLane` (busy / queue / stop).
+Занятый агент не блокирует process_ready других. Дубликаты по
+`alias+source_id+body` отбрасываются. Перед Send повторно сверяются
+`alias` и `chat_id` с реестром.
+
+`bridge_gate.dispatch_once(..., multi_agent=hub)`:
+
+- с `target` → queue + process_ready
+- без `target` → прежний `cursor.deliver_auto`
+
+## Обратный канал и контекст
+
+- Результаты: `multi_agent/results/<project_id>/<task_id>.json`
+  (`project_id`, `chat_id`, `task_id`, `status`, при ответе — `text`)
+- Контекст/handoff: `multi_agent/contexts/<project_id>.json`
+- Clipboard не является единственным хранилищем результатов маршрута
+
+### Автовозврат в GPT (`gpt_return`)
+
+- После `sent` в Cursor — `expect` (FIFO на `chat_id`)
+- Стабильный завершённый ответ → durable очередь `state/gpt_return/queue.json`
+- Доставка в закреплённый GPT-чат (extension `recording`+`pin_match` + CDP probe)
+- Hold при `composer_draft` / streaming(`busy`) / pin mismatch — без потери item
+- Формат `<<<BRIDGE_RESULT>>>…<<<END_BRIDGE_RESULT>>>` без `CURSOR_TASK` (анти-цикл)
+- Переключатель `arm_gpt_return` / `stop_gpt_return`; общий STOP гасит и автоотправку, и возврат
+- Разрешение process-local (`gpt_return_auth`), на диск не пишется; очередь переживает рестарт
+
+## Адресная доставка / DOM
+
+Исследование (код + MAP):
+
+- Смонтированная, даже скрытая панель: существующий pin-scoped insert/click
+- Строка в сайдбаре без панели: один DOM open (`open_cursor_chat`), без фокуса ОС
+- Выгруженная панель (`panel_absent_from_dom`): fail-closed, не «угадывать» скрытый чат
+- Глобальные хоткеи / Alt+Tab не используются
+
+## UI
+
+Мини-пульт: список `multi_agents.agents` со статусами
+доступен / занят / очередь / недоступен / ошибка; Stop на агента и общий STOP.
+
+## Не в этом слое
+
+Задержки расширения, автоочистка черновика Cursor, Live Send в реальные проекты.
+
+## Проверки
+
+`tests/test_multi_agent.py` — три адресата, unknown target, busy isolation,
+duplicate, unavailable, open-then-send, раздельные results, handoff, chat mismatch.

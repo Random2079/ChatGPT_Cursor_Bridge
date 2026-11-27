@@ -51,15 +51,19 @@
   };
   (async()=>{
     try {
+      const helloStarted=performance.now();
       const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin});
-      if(!hello?.ok) throw Error('not_selected');
+      if(!hello?.ok) throw Error(hello?.error || 'not_selected');
+      console.debug('Bridge source verified', {helloMs:Math.round(performance.now()-helloStarted)});
       observer=new MutationObserver(()=>{
         // Observe streaming immediately; debounce only completion reconciliation.
         scan(); clearTimeout(timer); if(!closed) timer=setTimeout(scan,300);
       });
       observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,
         attributeFilter:['data-talvt-turn-state','data-is-streaming','aria-busy']});
+      const domStarted=performance.now();
       scan();
+      console.debug('Bridge initial DOM scan', {domMs:Math.round(performance.now()-domStarted),ready:seeded});
     } catch (error) {
       stop();
       const reason=/^[a-z0-9_]+$/.test(error?.message||'')?error.message:'baseline_or_DOM_unproven';

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Bridge — experimental GPT handoff",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "minimum_chrome_version": "106",
   "description": "Observe one explicitly selected GPT tab. Offline local capture only.",
   "permissions": [

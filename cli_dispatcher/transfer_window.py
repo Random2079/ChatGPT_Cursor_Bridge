@@ -30,12 +30,16 @@ class TransferWindowHost:
         self.lifecycle=dict(created=0,loaded=0,opened=0,hidden=0)
         self.from_handle=False
         self.position=None;self.side='right';self.mode='hidden';self.docked=True;self.tab_point=None;self.tab_anchor=None;self.collapsed=True;self.chat_list={};self._chat_refresh=0.
+        self.size=(330,480)
         if preferences and preferences.is_file():
             try:
                 prefs=json.loads(preferences.read_text(encoding='utf-8'))
                 self.topmost=False
                 pos=prefs.get('position')
                 if isinstance(pos,list) and len(pos)==2 and all(type(v) is int and abs(v)<100000 for v in pos):self.position=tuple(pos)
+                size=prefs.get('size')
+                if isinstance(size,list) and len(size)==2 and all(type(v) is int for v in size):
+                    self.size=(max(280,min(720,size[0])),max(320,min(900,size[1])))
                 self.side=prefs.get('side') if prefs.get('side') in ('top','left','right') else 'right'
                 self.mode=prefs.get('mode') if prefs.get('mode') in ('hidden','tab','panel') else 'hidden'
                 if self.mode=='tab':self.mode='hidden'  # Legacy persistent handle becomes edge-reveal.
@@ -82,7 +86,7 @@ class TransferWindowHost:
             self._window_event('opened')
             if getattr(self.window,'native',None) is not None:
                 from cli_dispatcher.window_behavior import place
-                place(self.window,position=self.position or self.tab_anchor,side=self.side)
+                place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size)
                 self._remember_current()
             else:self.window.show()
         return dict(open=True)
@@ -138,7 +142,7 @@ class TransferWindowHost:
         from cli_dispatcher.window_behavior import capture_position,nearest_side,place
         rect,area,scale=capture_position(self.window)
         self.side=nearest_side(rect,area);self.docked=True
-        place(self.window,position=rect[:2],side=self.side,raise_window=False)
+        place(self.window,position=rect[:2],side=self.side,size=self.size,raise_window=False)
         # Save the snapped native coordinates, not the arbitrary drop point.
         snapped,_,_=capture_position(self.window)
         self.position=snapped[:2]
@@ -189,13 +193,32 @@ class TransferWindowHost:
     def _save_preferences(self):
         if self.preferences:
             from cli_dispatcher.atomic_state import write_state
-            write_state(self.preferences,json.dumps(dict(layout_version=2,position=self.position,side=self.side,mode=self.mode,docked=self.docked)))
+            write_state(self.preferences,json.dumps(dict(
+                layout_version=2,position=self.position,side=self.side,mode=self.mode,docked=self.docked,
+                size=list(self.size))))
+
+    def resize_panel(self, width, height):
+        """Owner-driven DIP size. Does not arm send or touch journals."""
+        if type(width) is not int or type(height) is not int:
+            raise ValueError('Неверный размер пульта')
+        width,height=max(280,min(720,width)),max(320,min(900,height))
+        with self.lock:
+            self.size=(width,height)
+            self._save_preferences()
+            if self.window and not self.collapsed and getattr(self.window,'native',None) is not None:
+                from cli_dispatcher.window_behavior import place
+                place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size,raise_window=False)
+        return dict(size=list(self.size))
 
     def snapshot(self):
         # Rendering either window never invokes the observer or creates a grant.
         with self.lock:
-            result=dict(deepcopy(self.data),mini_window_error=self.window_error,mini_topmost=self.topmost,mini_side=self.side,
-                        mini_window_lifecycle=dict(self.lifecycle),
+            # Pointer Access Denied is UI-edge only — never surface as a transport fault.
+            ui_error=self.window_error
+            if isinstance(ui_error,str) and 'GetCursorPos' in ui_error:
+                ui_error=''
+            result=dict(deepcopy(self.data),mini_window_error=ui_error,mini_topmost=self.topmost,mini_side=self.side,
+                        mini_window_lifecycle=dict(self.lifecycle),mini_size=list(self.size),
                         mini_collapsed=self.collapsed,mini_placement=('docked-'+self.side if self.docked else 'floating'),mini_chats=deepcopy(self.chat_list.get('gpt',[])))
             if (result.get('observer_ready') or result.get('gpt_boundary_found')) and time.monotonic()-result.get('_mini_cached_at',0)>5:
                 result.update(gpt_boundary_found=False,observer_ready=False,observation_restored=False,live_available=False)
@@ -255,13 +278,35 @@ class TransferWindowHost:
             return read(status_timeout=_GPT_STATUS_TIMEOUT)
         return read()
 
+    def _fresh_binding(self):
+        """Current pin and auto-send switch, without another Cursor read."""
+        view = getattr(self.service, 'automatic_cursor_view', None)
+        if not callable(view):
+            return {}
+        try:
+            extra = view(refresh=False)
+        except TypeError:
+            return {}
+        except Exception:
+            return {}
+        if not isinstance(extra, dict):
+            return {}
+        return {key: extra[key] for key in (
+            'automatic_cursor', 'automatic_cursor_chats', 'automatic_send', 'answer_auto_copy',
+            'gpt_return', 'multi_agents')
+            if key in extra}
+
     def _publish_extension_mini(self, state, cursor):
         """Mini-pult fields for the Chrome-extension source. No CDP/anchor/floor."""
         ext = state.get('extension') or {}
         recording = bool(ext.get('recording') and ext.get('pin_match'))
         # Live state (incl. answer auto-copy poll) wins over the earlier cursor snapshot.
+        # The permission and the selected chat are read again afterwards: the first
+        # snapshot was taken before this poll's slow read, so an arm or a chat
+        # switch during it would otherwise be published as still off / still old.
         merged = dict(cursor or {})
         merged.update(state)
+        merged.update(self._fresh_binding())
         state = merged
         state.update(
             mini_poll_error='', error='', connection_error='',

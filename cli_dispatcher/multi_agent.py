@@ -1,0 +1,620 @@
+"""Multi-agent routing for Auto Transfer: registry, target:, per-agent queues.
+
+Default path (no target) is unchanged. A known target: never falls through to
+another agent's chat. Delivery still requires an exact Cursor chat_id and the
+existing CDP insert/click gates. Unmounted / DOM-evicted panels stay fail-closed.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from cli_dispatcher.atomic_state import write_state
+
+ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
+CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
+TARGET_LINE = re.compile(r'(?ai)^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$')
+STATUSES = ('available', 'busy', 'queued', 'unavailable', 'error')
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+@dataclass(frozen=True)
+class ParsedCommand:
+    body: str
+    target: str | None = None
+
+
+def peel_target(body: str) -> tuple[str | None, str]:
+    """Optional first-line ``target: <alias>`` inside a CURSOR_TASK body only."""
+    if not isinstance(body, str):
+        raise ValueError('Пустой блок CURSOR_TASK')
+    lines = body.splitlines()
+    if not lines:
+        raise ValueError('Пустой блок CURSOR_TASK')
+    match = TARGET_LINE.fullmatch(lines[0].strip())
+    if not match:
+        if not body.strip():
+            raise ValueError('Пустой блок CURSOR_TASK')
+        return None, body
+    rest = '\n'.join(lines[1:]).strip('\n')
+    if rest.startswith('\n'):
+        rest = rest[1:]
+    rest = rest.strip()
+    if not rest:
+        raise ValueError('После target: нужно непустое задание')
+    return match.group(1), rest
+
+
+@dataclass
+class AgentRecord:
+    alias: str
+    title: str
+    repo: str
+    chat_id: str
+    project_id: str
+
+    def public(self):
+        return dict(alias=self.alias, title=self.title, repo=self.repo,
+                    chat_id=self.chat_id, project_id=self.project_id)
+
+
+class AgentRegistry:
+    """Persistent alias → Cursor chat / repo bindings."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self.agents: dict[str, AgentRecord] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(data, dict) or not isinstance(data.get('agents'), dict):
+            return
+        for alias, raw in data['agents'].items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                self.agents[alias] = self._validate(
+                    alias=raw.get('alias', alias),
+                    title=raw.get('title') or alias,
+                    repo=raw.get('repo') or '',
+                    chat_id=raw.get('chat_id') or '',
+                    project_id=raw.get('project_id') or alias,
+                )
+            except ValueError:
+                continue
+
+    def _save(self):
+        payload = json.dumps(dict(
+            version=1,
+            agents={alias: agent.public() for alias, agent in sorted(self.agents.items())},
+        ), ensure_ascii=False, indent=2)
+        write_state(self.path, payload)
+
+    @staticmethod
+    def _validate(*, alias, title, repo, chat_id, project_id):
+        if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
+            raise ValueError('Некорректный alias агента')
+        if not isinstance(chat_id, str) or not CHAT.fullmatch(chat_id) or chat_id.startswith('bc-'):
+            raise ValueError('Некорректный Cursor chat ID')
+        if chat_id == 'empty-state-draft':
+            raise ValueError('Черновик нового чата нельзя привязать')
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValueError('Нужен путь репозитория')
+        repo_path = str(Path(repo))
+        title = str(title or alias)[:120]
+        project_id = str(project_id or alias).strip() or alias
+        if len(project_id) > 128 or not re.fullmatch(r'[A-Za-z0-9_.-]+', project_id):
+            raise ValueError('Некорректный project_id')
+        return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id, project_id=project_id)
+
+    def upsert(self, *, alias, chat_id, repo, title='', project_id=''):
+        with self._lock:
+            record = self._validate(
+                alias=alias, title=title or alias, repo=repo,
+                chat_id=chat_id, project_id=project_id or alias)
+            for other in self.agents.values():
+                if other.alias != record.alias and other.chat_id == record.chat_id:
+                    raise ValueError('Этот Cursor-чат уже привязан к другому агенту')
+            self.agents[record.alias] = record
+            self._save()
+            return record
+
+    def remove(self, alias: str):
+        with self._lock:
+            self.agents.pop(alias, None)
+            self._save()
+
+    def get(self, alias: str) -> AgentRecord:
+        with self._lock:
+            agent = self.agents.get(alias)
+            if agent is None:
+                raise KeyError(alias)
+            return agent
+
+    def resolve(self, target: str | None) -> AgentRecord | None:
+        """None target → default lane (caller keeps legacy AutomaticCursor)."""
+        if target is None:
+            return None
+        try:
+            return self.get(target)
+        except KeyError as exc:
+            raise KeyError('unknown_target:' + target) from exc
+
+    def list(self):
+        with self._lock:
+            return [agent.public() for agent in sorted(self.agents.values(), key=lambda a: a.alias)]
+
+
+@dataclass
+class QueuedTask:
+    task_id: str
+    project_id: str
+    chat_id: str
+    alias: str
+    body: str
+    digest: str
+    source_id: str
+    enqueued_at: float = field(default_factory=time.time)
+
+
+class AgentResultStore:
+    """Per-task results on disk. Clipboard is never the only store."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _path(self, project_id: str, task_id: str) -> Path:
+        safe_project = re.sub(r'[^A-Za-z0-9_.-]+', '_', project_id)[:80] or 'project'
+        safe_task = re.sub(r'[^A-Za-z0-9_.-]+', '_', task_id)[:80] or 'task'
+        directory = self.root / safe_project
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / (safe_task + '.json')
+
+    def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail=''):
+        with self._lock:
+            payload = dict(
+                project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias,
+                status=status, text=text, detail=detail, stored_at=time.time(),
+            )
+            write_state(self._path(project_id, task_id), json.dumps(payload, ensure_ascii=False, indent=2))
+            return payload
+
+    def get(self, project_id: str, task_id: str):
+        path = self._path(project_id, task_id)
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def list_recent(self, *, alias: str | None = None, limit: int = 30):
+        rows = []
+        with self._lock:
+            if not self.root.is_dir():
+                return rows
+            for path in self.root.glob('*/*.json'):
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                except (OSError, ValueError, TypeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if alias and data.get('alias') != alias:
+                    continue
+                rows.append(data)
+        rows.sort(key=lambda item: float(item.get('stored_at') or 0), reverse=True)
+        return rows[: max(1, min(100, int(limit)))]
+
+
+class AgentContextStore:
+    """Compact per-project handoff for a GPT chat switch."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _path(self, project_id: str) -> Path:
+        safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', project_id)[:80] or 'project'
+        return self.root / (safe + '.json')
+
+    def _load(self, project_id: str) -> dict:
+        path = self._path(project_id)
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault('project_id', project_id)
+        data.setdefault('tasks', [])
+        data.setdefault('results', [])
+        data.setdefault('decisions', [])
+        data.setdefault('state_files', [])
+        return data
+
+    def note_task(self, project_id: str, task_id: str, summary: str):
+        with self._lock:
+            data = self._load(project_id)
+            data['tasks'] = ([{'task_id': task_id, 'summary': summary[:240], 'at': time.time()}] + data['tasks'])[:20]
+            write_state(self._path(project_id), json.dumps(data, ensure_ascii=False, indent=2))
+
+    def note_result(self, project_id: str, task_id: str, status: str):
+        with self._lock:
+            data = self._load(project_id)
+            data['results'] = ([{'task_id': task_id, 'status': status, 'at': time.time()}] + data['results'])[:20]
+            write_state(self._path(project_id), json.dumps(data, ensure_ascii=False, indent=2))
+
+    def note_decision(self, project_id: str, text: str):
+        with self._lock:
+            data = self._load(project_id)
+            data['decisions'] = ([{'text': text[:240], 'at': time.time()}] + data['decisions'])[:20]
+            write_state(self._path(project_id), json.dumps(data, ensure_ascii=False, indent=2))
+
+    def link_state_file(self, project_id: str, path: str):
+        with self._lock:
+            data = self._load(project_id)
+            if path not in data['state_files']:
+                data['state_files'] = ([path] + data['state_files'])[:40]
+            write_state(self._path(project_id), json.dumps(data, ensure_ascii=False, indent=2))
+
+    def handoff(self, project_id: str) -> str:
+        data = self._load(project_id)
+        tasks = ', '.join(item['task_id'] for item in data.get('tasks', [])[:5]) or 'нет'
+        results = ', '.join(f"{item['task_id']}:{item['status']}" for item in data.get('results', [])[:5]) or 'нет'
+        decisions = '; '.join(item['text'] for item in data.get('decisions', [])[:3]) or 'нет'
+        files = ', '.join(data.get('state_files', [])[:5]) or 'нет'
+        return (
+            f"project={project_id}\n"
+            f"tasks={tasks}\n"
+            f"results={results}\n"
+            f"decisions={decisions}\n"
+            f"state_files={files}\n"
+        )
+
+
+class AgentLane:
+    """One agent: queue + busy flag + local stop. Does not block other lanes."""
+
+    def __init__(self, agent: AgentRecord):
+        self.agent = agent
+        self.lock = threading.RLock()
+        self.queue: list[QueuedTask] = []
+        self.busy = False
+        self.stop = threading.Event()
+        self.last_error = ''
+        self.seen_digests: set[str] = set()
+        self.current: QueuedTask | None = None
+
+    def status(self, *, chat_available: bool | None, chat_error: str = '') -> str:
+        if self.stop.is_set():
+            return 'error' if self.last_error else 'unavailable'
+        if chat_error:
+            return 'error'
+        if self.busy:
+            return 'busy'
+        if self.queue:
+            return 'queued'
+        if chat_available is True:
+            return 'available'
+        if chat_available is False:
+            return 'unavailable'
+        return 'unavailable'
+
+    def enqueue(self, task: QueuedTask) -> str:
+        with self.lock:
+            if task.digest in self.seen_digests:
+                return 'duplicate'
+            if any(item.digest == task.digest for item in self.queue):
+                return 'duplicate'
+            if self.current and self.current.digest == task.digest:
+                return 'duplicate'
+            if self.stop.is_set():
+                return 'stopped'
+            self.seen_digests.add(task.digest)
+            self.queue.append(task)
+            return 'queued'
+
+    def take(self) -> QueuedTask | None:
+        with self.lock:
+            if self.stop.is_set() or self.busy or not self.queue:
+                return None
+            self.busy = True
+            self.current = self.queue.pop(0)
+            return self.current
+
+    def finish(self, ok: bool, detail: str = ''):
+        with self.lock:
+            if not ok:
+                self.last_error = detail or self.last_error
+            self.current = None
+            self.busy = False
+
+    def request_stop(self):
+        self.stop.set()
+        with self.lock:
+            self.queue.clear()
+
+
+def probe_chat_availability(rows, chat_id: str) -> tuple[str, str]:
+    """Read-only: mounted / openable / absent. Never treats a hidden guess as ready."""
+    identity = [row for row in rows if isinstance(row, dict) and row.get('pin') == chat_id]
+    if not identity:
+        return 'unavailable', 'chat_not_in_window'
+    mounted = [row for row in identity if row.get('available') is True and row.get('ws_url')]
+    if len(mounted) > 1:
+        return 'error', 'ambiguous_panel'
+    if len(mounted) == 1:
+        return 'available', 'mounted'
+    # Sidebar row exists but panel is not mounted / may be DOM-evicted.
+    openable = [row for row in identity if row.get('selectable') is True and row.get('ws_url')]
+    if len(openable) == 1:
+        return 'needs_open', 'panel_not_mounted'
+    return 'unavailable', 'panel_absent_from_dom'
+
+
+class MultiAgentHub:
+    """Registry + independent lanes + result/context stores."""
+
+    def __init__(self, root: Path, *, list_chats=None, deliver=None, open_chat=None):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.registry = AgentRegistry(self.root / 'agents.json')
+        self.results = AgentResultStore(self.root / 'results')
+        self.contexts = AgentContextStore(self.root / 'contexts')
+        self.list_chats = list_chats
+        self.deliver = deliver
+        self.open_chat = open_chat
+        self._lanes: dict[str, AgentLane] = {}
+        self._lock = threading.RLock()
+        self.global_stop = threading.Event()
+        for agent in self.registry.list():
+            self._lane(self.registry.get(agent['alias']))
+
+    def _lane(self, agent: AgentRecord) -> AgentLane:
+        with self._lock:
+            lane = self._lanes.get(agent.alias)
+            if lane is None or lane.stop.is_set():
+                lane = AgentLane(agent)
+                self._lanes[agent.alias] = lane
+            else:
+                lane.agent = agent
+            return lane
+
+    def register(self, *, alias, chat_id, repo, title='', project_id=''):
+        agent = self.registry.upsert(alias=alias, chat_id=chat_id, repo=repo,
+                                     title=title, project_id=project_id)
+        self._lane(agent)
+        self.contexts.link_state_file(agent.project_id, str(self.root / 'agents.json'))
+        return agent.public()
+
+    def unregister(self, alias: str):
+        with self._lock:
+            lane = self._lanes.pop(alias, None)
+            if lane:
+                lane.request_stop()
+            self.registry.remove(alias)
+
+    def stop_all(self):
+        self.global_stop.set()
+        with self._lock:
+            for lane in self._lanes.values():
+                lane.request_stop()
+
+    def stop_agent(self, alias: str):
+        with self._lock:
+            lane = self._lanes.get(alias)
+            if lane is None:
+                raise KeyError(alias)
+            lane.request_stop()
+
+    def clear_global_stop(self):
+        """New owner arm resumes global stop and recreates stopped lanes from the registry."""
+        self.global_stop.clear()
+        with self._lock:
+            for item in self.registry.list():
+                self._lane(self.registry.get(item['alias']))
+
+    def snapshot(self):
+        rows = []
+        try:
+            chats = list(self.list_chats()) if callable(self.list_chats) else []
+        except Exception as exc:
+            chats = []
+            chat_error = type(exc).__name__
+        else:
+            chat_error = ''
+        with self._lock:
+            lanes = list(self._lanes.values())
+        for lane in sorted(lanes, key=lambda item: item.agent.alias):
+            availability, detail = ('unavailable', chat_error or 'cdp_down') if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
+            status = lane.status(
+                chat_available=(availability == 'available'),
+                chat_error=detail if availability == 'error' else (chat_error or ''),
+            )
+            if availability == 'needs_open' and status == 'unavailable':
+                # Openable but not proven mounted — still unavailable for Send.
+                status = 'unavailable'
+            rows.append(dict(
+                **lane.agent.public(),
+                status=status,
+                queue_length=len(lane.queue),
+                busy=lane.busy,
+                availability=availability,
+                detail=detail or lane.last_error,
+                stopped=lane.stop.is_set(),
+            ))
+        return dict(agents=rows, global_stop=self.global_stop.is_set())
+
+    def history(self, alias: str | None = None, limit: int = 30):
+        if alias:
+            try:
+                agent = self.registry.get(alias)
+            except KeyError:
+                return dict(alias=alias, items=[])
+            items = self.results.list_recent(alias=alias, limit=limit)
+            return dict(alias=alias, project_id=agent.project_id, items=items)
+        return dict(alias=None, items=self.results.list_recent(limit=limit))
+
+    def roster_text(self) -> str:
+        """Human/GPT paste of registered targets. Not a Cursor send."""
+        snap = self.snapshot()
+        lines = ['BRIDGE_AGENTS', 'global_stop=' + ('yes' if snap.get('global_stop') else 'no')]
+        agents = snap.get('agents') or []
+        if not agents:
+            lines.append('(нет зарегистрированных агентов)')
+            return '\n'.join(lines)
+        for agent in agents:
+            lines.append(
+                f"- {agent.get('alias')}: status={agent.get('status')} "
+                f"chat={agent.get('chat_id')} repo={agent.get('repo')} "
+                f"queue={agent.get('queue_length')} detail={agent.get('detail') or '-'}"
+            )
+        return '\n'.join(lines)
+
+    @staticmethod
+    def is_agents_status_request(body: str) -> bool:
+        text = (body or '').strip()
+        return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
+
+    def route(self, parsed: ParsedCommand, *, source_id: str) -> dict:
+        """Enqueue a targeted command. Unknown target refuses without delivery."""
+        if self.global_stop.is_set():
+            return dict(ok=False, result='stopped', reason='global_stop')
+        if parsed.target is None:
+            return dict(ok=False, result='use_default', reason='no_target')
+        try:
+            agent = self.registry.resolve(parsed.target)
+        except KeyError:
+            return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
+        assert agent is not None
+        lane = self._lane(agent)
+        if lane.agent.chat_id != agent.chat_id:
+            return dict(ok=False, result='chat_mismatch', reason='registry_chat_mismatch')
+        task = QueuedTask(
+            task_id=str(uuid.uuid4()),
+            project_id=agent.project_id,
+            chat_id=agent.chat_id,
+            alias=agent.alias,
+            body=parsed.body,
+            digest=sha(agent.alias + '\0' + source_id + '\0' + parsed.body),
+            source_id=source_id,
+        )
+        outcome = lane.enqueue(task)
+        if outcome == 'duplicate':
+            return dict(ok=False, result='duplicate', reason='duplicate', alias=agent.alias, task_id=task.task_id)
+        if outcome == 'stopped':
+            return dict(ok=False, result='stopped', reason='agent_stopped', alias=agent.alias)
+        self.contexts.note_task(agent.project_id, task.task_id, parsed.body[:240])
+        return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
+                    project_id=agent.project_id, chat_id=agent.chat_id)
+
+    def process_ready(self, *, max_tasks=8) -> list[dict]:
+        """Run at most one task per ready lane. Busy lanes do not block others."""
+        reports = []
+        with self._lock:
+            aliases = list(self._lanes.keys())
+        for alias in aliases:
+            if len(reports) >= max_tasks:
+                break
+            if self.global_stop.is_set():
+                break
+            lane = self._lanes.get(alias)
+            if lane is None or lane.stop.is_set():
+                continue
+            task = lane.take()
+            if task is None:
+                continue
+            reports.append(self._run_task(lane, task))
+        return reports
+
+    def _run_task(self, lane: AgentLane, task: QueuedTask) -> dict:
+        # Re-check destination before any side effect.
+        if task.chat_id != lane.agent.chat_id or task.alias != lane.agent.alias:
+            lane.finish(False, 'chat_mismatch')
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='refused', detail='chat_mismatch')
+            self.contexts.note_result(task.project_id, task.task_id, 'refused')
+            return dict(ok=False, result='chat_mismatch', task=payload)
+        if self.global_stop.is_set() or lane.stop.is_set():
+            lane.finish(False, 'stopped')
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='stopped', detail='stopped')
+            self.contexts.note_result(task.project_id, task.task_id, 'stopped')
+            return dict(ok=False, result='stopped', task=payload)
+        try:
+            rows = list(self.list_chats()) if callable(self.list_chats) else []
+        except Exception as exc:
+            lane.finish(False, type(exc).__name__)
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='unavailable', detail=type(exc).__name__)
+            self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
+            return dict(ok=False, result='unavailable', task=payload)
+        availability, detail = probe_chat_availability(rows, task.chat_id)
+        if availability == 'needs_open' and callable(self.open_chat):
+            row = next((item for item in rows if item.get('pin') == task.chat_id
+                        and item.get('selectable') is True and item.get('ws_url')), None)
+            if row is None:
+                availability, detail = 'unavailable', 'panel_absent_from_dom'
+            else:
+                try:
+                    self.open_chat(row)
+                    rows = list(self.list_chats()) if callable(self.list_chats) else rows
+                    availability, detail = probe_chat_availability(rows, task.chat_id)
+                except Exception as exc:
+                    availability, detail = 'unavailable', str(exc)[:160] or 'open_failed'
+        if availability != 'available':
+            lane.finish(False, detail)
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='unavailable', detail=detail)
+            self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
+            return dict(ok=False, result='unavailable', reason=detail, task=payload)
+        if not callable(self.deliver):
+            lane.finish(False, 'deliver_unconfigured')
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='error', detail='deliver_unconfigured')
+            self.contexts.note_result(task.project_id, task.task_id, 'error')
+            return dict(ok=False, result='error', task=payload)
+        try:
+            # Final identity check immediately before send.
+            availability, detail = probe_chat_availability(
+                list(self.list_chats()) if callable(self.list_chats) else rows, task.chat_id)
+            if availability != 'available' or task.chat_id != lane.agent.chat_id:
+                raise RuntimeError(detail or 'chat_mismatch')
+            result = self.deliver(task)
+            status = result if isinstance(result, str) else 'uncertain'
+        except Exception as exc:
+            lane.finish(False, str(exc)[:160])
+            payload = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='error', detail=str(exc)[:160])
+            self.contexts.note_result(task.project_id, task.task_id, 'error')
+            return dict(ok=False, result='error', task=payload)
+        ok = status == 'sent'
+        lane.finish(ok, '' if ok else status)
+        payload = self.results.store(
+            project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+            alias=task.alias, status=status, detail=detail if not ok else '')
+        self.contexts.note_result(task.project_id, task.task_id, status)
+        return dict(ok=ok, result=status, task=payload)

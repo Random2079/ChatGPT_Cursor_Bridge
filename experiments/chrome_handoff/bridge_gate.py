@@ -8,12 +8,12 @@ import hashlib
 import json
 import time
 
-from cli_dispatcher.auto_transfer import addressed_command
+from cli_dispatcher.auto_transfer import parse_addressed_command
 from cli_dispatcher.automatic_send_auth import claim, status, stopped
 from cli_dispatcher.delivery_dedupe import remember, seen
 
 
-def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False, approved_event_id=None):
+def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False, approved_event_id=None, multi_agent=None, on_cursor_sent=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
@@ -36,35 +36,110 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             return 'already_seen_by_other_source'
         source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
         if (event['chat_id'] != store.pin
-                or not source or source['doc'] != event['document_id']
+                or not source or source['pin'] != store.pin or source['doc'] != event['document_id']
                 or hashlib.sha256(source['lease'].encode()).hexdigest() != event['lease_hash']
                 or row['digest'] != hashlib.sha256(event['text'].encode('utf-8')).hexdigest()
                 or event.get('complete') is not True
                 or event.get('transition') != 'streaming_to_complete'
                 or abs(time.time() * 1000 - event['native_received_at_ms']) > 15000):
             return 'pin_content_or_age_unproven'
-        if not cursor.verify():
-            return 'cursor_unverified'
-        body = addressed_command(event['text'])
-        if not body:
+        try:
+            parsed = parse_addressed_command(event['text'])
+        except ValueError:
             return 'invalid_command'
+        if not parsed or not parsed.body:
+            return 'invalid_command'
+        body, target = parsed.body, parsed.target
+        # Targeted route: resolve before default Cursor verify. Unknown target must
+        # not fall through to the currently selected chat.
+        routed = None
+        status_only = False
+        if multi_agent is not None and target is None and multi_agent.is_agents_status_request(body):
+            # Local roster request: never deliver to Cursor.
+            status_only = True
+        elif target is not None:
+            if multi_agent is None:
+                return 'unknown_target'
+            routed = multi_agent.route(parsed, source_id=event['response_id'])
+            if not routed.get('ok'):
+                return routed.get('result') or 'unknown_target'
+        elif not cursor.verify():
+            return 'cursor_unverified'
+        else:
+            # A chat chosen after this command was captured is a different destination.
+            bound_at = getattr(cursor, 'bound_at_ms', 0) or 0
+            if bound_at and int(event.get('native_received_at_ms') or 0) < int(bound_at):
+                return 'cursor_retargeted'
         if not remember(ledger, store.pin, event['response_id']):
             return 'already_seen_by_other_source'
         received_at = int(time.time() * 1000)
         db.execute("UPDATE events SET state='pending',result=? WHERE id=?",
-                   (json.dumps(dict(bridge_received_at_ms=received_at)), event_id))
-    permit = claim()
+                   (json.dumps(dict(bridge_received_at_ms=received_at, target=target,
+                                    route_task_id=(routed or {}).get('task_id'))), event_id))
     result = 'uncertain'
+    reason = ''
+    roster = ''
     try:
-        if permit is None or stopped():
-            result = 'stopped'
+        if status_only:
+            roster = multi_agent.roster_text()
+            multi_agent.results.store(
+                project_id='bridge', chat_id='local', task_id=event['response_id'],
+                alias='bridge', status='roster', text=roster, detail='bridge: agents')
+            multi_agent.contexts.note_result('bridge', event['response_id'], 'roster')
+            # Best-effort clipboard for the owner to paste back into GPT. Not the only store.
+            try:
+                from cli_dispatcher.result_delivery import copy_result
+                copy_result(roster)
+            except Exception:
+                pass
+            result = 'sent'
+            reason = 'bridge_agents_roster'
+        elif routed is not None:
+            # Lane owns auth/claim per delivery. Keep inbox pending while queued on the
+            # same agent; other agents are processed in the same process_ready pass.
+            reports = multi_agent.process_ready()
+            if callable(on_cursor_sent):
+                for report in reports:
+                    task = report.get('task') if isinstance(report, dict) else None
+                    if report.get('result') == 'sent' and isinstance(task, dict):
+                        try:
+                            on_cursor_sent(task)
+                        except Exception:
+                            pass
+            mine = next((item for item in reports if item.get('task', {}).get('task_id') == routed.get('task_id')), None)
+            if mine is None:
+                result = 'pending'
+                reason = 'queued_on_agent'
+            else:
+                result = mine.get('result') if mine.get('result') in (
+                    'sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate') else 'uncertain'
+                reason = str((mine.get('task') or {}).get('detail') or mine.get('reason') or '')
         else:
-            cursor.deliver_auto(body, permit=permit, trace_id=event['response_id'])
-            result = cursor.last_result if cursor.last_result in ('sent', 'refused', 'stopped', 'disarmed') else 'uncertain'
+            permit = claim()
+            if permit is None or stopped():
+                result = 'stopped'
+            else:
+                cursor.deliver_auto(body, permit=permit, trace_id=event['response_id'])
+                result = cursor.last_result if cursor.last_result in ('sent', 'refused', 'stopped', 'disarmed') else 'uncertain'
+                reason = str(getattr(cursor, 'refusal_reason', '') or '')
+                if result == 'sent' and callable(on_cursor_sent):
+                    try:
+                        on_cursor_sent(dict(
+                            project_id='default',
+                            chat_id=getattr(cursor, 'pin', '') or '',
+                            task_id=event['response_id'],
+                            alias='default',
+                            status='sent',
+                        ))
+                    except Exception:
+                        pass
     finally:
         with store.connect() as db:
             db.execute('UPDATE events SET state=?,result=? WHERE id=?',
                        (result, json.dumps(dict(result=result, bridge_received_at_ms=received_at,
                             delivery_returned_at_ms=int(time.time() * 1000),
-                            reason=str(getattr(cursor, 'refusal_reason', '') or ''))), event_id))
+                            reason=reason, target=target,
+                            route_task_id=(routed or {}).get('task_id'),
+                            roster_chars=len(roster) if roster else 0),
+                        ensure_ascii=False), event_id))
     return result

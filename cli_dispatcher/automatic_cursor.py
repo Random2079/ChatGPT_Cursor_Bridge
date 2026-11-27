@@ -18,10 +18,22 @@ _DETAILS = {
     'not_checked': 'Сохранённый чат ещё не проверен',
     'same_chat': 'Тот же чат подтверждён',
     'not_same_chat': 'Это не тот же чат — отправка выключена',
-    'panel_not_found': 'Откройте выбранный чат в Cursor: его панель не подтверждена',
+    'not_in_window': 'Этого чата нет в текущем окне Cursor. Выберите чат из списка — команда в другой чат не уйдёт.',
+    'panel_not_found': 'Панель выбранного чата не открыта. Откройте её в боковой панели Cursor — отправка ждёт.',
     'ambiguous': 'Выбор неоднозначен — отправка выключена',
     'cdp_down': 'Cursor недоступен — отправка выключена',
     'draft_exists': 'В Cursor сохранён черновик — открытие и отправка заблокированы',
+}
+_STATUS = {
+    'not_selected': 'не выбран',
+    'not_checked': 'ещё не проверен',
+    'same_chat': 'подтверждён',
+    'not_same_chat': 'чат не совпал',
+    'not_in_window': 'нет в текущем окне',
+    'panel_not_found': 'панель не открыта',
+    'ambiguous': 'несколько окон',
+    'cdp_down': 'Cursor недоступен',
+    'draft_exists': 'в композере черновик',
 }
 
 
@@ -50,7 +62,8 @@ def cursor_open_script(pin, *, click=False):
       const rows=[...document.querySelectorAll('[data-sidebar-file-drop-agent-id]')].filter(e=>visible(e)&&e.getAttribute('data-sidebar-file-drop-agent-id')===selectedPin);
       if(rows.length!==1)return {ok:false,reason:rows.length?'ambiguous':'panel_not_found'};
       if(rows[0].getAttribute('aria-disabled')==='true')return {ok:false,reason:'panel_not_found'};
-      rows[0].click();
+      const controls=[...rows[0].querySelectorAll('[role="button"]')].filter(e=>visible(e)&&e.getAttribute('aria-disabled')!=='true');
+      (controls.length===1?controls[0]:rows[0]).click();
       return {ok:false,reason:'opening'};
     })()'''
 
@@ -92,15 +105,28 @@ def cursor_chat_rows(port=9226):
     from cli_dispatcher.auto_transfer_chats import CURSOR_LIST_JS
 
     rows = []
+    failures = []
+    saw_window = False
     for target in list_cursor_workbenches(port):
-        client = SyncCdp(target.ws_url, enable_runtime=False)
         try:
-            with background_page(client):
-                raw = client.evaluate(CURSOR_LIST_JS, await_promise=False, timeout=4)
+            client = SyncCdp(target.ws_url, enable_runtime=False)
+        except Exception as exc:
+            # A closed window from the previous repository must not hide the live one.
+            failures.append(exc)
+            continue
+        try:
+            try:
+                with background_page(client):
+                    raw = client.evaluate(CURSOR_LIST_JS, await_promise=False, timeout=4)
+            except Exception as exc:
+                failures.append(exc)
+                continue
         finally:
             client.close()
         if not isinstance(raw, dict) or not isinstance(raw.get('rows'), list):
-            raise ValueError('Неизвестная разметка списка Cursor')
+            failures.append(ValueError('Неизвестная разметка списка Cursor'))
+            continue
+        saw_window = True
         seen = set()
         for item in raw['rows']:
             pin = item.get('pin')
@@ -128,12 +154,20 @@ def cursor_chat_rows(port=9226):
                 status=status,
                 ws_url=target.ws_url,
             ))
+    if not saw_window and failures:
+        raise failures[-1]
     return rows
 
 
 def open_cursor_client(row):
     from bridge.cdp.client import SyncCdp
     return SyncCdp(row['ws_url'], enable_runtime=False)
+
+
+def _open_blocks_switch(exc):
+    """A draft or an ambiguous row must not become the saved chat."""
+    text = str(exc)
+    return 'draft_exists' in text or 'ambiguous' in text or 'pin_mismatch' in text
 
 
 class AutomaticCursor:
@@ -155,6 +189,7 @@ class AutomaticCursor:
         self.inserts = 0
         self.sends = 0
         self._busy = False
+        self.bound_at_ms = 0
         self._load()
 
     @property
@@ -172,7 +207,8 @@ class AutomaticCursor:
             automatic_cursor=dict(
                 key=self.key, pin=self.pin, target_id=self.target_id, title=self.title,
                 available=self.available is True, verified=self.reason == 'same_chat',
-                reason=self.reason, detail=_DETAILS.get(self.reason, self.reason),
+                reason=self.reason, status=_STATUS.get(self.reason, self.reason),
+                detail=_DETAILS.get(self.reason, self.reason),
             ),
             automatic_cursor_chats=[{field: row.get(field) for field in _FIELDS} for row in self.rows],
             automatic_send=status(),
@@ -220,6 +256,10 @@ class AutomaticCursor:
             return
         if not isinstance(key, str):
             raise ValueError('Выберите чат Cursor')
+        previous_pin = self.pin
+        # A confirmed open panel is kept when the next open fails. A pin that is
+        # already absent from this window must not trap the user there.
+        confirmed_before = self.available is True and self.reason == 'same_chat'
         try:
             rows = self.refresh_list()
         except Exception as exc:
@@ -238,10 +278,16 @@ class AutomaticCursor:
             try:
                 open_cursor_chat(chosen, open_client=self.open_client)
                 rows = self.refresh_list()
-            except Exception:
-                self.available = False
-                self.reason = 'panel_not_found'
-                raise
+            except Exception as exc:
+                if confirmed_before or _open_blocks_switch(exc):
+                    if confirmed_before:
+                        self.available = False
+                        self.reason = 'panel_not_found'
+                    raise
+                # The click did not mount a panel. Remember the explicit choice
+                # anyway: delivery still requires that exact panel, so nothing is sent.
+                self._remember_unmounted(chosen, previous_pin)
+                return
         previous = (self.pin, self.target_id, self.title, self.available, self.reason)
         self.pin = chosen['pin']
         self.target_id = chosen['target_id']
@@ -249,11 +295,33 @@ class AutomaticCursor:
         self.checked = True
         if not self._apply(rows):
             failure_reason = self.reason
-            self.pin, self.target_id, self.title, self.available, self.reason = previous
+            if confirmed_before or failure_reason == 'ambiguous':
+                self.pin, self.target_id, self.title, self.available, self.reason = previous
+                self.available = False
+                self.reason = failure_reason
+                raise ValueError('Чат Cursor не найден или выбор неоднозначен')
             self.available = False
-            self.reason = failure_reason
-            raise ValueError('Чат Cursor не найден или выбор неоднозначен')
+            self.reason = failure_reason or 'panel_not_found'
+            self._stamp_retarget(previous_pin)
+            self._save()
+            return
+        self._stamp_retarget(previous_pin)
         self._save()
+
+    def _remember_unmounted(self, chosen, previous_pin):
+        self.pin = chosen['pin']
+        self.target_id = chosen['target_id']
+        self.title = chosen.get('title') or chosen['pin']
+        self.available = False
+        self.checked = True
+        self.reason = 'panel_not_found'
+        self._stamp_retarget(previous_pin)
+        self._save()
+
+    def _stamp_retarget(self, previous_pin):
+        if previous_pin and self.pin != previous_pin:
+            # Commands captured for the previous chat must not follow this pin.
+            self.bound_at_ms = int(time.time() * 1000)
 
     def _timing(self, stage, **fields):
         sink = getattr(self, 'timing_sink', None)
@@ -304,7 +372,12 @@ class AutomaticCursor:
             return False
         if len(usable) != 1:
             self.available = False
-            self.reason = 'panel_not_found' if identity and not self.pin.startswith('bc-') else 'not_same_chat'
+            if identity and not self.pin.startswith('bc-'):
+                self.reason = 'panel_not_found'
+            elif identity:
+                self.reason = 'not_same_chat'
+            else:
+                self.reason = 'not_in_window'
             return False
         row = usable[0]
         target = row.get('target_id')

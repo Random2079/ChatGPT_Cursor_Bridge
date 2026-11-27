@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import struct
 import sys
+from tempfile import NamedTemporaryFile
+from uuid import UUID, uuid4
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from native_store import NativeStore
@@ -22,7 +24,39 @@ def read_message(stream):
     return json.loads(data.decode('utf-8'))
 
 
-def serve(config,origin,source,target):
+def rebind(config, config_path, store, message):
+    pin = message.get('chat_id')
+    try:
+        valid = isinstance(pin, str) and str(UUID(pin)) == pin
+    except ValueError:
+        valid = False
+    if set(message) != {'kind', 'chat_id'} or not valid:
+        raise ValueError('invalid_pin')
+    if config_path is None:
+        raise ValueError('rebind_unavailable')
+    path = Path(config_path)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM events WHERE state IN ('pending','uncertain') LIMIT 1").fetchone():
+            raise ValueError('pending_or_uncertain')
+        current = json.loads(path.read_text(encoding='utf-8'))
+        if current != config:
+            raise ValueError('binding_changed')
+        updated = dict(config, pin=pin, binding_id=uuid4().hex)
+        tmp = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as output:
+                tmp = Path(output.name)
+                json.dump(updated, output)
+            db.execute('DELETE FROM source WHERE id=1')
+            tmp.replace(path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    return updated
+
+
+def serve(config,origin,source,target,config_path=None):
     if origin!='chrome-extension://'+config['extension_id']+'/':
         raise ValueError('extension_origin_mismatch')
     store=NativeStore(config['inbox'],config['pin'])
@@ -30,7 +64,12 @@ def serve(config,origin,source,target):
         try:
             message=read_message(source)
             if message is None:return
-            result=store.receive(message)
+            if isinstance(message, dict) and message.get('kind') == 'rebind':
+                config = rebind(config, config_path, store, message)
+                store.pin = config['pin']
+                result = dict(ok=True, pin=store.pin)
+            else:
+                result=store.receive(message)
         except (ValueError,TypeError,UnicodeError) as error:
             result=dict(ok=False,error=str(error) if str(error).isidentifier() else type(error).__name__)
         data=json.dumps(result,separators=(',',':')).encode('utf-8')
@@ -43,4 +82,4 @@ if __name__=='__main__':
         import msvcrt
         msvcrt.setmode(sys.stdin.fileno(),os.O_BINARY);msvcrt.setmode(sys.stdout.fileno(),os.O_BINARY)
     config=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-    serve(config,sys.argv[2],sys.stdin.buffer,sys.stdout.buffer)
+    serve(config,sys.argv[2],sys.stdin.buffer,sys.stdout.buffer,sys.argv[1])
