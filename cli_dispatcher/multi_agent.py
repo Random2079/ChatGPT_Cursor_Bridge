@@ -186,13 +186,38 @@ class AgentResultStore:
         directory.mkdir(parents=True, exist_ok=True)
         return directory / (safe_task + '.json')
 
-    def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail=''):
+    def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
+              request_text='', delivery='', title=''):
         with self._lock:
-            payload = dict(
+            existing = {}
+            path = self._path(project_id, task_id)
+            try:
+                existing = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(existing, dict):
+                    existing = {}
+            except (OSError, ValueError, TypeError):
+                existing = {}
+            payload = dict(existing)
+            payload.update(
                 project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias,
-                status=status, text=text, detail=detail, stored_at=time.time(),
+                status=status, text=text if text != '' else existing.get('text', ''),
+                detail=detail, stored_at=time.time(),
             )
-            write_state(self._path(project_id, task_id), json.dumps(payload, ensure_ascii=False, indent=2))
+            if request_text:
+                payload['request_text'] = request_text
+            elif 'request_text' not in payload and existing.get('request_text'):
+                payload['request_text'] = existing['request_text']
+            if delivery:
+                payload['delivery'] = delivery
+            if title:
+                payload['title'] = title
+            elif not payload.get('title'):
+                source = (request_text or payload.get('request_text') or text or detail or status or '').strip()
+                first = next((line.strip() for line in source.splitlines() if line.strip()), '')
+                for marker in ('<<<CURSOR_TASK>>>', '<<<END_CURSOR_TASK>>>', '<<<BRIDGE_RESULT>>>', '<<<END_BRIDGE_RESULT>>>'):
+                    first = first.replace(marker, '').strip()
+                payload['title'] = (first[:80] or status or 'Задача')
+            write_state(path, json.dumps(payload, ensure_ascii=False, indent=2))
             return payload
 
     def get(self, project_id: str, task_id: str):
@@ -550,14 +575,16 @@ class MultiAgentHub:
             lane.finish(False, 'chat_mismatch')
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='refused', detail='chat_mismatch')
+                alias=task.alias, status='refused', detail='chat_mismatch',
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'refused')
             return dict(ok=False, result='chat_mismatch', task=payload)
         if self.global_stop.is_set() or lane.stop.is_set():
             lane.finish(False, 'stopped')
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='stopped', detail='stopped')
+                alias=task.alias, status='stopped', detail='stopped',
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'stopped')
             return dict(ok=False, result='stopped', task=payload)
         try:
@@ -566,7 +593,8 @@ class MultiAgentHub:
             lane.finish(False, type(exc).__name__)
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='unavailable', detail=type(exc).__name__)
+                alias=task.alias, status='unavailable', detail=type(exc).__name__,
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
             return dict(ok=False, result='unavailable', task=payload)
         availability, detail = probe_chat_availability(rows, task.chat_id)
@@ -586,14 +614,16 @@ class MultiAgentHub:
             lane.finish(False, detail)
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='unavailable', detail=detail)
+                alias=task.alias, status='unavailable', detail=detail,
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'unavailable')
             return dict(ok=False, result='unavailable', reason=detail, task=payload)
         if not callable(self.deliver):
             lane.finish(False, 'deliver_unconfigured')
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='error', detail='deliver_unconfigured')
+                alias=task.alias, status='error', detail='deliver_unconfigured',
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'error')
             return dict(ok=False, result='error', task=payload)
         try:
@@ -608,13 +638,15 @@ class MultiAgentHub:
             lane.finish(False, str(exc)[:160])
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='error', detail=str(exc)[:160])
+                alias=task.alias, status='error', detail=str(exc)[:160],
+                request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'error')
             return dict(ok=False, result='error', task=payload)
         ok = status == 'sent'
         lane.finish(ok, '' if ok else status)
         payload = self.results.store(
             project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-            alias=task.alias, status=status, detail=detail if not ok else '')
+            alias=task.alias, status=status, detail=detail if not ok else '',
+            request_text=task.body, delivery='sent' if ok else status)
         self.contexts.note_result(task.project_id, task.task_id, status)
         return dict(ok=ok, result=status, task=payload)

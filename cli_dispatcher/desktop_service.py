@@ -1691,17 +1691,50 @@ class DesktopService:
         view.update(self.automatic_cursor_view())
         return view
 
+    def _transfer_mode_prefs_path(self):
+        return self.data_dir / 'transfer_mode_prefs.json'
+
+    def _restore_transfer_mode_prefs(self):
+        """Re-arm process toggles from disk once per process. Gates stay fail-closed."""
+        if getattr(self, '_transfer_modes_restored', False):
+            return
+        self._transfer_modes_restored = True
+        if self.busy:
+            return
+        from cli_dispatcher import transfer_mode_prefs as mode_prefs
+        from cli_dispatcher.automatic_send_auth import arm_on as arm_send
+        from cli_dispatcher.gpt_return_auth import arm_on as arm_return
+
+        def safe_send():
+            try:
+                arm_send()
+            except Exception:
+                pass
+
+        def safe_return():
+            try:
+                arm_return()
+            except Exception:
+                pass
+
+        mode_prefs.apply_on_startup(
+            self._transfer_mode_prefs_path(), arm_send=safe_send, arm_return=safe_return)
+
     def arm_gpt_return(self):
-        """Turn auto-return on until Stop. Not stored on disk; restart starts disarmed."""
+        """Turn auto-return on until Stop. Preference survives ordinary restarts; gates do not weaken."""
         if self.busy:
             raise ValueError('Разрешение запрещено, пока Bridge занят')
         view = self._gpt_return().arm()
+        from cli_dispatcher import transfer_mode_prefs as mode_prefs
+        mode_prefs.save(self._transfer_mode_prefs_path(), auto_return=True)
         view.update(self.automatic_cursor_view(refresh=False))
         return view
 
     def stop_gpt_return(self):
         """User Stop for automatic GPT returns. Also clears pending return queue expects."""
         view = self._gpt_return().stop()
+        from cli_dispatcher import transfer_mode_prefs as mode_prefs
+        mode_prefs.save(self._transfer_mode_prefs_path(), auto_return=False)
         view.update(self.automatic_cursor_view(refresh=False))
         return view
 
@@ -1993,6 +2026,10 @@ class DesktopService:
         memory. A poll that spent its time in CDP must use that, or it publishes
         the switch and the pin from before the user's click.
         """
+        try:
+            self._restore_transfer_mode_prefs()
+        except Exception:
+            pass
         cursor = self._automatic()
         if refresh and cursor.pin and not self.busy and not cursor._busy:
             try:
@@ -2042,6 +2079,11 @@ class DesktopService:
             stop()
             try:
                 self._gpt_return().stop()
+            except Exception:
+                pass
+            try:
+                from cli_dispatcher import transfer_mode_prefs as mode_prefs
+                mode_prefs.save(self._transfer_mode_prefs_path(), auto_send=False, auto_return=False)
             except Exception:
                 pass
         return self.automatic_cursor_view(refresh=False)
@@ -2111,11 +2153,13 @@ class DesktopService:
         return self.automatic_cursor_view()
 
     def arm_automatic_send(self):
-        """Turn auto-send on. Each new valid command goes out until Stop. Not stored."""
+        """Turn auto-send on. Preference survives ordinary restarts; pin/draft/STOP gates stay."""
         if self.busy:
             raise ValueError('Разрешение запрещено, пока Bridge занят')
         from cli_dispatcher.automatic_send_auth import arm_on
         arm_on()
+        from cli_dispatcher import transfer_mode_prefs as mode_prefs
+        mode_prefs.save(self._transfer_mode_prefs_path(), auto_send=True)
         try:
             self._multi_agent().clear_global_stop()
         except Exception:
@@ -2126,6 +2170,8 @@ class DesktopService:
         """User Stop for automatic sends. Does not rewrite the GPT baseline or the journal."""
         from cli_dispatcher.automatic_send_auth import stop
         stop()
+        from cli_dispatcher import transfer_mode_prefs as mode_prefs
+        mode_prefs.save(self._transfer_mode_prefs_path(), auto_send=False, auto_return=False)
         try:
             self._multi_agent().stop_all()
         except Exception:

@@ -284,6 +284,65 @@ dialog.drawer .history{animation:fadein .3s var(--ease) both}
 
 /* Mini is a tool surface, not the large app's card layout. */
 main.transfer-mini>section:not(.work):not(.connection-status){padding:0;margin:8px 0;border:0;border-radius:0;background:transparent;animation:none}
+.transfer-mini.mini-pages{padding:8px 10px 12px;gap:8px;background:linear-gradient(180deg,#12141a 0%,#0e1014 100%)}
+.transfer-mini .mini-page{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:8px;animation:mini-page-in .18s var(--ease)}
+.mini-page-title{display:flex;align-items:center;gap:6px;cursor:default}
+.mini-back{min-width:28px;min-height:28px;padding:0;border-radius:8px}
+.mini-brand{flex:1;font-weight:700;letter-spacing:-.2px;user-select:none;cursor:move}
+.mini-status-row{display:flex;flex-wrap:wrap;gap:6px}
+.mini-chip{font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:color-mix(in srgb,var(--surface-2) 88%,transparent);color:var(--muted)}
+.mini-chip.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 42%,var(--line));box-shadow:0 0 0 1px color-mix(in srgb,var(--ok) 12%,transparent)}
+.mini-chip.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 38%,var(--line))}
+.mini-toggle-row{display:flex;flex-direction:column;gap:6px}
+.mini-switch{width:100%;justify-content:flex-start;gap:10px;min-height:36px;padding:6px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--line)}
+.mini-switch.on{border-color:color-mix(in srgb,var(--ok) 45%,var(--line));background:color-mix(in srgb,var(--ok) 8%,var(--surface))}
+.mini-switch-track{position:relative;width:36px;height:20px;border-radius:999px;background:#2a2f38;flex:none;transition:background-color .2s var(--ease),box-shadow .2s}
+.mini-switch.on .mini-switch-track{background:color-mix(in srgb,var(--ok) 55%,#1a3);box-shadow:0 0 12px color-mix(in srgb,var(--ok) 35%,transparent)}
+.mini-switch-track i{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#e8eaee;transition:transform .2s var(--ease),background-color .2s}
+.mini-switch.on .mini-switch-track i{transform:translateX(16px);background:#fff}
+.mini-work{padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--surface);display:flex;flex-direction:column;gap:6px}
+.mini-work-row{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+.mini-work-row b.ok{color:var(--ok)}.mini-work-row b.run{color:var(--run)}
+.mini-clamp{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%}
+.mini-nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:auto}
+.mini-nav button{min-height:40px;padding:6px 4px;font-size:12px;border-radius:10px}
+.mini-nav .stop{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 55%,var(--line))}
+.mini-history-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
+.mini-history-card{border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow:hidden}
+.mini-history-head{width:100%;display:flex;align-items:flex-start;gap:8px;padding:10px;justify-content:flex-start;text-align:left;background:transparent;border:0;border-radius:0;min-height:0}
+.mini-history-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.mini-history-meta b{font-size:13px}.mini-history-meta small{color:var(--muted);font-size:11.5px}
+.mini-history-body{padding:0 10px 10px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line)}
+.mini-block{display:flex;flex-direction:column;gap:4px}
+.mini-block pre{max-height:120px;margin:0;padding:8px;font-size:12px;line-height:1.4;background:#101218;border-radius:8px}
+.mini-tech{font-size:12px;color:var(--muted)}
+.mini-chevron{color:var(--faint);flex:none}
+.mini-agent-cards{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;overflow:auto;min-height:0}
+.mini-card{position:relative;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--surface);display:flex;flex-direction:column;gap:4px}
+.mini-card-top{display:flex;align-items:center;gap:8px}.mini-card-top b{flex:1}
+.mini-card-muted{opacity:.72;border-style:dashed}
+.mini-wide{width:100%}
+.mini-settings-page{gap:4px}
+.mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 10px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;text-align:left}
+.mini-settings-row span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.mini-settings-row b{font-size:13.5px}.mini-settings-row small{font-size:11.5px}
+.mini-notices{flex:none}
+.mini-notices [role=alert]{overflow-wrap:anywhere;border-left:3px solid var(--bad);padding:6px 8px;margin:0;background:var(--surface);font-size:12.5px}
+.mini-empty{margin:4px 0;color:var(--muted);font-size:12.5px}
+.mini-add-form{border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:8px}
+.mini-add-form label{margin-bottom:6px;font-size:12.5px}
+.mini-actions{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.mini-menu{position:absolute;right:8px;top:34px;z-index:5;display:flex;flex-direction:column;gap:2px;min-width:160px;padding:4px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--sidebar);box-shadow:0 8px 24px #0008}
+.mini-menu button{justify-content:flex-start;width:100%;min-height:28px;font-size:12.5px}
+.mini-resize{position:absolute;right:2px;bottom:2px;width:14px;height:14px;cursor:nwse-resize;border-right:2px solid var(--faint);border-bottom:2px solid var(--faint);opacity:.7}
+.mini-dot{font-size:11.5px;font-weight:600}
+.mini-dot.ok{color:var(--ok)}.mini-dot.run{color:var(--run)}.mini-dot.warn{color:var(--warn)}.mini-dot.bad{color:var(--bad)}
+@keyframes mini-page-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){
+ .mini-switch.on .mini-switch-track{box-shadow:none}
+ .transfer-mini .mini-page{animation:none}
+ .mini-switch-track,.mini-switch-track i{transition:none}
+}
 .transfer-mini .mini-project{font-size:12px;margin:8px 0}
 .transfer-mini .mini-state{font-size:16px;margin:6px 0}
 .transfer-mini .mini-actions{gap:6px;margin:8px 0}

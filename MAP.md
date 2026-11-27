@@ -2,6 +2,12 @@
 
 Обновлено: **2026-11-27**.
 
+### 🟡 UI-рефактор мини-пульта — 2026-11-27
+- 🎯 Страницы `home` / `history` / `agents` / `settings(+subs)` вместо overlay. Макеты: home (чипы+switch+работа+nav), история (expand+copy, ID в details), агенты (карточки+Codex stub), настройки (5 разделов).
+- 📁 `UI_PLAN.md`; `TransferMini.tsx` + `style.css` (soft glow toggle, `prefers-reduced-motion`); `transfer_mode_prefs.py` — запоминание автоотправки/автовозврата между запусками без ослабления gates; history store + `request_text`/`title`/`delivery`.
+- 🚫 Крестик с home убран; клики по `.mini-page`/карточкам не стартуют drag/autohide; привязки/extension/host/pin/транспорт не менялись. Pinterest: только мета (403), стиль из макетов + soft glow.
+- 🧪 TransferMini 14 PASS; `test_transfer_mode_prefs` + multi_agent 19 PASS; build `index-BizHfiO5.js`. Checkpoint `9827a0f`. Нужен рестарт Bridge для новой сборки.
+
 ### Перепривязка GPT через расширение 0.1.7 — 2026-11-27
 
 - «Подключить этот чат» берёт pin из URL активной вкладки. Native-host обновляет конфиг и отзывает старую аренду наблюдения. Расширение сохраняет новый выбор, затем начинает наблюдение с новой границей истории.

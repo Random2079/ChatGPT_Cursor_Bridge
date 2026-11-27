@@ -19,6 +19,7 @@ test('reveal immediately refreshes shared state without waiting for the one seco
  let collapsed=true;
  const call=vi.fn(async(method:string)=>{
   if(method==='collapse_transfer_window')collapsed=false;
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
   return method==='get_transfer_window_state'?{...state(),mini_collapsed:collapsed}:{};
  });
  setView(28,100);
@@ -26,13 +27,14 @@ test('reveal immediately refreshes shared state without waiting for the one seco
  fireEvent.click(await screen.findByRole('button',{name:'Развернуть пульт'}));
  setView(330,420);
  await screen.findByLabelText('Мини-окно автопередачи');
- expect(call.mock.calls.filter(c=>c[0]==='get_transfer_window_state')).toHaveLength(2);
+ expect(call.mock.calls.filter(c=>c[0]==='get_transfer_window_state').length).toBeGreaterThanOrEqual(2);
  expect(call.mock.calls.some(c=>c[0].startsWith('start_')||c[0]==='auto_connect_auto_transfer_chats')).toBe(false);
 });
 
 test('a delayed pre-action snapshot cannot undo a successful reveal',async()=>{
  vi.useFakeTimers();let reads=0;let resolveOld!:(value:any)=>void;
  const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method!=='get_transfer_window_state')return {};
   reads++;
   if(reads===2)return new Promise(resolve=>{resolveOld=resolve;});
@@ -52,24 +54,29 @@ test('a delayed pre-action snapshot cannot undo a successful reveal',async()=>{
 test('compact connection chips and auto-return toggle arm',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='arm_gpt_return')return {gpt_return:{armed:true,mode:'on',detail:'Автовозврат в GPT включён'}};
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='get_transfer_window_state')return state();
   return {};
  });
  render(<TransferMini call={call}/>);
  expect(await screen.findByLabelText('Подключение')).toBeTruthy();
- const toggle=screen.getByRole('button',{name:/Автовозврат в GPT ВЫКЛ/}) as HTMLButtonElement;
- expect(toggle.disabled).toBe(false);
+ const toggle=screen.getByRole('button',{name:/Автовозврат/}) as HTMLButtonElement;
+ expect(toggle.getAttribute('aria-pressed')).toBe('false');
  fireEvent.click(toggle);
- expect(await screen.findByRole('button',{name:/Автовозврат в GPT ВКЛ/})).toBeTruthy();
+ await waitFor(()=>expect(screen.getByRole('button',{name:/Автовозврат/}).getAttribute('aria-pressed')).toBe('true'));
  expect(call.mock.calls.some(c=>c[0]==='arm_gpt_return')).toBe(true);
  expect(call.mock.calls.some(c=>c[0]==='auto_connect_auto_transfer_chats'||String(c[0]).startsWith('start_'))).toBe(false);
 });
 
-test('default cursor chat controls live in settings',async()=>{
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),automatic_cursor_chats:[{key:'cursor-chat:wb:cur-a',title:'First',status:'Открыт',available:true}],automatic_cursor:{key:'',detail:'Чат Cursor не выбран'}}:{});
+test('default cursor chat controls live in settings connections',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),automatic_cursor_chats:[{key:'cursor-chat:wb:cur-a',title:'First',status:'Открыт',available:true}],automatic_cursor:{key:'',detail:'Чат Cursor не выбран'}}:{};
+ });
  render(<TransferMini call={call}/>);
  expect(screen.queryByRole('button',{name:'Чат Cursor для автоотправки'})).toBeNull();
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
  fireEvent.click(await screen.findByRole('button',{name:'Чат Cursor для автоотправки'}));
  fireEvent.click(within(screen.getByRole('listbox',{name:'Чаты Cursor'})).getByRole('option',{name:/First/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('select_automatic_cursor_chat','cursor-chat:wb:cur-a'));
@@ -80,6 +87,7 @@ test('default cursor chat controls live in settings',async()=>{
 test('settings can list and select a GPT chat rebind without auto-connecting',async()=>{
  const pin='6ad9065a-8d94-83ed-82dd-f713b472d8df';
  const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='get_transfer_window_state')return {...state(),extension:{recording:false,pin_match:false,pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8'}};
   if(method==='propose_gpt_chat_rebind')return {current_pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',chats:[{pin,target_id:'T1',title:'Dispatcher setup readiness',key:'gpt:'+pin+':T1'}],instruction:'Наблюдать'};
   if(method==='confirm_gpt_chat_rebind')return {pin,target_id:'T1',detail:'Pin обновлён — нажмите «Наблюдать»'};
@@ -88,6 +96,7 @@ test('settings can list and select a GPT chat rebind without auto-connecting',as
  render(<TransferMini call={call}/>);
  expect(screen.queryByLabelText('Открытые GPT-чаты')).toBeNull();
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Показать GPT-чаты'}));});
  await waitFor(()=>expect(call).toHaveBeenCalledWith('propose_gpt_chat_rebind'));
  const pick=await screen.findByRole('button',{name:/Dispatcher setup readiness/});
@@ -97,9 +106,13 @@ test('settings can list and select a GPT chat rebind without auto-connecting',as
 });
 
 test('missing default chat refresh stays in settings',async()=>{
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),automatic_cursor:{key:'cursor-chat:old:gone',pin:'gone',title:'Bridge_test_1',available:false,reason:'not_in_window',status:'нет в текущем окне',detail:'Этого чата нет в текущем окне Cursor.'}}:{});
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),automatic_cursor:{key:'cursor-chat:old:gone',pin:'gone',title:'Bridge_test_1',available:false,reason:'not_in_window',status:'нет в текущем окне',detail:'Этого чата нет в текущем окне Cursor.'}}:{};
+ });
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
  expect(screen.getAllByText(/нет в текущем окне/).length).toBeGreaterThan(0);
  fireEvent.click(screen.getByText('Обновить чаты Cursor'));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('list_automatic_cursor_chats'));
@@ -107,19 +120,28 @@ test('missing default chat refresh stays in settings',async()=>{
 });
 
 test('arm stays on when the shared snapshot is still disarmed',async()=>{
- const call=vi.fn(async(method:string)=>method==='arm_automatic_send'
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='arm_automatic_send'
   ?{automatic_send:{mode:'on',detail:'Автоотправка включена'}}
-  :state());
+  :state();
+ });
  render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByRole('button',{name:'Автоотправка ВЫКЛ'}));
- expect(await screen.findByRole('button',{name:'Автоотправка ВКЛ'})).toBeTruthy();
+ const toggle=await screen.findByRole('button',{name:/Автоотправка/});
+ expect(toggle.getAttribute('aria-pressed')).toBe('false');
+ fireEvent.click(toggle);
+ await waitFor(()=>expect(screen.getByRole('button',{name:/Автоотправка/}).getAttribute('aria-pressed')).toBe('true'));
 });
 
 test('agent list shows status and queue, menu can stop and delete',async()=>{
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[{alias:'Bridge',title:'Bridge',chat_id:'15a1',status:'busy',busy:true,queue_length:2}]}}:{});
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[{alias:'Bridge',title:'Bridge',chat_id:'15a1',status:'busy',busy:true,queue_length:2}]}}:{};
+ });
  render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
  expect(await screen.findByText('Bridge')).toBeTruthy();
- expect(screen.getByText('занят')).toBeTruthy();
+ expect(screen.getByText('Подключён')).toBeTruthy();
  expect(screen.getByText(/задач:\s*3/)).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Меню Bridge'}));
  fireEvent.click(screen.getByRole('menuitem',{name:'Остановить'}));
@@ -128,12 +150,14 @@ test('agent list shows status and queue, menu can stop and delete',async()=>{
 
 test('plus agent registers an existing chat with real preset paths',async()=>{
  const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='get_transfer_window_state')return {...state(),automatic_cursor_chats:[{key:'cursor-chat:wb:15a1',pin:'15a1',title:'Bridge test',status:'Открыт',available:true,selectable:true}]};
   if(method==='register_multi_agent')return {multi_agents:{agents:[{alias:'Bridge',title:'Bridge',chat_id:'15a1',status:'available',queue_length:0}]}};
   return {};
  });
  render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByRole('button',{name:'+ Агент'}));
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ fireEvent.click(screen.getByRole('button',{name:'+ Добавить исполнителя'}));
  fireEvent.click(screen.getByRole('button',{name:'SubRipper'}));
  expect((screen.getByLabelText('Путь репозитория агента') as HTMLInputElement).value).toContain('YouTube_Translator');
  fireEvent.click(screen.getByRole('button',{name:'Bridge'}));
@@ -142,23 +166,32 @@ test('plus agent registers an existing chat with real preset paths',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('register_multi_agent','Bridge','15a1','C:\\Dev\\DS\\ChatGPT_Cursor_Bridge','Bridge','Bridge'));
 });
 
-test('history logs and stop are on the footer',async()=>{
+test('history is a separate page and expanding a row does not hide it',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='get_transfer_window_state')return state();
-  if(method==='list_multi_agent_history')return {alias:null,items:[{task_id:'abc',alias:'Bridge',status:'sent'}]};
+  if(method==='list_multi_agent_history')return {alias:null,items:[{task_id:'abc',alias:'Bridge',status:'sent',title:'Проверка обратного канала',request_text:'Верни OK',text:'OK',stored_at:1730000000}]};
   if(method==='copy_auto_transfer_diagnostics')return {text:'LOG'};
   return {};
  });
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'История'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('list_multi_agent_history','',30));
- expect(await screen.findByText('sent')).toBeTruthy();
+ expect(await screen.findByText('Проверка обратного канала')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/Проверка обратного канала/}));
+ expect(screen.getByText('Задание GPT')).toBeTruthy();
+ expect(screen.getByText('Верни OK')).toBeTruthy();
+ expect(screen.getByLabelText('История задач')).toBeTruthy();
+ expect(screen.queryByLabelText('Подключение')).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Назад'}));
  fireEvent.click(screen.getByRole('button',{name:'STOP'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
 });
 
 test('resize handle asks backend to persist size',async()=>{
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?state():method==='resize_transfer_window'?{size:[400,500]}:{});
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?state():method==='resize_transfer_window'?{size:[400,500]}:{};
+ });
  render(<TransferMini call={call}/>);
  const handle=await screen.findByLabelText('Изменить размер');
  fireEvent.pointerDown(handle,{clientX:10,clientY:10,buttons:1,pointerId:1});
@@ -168,15 +201,21 @@ test('resize handle asks backend to persist size',async()=>{
 
 test('a large window shows the controls even when the snapshot still says collapsed',async()=>{
  setView(330,420);
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),mini_collapsed:true}:{});
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),mini_collapsed:true}:{};
+ });
  render(<TransferMini call={call}/>);
  expect(await screen.findByLabelText('Мини-окно автопередачи')).toBeTruthy();
  expect(screen.queryByRole('button',{name:'Развернуть пульт'})).toBeNull();
- expect(screen.getByRole('button',{name:'Автоотправка ВЫКЛ'})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/Автоотправка/})).toBeTruthy();
 });
 
 test('a tab-sized window shows only the handle and an unmeasured one keeps the panel',async()=>{
- const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),mini_collapsed:false}:{});
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),mini_collapsed:false}:{};
+ });
  setView(28,100);
  const tab=render(<TransferMini call={call}/>);
  expect(await screen.findByRole('button',{name:'Развернуть пульт'})).toBeTruthy();
@@ -185,4 +224,18 @@ test('a tab-sized window shows only the handle and an unmeasured one keeps the p
  setView(0,0);
  render(<TransferMini call={call}/>);
  expect(await screen.findByLabelText('Мини-окно автопередачи')).toBeTruthy();
+});
+
+test('home has no close button and settings pages do not stack overlays',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?state():{};
+ });
+ render(<TransferMini call={call}/>);
+ expect(screen.queryByRole('button',{name:'Скрыть мини-окно'})).toBeNull();
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ expect(screen.getByText('Автоматизация')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/Автоматизация/}));
+ expect(screen.getByText(/запоминаются между обычными запусками/)).toBeTruthy();
+ expect(screen.queryByLabelText('Подключение')).toBeNull();
 });

@@ -34,8 +34,8 @@
 
 ## Порядок
 
-1. Checkpoint git текущего транспорта
-2. Компоновка + навигация
-3. История + настройки (подключения уже есть)
-4. CSS polish / motion
-5. Vitest + build + короткий отчёт в GPT
+1. ✅ Checkpoint `9827a0f` (транспорт WIP)
+2. ✅ Компоновка + навигация (`page` shell)
+3. ✅ История + настройки (5 подразделов) + prefs режимов
+4. ✅ CSS polish / soft glow toggle / reduced-motion
+5. 🟡 Vitest PASS → build → отчёт в GPT; ручная приёмка в живом мини
