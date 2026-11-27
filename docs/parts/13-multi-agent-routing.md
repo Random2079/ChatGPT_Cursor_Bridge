@@ -8,18 +8,23 @@ GPT обращается к нескольким агентам Cursor по `tar
 `<<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>>`. Без `target` поведение прежнее:
 дефолтный `AutomaticCursor`.
 
-Зарегистрированный исполнитель может быть `cursor` или `codex`. Codex запускается
-официальным `codex exec --approve-for-me` через текущий ChatGPT login, в рабочей
-папке выбранного репозитория. API key Bridge не использует. Его готовый ответ сразу
-попадает в существующую durable очередь автовозврата GPT; Cursor по-прежнему ждёт
-ответ в закреплённом чате.
+Зарегистрированный исполнитель может быть `cursor`, `codex`, `worker` или `worker_ai`.
+Codex запускается официальным `codex exec --approve-for-me` через текущий ChatGPT login,
+в рабочей папке выбранного репозитория. API key Bridge не использует.
+
+Локальный Worker (`worker` / `worker_ai`) не использует Cursor DOM и не вызывает shell:
+только `read_file` / `write_file` / `edit_file` внутри выбранной папки, с журналом и
+откатом. `worker` принимает структурированный `WORKER_DIRECT` JSON; `worker_ai` —
+`WORKER_AI` текст через локальный Ollama `qwen3:4b-instruct` и те же инструменты.
+Готовый ответ сразу попадает в существующую durable очередь автовозврата GPT; Cursor
+по-прежнему ждёт ответ в закреплённом чате.
 
 ## Реестр
 
 Файл `state/multi_agent/agents.json`:
 
 - `alias` — уникальный ключ маршрута
-- `executor` — `cursor` (по умолчанию) или `codex`
+- `executor` — `cursor` (по умолчанию), `codex`, `worker` или `worker_ai`
 - `title`, `repo`, `chat_id`, `project_id`
 - Один Cursor chat ID — не больше чем у одного агента
 

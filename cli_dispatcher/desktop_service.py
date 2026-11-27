@@ -1415,24 +1415,35 @@ class DesktopService:
         from cli_dispatcher.automatic_cursor import open_cursor_chat
         from cli_dispatcher.multi_agent import MultiAgentHub
         from cli_dispatcher.codex_executor import CodexAutomaticExecutor
+        from cli_dispatcher.worker_executor import WorkerAutomaticExecutor
 
         codex = CodexAutomaticExecutor(self.data_dir / 'multi_agent' / 'codex_sessions.json')
         self._codex_auto_executor = codex
+        worker = WorkerAutomaticExecutor(self.data_dir / 'multi_agent' / 'worker_journal')
+        self._worker_auto_executor = worker
 
         def list_chats():
             return self._automatic().refresh_list()
 
         def deliver(task):
-            if getattr(task, 'executor', 'cursor') == 'codex':
+            executor = getattr(task, 'executor', 'cursor')
+            if executor == 'codex':
                 return self._deliver_codex_task(task)
+            if executor in ('worker', 'worker_ai'):
+                return self._deliver_worker_task(task)
             return self._deliver_multi_agent_task(task)
+
+        def probe_executor(agent):
+            if getattr(agent, 'executor', '') in ('worker', 'worker_ai'):
+                return worker.probe(agent)
+            return codex.probe(agent)
 
         hub = MultiAgentHub(
             self.data_dir / 'multi_agent',
             list_chats=list_chats,
             deliver=deliver,
             open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
-            probe_executor=codex.probe,
+            probe_executor=probe_executor,
         )
 
         def _on_lane_done(reports):
@@ -1469,6 +1480,23 @@ class DesktopService:
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
+        return executor.run(task, should_stop=should_stop)
+
+    def _deliver_worker_task(self, task):
+        """Run one targeted task through local Direct Worker or Ollama Worker AI."""
+        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
+        if stopped() or status().get('mode') not in ('once', 'on'):
+            return dict(status='stopped', text='')
+        permit = claim()
+        if permit is None or not redeem(permit):
+            return dict(status='disarmed', text='')
+        hub = self._multi_agent()
+        lane = hub._lanes.get(task.alias)
+        should_stop = lambda: (
+            stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
+        executor = getattr(self, '_worker_auto_executor', None)
+        if executor is None:
+            return dict(status='error', text='', detail='worker_executor_missing')
         return executor.run(task, should_stop=should_stop)
 
     def _deliver_multi_agent_task(self, task):
@@ -2232,6 +2260,19 @@ class DesktopService:
         agent = self._multi_agent().register(
             alias=alias, repo=repo, title=title or alias,
             project_id=project_id or alias, executor='codex')
+        view = self.automatic_cursor_view(refresh=False)
+        view['registered'] = agent
+        return view
+
+    def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
+        """Register a local Worker lane. mode=direct|ai. Never touches real Cursor DOM."""
+        executor = 'worker_ai' if str(mode or 'direct').lower() in ('ai', 'worker_ai', 'ollama') else 'worker'
+        root = Path(repo)
+        if not root.is_dir():
+            raise ValueError('Папка проекта Worker не найдена')
+        agent = self._multi_agent().register(
+            alias=alias, repo=str(root.resolve()), title=title or alias,
+            project_id=project_id or alias, executor=executor)
         view = self.automatic_cursor_view(refresh=False)
         view['registered'] = agent
         return view
@@ -3594,6 +3635,9 @@ class DesktopApi:
 
     def register_codex_agent(self, alias, repo, title='', project_id=''):
         return self._call('register_codex_agent', alias, repo, title, project_id)
+
+    def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
+        return self._call('register_worker_agent', alias, repo, title, project_id, mode)
 
     def unregister_multi_agent(self, alias):
         return self._call('unregister_multi_agent', alias)

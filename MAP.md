@@ -2,6 +2,12 @@
 
 Обновлено: **2026-11-28**.
 
+### 🟡 Local Worker executor (Direct + Ollama) — 2026-11-28
+- 🎯 Checkpoint до слоя: `69f9af9`. Новый локальный исполнитель в существующем multi-agent транспорте: `worker` (Direct) и `worker_ai` (Qwen3:4b-instruct через Ollama). Без shell и без платных API.
+- 📁 `cli_dispatcher/bridge_worker.py` — пути/аргументы/контент, journal+rollback, dedupe мутаций; `worker_executor.py` — lane; wiring в `multi_agent` / `desktop_service` (`register_worker_agent`).
+- 🧪 Isolated Direct cycle + 5 safety + rollback/dedupe/STOP + AI mock: `tests/test_bridge_worker.py`, `tests/test_worker_executor.py`; вместе с multi-agent **34 PASS**. Реальные проекты не трогали.
+- ⬜ Живой Ollama smoke (если установлен) и live GPT→Worker→GPT — после commit/рестарта Bridge.
+
 ### ✅ Connection / catalog stability — 2026-11-28
 - 🎯 GPT-каталог: merge open+sidebar+saved, dedup, availability, single-flight refresh. Cursor: `desktop-cdp` ≠ CLI/ACP; `:9226` down → `desktop_cdp_unsupported` без restart-loop. CLI sessions из `~/.cursor/chats`; resume fail-closed. Multi-agent: per-lane workers + раздельный probe Codex/Cursor; UI source/reason.
 - 🧪 Offline: catalog/CLI/isolation + regression PASS; Vitest 106; build/CSS OK. Live: GPT `:9222` OK; Cursor 3.32.10 без `:9226`; ACP init+load fail-closed; Bridge restart 16000→26360 без закрытия Cursor; inbox counts неизменны, journal clear. Codex не запускали.

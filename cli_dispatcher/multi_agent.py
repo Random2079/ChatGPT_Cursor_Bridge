@@ -21,6 +21,8 @@ ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
 CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 TARGET_LINE = re.compile(r'(?ai)^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$')
 STATUSES = ('available', 'busy', 'queued', 'unavailable', 'error')
+# Executors that never touch Cursor DOM / CDP send.
+LOCAL_EXECUTORS = frozenset({'codex', 'worker', 'worker_ai'})
 
 
 def sha(text: str) -> str:
@@ -118,7 +120,7 @@ class AgentRegistry:
     def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor'):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
-        if executor not in ('cursor', 'codex'):
+        if executor not in ('cursor', 'codex', 'worker', 'worker_ai'):
             raise ValueError('Неизвестный исполнитель')
         if executor == 'cursor':
             if not isinstance(chat_id, str) or not CHAT.fullmatch(chat_id) or chat_id.startswith('bc-'):
@@ -126,7 +128,7 @@ class AgentRegistry:
             if chat_id == 'empty-state-draft':
                 raise ValueError('Черновик нового чата нельзя привязать')
         elif chat_id not in ('', None):
-            raise ValueError('Codex не использует Cursor chat ID')
+            raise ValueError('Локальный исполнитель не использует Cursor chat ID')
         chat_id = str(chat_id or '')
         if not isinstance(repo, str) or not repo.strip():
             raise ValueError('Нужен путь репозитория')
@@ -481,20 +483,25 @@ class MultiAgentHub:
         return self._cache_probe('cursor', dict(ok=True, chats=chats, error='', unavailable_reason=None))
 
     def _probe_codex_agent(self, agent: AgentRecord) -> dict:
+        return self._probe_local_agent(agent)
+
+    def _probe_local_agent(self, agent: AgentRecord) -> dict:
         try:
             probe = self.probe_executor(agent) if callable(self.probe_executor) else {}
         except Exception as exc:
             probe = dict(available=False, detail=type(exc).__name__)
+        ready = agent.executor + '_ready'
+        missing = agent.executor + '_unavailable'
         payload = dict(
             ok=probe.get('available') is True,
             available=probe.get('available') is True,
             detail=str(probe.get('detail') or (
-                'codex_ready' if probe.get('available') is True else 'codex_unavailable')),
+                ready if probe.get('available') is True else missing)),
             unavailable_reason=None if probe.get('available') is True else str(
-                probe.get('detail') or 'codex_unavailable'),
+                probe.get('detail') or missing),
         )
-        # Cache per alias so one Codex probe failure does not poison another.
-        return self._cache_probe('codex:' + agent.alias, payload)
+        # Cache per executor+alias so one local probe failure does not poison another.
+        return self._cache_probe(agent.executor + ':' + agent.alias, payload)
 
     def _lane(self, agent: AgentRecord) -> AgentLane:
         with self._lock:
@@ -544,18 +551,19 @@ class MultiAgentHub:
         rows = []
         with self._lock:
             lanes = list(self._lanes.values())
-        need_cursor = any(lane.agent.executor != 'codex' for lane in lanes)
+        need_cursor = any(lane.agent.executor not in LOCAL_EXECUTORS for lane in lanes)
         cursor_probe = self._probe_cursor_chats() if need_cursor else dict(
             ok=True, chats=[], error='', checked_at_ms=int(time.time() * 1000), source='cursor')
         chats = list(cursor_probe.get('chats') or [])
         chat_error = '' if cursor_probe.get('ok') else str(cursor_probe.get('error') or 'cdp_down')
         for lane in sorted(lanes, key=lambda item: item.agent.alias):
-            if lane.agent.executor == 'codex':
-                probe = self._probe_codex_agent(lane.agent)
+            if lane.agent.executor in LOCAL_EXECUTORS:
+                probe = self._probe_local_agent(lane.agent)
                 availability = 'available' if probe.get('available') is True else 'unavailable'
                 detail = str(probe.get('detail') or (
-                    'codex_ready' if availability == 'available' else 'codex_unavailable'))
-                source = 'codex'
+                    lane.agent.executor + '_ready' if availability == 'available'
+                    else lane.agent.executor + '_unavailable'))
+                source = lane.agent.executor
                 checked_at_ms = int(probe.get('checked_at_ms') or 0)
                 unavailable_reason = probe.get('unavailable_reason')
             else:
@@ -569,7 +577,7 @@ class MultiAgentHub:
             status = lane.status(
                 chat_available=(availability == 'available'),
                 chat_error=(detail if availability == 'error' else (chat_error or ''))
-                if lane.agent.executor != 'codex' else '',
+                if lane.agent.executor not in LOCAL_EXECUTORS else '',
             )
             if availability == 'needs_open' and status == 'unavailable':
                 # Openable but not proven mounted — still unavailable for Send.
@@ -760,13 +768,13 @@ class MultiAgentHub:
             self.contexts.note_result(task.project_id, task.task_id, 'stopped')
             return dict(ok=False, result='stopped', task=payload)
         rows = []
-        if task.executor == 'codex':
+        if task.executor in LOCAL_EXECUTORS:
             try:
                 probe = self.probe_executor(lane.agent) if callable(self.probe_executor) else {}
             except Exception as exc:
                 probe = dict(available=False, detail=type(exc).__name__)
             availability = 'available' if probe.get('available') is True else 'unavailable'
-            detail = str(probe.get('detail') or 'codex_unavailable')
+            detail = str(probe.get('detail') or (task.executor + '_unavailable'))
         else:
             try:
                 rows = list(self.list_chats()) if callable(self.list_chats) else []
