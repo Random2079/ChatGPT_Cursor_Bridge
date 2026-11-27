@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -276,3 +278,77 @@ def test_results_survive_clipboard_overwrite(hub, tmp_path):
     assert clipboard not in json.dumps(a) and clipboard not in json.dumps(b)
     assert (tmp_path / 'multi' / 'results' / 'proj-a' / f'{ids[0]}.json').is_file()
     assert (tmp_path / 'multi' / 'results' / 'proj-b' / f'{ids[1]}.json').is_file()
+
+
+def test_async_lane_b_finishes_while_a_holds(tmp_path):
+    """Stalled agent A must not head-of-line-block agent B."""
+    hold = threading.Event()
+    finished = []
+
+    def list_chats():
+        return [row('chat-a'), row('chat-b')]
+
+    def deliver(item):
+        if item.alias == 'alpha':
+            hold.wait(timeout=2)
+            finished.append('alpha')
+            return 'sent'
+        finished.append('beta')
+        return 'sent'
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=list_chats, deliver=deliver)
+    hub.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'a'), project_id='pa')
+    hub.register(alias='beta', chat_id='chat-b', repo=str(tmp_path / 'b'), project_id='pb')
+    assert hub.route(parse_addressed_command(task('alpha', 'Hold', 'a')), source_id='a')['ok']
+    assert hub.route(parse_addressed_command(task('beta', 'Fast', 'b')), source_id='b')['ok']
+    started = hub.process_ready(wait=False)
+    assert started == []
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'beta' not in finished:
+        time.sleep(0.02)
+    assert 'beta' in finished
+    assert 'alpha' not in finished
+    hold.set()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'alpha' not in finished:
+        time.sleep(0.02)
+    assert 'alpha' in finished
+    reports = []
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and {item['task']['alias'] for item in reports} != {'alpha', 'beta'}:
+        reports.extend(hub.drain_completions())
+        time.sleep(0.02)
+    assert {item['task']['alias'] for item in reports} == {'alpha', 'beta'}
+
+
+def test_cursor_probe_failure_does_not_zero_codex(tmp_path):
+    def list_chats():
+        raise RuntimeError('cdp_down')
+
+    def probe(agent):
+        return dict(available=True, detail='chatgpt_login')
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=list_chats, probe_executor=probe)
+    hub.register(alias='cursor', chat_id='chat-a', repo=str(tmp_path / 'c'), project_id='pc')
+    hub.register(alias='codex', chat_id='', repo=str(tmp_path / 'x'), project_id='px', executor='codex')
+    snap = hub.snapshot()
+    by_alias = {agent['alias']: agent for agent in snap['agents']}
+    assert by_alias['cursor']['availability'] == 'unavailable'
+    assert by_alias['cursor']['source'] == 'desktop-cdp'
+    assert by_alias['codex']['availability'] == 'available'
+    assert by_alias['codex']['source'] == 'codex'
+    assert by_alias['codex']['checked_at_ms']
+
+
+def test_per_agent_stop_and_global_stop_no_redelivery(hub):
+    router, sends, _ = hub
+    assert router.route(parse_addressed_command(task('alpha', 'A', 's1')), source_id='s1')['ok']
+    assert router.route(parse_addressed_command(task('beta', 'B', 's2')), source_id='s2')['ok']
+    router.stop_agent('alpha')
+    reports = router.process_ready()
+    assert {item['task']['alias'] for item in reports} == {'beta'}
+    assert [item.alias for item in sends] == ['beta']
+    router.stop_all()
+    assert router.route(parse_addressed_command(task('beta', 'Again', 's3')), source_id='s3')['result'] == 'stopped'
+    assert router.process_ready() == []
+    assert [item.alias for item in sends] == ['beta']

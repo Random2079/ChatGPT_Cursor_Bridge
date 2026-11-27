@@ -439,8 +439,62 @@ class MultiAgentHub:
         self._lanes: dict[str, AgentLane] = {}
         self._lock = threading.RLock()
         self.global_stop = threading.Event()
+        # Per-executor probe/cache: Cursor CDP failure must not wipe Codex (and vice versa).
+        self._probe_cache: dict[str, dict] = {}
+        self._probe_lock = threading.RLock()
+        self._completion_callbacks: list = []
+        self._worker_reports: list[dict] = []
+        self._worker_reports_lock = threading.Lock()
         for agent in self.registry.list():
             self._lane(self.registry.get(agent['alias']))
+
+    def on_completion(self, callback) -> None:
+        """Register inbox/result/gpt_return callback for async lane completions."""
+        if callable(callback):
+            self._completion_callbacks.append(callback)
+
+    def _emit_completion(self, reports: list[dict]) -> None:
+        if not reports:
+            return
+        for callback in list(self._completion_callbacks):
+            try:
+                callback(reports)
+            except Exception:
+                pass
+
+    def _cache_probe(self, executor: str, payload: dict) -> dict:
+        stamped = dict(payload)
+        stamped.setdefault('checked_at_ms', int(time.time() * 1000))
+        stamped.setdefault('source', executor)
+        with self._probe_lock:
+            self._probe_cache[executor] = stamped
+        return stamped
+
+    def _probe_cursor_chats(self) -> dict:
+        try:
+            chats = list(self.list_chats()) if callable(self.list_chats) else []
+        except Exception as exc:
+            return self._cache_probe('cursor', dict(
+                ok=False, chats=[], error=type(exc).__name__,
+                unavailable_reason=type(exc).__name__,
+            ))
+        return self._cache_probe('cursor', dict(ok=True, chats=chats, error='', unavailable_reason=None))
+
+    def _probe_codex_agent(self, agent: AgentRecord) -> dict:
+        try:
+            probe = self.probe_executor(agent) if callable(self.probe_executor) else {}
+        except Exception as exc:
+            probe = dict(available=False, detail=type(exc).__name__)
+        payload = dict(
+            ok=probe.get('available') is True,
+            available=probe.get('available') is True,
+            detail=str(probe.get('detail') or (
+                'codex_ready' if probe.get('available') is True else 'codex_unavailable')),
+            unavailable_reason=None if probe.get('available') is True else str(
+                probe.get('detail') or 'codex_unavailable'),
+        )
+        # Cache per alias so one Codex probe failure does not poison another.
+        return self._cache_probe('codex:' + agent.alias, payload)
 
     def _lane(self, agent: AgentRecord) -> AgentLane:
         with self._lock:
@@ -488,25 +542,30 @@ class MultiAgentHub:
 
     def snapshot(self):
         rows = []
-        try:
-            chats = list(self.list_chats()) if callable(self.list_chats) else []
-        except Exception as exc:
-            chats = []
-            chat_error = type(exc).__name__
-        else:
-            chat_error = ''
         with self._lock:
             lanes = list(self._lanes.values())
+        need_cursor = any(lane.agent.executor != 'codex' for lane in lanes)
+        cursor_probe = self._probe_cursor_chats() if need_cursor else dict(
+            ok=True, chats=[], error='', checked_at_ms=int(time.time() * 1000), source='cursor')
+        chats = list(cursor_probe.get('chats') or [])
+        chat_error = '' if cursor_probe.get('ok') else str(cursor_probe.get('error') or 'cdp_down')
         for lane in sorted(lanes, key=lambda item: item.agent.alias):
             if lane.agent.executor == 'codex':
-                try:
-                    probe = self.probe_executor(lane.agent) if callable(self.probe_executor) else {}
-                except Exception as exc:
-                    probe = dict(available=False, detail=type(exc).__name__)
+                probe = self._probe_codex_agent(lane.agent)
                 availability = 'available' if probe.get('available') is True else 'unavailable'
-                detail = str(probe.get('detail') or ('codex_ready' if availability == 'available' else 'codex_unavailable'))
+                detail = str(probe.get('detail') or (
+                    'codex_ready' if availability == 'available' else 'codex_unavailable'))
+                source = 'codex'
+                checked_at_ms = int(probe.get('checked_at_ms') or 0)
+                unavailable_reason = probe.get('unavailable_reason')
             else:
-                availability, detail = ('unavailable', chat_error or 'cdp_down') if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
+                availability, detail = (
+                    ('unavailable', chat_error or 'cdp_down')
+                    if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
+                )
+                source = 'desktop-cdp'
+                checked_at_ms = int(cursor_probe.get('checked_at_ms') or 0)
+                unavailable_reason = None if availability == 'available' else detail
             status = lane.status(
                 chat_available=(availability == 'available'),
                 chat_error=(detail if availability == 'error' else (chat_error or ''))
@@ -523,9 +582,17 @@ class MultiAgentHub:
                 availability=availability,
                 detail=detail or lane.last_error,
                 stopped=lane.stop.is_set(),
+                source=source,
+                checked_at_ms=checked_at_ms,
+                unavailable_reason=unavailable_reason,
+                stale=False,
             ))
-        return dict(agents=rows, global_stop=self.global_stop.is_set(),
-                    default_alias=self.registry.default_alias)
+        return dict(
+            agents=rows,
+            global_stop=self.global_stop.is_set(),
+            default_alias=self.registry.default_alias,
+            probes=dict(self._probe_cache),
+        )
 
     def activity_snapshot(self):
         """Fast in-memory activity read; never probes Cursor or starts an agent."""
@@ -608,13 +675,27 @@ class MultiAgentHub:
         return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
                     project_id=agent.project_id, chat_id=agent.chat_id)
 
-    def process_ready(self, *, max_tasks=8) -> list[dict]:
-        """Run at most one task per ready lane. Busy lanes do not block others."""
-        reports = []
+    def drain_completions(self) -> list[dict]:
+        """Take finished async lane reports without starting new work."""
+        with self._worker_reports_lock:
+            reports = list(self._worker_reports)
+            self._worker_reports.clear()
+        return reports
+
+    def process_ready(self, *, max_tasks=8, wait: bool = True, join_timeout: float | None = None) -> list[dict]:
+        """Start at most one turn per ready lane.
+
+        wait=True keeps the historical synchronous API used by offline tests.
+        wait=False starts bounded per-lane workers so a stalled Cursor/CLI turn
+        cannot head-of-line-block another executor or the polling loop.
+        """
+        finished = self.drain_completions()
+        workers: list[threading.Thread] = []
+        started = 0
         with self._lock:
             aliases = list(self._lanes.keys())
         for alias in aliases:
-            if len(reports) >= max_tasks:
+            if started >= max_tasks:
                 break
             if self.global_stop.is_set():
                 break
@@ -624,8 +705,40 @@ class MultiAgentHub:
             task = lane.take()
             if task is None:
                 continue
-            reports.append(self._run_task(lane, task))
-        return reports
+            started += 1
+            if wait:
+                finished.append(self._run_task(lane, task))
+            else:
+                workers.append(self._spawn_lane_worker(lane, task))
+        if wait:
+            return finished
+        if join_timeout is not None and workers:
+            deadline = time.monotonic() + max(0.0, float(join_timeout))
+            for worker in workers:
+                remaining = deadline - time.monotonic()
+                worker.join(timeout=max(0.0, remaining))
+            finished.extend(self.drain_completions())
+        return finished
+
+    def _spawn_lane_worker(self, lane: AgentLane, task: QueuedTask) -> threading.Thread:
+        def run():
+            try:
+                report = self._run_task(lane, task)
+            except Exception as exc:  # noqa: BLE001
+                lane.finish(False, type(exc).__name__)
+                report = dict(ok=False, result='error', error=type(exc).__name__,
+                              task=dict(task_id=task.task_id, alias=task.alias))
+            with self._worker_reports_lock:
+                self._worker_reports.append(report)
+            self._emit_completion([report])
+
+        worker = threading.Thread(
+            target=run,
+            name=f'bridge-lane-{lane.agent.alias}',
+            daemon=True,
+        )
+        worker.start()
+        return worker
 
     def _run_task(self, lane: AgentLane, task: QueuedTask) -> dict:
         # Re-check destination before any side effect.

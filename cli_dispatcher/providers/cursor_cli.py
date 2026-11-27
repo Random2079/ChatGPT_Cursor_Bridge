@@ -206,8 +206,11 @@ class CursorCliProvider:
             cmd.append("--auto-review")
         if pass_model:
             cmd.extend(["--model", pass_model])
+        resume_id = None
         if session_id:
-            cmd.extend(["--resume", session_id])
+            from cli_dispatcher.cursor_cli_sessions import require_resume_session_id
+            resume_id = require_resume_session_id(session_id)
+            cmd.extend(["--resume", resume_id])
         cmd.append(prompt)
         from bridge import host_send_gate
         # ACP pair may already have consumed the permit (acp_pair.py) before agent -p.
@@ -343,6 +346,14 @@ class CursorCliProvider:
 
         text = (result_text or "".join(chunks)).strip()
         elapsed = time.monotonic() - t0
+        if resume_id and chat_id and chat_id != resume_id and outcome not in ("stopped",):
+            # Official resume must keep the same session. Never treat a new id as success.
+            outcome = "error"
+            err = (
+                f"Resume fail-closed: запрошен {resume_id}, CLI вернул {chat_id}. "
+                "Новая сессия автоматически не принимается."
+            )
+            text = ""
         if stopped:
             outcome = "stopped"
         elif outcome == "ok" and err and not text:

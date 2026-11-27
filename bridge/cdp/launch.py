@@ -565,7 +565,35 @@ def diagnose_cursor(port: int = CURSOR_PORT) -> dict[str, Any]:
             ),
         }
 
-    # Running but CDP not usable
+    # Running but CDP not usable. Current Cursor Desktop builds (e.g. 3.32.x) reject
+    # --remote-debugging-port; treating that as an endless restart loop is wrong.
+    preferred_running = bool(
+        preferred_key and main_exes and any(item.casefold() == preferred_key for item in main_exes)
+    )
+    if preferred_running or (running and not wrong_install):
+        flag_note = (
+            f"Флаг CDP в командной строке есть, но :{port} не отвечает. "
+            if with_flag else
+            f"Процесс запущен без рабочего Desktop CDP (:{port}). "
+        )
+        return {
+            "probe": probe,
+            "processes": procs,
+            "running": True,
+            "state": "desktop_cdp_unsupported",
+            "action": None,
+            "preferred_exe": str(preferred) if preferred else "",
+            "running_exes": running_exes,
+            "message": (
+                flag_note
+                + "Официальный Desktop CDP на этой сборке Cursor не поддержан / недоступен. "
+                "Bridge не будет крутить бесконечный restart-loop. "
+                "Рабочая альтернатива — Cursor CLI/ACP с --resume / session/load "
+                "существующей CLI-сессии (это не присоединение к IDE DOM-чату)."
+            ),
+        }
+
+    # Fallback for odd process lists without a preferred path match.
     if with_flag:
         msg = (
             f"Cursor запущен с флагом CDP, но :{port} не отвечает. "

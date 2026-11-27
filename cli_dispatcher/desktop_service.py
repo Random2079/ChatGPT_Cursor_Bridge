@@ -1251,10 +1251,19 @@ class DesktopService:
         # Legacy RPC shares the same pre-navigation pending/uncertain/busy guards.
         return self.auto_connect_auto_transfer_chats(gpt_key,cursor_key)
 
+    def _gpt_catalog_refresh(self):
+        gate = getattr(self, '_gpt_catalog_gate', None)
+        if gate is None:
+            from cli_dispatcher.extension_gpt_bind import GptCatalogRefresh
+            gate = GptCatalogRefresh()
+            self._gpt_catalog_gate = gate
+        return gate
+
     def propose_gpt_chat_rebind(self):
-        """List open GPT chats from Bridge Chrome CDP. Does not change the pin."""
+        """Merged GPT catalog (open tabs + sidebar + saved pin). Does not change the pin."""
         from cli_dispatcher.extension_gpt_bind import propose
-        found = propose(config_path=self._extension_config(), port=9222)
+        gate = self._gpt_catalog_refresh()
+        found = gate.refresh(lambda: propose(config_path=self._extension_config(), port=9222))
         view = self.automatic_cursor_view(refresh=False)
         view.update(found)
         view['extension'] = (self._extension_poll() or {}).get('extension') or {}
@@ -1293,6 +1302,11 @@ class DesktopService:
             connection_error='',
         )
         self.auto_transfer_binding = binding
+        # Drop stale GPT catalog so the next propose rebuilds with the new pin.
+        try:
+            self._gpt_catalog_refresh()._latest = None
+        except Exception:
+            pass
         view = self.automatic_cursor_view(refresh=False)
         view.update(result)
         view['extension'] = (self._extension_poll() or {}).get('extension') or {}
@@ -1420,6 +1434,23 @@ class DesktopService:
             open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
             probe_executor=codex.probe,
         )
+
+        def _on_lane_done(reports):
+            try:
+                config_path = self._extension_config()
+                if config_path.is_file():
+                    import json as _json
+                    config = _json.loads(config_path.read_text(encoding='utf-8'))
+                    inbox = config.get('inbox')
+                    pin = config.get('pin')
+                    if isinstance(inbox, str) and isinstance(pin, str) and Path(inbox).is_file():
+                        from experiments.chrome_handoff.native_store import NativeStore
+                        self._reconcile_multi_agent_pending(NativeStore(inbox, pin), reports)
+                    self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
+            except Exception:
+                pass
+
+        hub.on_completion(_on_lane_done)
         self._multi_agent_hub = hub
         return hub
 
@@ -1542,9 +1573,11 @@ class DesktopService:
                 store, event_id, cursor, journal=journal, ledger=ledger,
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
                 on_cursor_sent=on_cursor_sent)
-        # Drain ready lanes (including tasks left pending on a busy same-agent queue).
+        # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
         if status().get('mode') in ('once', 'on'):
-            reports = hub.process_ready()
+            reports = hub.process_ready(wait=False)
+            # Also collect turns that finished since the previous poll.
+            reports = list(reports) + hub.drain_completions()
             self._reconcile_multi_agent_pending(store, reports)
             self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
             if reports and result == 'idle':
@@ -2062,10 +2095,8 @@ class DesktopService:
         if refresh and cursor.pin and not self.busy and not cursor._busy:
             try:
                 cursor.verify()
-            except Exception:
-                cursor.available = False
-                cursor.reason = 'cdp_down'
-                cursor.checked = True
+            except Exception as exc:
+                cursor.mark_source_down('cdp_down', detail=type(exc).__name__)
         elif not cursor.checked:
             cursor.checked = True
         self._bind_automatic_cursor(cursor)
@@ -2078,9 +2109,17 @@ class DesktopService:
             except Exception as exc:
                 cursor_diag = dict(state='unknown', action=None, message=type(exc).__name__)
             self._cursor_diagnostic_cache = cursor_diag
-        if cursor_diag.get('state') == 'wrong_install' and cursor.reason != 'same_chat':
-            cursor.available = False
-            cursor.reason = 'wrong_install'
+        diag_state = cursor_diag.get('state')
+        if diag_state == 'wrong_install' and cursor.reason != 'same_chat':
+            cursor.mark_source_down('wrong_install')
+            view = cursor.view()
+        elif diag_state == 'desktop_cdp_unsupported' and cursor.reason in (
+                'cdp_down', 'not_checked', 'not_selected'):
+            # Do not overwrite a successful desktop-cdp catalog read (e.g. not_in_window).
+            cursor.mark_source_down(
+                'desktop_cdp_unsupported',
+                detail=str(cursor_diag.get('message') or 'desktop_cdp_unsupported'),
+            )
             view = cursor.view()
         view['cursor_recovery'] = {
             field: cursor_diag.get(field)
@@ -2117,13 +2156,14 @@ class DesktopService:
                     agent['session'] = self._codex_auto_executor.session_view(agent['alias'], agent['repo'])
         except Exception as exc:
             view['multi_agents'] = dict(agents=[], global_stop=False, error=type(exc).__name__)
-        return view
+        return self._attach_cursor_catalog(view)
 
     def recover_connections(self):
         """One safe recovery action: start preferred Cursor only when none is running.
 
         Existing Cursor processes are never closed or killed. GPT pin, extension lease,
         journal and saved Cursor chat are read/verified but never rewritten here.
+        Desktop CDP unsupported builds do not enter a restart loop.
         """
         from bridge.cdp.launch import diagnose_cursor, start_cursor_with_cdp
         diag = diagnose_cursor(9226)
@@ -2134,12 +2174,15 @@ class DesktopService:
         cursor = self._automatic()
         try:
             cursor.verify()
-        except Exception:
-            cursor.available = False
-            cursor.reason = 'cdp_down'
+        except Exception as exc:
+            cursor.mark_source_down('cdp_down', detail=type(exc).__name__)
         if diag.get('state') == 'wrong_install' and cursor.reason != 'same_chat':
-            cursor.available = False
-            cursor.reason = 'wrong_install'
+            cursor.mark_source_down('wrong_install')
+        elif diag.get('state') == 'desktop_cdp_unsupported' and cursor.reason != 'same_chat':
+            cursor.mark_source_down(
+                'desktop_cdp_unsupported',
+                detail=str(diag.get('message') or 'desktop_cdp_unsupported'),
+            )
         view = cursor.view()
         view.update(self._extension_poll())
         view['cursor_recovery'] = {
@@ -2150,7 +2193,7 @@ class DesktopService:
             view['cursor_recovery']['start'] = started
             if started.get('error'):
                 view['cursor_recovery']['message'] = started['error']
-        return view
+        return self._attach_cursor_catalog(view)
 
     def list_multi_agents(self):
         return self._multi_agent().snapshot()
@@ -2223,6 +2266,24 @@ class DesktopService:
     def list_multi_agent_history(self, alias='', limit=30):
         return self._multi_agent().history(alias or None, limit=limit)
 
+    def _cursor_cli_store(self):
+        store = getattr(self, '_cursor_cli_session_store', None)
+        if store is None:
+            from cli_dispatcher.cursor_cli_sessions import CursorCliSessionStore
+            store = CursorCliSessionStore(self.data_dir / 'cursor_cli_session.json')
+            self._cursor_cli_session_store = store
+        return store
+
+    def _attach_cursor_catalog(self, view):
+        """Desktop CDP rows stay separate from official CLI/ACP sessions."""
+        from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
+        cli = self._cursor_cli_store().view(rows=list_cli_sessions())
+        view['cursor_cli_sessions'] = cli
+        auto = dict(view.get('automatic_cursor') or {})
+        auto.setdefault('source', 'desktop-cdp')
+        view['automatic_cursor'] = auto
+        return view
+
     def list_automatic_cursor_chats(self):
         cursor = self._automatic()
         try:
@@ -2233,20 +2294,30 @@ class DesktopService:
             else:
                 cursor.available = False
                 cursor.reason = 'not_selected'
+                cursor.unavailable_reason = None
         except Exception as exc:
-            cursor.rows = []
-            cursor.available = False
-            cursor.reason = 'cdp_down'
-            cursor.checked = True
+            cursor.mark_source_down('cdp_down', detail=type(exc).__name__)
             _agent_log('B', 'desktop_service.py:list', 'failed', {'error': type(exc).__name__})
         self._bind_automatic_cursor(cursor)
+        view = self._attach_cursor_catalog(cursor.view())
         _agent_log('B', 'desktop_service.py:list', 'roster', {
             'rows': len(cursor.rows),
             'selectable': sum(1 for row in cursor.rows if row.get('selectable')),
             'available': sum(1 for row in cursor.rows if row.get('available')),
             'reason': cursor.reason,
+            'cli_sessions': len((view.get('cursor_cli_sessions') or {}).get('sessions') or []),
         })
-        return cursor.view()
+        return view
+
+    def select_cursor_cli_session(self, session_id=''):
+        """Persist an official CLI/ACP session id. Never creates a new session."""
+        if self.busy:
+            raise ValueError('Смена CLI-сессии запрещена, пока Bridge занят')
+        from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
+        store = self._cursor_cli_store()
+        store.select(str(session_id or ''), rows=list_cli_sessions())
+        view = self.automatic_cursor_view(refresh=False)
+        return view
 
     def select_automatic_cursor_chat(self, key):
         """Save one existing Cursor chat. Does not change the GPT pin, baseline or journal."""
@@ -2264,7 +2335,7 @@ class DesktopService:
         if cursor.pin != previous:
             self._answer_copy().rebind()
         self._bind_automatic_cursor(cursor)
-        view = cursor.view()
+        view = self._attach_cursor_catalog(cursor.view())
         view.update(self._answer_copy().view())
         _agent_log('E', 'desktop_service.py:select', 'saved', {
             'changed': cursor.pin != previous,
@@ -3490,6 +3561,9 @@ class DesktopApi:
 
     def select_automatic_cursor_chat(self, key):
         return self._call('select_automatic_cursor_chat', key)
+
+    def select_cursor_cli_session(self, session_id=''):
+        return self._call('select_cursor_cli_session', session_id)
 
     def arm_automatic_send_once(self):
         return self._call('arm_automatic_send_once')

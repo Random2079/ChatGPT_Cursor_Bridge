@@ -443,6 +443,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         onClick={()=>setMenuFor(menuFor===agent.alias?'':agent.alias)}>⚙</button>
       </div>
       <div className={'mini-dot '+statusClass(agent.status)}>{agent.busy?'Выполняет задачу':connected?'Подключён':(STATUS_LABEL[agent.status]||agent.status)}</div>
+      <div className="mini-kv"><span>Источник</span><b>{String(agent.source||(agent.executor==='codex'?'codex':'desktop-cdp'))}{agent.unavailable_reason?` · ${agent.unavailable_reason}`:''}</b></div>
       <div className="mini-kv"><span>Проект</span><b>{String(agent.repo||'').split(/[/\\]/).filter(Boolean).slice(-1)[0]||'—'}</b></div>
       <div className="mini-kv"><span>{agent.executor==='codex'?'CLI':'Чат'}</span><b>{agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
       <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
@@ -502,10 +503,13 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     })()}>{gptChats?'Обновить GPT-чаты':'Показать GPT-чаты'}</button></div>
    <p className="muted">Сейчас: {(data?.extension?.pin||gptChats?.current_pin||'—').toString().slice(0,8)}… · {gptOk?'наблюдение ок':'нужно «Наблюдать»'}</p>
    {gptChats&&<ul className="mini-history-list" aria-label="Открытые GPT-чаты">
-    {(gptChats.chats||[]).length===0&&<li className="mini-empty">Нет открытых /c/… в Bridge Chrome</li>}
-    {(gptChats.chats||[]).map((chat:any)=>
-     <li key={chat.key||chat.pin}>
-      <button type="button" disabled={pending||gptBusy||chat.pin===(data?.extension?.pin||gptChats.current_pin)}
+    {(gptChats.chats||[]).length===0&&<li className="mini-empty">Нет GPT-чатов в каталоге (вкладки / sidebar / сохранённый pin)</li>}
+    {(gptChats.chats||[]).map((chat:any)=>{
+     const current=chat.pin===(data?.extension?.pin||gptChats.current_pin);
+     const selectable=chat.selectable!==false&&chat.availability==='open';
+     const mark=chat.availability==='open'?'открыт':chat.availability==='sidebar-only'?'sidebar':chat.availability==='ambiguous'?'спорный':'сохранён';
+     return <li key={chat.key||chat.pin}>
+      <button type="button" disabled={pending||gptBusy||current||!selectable}
        onPointerDown={stopProp}
        onClick={e=>{stopProp(e);void (async()=>{
         setGptBusy(true);setError('');
@@ -516,8 +520,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
          const fresh=await call('get_transfer_window_state');setData(fresh);
         }catch(err){setError(String(err));}
         finally{setGptBusy(false);}
-       })();}}>{chat.title||chat.pin}{chat.pin===(data?.extension?.pin||gptChats.current_pin)?' · текущий':''}</button>
-     </li>)}
+       })();}}>{chat.title||chat.pin}{current?' · текущий':''} · {mark}{chat.status?` · ${chat.status}`:''}</button>
+     </li>;})}
    </ul>}
    <div className="mini-agent-head"><strong>Codex</strong><span>{codexOk?'Доступен':'Недоступен'}</span></div>
    {codexAgent?<>
@@ -531,13 +535,30 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     </label>
    </>:<p className="muted">Добавьте Codex в разделе «Агенты».</p>}
    <div className="mini-agent-head"><strong>Cursor</strong><span>{cursorOk?'Доступен':'Недоступен'}</span></div>
+   <p className="muted">Источник: {String(data?.automatic_cursor?.source||'desktop-cdp')}
+    {data?.automatic_cursor?.unavailable_reason?` · ${String(data.automatic_cursor.unavailable_reason)}`:''}
+    {data?.automatic_cursor?.checked_at_ms?` · проверен ${new Date(Number(data.automatic_cursor.checked_at_ms)).toLocaleTimeString()}`:''}</p>
    <CursorChatPicker rows={cursorOptions.rows} value={cursorOptions.value} disabled={pending||active}
     onSelect={key=>void act('select_automatic_cursor_chat',key)}/>
    <button type="button" disabled={pending||active} onClick={()=>void (data?.automatic_cursor?.reason==='panel_not_found'?act('select_automatic_cursor_chat',data.automatic_cursor.key):act('list_automatic_cursor_chats'))}>
     {data?.automatic_cursor?.reason==='panel_not_found'?'Открыть выбранный чат':'Обновить чаты Cursor'}
    </button>
+   {!!(data?.cursor_cli_sessions?.sessions||[]).length&&<>
+    <p className="muted">CLI/ACP сессии (не IDE DOM): сохранён {String(data?.cursor_cli_sessions?.selected_session_id||'—').slice(0,12) || '—'}
+     {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · доступна':' · не выбрана'}</p>
+    <label>CLI-сессия
+     <select aria-label="CLI-сессия Cursor" value={data?.cursor_cli_sessions?.selected_session_id||''} disabled={pending||active}
+      onChange={e=>void act('select_cursor_cli_session',e.target.value)}>
+      <option value="">Не выбрана · без авто-new</option>
+      {(data?.cursor_cli_sessions?.sessions||[]).map((row:any)=>
+       <option key={row.key||row.session_id} value={row.session_id} disabled={row.selectable===false}>
+        {(row.title||row.session_id||'').toString().slice(0,48)}{row.available?'':' · недоступна'}
+       </option>)}
+     </select>
+    </label>
+   </>}
    <details className="mini-tech"><summary>Восстановление Cursor и диагностика</summary>
-    <button type="button" disabled={pending||active} onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
+    <button type="button" disabled={pending||active||data?.cursor_recovery?.state==='desktop_cdp_unsupported'} onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
     {data?.cursor_recovery?.message&&<p className="muted">{String(data.cursor_recovery.message)}</p>}
    </details>
   </div>}

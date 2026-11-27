@@ -12,7 +12,11 @@ import time
 from pathlib import Path
 
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{1,128}')
-_FIELDS = ('key', 'pin', 'target_id', 'title', 'available', 'selectable', 'status')
+_FIELDS = (
+    'key', 'pin', 'target_id', 'title', 'available', 'selectable', 'status',
+    'source', 'unavailable_reason',
+)
+DESKTOP_SOURCE = 'desktop-cdp'
 _DETAILS = {
     'not_selected': 'Чат Cursor не выбран',
     'not_checked': 'Сохранённый чат ещё не проверен',
@@ -21,7 +25,8 @@ _DETAILS = {
     'not_in_window': 'Этого чата нет в текущем окне Cursor. Выберите чат из списка — команда в другой чат не уйдёт.',
     'panel_not_found': 'Панель выбранного чата не открыта. Откройте её в боковой панели Cursor — отправка ждёт.',
     'ambiguous': 'Выбор неоднозначен — отправка выключена',
-    'cdp_down': 'Cursor недоступен — отправка выключена',
+    'cdp_down': 'Desktop CDP недоступен (:9226). Это не пустой список чатов — источник desktop-cdp offline.',
+    'desktop_cdp_unsupported': 'Desktop CDP на этой сборке Cursor не поддержан. Рабочий путь — CLI/ACP resume своей сессии.',
     'wrong_install': 'Запущена другая установка Cursor. Закрой Cursor обычным способом и восстанови подключения.',
     'draft_exists': 'В Cursor сохранён черновик — открытие и отправка заблокированы',
 }
@@ -33,7 +38,8 @@ _STATUS = {
     'not_in_window': 'нет в текущем окне',
     'panel_not_found': 'панель не открыта',
     'ambiguous': 'несколько окон',
-    'cdp_down': 'Cursor недоступен',
+    'cdp_down': 'Desktop CDP недоступен',
+    'desktop_cdp_unsupported': 'Desktop CDP не поддержан',
     'wrong_install': 'другая установка Cursor',
     'draft_exists': 'в композере черновик',
 }
@@ -154,9 +160,13 @@ def cursor_chat_rows(port=9226):
                 available=not cloud and active and raw['active'].count(pin) == 1,
                 selectable=not cloud and pin != 'empty-state-draft',
                 status=status,
+                source=DESKTOP_SOURCE,
+                unavailable_reason=None if (not cloud and active) else (
+                    'cloud_unsupported' if cloud else 'panel_not_mounted'),
                 ws_url=target.ws_url,
             ))
     if not saw_window and failures:
+        # Missing :9226 / broken CDP must surface as a source failure, not "no chats".
         raise failures[-1]
     return rows
 
@@ -192,6 +202,9 @@ class AutomaticCursor:
         self.sends = 0
         self._busy = False
         self.bound_at_ms = 0
+        self.source = DESKTOP_SOURCE
+        self.unavailable_reason = None
+        self.checked_at_ms = 0
         self._load()
 
     @property
@@ -203,37 +216,76 @@ class AutomaticCursor:
     def bind(self, cancel):
         self.cancel = cancel
 
+    def _saved_unavailable_row(self):
+        if not self.pin:
+            return None
+        return dict(
+            key=self.key or ('cursor-chat:saved:' + self.pin),
+            pin=self.pin,
+            target_id=self.target_id,
+            title=self.title or self.pin,
+            available=False,
+            selectable=False,
+            status=_STATUS.get(self.reason, self.reason),
+            source=DESKTOP_SOURCE,
+            unavailable_reason=self.unavailable_reason or self.reason,
+            saved=True,
+        )
+
     def view(self):
         from cli_dispatcher.automatic_send_auth import status
+        chats = [{field: row.get(field) for field in _FIELDS} for row in self.rows]
+        if self.pin and not any(row.get('pin') == self.pin for row in chats):
+            saved = self._saved_unavailable_row()
+            if saved is not None:
+                chats = [saved] + chats
         return dict(
             automatic_cursor=dict(
                 key=self.key, pin=self.pin, target_id=self.target_id, title=self.title,
                 available=self.available is True, verified=self.reason == 'same_chat',
                 reason=self.reason, status=_STATUS.get(self.reason, self.reason),
                 detail=_DETAILS.get(self.reason, self.reason),
+                source=DESKTOP_SOURCE,
+                unavailable_reason=self.unavailable_reason or (
+                    None if self.available is True or self.reason in ('not_selected', 'same_chat')
+                    else self.reason),
+                checked_at_ms=self.checked_at_ms,
             ),
-            automatic_cursor_chats=[{field: row.get(field) for field in _FIELDS} for row in self.rows],
+            automatic_cursor_chats=chats,
             automatic_send=status(),
         )
 
     def refresh_list(self):
         self.rows = list(self.list_chats())
+        for row in self.rows:
+            row.setdefault('source', DESKTOP_SOURCE)
+        self.checked_at_ms = int(time.time() * 1000)
         return self.rows
+
+    def mark_source_down(self, reason='cdp_down', *, detail=None):
+        """CDP/source failure: keep saved identity, never pretend the catalog is empty."""
+        self.rows = []
+        self.available = False
+        self.checked = True
+        self.reason = reason if reason in _STATUS else 'cdp_down'
+        self.unavailable_reason = detail or self.reason
+        self.checked_at_ms = int(time.time() * 1000)
 
     def verify(self):
         """Confirm the saved pin and target are still exactly one chat. No send."""
         self.checked = True
+        self.checked_at_ms = int(time.time() * 1000)
         if not self.pin or not self.target_id:
             self.available = False
             self.reason = 'not_selected'
+            self.unavailable_reason = None
             return False
         try:
             rows = self.refresh_list()
-        except Exception:
-            self.rows = []
-            self.available = False
-            self.reason = 'cdp_down'
+        except Exception as exc:
+            self.mark_source_down('cdp_down', detail=type(exc).__name__)
             return False
+        self.unavailable_reason = None
         return self._apply(rows)
 
     def select(self, key):

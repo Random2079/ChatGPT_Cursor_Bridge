@@ -60,12 +60,15 @@ def test_list_and_propose_skip_non_conversation(tmp_path):
             SimpleNamespace(url='https://chatgpt.com/', title='Home', target_id='H'),
         ]
 
+    empty_sidebar = lambda _port=9222: dict(ok=True, chats=[])
     rows = list_open_chatgpt(list_chats=list_chats)
     assert len(rows) == 1 and rows[0]['pin'] == pin and rows[0]['title'].startswith('Dispatcher')
-    found = propose(config_path=config, list_chats=list_chats)
+    found = propose(config_path=config, list_chats=list_chats, discover=empty_sidebar)
     assert found['current_pin'] == old
     assert found['chats'][0]['pin'] == pin
     assert 'Наблюдать' in found['instruction']
+    # Saved pin that is not open remains visible as saved-unavailable.
+    assert any(row['pin'] == old and row['availability'] == 'saved-unavailable' for row in found['chats'])
 
 
 def test_confirm_writes_pin_and_refuses_missing(tmp_path):
@@ -78,14 +81,16 @@ def test_confirm_writes_pin_and_refuses_missing(tmp_path):
     def list_chats(_port=9222):
         return [_chat(pin, 'New', 'TID')]
 
-    out = confirm(config_path=config, pin=pin, target_id='TID', list_chats=list_chats)
+    empty_sidebar = lambda _port=9222: dict(ok=True, chats=[])
+    out = confirm(config_path=config, pin=pin, target_id='TID', list_chats=list_chats, discover=empty_sidebar)
     assert out['pin'] == pin and out['previous_pin'] == old and out['observe_required'] is True
     saved = json.loads(config.read_text(encoding='utf-8'))
     assert saved['pin'] == pin
     assert saved['extension_id'] == 'onmcilbboaceckohhpdkmhjlhndcdjea'
 
-    with pytest.raises(ValueError, match='не открыт'):
-        confirm(config_path=config, pin='00000000-0000-4000-8000-000000000001', list_chats=list_chats)
+    with pytest.raises(ValueError, match='не открыт|недоступен'):
+        confirm(config_path=config, pin='00000000-0000-4000-8000-000000000001',
+                list_chats=list_chats, discover=empty_sidebar)
 
 
 def test_write_pin_keeps_inbox_and_extension_id(tmp_path):

@@ -2,10 +2,15 @@
 
 Обновлено: **2026-11-28**.
 
+### ✅ Connection / catalog stability — 2026-11-28
+- 🎯 GPT-каталог: merge open+sidebar+saved, dedup, availability, single-flight refresh. Cursor: `desktop-cdp` ≠ CLI/ACP; `:9226` down → `desktop_cdp_unsupported` без restart-loop. CLI sessions из `~/.cursor/chats`; resume fail-closed. Multi-agent: per-lane workers + раздельный probe Codex/Cursor; UI source/reason.
+- 🧪 Offline: catalog/CLI/isolation + regression PASS; Vitest 106; build/CSS OK. Live: GPT `:9222` OK; Cursor 3.32.10 без `:9226`; ACP init+load fail-closed; Bridge restart 16000→26360 без закрытия Cursor; inbox counts неизменны, journal clear. Codex не запускали.
+- 👀 Отчёт: `docs/reports/2026-11-28-connection-stability-live.md`. Checkpoint до слоя: `4bda47d`.
+
 ### ✅ Checkpoint WIP before connection/catalog stability — 2026-11-28
 - 🎯 Сохранён незакоммиченный слой (Codex sessions UI/backend, geometry prefs, multi-agent/Codex disconnect, TransferMini) отдельным checkpoint до правок каталогов/CLI-ACP/HOL.
 - 🧪 Python 160 PASS (`test_automatic_cursor`/`multi_agent`/`extension_handoff_mvp`/`transfer_window`/`codex_sessions`/`model_disconnect`/`mini_geometry`/`mini_preferences`/`cdp_launch`) с private `--basetemp`; Vitest 106 PASS (9 files); `tsc`+Vite build+CSS isolation PASS; `git diff --check` clean.
-- ⬜ Дальше по плану: единый GPT/Cursor каталог → CLI/ACP resume fail-closed → per-lane workers → live verify без Codex spend.
+- ✅ Продолжение закрыто блоком выше.
 
 ### 🟡 Daily stabilization: Cursor recovery + Codex executor — 2026-11-27
 - Актуализация: Cursor 3.32.10 в обычной сборке отклоняет `--remote-debugging-port`; запуск без флага работает, пользователь подтвердил видимость истории. Автоподключение Cursor через CDP не работает, прежнее утверждение о запуске 3.32.10 с :9226 ниже устарело. Профиль сохранён в `work/cursor-profile-backup-20261127`, старые установки не удалены.

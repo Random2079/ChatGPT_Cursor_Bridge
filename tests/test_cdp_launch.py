@@ -23,17 +23,19 @@ def test_diagnose_not_running_offers_start(monkeypatch):
     assert d["action"] == "offer_start"
 
 
-def test_diagnose_running_without_cdp_offers_restart(monkeypatch):
+def test_diagnose_running_without_cdp_is_unsupported_not_restart_loop(monkeypatch):
     monkeypatch.setattr(launch, "probe_cdp", lambda _p: {"cdp_ok": False, "listening": False})
     monkeypatch.setattr(
         launch,
         "list_cursor_processes",
-        lambda: [{"pid": 42, "name": "Cursor.exe", "commandline": "Cursor.exe", "has_cdp_flag": False}],
+        lambda: [{"pid": 42, "name": "Cursor.exe", "executable": r"C:\Users\Me\Cursor.exe",
+                  "commandline": "Cursor.exe", "has_cdp_flag": False}],
     )
+    monkeypatch.setattr(launch, "find_cursor_exe", lambda: launch.Path(r"C:\Users\Me\Cursor.exe"))
     d = launch.diagnose_cursor()
-    assert d["state"] == "running_without_cdp"
-    assert d["action"] == "offer_restart"
-    assert "НИЧЕГО не убивает" in d["message"] or "не убивает" in d["message"].lower()
+    assert d["state"] == "desktop_cdp_unsupported"
+    assert d["action"] is None
+    assert "CLI/ACP" in d["message"] or "не поддержан" in d["message"].lower()
 
 
 def test_diagnose_ready(monkeypatch):

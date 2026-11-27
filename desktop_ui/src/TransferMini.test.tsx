@@ -119,7 +119,7 @@ test('settings can list and select a GPT chat rebind without auto-connecting',as
  const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='get_transfer_window_state')return {...state(),extension:{recording:false,pin_match:false,pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8'}};
-  if(method==='propose_gpt_chat_rebind')return {current_pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',chats:[{pin,target_id:'T1',title:'Dispatcher setup readiness',key:'gpt:'+pin+':T1'}],instruction:'Наблюдать'};
+  if(method==='propose_gpt_chat_rebind')return {current_pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',chats:[{pin,target_id:'T1',title:'Dispatcher setup readiness',key:'gpt:'+pin+':T1',availability:'open',selectable:true,source:'open',status:'Открыт'}],instruction:'Наблюдать'};
   if(method==='confirm_gpt_chat_rebind')return {pin,target_id:'T1',detail:'Pin обновлён — нажмите «Наблюдать»'};
   return {};
  });
