@@ -2,11 +2,14 @@
 
 Обновлено: **2026-11-27**.
 
+### ❌ Mini Astra live FAIL — 2026-11-27
+- 🐛 Живой WebView ≠ макет: нет activity-карточки/matrix, нет switch-track, пропал nav История/Агенты/Логи, чип `Cursor Cursor недоступен`. Превью `astra-hybrid.html` ок — **не считается приёмкой**.
+- 👀 Главный подозреваемый: global CSS bleed на `<main>`/`<header>`/`button` в `style.css` поверх `.mini-astra`. Отчёт: `docs/reports/2026-11-27-astra-live-fail.md`.
+- 🎯 GPT/исполнителю: изолировать mini CSS, починить чип, сверить с `astra-home-338.png`, живой WebView. Транспорт не трогать. Commit UI `9b0e9d7`.
+
 ### 🟡 Mini Astra · Галька + Матрица — 2026-11-27
-- 🎯 Гибрид по макетам пользователя: персиковая activity-карточка при busy, точечная матрица, чипы GPT/Cursor, switches label-left, nav История/Агенты/Логи, широкий STOP footer, внутренние страницы компактнее.
-- 📁 `UI_PLAN.md`; `TransferMini.tsx` (`.mini-astra`, DotMatrix, elapsed, clamp 280–400); `style.css` токены scoped; превью `docs/design-previews/sidebar-study/astra-hybrid.html`.
-- 🚫 Транспорт/extension/host/pin/gpt_return queue **не трогали** (якорь `5b5f151`). Без новых фич.
-- 🧪 TransferMini **15 PASS**; build `index-Bfrc82Yd.js` + `main-Cddypiem.css`. Нужен рестарт Bridge + визуальная приёмка 280/338/400.
+- 🎯 Гибрид по макетам: activity + DotMatrix, чипы, switches, nav, STOP; `UI_PLAN.md`; `TransferMini.tsx` + `.mini-astra`; превью PNG/HTML в `docs/design-previews/sidebar-study/`.
+- 🚫 Транспорт не трогали (`5b5f151`). Vitest 15 PASS; build `index-Bfrc82Yd.js`. Live-приёмка **провалена** — см. блок FAIL выше.
 
 ### ✅ gpt_return: залипание streaming=true — 2026-11-27
 - 🐛 `_READ_ANSWER_JS` считал любой `Stop…` (в т.ч. human-message «Stop Ctrl+…») → ложный `streaming` после ответа. Пока агентский ход жив, в composer реально висит `Stop generation` — это штатно; после конца хода канал уже доставлял промежуточные ответы в GPT.
