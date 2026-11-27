@@ -632,7 +632,7 @@ def start_cursor_with_cdp(
 
     args = [str(exe), f"--remote-debugging-port={port}"]
     _log(f"Starting Cursor with CDP :{port} ({exe})")
-    subprocess.Popen(  # noqa: S603
+    process = subprocess.Popen(  # noqa: S603
         args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -644,6 +644,16 @@ def start_cursor_with_cdp(
     while time.monotonic() < deadline:
         if cdp_json_version(port):
             return {"started": True, "already": False, "port": port, "cdp_ok": True}
+        exit_code = process.poll()
+        if exit_code is not None and exit_code != 0:
+            return {
+                "started": False, "already": False, "port": port, "cdp_ok": False,
+                "error": (
+                    "Cursor завершился при запуске с CDP. "
+                    "Эта версия Cursor может не поддерживать порт отладки; "
+                    "запустите Cursor обычным ярлыком."
+                ),
+            }
         time.sleep(0.5)
     return {
         "started": True,

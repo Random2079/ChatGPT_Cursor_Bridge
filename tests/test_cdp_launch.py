@@ -90,6 +90,9 @@ def test_start_cursor_launches_when_idle(monkeypatch):
         class _P:
             pid = 9001
 
+            def poll(self):
+                return None
+
         return _P()
 
     # First check: not up; after Popen: up
@@ -109,6 +112,22 @@ def test_start_cursor_launches_when_idle(monkeypatch):
     assert r["cdp_ok"] is True
     assert r["started"] is True
     assert calls and "--remote-debugging-port=9226" in calls[0][1]
+
+
+def test_start_cursor_reports_process_exiting_before_cdp(monkeypatch):
+    monkeypatch.setattr(launch, "cdp_json_version", lambda *_a, **_k: None)
+    monkeypatch.setattr(launch, "list_cursor_processes", lambda: [])
+    monkeypatch.setattr(launch, "find_cursor_exe", lambda: launch.Path(r"C:\fake\Cursor.exe"))
+
+    class Exited:
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda *_a, **_k: Exited())
+    result = launch.start_cursor_with_cdp(wait_s=2)
+    assert result["started"] is False
+    assert result["cdp_ok"] is False
+    assert "завершился" in result["error"]
 
 
 def test_ensure_does_not_auto_start_cursor(monkeypatch):

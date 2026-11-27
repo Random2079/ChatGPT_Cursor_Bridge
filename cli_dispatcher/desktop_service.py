@@ -2124,6 +2124,8 @@ class DesktopService:
         }
         if started is not None:
             view['cursor_recovery']['start'] = started
+            if started.get('error'):
+                view['cursor_recovery']['message'] = started['error']
         return view
 
     def list_multi_agents(self):
