@@ -139,7 +139,10 @@ _COMMON_HELPERS = r"""
             (n.getAttribute('class') || '').split(/\s+/).includes('group/user-message'));
           if (bubbles.length !== 1) throw Error('unverifiable_h4_user_container');
           const bubble = bubbles[0];
-          const contents = [...bubble.querySelectorAll('.whitespace-pre-wrap')];
+          const allContents = [...bubble.querySelectorAll('.whitespace-pre-wrap')];
+          // Rich text may contain nested whitespace-preserving spans inside the
+          // single user message. Only independent outer containers are ambiguous.
+          const contents = allContents.filter(n => !allContents.some(p => p !== n && p.contains(n)));
           if (contents.length !== 1) throw Error('unverifiable_h4_user_content');
           let id = identity.ids.get(bubble);
           if (!id) {

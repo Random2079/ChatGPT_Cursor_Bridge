@@ -199,6 +199,19 @@ def test_observed_modern_chatgpt_layout_h4_identity(node_adapter,options):
     assert cdp.stats()["clicks"]==1 and ad._pending_outbound=="same"
 
 
+def test_h4_nested_user_text_is_one_message(node_adapter):
+    ad,cdp=node_adapter({"h4Labels":True,"oldTexts":["old"],"nestedUserContent":True})
+    ad.paste_and_send("hello")
+    assert cdp.stats()["clicks"]==1
+
+
+def test_h4_independent_user_text_containers_remain_ambiguous(node_adapter):
+    ad,cdp=node_adapter({"h4Labels":True,"oldTexts":["old"],"ambiguousUserContent":True})
+    with pytest.raises(AdapterSendUncertain):
+        ad.paste_and_send("hello")
+    assert cdp.stats()["inserts"]==cdp.stats()["clicks"]==0
+
+
 def test_send_outside_modern_shell_but_inside_form_is_not_used(node_adapter):
     ad,cdp=node_adapter({"modernLayout":True,"foreignFormSend":True,"missingSend":True})
     with pytest.raises(AdapterSendUncertain):ad.paste_and_send("hello",send_button_timeout=.02)

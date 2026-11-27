@@ -73,7 +73,10 @@ function addUser(text,id='u'+state.users,role=true,root=userBox) {
   if(state.opts.h4Labels){
     const block=root.append(new El('div',{class:'block-fixture'}));
     block.append(new El('h4',{class:'sr-only'},'You said:'));
-    block.append(new El('div',{class:'group/user-message'})).append(new El('div',{class:'whitespace-pre-wrap'},text));
+    const bubble=block.append(new El('div',{class:'group/user-message'}));
+    const content=bubble.append(new El('div',{class:'whitespace-pre-wrap'},state.opts.nestedUserContent?'':text));
+    if(state.opts.nestedUserContent) content.append(new El('span',{class:'whitespace-pre-wrap'},text));
+    if(state.opts.ambiguousUserContent) bubble.append(new El('div',{class:'whitespace-pre-wrap'},text));
     return block;
   }
   const a=root.append(new El('article',{'data-turn-id':id,'data-testid':'conversation-turn-'+state.users}));
