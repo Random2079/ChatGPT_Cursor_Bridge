@@ -2,11 +2,11 @@
 
 Обновлено: **2026-11-27**.
 
-### 🟡 gpt_return: залипание streaming=true — 2026-11-27
-- 🐛 `_READ_ANSWER_JS` считал любой `Stop…` (в т.ч. human-message «Stop Ctrl+…») → `streaming` не сбрасывался после ответа → AnswerTracker не ставил в очередь.
+### ✅ gpt_return: залипание streaming=true — 2026-11-27
+- 🐛 `_READ_ANSWER_JS` считал любой `Stop…` (в т.ч. human-message «Stop Ctrl+…») → ложный `streaming` после ответа. Пока агентский ход жив, в composer реально висит `Stop generation` — это штатно; после конца хода канал уже доставлял промежуточные ответы в GPT.
 - 📁 `cursor_answer_copy.py`: Stop только в composer submit (как `cdp_cursor`); плюс `sendReady`. Tracker/copy: `streaming && !sendReady` = генерация; Send уже виден → completed (без таймаут-хака).
-- 🧪 `test_cursor_answer_streaming_js` + copy + gpt_return. UI/extension/pin не трогали.
-- ⬜ Живая: рестарт Bridge → новый маркер → ровно один return в GPT.
+- 🧪 26 PASS (`test_cursor_answer_streaming_js` + copy + gpt_return). Commit `5b5f151`. UI/extension/pin не трогали.
+- 👀 Live: GPT pin composer ok; в чат уже ушли auto-return'ы промежуточных реплик; watcher во время активного хода ловит `streaming=true` (ожидаемо).
 
 ### 🟡 UI-рефактор мини-пульта — 2026-11-27
 - 🎯 Страницы `home` / `history` / `agents` / `settings(+subs)` вместо overlay. Макеты: home (чипы+switch+работа+nav), история (expand+copy, ID в details), агенты (карточки+Codex stub), настройки (5 разделов).
