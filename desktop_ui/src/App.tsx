@@ -4,15 +4,8 @@ import {ResultPromotionReview} from './ResultPromotionReview';
 import {AnalysisPanel} from './AnalysisPanel';
 import {CompactPanel} from './CompactPanel';
 import {AutoTransferLivePanel} from './AutoTransferLivePanel';
-import {acknowledgeReady} from './connectionTiming';
-type Reply={ok:boolean;data:any;error?:{message:string}};
-declare global {interface Window {pywebview?:{api:Record<string,(...args:any[])=>Promise<Reply>>}}}
-export async function rpc(method:string,...args:any[]){
- const api=window.pywebview?.api;if(!api)throw Error('Python bridge недоступен.');
- const r=await api[method](...args);if(!r.ok)throw Error(r.error?.message||'Ошибка');
- if(method==='get_transfer_window_state')acknowledgeReady(r.data,id=>api.connection_ui_ready(id));
- return r.data;
-}
+import {copyToClipboard,rpc} from './bridgeRpc';
+export {copyToClipboard,rpc} from './bridgeRpc';
 const labels:Record<string,string>={draft:'Черновик',complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
 const phases:Record<string,string>={awaiting_plan:'План ждёт вашего одобрения',coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
 function launchIssues(snap:any,selected:any,preview:any){
@@ -142,22 +135,6 @@ function errorText(e:any){return e instanceof Error?e.message:String(e);}
 const steps=['Проект','Задача','Разрешение','Результат'];
 const stepHints=['Добавьте папку проекта или выберите проект в списке.','Опишите задачу и подготовьте контекст.','Проверьте контекст и дайте разрешение на эту задачу.','Ход работы и итог — в блоке «Текущая работа» ниже.'];
 type AddState={phase:'choosing'|'adding'|'done'|'error',text:string,path?:string,op?:string};
-export async function copyToClipboard(text:string){
- if(navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(text);return;}catch{/* WebView2 can deny the async clipboard; fall back to execCommand. */}}
- // Live WebView2 bug: execCommand('copy') copies nothing from an opacity:0 / unfocused
- // textarea (the previous Ctrl+C fix). Use a real, focusable off-screen textarea, focus it,
- // and select the full range before copying so the selection the command copies is ours.
- const area=document.createElement('textarea');area.value=text;area.setAttribute('readonly','');
- area.style.position='fixed';area.style.top='0';area.style.left='-9999px';
- const focused=document.activeElement as HTMLElement|null;
- document.body.appendChild(area);
- try{
-  area.focus();area.select();
-  try{area.setSelectionRange(0,text.length);}catch{/* some engines reject on empty text */}
-  if(!document.execCommand('copy'))throw Error('Не удалось скопировать. Буфер обмена недоступен.');
- }
- finally{area.remove();focused?.focus();}
-}
 function TransferReportButton(){
  const [feedback,setFeedback]=useState('');
  const [busy,setBusy]=useState(false);

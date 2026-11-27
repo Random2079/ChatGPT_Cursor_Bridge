@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {rpc,copyToClipboard} from './App';
+import {rpc,copyToClipboard} from './bridgeRpc';
 import {cursorChatOptions} from './cursorChatOptions';
 import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
@@ -186,8 +186,11 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
  const cursorOk=data?.automatic_cursor?.reason==='same_chat'||data?.automatic_cursor?.available===true;
- const cursorLabel=data?.automatic_cursor?.status||data?.automatic_cursor?.detail||'не найден';
- const size=data?.mini_size||[338,520];
+ const cursorRaw=String(data?.automatic_cursor?.status||data?.automatic_cursor?.detail||'не найден');
+ // Product label is rendered separately; never show "Cursor Cursor …".
+ const cursorState=cursorOk?'онлайн':cursorRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
+ const cursorDetail=String(data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||cursorRaw);
+ const size=data?.mini_size||[338,560];
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
  const agentBusy=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
@@ -307,7 +310,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
    <div className="mini-status-row" aria-label="Подключение">
     <span className={'mini-chip '+(gptOk?'ok':'warn')} title={data?.extension?.pin||''}><i/>GPT {gptOk?'онлайн':'нет наблюдения'}</span>
-    <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={data?.automatic_cursor?.pin||''}><i/>Cursor {cursorOk?'онлайн':cursorLabel}</span>
+    <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={cursorDetail}><i/>Cursor {cursorState}</span>
    </div>
 
    <div className="mini-toggle-card" aria-label="Режимы">

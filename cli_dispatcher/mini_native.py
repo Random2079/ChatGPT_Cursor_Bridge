@@ -84,8 +84,9 @@ def dock(window, side, collapsed):
         form=window.native;area=Screen.FromHandle(form.Handle).WorkingArea
         user=ctypes.WinDLL('user32',use_last_error=True)
         scale=user.GetDpiForWindow(int(form.Handle.ToInt64()))/96
-        width=int((26 if collapsed else 330)*scale)
-        height=min(int((100 if collapsed else 420)*scale),area.Height)
+        from cli_dispatcher.mini_geometry import BASE_HEIGHT, BASE_WIDTH
+        width=int((26 if collapsed else BASE_WIDTH)*scale)
+        height=min(int((100 if collapsed else BASE_HEIGHT)*scale),area.Height)
         x=area.Left if side=='left' else area.Right-width
         y=area.Top+(area.Height-height)//2
         user.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]

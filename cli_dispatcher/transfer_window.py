@@ -30,7 +30,8 @@ class TransferWindowHost:
         self.lifecycle=dict(created=0,loaded=0,opened=0,hidden=0)
         self.from_handle=False
         self.position=None;self.side='right';self.mode='hidden';self.docked=True;self.tab_point=None;self.tab_anchor=None;self.collapsed=True;self.chat_list={};self._chat_refresh=0.
-        self.size=(330,480)
+        from cli_dispatcher.mini_geometry import DEFAULT_SIZE, parse_size
+        self.size=DEFAULT_SIZE
         if preferences and preferences.is_file():
             try:
                 prefs=json.loads(preferences.read_text(encoding='utf-8'))
@@ -39,7 +40,7 @@ class TransferWindowHost:
                 if isinstance(pos,list) and len(pos)==2 and all(type(v) is int and abs(v)<100000 for v in pos):self.position=tuple(pos)
                 size=prefs.get('size')
                 if isinstance(size,list) and len(size)==2 and all(type(v) is int for v in size):
-                    self.size=(max(280,min(720,size[0])),max(320,min(900,size[1])))
+                    self.size=parse_size(size)
                 self.side=prefs.get('side') if prefs.get('side') in ('top','left','right') else 'right'
                 self.mode=prefs.get('mode') if prefs.get('mode') in ('hidden','tab','panel') else 'hidden'
                 if self.mode=='tab':self.mode='hidden'  # Legacy persistent handle becomes edge-reveal.
@@ -102,8 +103,9 @@ class TransferWindowHost:
                 if anchor is not None:self.tab_anchor=anchor
                 if self.position is None and self.tab_anchor is None:
                     _,area,scale=capture_position(self.window)
-                    self.tab_anchor=(area[0]+max(0,area[2]-area[0]-int(330*scale))//2,
-                                     area[1]+max(0,area[3]-area[1]-int(420*scale))//2)
+                    from cli_dispatcher.mini_geometry import BASE_HEIGHT, BASE_WIDTH
+                    self.tab_anchor=(area[0]+max(0,area[2]-area[0]-int(BASE_WIDTH*scale))//2,
+                                     area[1]+max(0,area[3]-area[1]-int(BASE_HEIGHT*scale))//2)
                 place(self.window,position=self.position or self.tab_anchor,side=self.side,collapsed=True,attention=attention,handle_point=handle_point)
         return dict(tab=True)
 
@@ -201,7 +203,8 @@ class TransferWindowHost:
         """Owner-driven DIP size. Does not arm send or touch journals."""
         if type(width) is not int or type(height) is not int:
             raise ValueError('Неверный размер пульта')
-        width,height=max(280,min(720,width)),max(320,min(900,height))
+        from cli_dispatcher.mini_geometry import clamp_size
+        width,height=clamp_size(width,height)
         with self.lock:
             self.size=(width,height)
             self._save_preferences()

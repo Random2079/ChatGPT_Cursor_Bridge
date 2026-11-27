@@ -2,10 +2,16 @@
 
 Обновлено: **2026-11-27**.
 
+### ✅ Mini Astra WebView parity — 2026-11-27
+- 🎯 Изоляция CSS/entrypoints, единый DIP 280–400 / Home 560, короткий Cursor status, browser+WebView2 visual checks.
+- 📁 `mini.html` → `mini-main.tsx` + `mini-astra.css`; app `main.tsx` + `style.css` без Astra; `bridgeRpc.ts`; build-guard `scripts/check-css-isolation.mjs`.
+- 📁 Geometry: `cli_dispatcher/mini_geometry.py`; `dock_rect`/resize/create/`_tick` передают `host.size` (не 330×420).
+- 🧪 Vitest 101 PASS; geometry/prefs/window 76 PASS; browser visual PASS; native WebView2 mean_abs≈35.4, no-focus PASS. Hybrid ≠ приёмка.
+- 👀 Отчёт: `docs/reports/2026-11-27-astra-parity-acceptance.md`. ⬜ чекбокс владельца после рестарта живого Bridge.
+
 ### ❌ Mini Astra live FAIL — 2026-11-27
-- 🐛 Живой WebView ≠ макет: нет activity-карточки/matrix, нет switch-track, пропал nav История/Агенты/Логи, чип `Cursor Cursor недоступен`. Превью `astra-hybrid.html` ок — **не считается приёмкой**.
-- 👀 Главный подозреваемый: global CSS bleed на `<main>`/`<header>`/`button` в `style.css` поверх `.mini-astra`. Отчёт: `docs/reports/2026-11-27-astra-live-fail.md`.
-- 🎯 GPT/исполнителю: изолировать mini CSS, починить чип, сверить с `astra-home-338.png`, живой WebView. Транспорт не трогать. Commit UI `9b0e9d7`.
+- 🐛 Живой WebView ≠ макет (до parity-фиксов). Отчёт: `docs/reports/2026-11-27-astra-live-fail.md`.
+- 👀 Причина: CSS bleed + dock size reset + дубль Cursor. Чинится блоком parity выше.
 
 ### 🟡 Mini Astra · Галька + Матрица — 2026-11-27
 - 🎯 Гибрид по макетам: activity + DotMatrix, чипы, switches, nav, STOP; `UI_PLAN.md`; `TransferMini.tsx` + `.mini-astra`; превью PNG/HTML в `docs/design-previews/sidebar-study/`.

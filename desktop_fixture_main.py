@@ -68,10 +68,11 @@ def launch(service, root, *, ready_callback=None,
             raise RuntimeError('Нет сборки мини-окна. Пересоберите React.')
         # Dynamic create_window is synchronous: before_show would already be over
         # when it returns. Create a hidden blank view, configure it, then load UI.
+        from cli_dispatcher.mini_geometry import BASE_HEIGHT, BASE_WIDTH, MIN_HEIGHT, MIN_WIDTH
         mini=webview.create_window('Bridge · Автопередача', None, js_api=api,
-            width=330, height=420, min_size=(1,1), text_select=True,
+            width=BASE_WIDTH, height=BASE_HEIGHT, min_size=(MIN_WIDTH, MIN_HEIGHT), text_select=True,
             frameless=True,easy_drag=False,shadow=True,hidden=True,
-            focus=False, on_top=False, background_color='#0f1013')
+            focus=False, on_top=False, background_color='#202320')
         def prepare_mini():
             guard(mini)
             from cli_dispatcher.mini_native import independent

@@ -128,7 +128,7 @@ def test_open_docked_panel_hides_after_real_leave_delay_floating_stays(monkeypat
  monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
  monkeypatch.setattr(module.time,'monotonic',lambda:clock[0])
  host=SimpleNamespace(closed=threading.Event(),collapsed=False,docked=docked,side='left',view_revision=7,
-  dragging=False,from_handle=from_handle,remember_position=lambda *p:None,auto_hide=lambda rev:calls.append(rev),
+  dragging=False,from_handle=from_handle,size=(330,420),remember_position=lambda *p:None,auto_hide=lambda rev:calls.append(rev),
   window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1)))
  policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.pending=False
  policy._clamp_main=lambda:None;policy.dispatch=lambda fn:fn()

@@ -13,7 +13,7 @@ function setView(width:number,height:number){
 
 const state=()=>({state:'watching',transfer_source:'extension',extension:{installed:true,recording:true,pin_match:true,captured:0},
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
- multi_agents:{agents:[]},mini_size:[330,480]});
+ multi_agents:{agents:[]},mini_size:[338,560]});
 
 test('reveal immediately refreshes shared state without waiting for the one second timer',async()=>{
  let collapsed=true;
@@ -259,4 +259,38 @@ test('logs page shows timeline and keeps sticky STOP',async()=>{
  expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Скопировать диагностику'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('copy_auto_transfer_diagnostics',expect.anything()));
+});
+
+test('Cursor chip uses short status without product-name duplication',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{
+   ...state(),
+   automatic_cursor:{status:'Cursor недоступен',detail:'CDP down',available:false,reason:'cdp_down'},
+  }:{};
+ });
+ render(<TransferMini call={call}/>);
+ const chip=await screen.findByText(/^Cursor недоступен$/);
+ expect(chip.textContent).toBe('Cursor недоступен');
+ expect(chip.textContent).not.toMatch(/Cursor Cursor/);
+});
+
+test.each([280,338,400])('home at %spx keeps controls without horizontal overflow',async(width)=>{
+ setView(width,560);
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),mini_size:[width,560]}:{};
+ });
+ const {container}=render(<TransferMini call={call}/>);
+ const root=await screen.findByLabelText('Мини-окно автопередачи');
+ Object.defineProperty(root,'clientWidth',{configurable:true,value:width});
+ Object.defineProperty(root,'scrollWidth',{configurable:true,value:width});
+ expect(screen.getByRole('button',{name:/Автоотправка/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/Автовозврат/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:'История'})).toBeTruthy();
+ expect(screen.getByRole('button',{name:'Логи'})).toBeTruthy();
+ expect(screen.getByRole('button',{name:'Настройки'})).toBeTruthy();
+ expect(container.querySelector('.mini-matrix')).toBeTruthy();
+ expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
 });

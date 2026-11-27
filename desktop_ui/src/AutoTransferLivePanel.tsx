@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {copyToClipboard} from './App';
+import {copyToClipboard} from './bridgeRpc';
 import {cursorChatOptions} from './cursorChatOptions';
 import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';

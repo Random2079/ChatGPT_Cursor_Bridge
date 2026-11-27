@@ -1,0 +1,174 @@
+/* Isolated Astra mini stylesheet. Never import app style.css into mini.html. */
+:root{
+ color-scheme:dark;
+ --a-bg:#202320;--a-card:#303530;--a-ink:#F5F2E9;--a-muted:#B7BDB2;--a-accent:#F3B692;
+ --a-ok:#B7D5A8;--a-stop:#FFAD9F;--a-stop-bg:#422F2B;--a-r:18px;--a-r-sm:14px;
+ --a-font:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+ --a-hover:100ms;--a-press:70ms;--a-toggle:140ms;--a-page:150ms;
+ font:13px/1.4 var(--a-font);color:var(--a-ink);background:var(--a-bg);
+}
+*{box-sizing:border-box}
+html,body,#root{height:100%;width:100%;margin:0;overflow:hidden;background:var(--a-bg);color:var(--a-ink)}
+#root{display:flex;flex-direction:column;min-width:0;min-height:0}
+body{-webkit-font-smoothing:antialiased}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+.transfer-mini.mini-astra{
+ height:100%;min-height:0;width:100%;max-width:100%;margin:0;padding:10px 12px 8px;gap:8px;
+ box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;position:relative;
+ background:var(--a-bg);color:var(--a-ink);font:13px/1.4 var(--a-font);border:0;border-radius:0;
+}
+.transfer-mini.mini-astra *,.transfer-mini.mini-astra *::before,.transfer-mini.mini-astra *::after{box-sizing:border-box}
+.transfer-mini.mini-astra button,.transfer-mini.mini-astra input,.transfer-mini.mini-astra textarea,.transfer-mini.mini-astra select{font:inherit;color:inherit}
+.transfer-mini.mini-astra button{display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;border:0;background:transparent;color:inherit;padding:0;margin:0}
+.transfer-mini.mini-astra button:disabled{opacity:.42;cursor:not-allowed}
+.transfer-mini.mini-astra button:focus-visible,
+.transfer-mini.mini-astra input:focus-visible,
+.transfer-mini.mini-astra select:focus-visible,
+.transfer-mini.mini-astra textarea:focus-visible,
+.transfer-mini.mini-astra summary:focus-visible{outline:2px solid var(--a-accent);outline-offset:2px}
+.transfer-mini.mini-astra p,.transfer-mini.mini-astra small,.transfer-mini.mini-astra label{margin:0}
+.transfer-mini.mini-astra section,.transfer-mini.mini-astra nav,.transfer-mini.mini-astra header{margin:0;padding:0;border:0;background:transparent}
+
+.transfer-mini.mini-astra .mini-page{
+ flex:1 1 auto;width:100%;min-height:0;min-width:0;overflow:auto;overflow-x:hidden;
+ display:flex;flex-direction:column;gap:10px;animation:mini-page-in var(--a-page) ease;
+}
+.transfer-mini.mini-astra .mini-top{display:flex;align-items:center;gap:8px;flex:none;min-width:0;width:100%;min-height:32px;padding:0;margin:0;background:transparent;border:0}
+.transfer-mini.mini-astra .mini-brand{flex:1;min-width:0;display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.2px;user-select:none;cursor:move}
+.transfer-mini.mini-astra .mini-page-title{cursor:default;gap:6px}
+.transfer-mini.mini-astra .mini-crumb{color:var(--a-muted);font-weight:560;font-size:12.5px}
+.transfer-mini.mini-astra .mini-page-heading{flex:1;min-width:0;font-size:22px;font-weight:700;letter-spacing:-.4px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-logo-mark{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
+.transfer-mini.mini-astra .mini-logo-mark i{display:block;width:3px;border-radius:2px;background:var(--a-ink)}
+.transfer-mini.mini-astra .mini-logo-mark i:nth-child(1){height:6px}
+.transfer-mini.mini-astra .mini-logo-mark i:nth-child(2){height:9px}
+.transfer-mini.mini-astra .mini-logo-mark i:nth-child(3){height:12px}
+.transfer-mini.mini-astra .mini-logo-mark i:nth-child(4){height:14px}
+.transfer-mini.mini-astra .mini-icon,.transfer-mini.mini-astra .mini-back{
+ display:inline-flex;align-items:center;justify-content:center;
+ min-width:32px;min-height:32px;padding:0;border:0;border-radius:12px;background:transparent;color:var(--a-ink);
+ transition:background-color var(--a-hover),transform var(--a-press)}
+.transfer-mini.mini-astra .mini-icon:hover:not(:disabled),.transfer-mini.mini-astra .mini-back:hover:not(:disabled){background:#3a403a}
+.transfer-mini.mini-astra .mini-icon:active:not(:disabled),.transfer-mini.mini-astra .mini-back:active:not(:disabled),
+.transfer-mini.mini-astra button:active:not(:disabled){transform:scale(.98)}
+.transfer-mini.mini-astra .mini-notices{flex:none;min-width:0;width:100%}
+.transfer-mini.mini-astra .mini-notices [role=alert],
+.transfer-mini.mini-astra .mini-notices [role=status]{display:block;overflow-wrap:anywhere;margin:0 0 6px;padding:6px 8px;background:var(--a-card);font-size:12px;border-radius:10px}
+.transfer-mini.mini-astra .mini-notices [role=alert]{border-left:3px solid var(--a-stop)}
+.transfer-mini.mini-astra .mini-progress{margin:0;color:var(--a-muted);font-size:12px;overflow-wrap:anywhere}
+
+.transfer-mini.mini-astra .mini-activity{position:relative;display:block;width:100%;margin:0;padding:12px 14px;border-radius:var(--a-r);background:var(--a-card);color:var(--a-ink);overflow:hidden;min-width:0}
+.transfer-mini.mini-astra .mini-activity.is-run{background:var(--a-accent);color:#202320}
+.transfer-mini.mini-astra .mini-activity-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline;min-width:0}
+.transfer-mini.mini-astra .mini-activity-meta{font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.75;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-activity-time{font-variant-numeric:tabular-nums;font-weight:700;flex:none}
+.transfer-mini.mini-astra .mini-activity-body{display:flex;gap:8px;align-items:flex-start;margin-top:8px;min-width:0}
+.transfer-mini.mini-astra .mini-activity-copy{flex:1;min-width:0}
+.transfer-mini.mini-astra .mini-activity-copy b{display:block;font-size:18px;line-height:1.2;letter-spacing:-.3px;overflow-wrap:anywhere;font-weight:700}
+.transfer-mini.mini-astra .mini-activity-copy small{display:block;margin-top:4px;opacity:.78;overflow-wrap:anywhere;font-size:12.5px}
+.transfer-mini.mini-astra .mini-matrix{flex:none;width:64px;height:36px;opacity:.55}
+.transfer-mini.mini-astra .mini-activity.is-run .mini-matrix{opacity:.85}
+.transfer-mini.mini-astra .mini-matrix circle{fill:currentColor;opacity:.22}
+.transfer-mini.mini-astra .mini-matrix circle.on{opacity:.9}
+.transfer-mini.mini-astra.is-busy:not(.is-hidden) .mini-matrix.is-active circle.on{animation:mini-matrix-pulse 1.6s ease-in-out infinite}
+.transfer-mini.mini-astra .mini-activity-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid color-mix(in srgb,currentColor 18%,transparent);font-size:12px}
+.transfer-mini.mini-astra .mini-activity-bar{flex:1;max-width:42%;height:2px;border-radius:2px;background:color-mix(in srgb,currentColor 35%,transparent);position:relative;overflow:hidden}
+.transfer-mini.mini-astra .mini-activity-bar::after{content:"";position:absolute;inset:0 auto 0 0;width:40%;background:currentColor;animation:mini-bar 1.2s ease-in-out infinite}
+
+.transfer-mini.mini-astra .mini-status-row{display:flex;flex-wrap:wrap;gap:6px;min-width:0;width:100%}
+.transfer-mini.mini-astra .mini-chip{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;font-size:12px;padding:5px 10px;border-radius:999px;border:0;background:var(--a-card);color:var(--a-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-chip i{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.transfer-mini.mini-astra .mini-chip.ok{color:var(--a-ok)}
+.transfer-mini.mini-astra .mini-chip.warn{color:var(--a-accent)}
+
+.transfer-mini.mini-astra .mini-toggle-card{background:var(--a-card);border-radius:var(--a-r);padding:4px 6px;min-width:0;width:100%}
+.transfer-mini.mini-astra .mini-switch-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:40px;padding:6px 8px;border:0;border-radius:12px;background:transparent;color:var(--a-ink);font-weight:560}
+.transfer-mini.mini-astra .mini-switch-track{position:relative;display:block;width:40px;height:22px;border-radius:999px;background:#3d4540;flex:none;transition:background-color var(--a-toggle)}
+.transfer-mini.mini-astra .mini-switch-track i{position:absolute;top:2px;left:2px;display:block;width:18px;height:18px;border-radius:50%;background:#eef1ea;transition:transform var(--a-toggle)}
+.transfer-mini.mini-astra .mini-switch-row.on .mini-switch-track{background:var(--a-accent)}
+.transfer-mini.mini-astra .mini-switch-row.on .mini-switch-track i{transform:translateX(18px);background:#202320}
+
+.transfer-mini.mini-astra .mini-last{display:flex;flex-direction:column;gap:3px;min-width:0;width:100%;margin:0;padding-top:2px}
+.transfer-mini.mini-astra .mini-last-label,.transfer-mini.mini-astra .mini-section-label{color:var(--a-muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+.transfer-mini.mini-astra .mini-clamp{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:100%;font-weight:700}
+.transfer-mini.mini-astra .mini-last small{font-size:12.5px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-last small.ok{color:var(--a-ok)}
+
+.transfer-mini.mini-astra .mini-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:auto;width:100%}
+.transfer-mini.mini-astra .mini-nav button{min-width:0;min-height:52px;padding:8px 6px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border:0;border-radius:var(--a-r-sm);background:var(--a-card);color:var(--a-ink);font-size:11.5px;font-weight:600;transition:background-color var(--a-hover),transform var(--a-press)}
+.transfer-mini.mini-astra .mini-nav button:hover:not(:disabled){background:#3a403a}
+.transfer-mini.mini-astra .mini-nav-ico{font-size:14px;opacity:.85;line-height:1}
+
+.transfer-mini.mini-astra .mini-stop-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-height:46px;margin-top:4px;padding:0 14px;border:0;border-radius:var(--a-r-sm);background:var(--a-stop-bg);color:var(--a-stop);font-weight:700;transition:filter var(--a-hover),transform var(--a-press)}
+.transfer-mini.mini-astra .mini-stop-bar:hover:not(:disabled){filter:brightness(1.06)}
+.transfer-mini.mini-astra .mini-stop-left{display:inline-flex;align-items:center;gap:8px}
+.transfer-mini.mini-astra .mini-stop-left i{width:12px;height:12px;border-radius:2px;background:currentColor}
+
+.transfer-mini.mini-astra .mini-history-list,.transfer-mini.mini-astra .mini-agent-cards{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;min-width:0;width:100%}
+.transfer-mini.mini-astra .mini-history-card,.transfer-mini.mini-astra .mini-card,.transfer-mini.mini-astra .mini-add-form{border:0;border-radius:var(--a-r-sm);background:var(--a-card);overflow:hidden;min-width:0}
+.transfer-mini.mini-astra .mini-history-head{width:100%;display:flex;align-items:flex-start;gap:8px;padding:12px;justify-content:flex-start;text-align:left;background:transparent;border:0;color:inherit;min-height:0}
+.transfer-mini.mini-astra .mini-history-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.transfer-mini.mini-astra .mini-history-meta b{font-size:14px;overflow-wrap:anywhere;font-weight:700}
+.transfer-mini.mini-astra .mini-history-body{padding:0 12px 12px;display:flex;flex-direction:column;gap:8px;border-top:1px solid #3a403a}
+.transfer-mini.mini-astra .mini-block{display:flex;flex-direction:column;gap:4px;min-width:0}
+.transfer-mini.mini-astra .mini-block pre,.transfer-mini.mini-astra pre{max-height:120px;margin:0;padding:8px;font-size:12px;line-height:1.4;background:#1a1e1a;border-radius:10px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:"Cascadia Mono","Cascadia Code",Consolas,monospace}
+.transfer-mini.mini-astra .mini-tech{font-size:12px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-chevron{color:var(--a-muted);flex:none}
+.transfer-mini.mini-astra .mini-card{position:relative;padding:12px;display:flex;flex-direction:column;gap:5px}
+.transfer-mini.mini-astra .mini-card-top{display:flex;align-items:center;gap:8px;min-width:0}
+.transfer-mini.mini-astra .mini-card-top b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;font-weight:700}
+.transfer-mini.mini-astra .mini-card-muted{opacity:.72;outline:1px dashed #4a524a;outline-offset:-1px}
+.transfer-mini.mini-astra .mini-kv{display:flex;justify-content:space-between;gap:8px;min-width:0;font-size:12px}
+.transfer-mini.mini-astra .mini-kv span{color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-kv b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%}
+.transfer-mini.mini-astra .mini-wide{width:100%}
+.transfer-mini.mini-astra .mini-settings-page{gap:0}
+.transfer-mini.mini-astra .mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;border:0;border-bottom:1px solid #3a403a;border-radius:0;background:transparent;text-align:left;color:inherit;min-width:0}
+.transfer-mini.mini-astra .mini-settings-row span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.transfer-mini.mini-astra .mini-settings-row b{font-size:14px;font-weight:700}
+.transfer-mini.mini-astra .mini-settings-row small{font-size:11.5px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-empty{margin:4px 0;color:var(--a-muted);font-size:12.5px}
+.transfer-mini.mini-astra .mini-add-form{padding:10px}
+.transfer-mini.mini-astra .mini-add-form label{display:block;margin-bottom:6px;font-size:12.5px;color:var(--a-muted);font-weight:600}
+.transfer-mini.mini-astra .mini-add-form input,.transfer-mini.mini-astra .mini-add-form select,
+.transfer-mini.mini-astra input,.transfer-mini.mini-astra select,.transfer-mini.mini-astra textarea{
+ display:block;width:100%;min-width:0;max-width:100%;padding:8px 10px;background:#1a1e1a;border:1px solid #3a403a;border-radius:10px;color:var(--a-ink);font:inherit}
+.transfer-mini.mini-astra .mini-actions{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.transfer-mini.mini-astra .mini-menu{position:absolute;right:8px;top:34px;z-index:5;display:flex;flex-direction:column;gap:2px;min-width:160px;max-width:calc(100% - 16px);padding:4px;border:0;border-radius:12px;background:#1a1e1a;box-shadow:0 10px 28px #0008}
+.transfer-mini.mini-astra .mini-menu button{justify-content:flex-start;width:100%;min-height:28px;font-size:12.5px;border:0;background:transparent;color:var(--a-ink);padding:4px 8px}
+.transfer-mini.mini-astra .mini-log-timeline{list-style:none;margin:0;padding:0 0 0 10px;display:flex;flex-direction:column;gap:0;border-left:1px solid #3a403a;min-width:0}
+.transfer-mini.mini-astra .mini-log-timeline li{position:relative;display:flex;gap:10px;padding:0 0 14px 12px;min-width:0}
+.transfer-mini.mini-astra .mini-log-dot{position:absolute;left:-5px;top:4px;width:9px;height:9px;border-radius:50%;background:#5a635a}
+.transfer-mini.mini-astra .mini-log-timeline li.is-now .mini-log-dot{background:var(--a-accent)}
+.transfer-mini.mini-astra .mini-log-timeline b{display:block;font-size:13px;font-weight:700}
+.transfer-mini.mini-astra .mini-log-timeline small{display:block;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-dot{font-size:12px;font-weight:600}
+.transfer-mini.mini-astra .mini-dot.ok{color:var(--a-ok)}
+.transfer-mini.mini-astra .mini-dot.run{color:var(--a-accent)}
+.transfer-mini.mini-astra .mini-dot.warn{color:var(--a-accent)}
+.transfer-mini.mini-astra .mini-dot.bad{color:var(--a-stop)}
+.transfer-mini.mini-astra .mini-agent-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;min-width:0}
+.transfer-mini.mini-astra .mini-agent-head strong{flex:1;min-width:0;font-weight:700}
+.transfer-mini.mini-astra .primary{display:inline-flex;align-items:center;justify-content:center;background:var(--a-accent);border:0;color:#202320;border-radius:12px;font-weight:700;min-height:34px;padding:6px 13px}
+.transfer-mini.mini-astra .primary:hover:not(:disabled){filter:brightness(1.05)}
+.transfer-mini.mini-astra .mini-resize{position:absolute;right:2px;bottom:2px;width:14px;height:14px;cursor:nwse-resize;border-right:2px solid #5a635a;border-bottom:2px solid #5a635a;opacity:.55}
+.transfer-mini.mini-astra .muted,.transfer-mini.mini-astra .mini-page>.muted{color:var(--a-muted)}
+.transfer-mini.mini-astra button{transition:background-color var(--a-hover),border-color var(--a-hover),color var(--a-hover),transform var(--a-press),filter var(--a-hover),opacity var(--a-hover)}
+.transfer-mini.mini-astra .cursor-chat-picker{display:flex;flex-direction:column;gap:4px;min-width:0;margin:8px 0}
+.transfer-mini.mini-astra .cursor-chat-picker>span{font-weight:600}
+.transfer-mini.mini-astra .cursor-chat-picker ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.transfer-mini.mini-astra .cursor-chat-picker>button,.transfer-mini.mini-astra .cursor-chat-picker li button{width:100%;justify-content:flex-start;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;min-height:34px;padding:6px 10px;border:0;border-radius:10px;background:var(--a-card);color:var(--a-ink)}
+
+@keyframes mini-page-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@keyframes mini-matrix-pulse{0%,100%{opacity:.55}50%{opacity:1}}
+@keyframes mini-bar{0%{transform:translateX(-20%)}100%{transform:translateX(160%)}}
+@media (prefers-reduced-motion:reduce){
+ .transfer-mini.mini-astra .mini-page,.transfer-mini.mini-astra .mini-matrix.is-active circle.on,.transfer-mini.mini-astra .mini-activity-bar::after{animation:none!important}
+ .transfer-mini.mini-astra .mini-switch-track,.transfer-mini.mini-astra .mini-switch-track i,.transfer-mini.mini-astra button{transition:none!important}
+}
+.transfer-mini.mini-astra.is-hidden .mini-matrix.is-active circle.on,
+.transfer-mini.mini-astra.is-hidden .mini-activity-bar::after{animation:none!important}
+
+.top-edge-tab{flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;margin:0;padding:0;box-sizing:border-box;border:1px solid #42555c;border-radius:6px;background:#202320;color:#F5F2E9;font:700 13px/1 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;cursor:pointer;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.top-edge-tab.edge-left,.top-edge-tab.edge-right{writing-mode:vertical-rl;text-orientation:mixed;letter-spacing:.04em}

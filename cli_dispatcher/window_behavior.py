@@ -66,14 +66,9 @@ def on_ui(window, action):
 
 
 def dock_rect(area,position,side,scale,collapsed=False,size=None):
+    from cli_dispatcher.mini_geometry import DEFAULT_SIZE, parse_size
     x,y=position or (area[0],area[1])
-    dip_w,dip_h=(330,420)
-    if isinstance(size,(list,tuple)) and len(size)==2:
-        try:
-            dip_w,dip_h=int(size[0]),int(size[1])
-        except (TypeError,ValueError):
-            dip_w,dip_h=330,420
-    dip_w=max(280,min(720,dip_w));dip_h=max(320,min(900,dip_h))
+    dip_w,dip_h=parse_size(size, DEFAULT_SIZE)
     w,h=int(dip_w*scale),int(dip_h*scale)
     if side=='top':y=area[1]
     elif side=='left':x=area[0]
@@ -242,7 +237,7 @@ class WindowBehavior:
                 hwnd=int(mini.native.Handle.ToInt64());area=monitor(hwnd=hwnd)['Work']
                 if not int(Control.MouseButtons):
                     r=win32gui.GetWindowRect(hwnd);rect=(r[0],r[1],r[2]-r[0],r[3]-r[1])
-                    fixed=dock_rect(area,rect[:2],host.side,mini.native._scale) if getattr(host,'docked',False) else fit_rect(rect,area)
+                    fixed=dock_rect(area,rect[:2],host.side,mini.native._scale,size=getattr(host,'size',None)) if getattr(host,'docked',False) else fit_rect(rect,area)
                     if rect!=fixed:win32gui.SetWindowPos(hwnd,0,*fixed,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)
                     host.remember_position(fixed[0],fixed[1])
                     # No pointer → keep dock clamp, skip hover auto-hide (CDP unaffected).
@@ -272,8 +267,9 @@ class WindowBehavior:
         area,bounds=saved['Work'],saved['Monitor']
         # Before the first placement, use a stable centre rather than following
         # every cursor coordinate and offering the whole edge as a hot zone.
-        position=host.position or (area[0]+max(0,area[2]-area[0]-int(330*scale))//2,
-                                   area[1]+max(0,area[3]-area[1]-int(420*scale))//2)
+        from cli_dispatcher.mini_geometry import BASE_HEIGHT, BASE_WIDTH
+        position=host.position or (area[0]+max(0,area[2]-area[0]-int(BASE_WIDTH*scale))//2,
+                                   area[1]+max(0,area[3]-area[1]-int(BASE_HEIGHT*scale))//2)
         edge=handle_zone(point,bounds,area,position,host.side,scale,approach=True)
         if edge:
             self.leave_since=None
