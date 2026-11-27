@@ -232,6 +232,35 @@ def test_cursor_passes_model_flag(tmp_path: Path) -> None:
     assert result.session_id == "c1"
 
 
+def test_cursor_stop_preserves_resume_id_while_cli_is_silent(tmp_path: Path) -> None:
+    provider = CursorCliProvider(tmp_path, idle_timeout=10)
+    cancel, close = threading.Event(), threading.Event()
+
+    class SilentStdout:
+        def __iter__(self):
+            close.wait(3)
+            return iter(())
+
+    proc = MagicMock()
+    proc.stdout = SilentStdout()
+    proc.stderr = io.StringIO('')
+    proc.wait.return_value = 1
+    timer = threading.Timer(.05, cancel.set)
+    with (
+        patch('cli_dispatcher.providers.cursor_cli.find_agent_cmd', return_value=['agent.exe']),
+        patch('cli_dispatcher.providers.cursor_cli.subprocess.Popen', return_value=proc),
+        patch.object(provider, 'stop', side_effect=close.set) as stop_proc,
+    ):
+        timer.start()
+        try:
+            turn = provider.send('test', session_id='saved-session', should_stop=cancel.is_set)
+        finally:
+            close.set()
+            timer.join()
+    stop_proc.assert_called_once()
+    assert turn.stopped and turn.session_id == 'saved-session'
+
+
 def test_codex_stall_preserves_session_no_auto_retry(tmp_path: Path) -> None:
     provider = CodexCliProvider(tmp_path, idle_timeout=0.4)
 

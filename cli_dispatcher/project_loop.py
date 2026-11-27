@@ -855,6 +855,9 @@ class ProjectLoopRunner:
             return None, self._finish(rec, state="needs_user", reason=sec_err)
 
         try:
+            configured_model = getattr(self.cursor, 'configured_model', None)
+            model = configured_model() if callable(configured_model) else None
+            model = model if isinstance(model, str) and model.strip() else 'auto'
             if hasattr(self.cursor, "execute"):
                 turn = self._bounded_provider_call(self.cursor, self.cursor.execute, budget,
                     safe_prompt,
@@ -865,7 +868,7 @@ class ProjectLoopRunner:
                     should_stop=self._make_op_should_stop(op_deadline),
                     workspace=Path(rec.project),
                     idle_timeout=budget,
-                    model="auto",
+                    model=model,
                 )
             else:
                 turn = self._bounded_provider_call(self.cursor, self.cursor.send, budget,
@@ -878,7 +881,7 @@ class ProjectLoopRunner:
                     on_event=self.on_event,
                     should_stop=self._make_op_should_stop(op_deadline),
                     workspace=Path(rec.project),
-                    model="auto",
+                    model=model,
                 )
         except Exception as exc:  # noqa: BLE001
             turn = TurnResult(text="", error=str(exc), outcome="error")

@@ -565,7 +565,8 @@ def live_provider_factory(*, pin: str, sandbox_root: Path, port: int = 9222,
             )
         project = assert_in_sandbox(Path(project), root)
         chrome = ChromeGptProvider(project, port=port, pin=pin)
-        cursor = CursorCliProvider(project, model="auto")
+        from cli_dispatcher.model_prefs import ModelPrefs
+        cursor = CursorCliProvider(project, model=ModelPrefs().effective('Cursor') or 'auto')
         return (
             LiveSendGuardProvider(chrome, readiness_check=check, pin=pin, sessions_path=sessions_path,
                                   authorization=authorization, project=project),

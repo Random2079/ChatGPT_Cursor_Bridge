@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -229,7 +230,7 @@ class CursorCliProvider:
 
         events: list[dict] = []
         chunks: list[str] = []
-        chat_id = session_id
+        chat_id = None
         stopped = False
         err: str | None = None
         result_text = ""
@@ -238,7 +239,7 @@ class CursorCliProvider:
 
         with host_send_gate.cursor_process_launch(prompt, cwd):
             if should_stop and should_stop():
-                return TurnResult(text='', stopped=True, outcome='stopped')
+                return TurnResult(text='', session_id=resume_id, stopped=True, outcome='stopped')
             if on_process_start:
                 on_process_start()
             proc = subprocess.Popen(
@@ -247,6 +248,19 @@ class CursorCliProvider:
             )
         with self._lock:
             self._proc = proc
+
+        stderr_tail: deque[str] = deque(maxlen=32)
+
+        def drain_stderr() -> None:
+            if proc.stderr is not None:
+                try:
+                    while isinstance(chunk := proc.stderr.read(1024), str) and chunk:
+                        stderr_tail.append(chunk)
+                except (OSError, ValueError):
+                    pass
+
+        stderr_reader = threading.Thread(target=drain_stderr, name='cursor-cli-stderr', daemon=True)
+        stderr_reader.start()
 
         try:
             assert proc.stdout is not None
@@ -282,6 +296,10 @@ class CursorCliProvider:
                 if et == "system" and ev.get("subtype") == "init":
                     if ev.get("session_id"):
                         chat_id = str(ev["session_id"])
+                        if resume_id and chat_id != resume_id:
+                            outcome = "error"
+                            self.stop()
+                            break
                         if on_status:
                             on_status(f"session={chat_id}")
                 elif et == "assistant":
@@ -311,12 +329,10 @@ class CursorCliProvider:
                 stopped = True
                 outcome = "stopped"
                 self.stop()
-            stderr = ""
-            if proc.stderr:
-                stderr = proc.stderr.read()
             code = proc.wait(timeout=5)
-            if code not in (0, None) and not stopped and not result_text and not chunks:
-                err = err or (stderr.strip() or f"agent exit {code}")
+            stderr_reader.join(timeout=0.5)
+            if code not in (0, None) and not stopped:
+                err = err or ("".join(stderr_tail).strip() or f"agent exit {code}")
                 outcome = "error"
         except StreamStall as stall:
             outcome = "stalled"
@@ -346,11 +362,11 @@ class CursorCliProvider:
 
         text = (result_text or "".join(chunks)).strip()
         elapsed = time.monotonic() - t0
-        if resume_id and chat_id and chat_id != resume_id and outcome not in ("stopped",):
+        if resume_id and (chat_id and chat_id != resume_id or outcome == "ok" and not chat_id) and not stopped:
             # Official resume must keep the same session. Never treat a new id as success.
             outcome = "error"
             err = (
-                f"Resume fail-closed: запрошен {resume_id}, CLI вернул {chat_id}. "
+                f"Resume fail-closed: запрошен {resume_id}, CLI вернул {chat_id or 'нет ID'}. "
                 "Новая сессия автоматически не принимается."
             )
             text = ""
@@ -373,7 +389,7 @@ class CursorCliProvider:
         )
         return TurnResult(
             text=text,
-            session_id=chat_id,
+            session_id=resume_id if resume_id and chat_id != resume_id else chat_id,
             raw_events=events,
             exit_code=code,
             stopped=stopped,

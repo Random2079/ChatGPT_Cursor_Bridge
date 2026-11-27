@@ -221,10 +221,25 @@ def test_cursor_resume_flag(tmp_path: Path) -> None:
         patch("cli_dispatcher.providers.cursor_cli.subprocess.Popen") as popen,
     ):
         popen.return_value = _fake_popen_lines([])
-        provider.send("hi", session_id="old-sess")
+        result = provider.send("hi", session_id="old-sess")
     cmd = popen.call_args[0][0]
     assert "--resume" in cmd
     assert "old-sess" in cmd
+    assert result.outcome == 'error' and result.session_id == 'old-sess'
+
+
+def test_cursor_resume_accepts_only_confirmed_session(tmp_path: Path) -> None:
+    for reported, expected in [('old-sess', 'ok'), ('new-sess', 'error')]:
+        with (
+            patch('cli_dispatcher.providers.cursor_cli.find_agent_cmd', return_value=['agent.exe']),
+            patch('cli_dispatcher.providers.cursor_cli.subprocess.Popen') as popen,
+        ):
+            popen.return_value = _fake_popen_lines([
+                json.dumps({'type':'result', 'session_id':reported, 'result':'answer'}),
+            ])
+            result = CursorCliProvider(tmp_path).send('hello', session_id='old-sess')
+        assert result.session_id == 'old-sess' and result.outcome == expected
+        assert result.text == ('answer' if expected == 'ok' else '')
 
 
 def test_turn_result_dataclass() -> None:

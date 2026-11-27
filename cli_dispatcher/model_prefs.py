@@ -145,6 +145,8 @@ def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
                     cached.write_text("\n".join(lines) + "\n", encoding="utf-8")
         except (OSError, subprocess.SubprocessError):
             lines = []
+        if not lines:
+            raise RuntimeError('Cursor CLI не подтвердил список моделей аккаунта. Проверьте вход в Cursor и обновите список.')
     if not lines and cached.is_file():
         try:
             lines = [
