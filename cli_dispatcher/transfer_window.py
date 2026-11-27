@@ -30,7 +30,7 @@ class TransferWindowHost:
         self.lifecycle=dict(created=0,loaded=0,opened=0,hidden=0)
         self.from_handle=False
         self.position=None;self.side='right';self.mode='hidden';self.docked=True;self.tab_point=None;self.tab_anchor=None;self.collapsed=True;self.chat_list={};self._chat_refresh=0.
-        from cli_dispatcher.mini_geometry import DEFAULT_SIZE, parse_size
+        from cli_dispatcher.mini_geometry import BASE_HEIGHT, DEFAULT_SIZE, parse_size
         self.size=DEFAULT_SIZE
         if preferences and preferences.is_file():
             try:
@@ -41,12 +41,14 @@ class TransferWindowHost:
                 size=prefs.get('size')
                 if isinstance(size,list) and len(size)==2 and all(type(v) is int for v in size):
                     self.size=parse_size(size)
+                    if prefs.get('layout_version') in (None, 1, 2):
+                        self.size=parse_size((self.size[0], max(self.size[1], BASE_HEIGHT)))
                 self.side=prefs.get('side') if prefs.get('side') in ('top','left','right') else 'right'
                 self.mode=prefs.get('mode') if prefs.get('mode') in ('hidden','tab','panel') else 'hidden'
                 if self.mode=='tab':self.mode='hidden'  # Legacy persistent handle becomes edge-reveal.
                 was_docked=prefs.get('docked') is True
                 self.docked=True
-                if prefs.get('layout_version')!=2 and not was_docked:
+                if prefs.get('layout_version') not in (2, 3) and not was_docked:
                     self.side='right';self.docked=True
                 self.collapsed=self.mode!='panel'
             except (OSError,ValueError):pass
@@ -196,7 +198,7 @@ class TransferWindowHost:
         if self.preferences:
             from cli_dispatcher.atomic_state import write_state
             write_state(self.preferences,json.dumps(dict(
-                layout_version=2,position=self.position,side=self.side,mode=self.mode,docked=self.docked,
+                layout_version=3,position=self.position,side=self.side,mode=self.mode,docked=self.docked,
                 size=list(self.size))))
 
     def resize_panel(self, width, height):
@@ -223,6 +225,24 @@ class TransferWindowHost:
             result=dict(deepcopy(self.data),mini_window_error=ui_error,mini_topmost=self.topmost,mini_side=self.side,
                         mini_window_lifecycle=dict(self.lifecycle),mini_size=list(self.size),
                         mini_collapsed=self.collapsed,mini_placement=('docked-'+self.side if self.docked else 'floating'),mini_chats=deepcopy(self.chat_list.get('gpt',[])))
+            # The worker can be blocked inside a long Codex turn. Read lane
+            # activity directly so the UI does not keep showing the old snapshot.
+            hub=getattr(self.service, '_multi_agent_hub', None)
+            if hub is not None and callable(getattr(hub, 'activity_snapshot', None)):
+                activity=hub.activity_snapshot()
+                cached={row.get('alias'):row for row in (result.get('multi_agents') or {}).get('agents', [])}
+                agents=[]
+                for current in activity.get('agents', []):
+                    row=dict(cached.get(current.get('alias')) or {}, **current)
+                    if current.get('busy'):
+                        row['status']='busy'
+                    elif current.get('stopped'):
+                        row['status']='unavailable'
+                    elif row.get('status')=='busy':
+                        row['status']='available' if row.get('availability')=='available' else 'unavailable'
+                    agents.append(row)
+                result['multi_agents']=dict(agents=agents,global_stop=activity.get('global_stop', False),
+                                            default_alias=activity.get('default_alias', ''))
             if (result.get('observer_ready') or result.get('gpt_boundary_found')) and time.monotonic()-result.get('_mini_cached_at',0)>5:
                 result.update(gpt_boundary_found=False,observer_ready=False,observation_restored=False,live_available=False)
             result.pop('_mini_cached_at',None)

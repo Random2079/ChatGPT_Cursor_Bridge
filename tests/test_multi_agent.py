@@ -204,6 +204,7 @@ def test_codex_executor_skips_cursor_dom_and_stores_answer(tmp_path):
         deliver=lambda item: delivered.append(item) or {'status': 'sent', 'text': 'CODEX_OK'},
     )
     router.register(alias='Codex', repo=str(tmp_path), executor='codex', project_id='bridge')
+    assert router.snapshot()['agents'][0]['status'] == 'available'
     routed = router.route(parse_addressed_command(task('Codex', 'Проверь проект')), source_id='codex-1')
     assert routed['ok'] is True
     report = router.process_ready()[0]
@@ -211,6 +212,19 @@ def test_codex_executor_skips_cursor_dom_and_stores_answer(tmp_path):
     stored = router.results.get('bridge', routed['task_id'])
     assert stored['text'] == 'CODEX_OK'
     assert delivered[0].executor == 'codex' and delivered[0].chat_id == ''
+
+
+def test_default_agent_persists_and_missing_binding_does_not_fall_back(tmp_path):
+    router = MultiAgentHub(tmp_path / 'multi')
+    router.register(alias='Codex', repo=str(tmp_path), executor='codex')
+    router.registry.set_default('Codex')
+    restored = MultiAgentHub(tmp_path / 'multi')
+    assert restored.registry.default_alias == 'Codex'
+    assert restored.registry.default_selected_at_ms > 0
+    restored.unregister('Codex')
+    assert MultiAgentHub(tmp_path / 'multi').registry.default_alias == 'Codex'
+    with pytest.raises(KeyError):
+        restored.registry.resolve(restored.registry.default_alias)
 
 
 def test_stop_one_agent_leaves_others(hub):

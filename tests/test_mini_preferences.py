@@ -13,10 +13,10 @@ def test_position_persistence_ignores_old_topmost_and_keeps_picker(tmp_path):
     with pytest.raises(ValueError):host.set_topmost(True)
     host.remember_position(-100,45)
     saved=json.loads(prefs.read_text())
-    assert saved['layout_version']==2 and saved['position']==[-100,45] and saved['side']=='right'
-    assert saved['mode']=='hidden' and saved['docked'] is True and saved['size']==[338,560]
+    assert saved['layout_version']==3 and saved['position']==[-100,45] and saved['side']=='right'
+    assert saved['mode']=='hidden' and saved['docked'] is True and saved['size']==[338,680]
     restored=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)
-    assert restored.position==(-100,45) and not restored.topmost and restored.size==(338,560)
+    assert restored.position==(-100,45) and not restored.topmost and restored.size==(338,680)
     host.resize_panel(400,520)
     assert json.loads(prefs.read_text())['size']==[400,520]
     again=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)
@@ -75,7 +75,7 @@ def test_production_drag_always_docks_and_saves_snapped_coordinates(tmp_path,mon
  host.window=Window();host.collapsed=False
  host.begin_drag()
  assert host.docked and host.side==side and host.position==position
- assert calls==[dict(position=rect[:2],side=side,size=(338,560),raise_window=False)]
+ assert calls==[dict(position=rect[:2],side=side,size=(338,680),raise_window=False)]
  assert json.loads(host.preferences.read_text())['position']==list(position)
  assert host.collapsed and host.mode=='hidden' and host.window.calls[-1]=='hide'
 

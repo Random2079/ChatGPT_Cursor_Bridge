@@ -211,6 +211,10 @@ class CodexCliProvider:
                 elif et == "error" or et == "turn.failed":
                     err = str(ev.get("message") or ev.get("error") or ev)
                     outcome = "error"
+            if not stopped and should_stop and should_stop():
+                stopped = True
+                outcome = "stopped"
+                self.stop()
             stderr = ""
             if proc.stderr:
                 stderr = proc.stderr.read()

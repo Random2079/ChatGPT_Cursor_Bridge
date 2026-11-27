@@ -2070,11 +2070,14 @@ class DesktopService:
             cursor.checked = True
         self._bind_automatic_cursor(cursor)
         view = cursor.view()
-        try:
-            from bridge.cdp.launch import diagnose_cursor
-            cursor_diag = diagnose_cursor(9226)
-        except Exception as exc:
-            cursor_diag = dict(state='unknown', action=None, message=type(exc).__name__)
+        cursor_diag = getattr(self, '_cursor_diagnostic_cache', None)
+        if refresh or cursor_diag is None:
+            try:
+                from bridge.cdp.launch import diagnose_cursor
+                cursor_diag = diagnose_cursor(9226)
+            except Exception as exc:
+                cursor_diag = dict(state='unknown', action=None, message=type(exc).__name__)
+            self._cursor_diagnostic_cache = cursor_diag
         if cursor_diag.get('state') == 'wrong_install' and cursor.reason != 'same_chat':
             cursor.available = False
             cursor.reason = 'wrong_install'
@@ -2090,7 +2093,28 @@ class DesktopService:
             view['gpt_return'] = dict(armed=False, mode='disarmed', detail='Автовозврат недоступен',
                                       pending=0, expects=0, sent=0, last_error=type(exc).__name__)
         try:
-            view['multi_agents'] = self._multi_agent().snapshot()
+            hub = self._multi_agent()
+            cached = getattr(self, '_multi_agent_status_cache', None)
+            if refresh or cached is None:
+                cached = hub.snapshot()
+                self._multi_agent_status_cache = cached
+            activity = hub.activity_snapshot()
+            previous = {agent.get('alias'): agent for agent in cached.get('agents', [])}
+            agents = []
+            for current in activity['agents']:
+                agent = dict(previous.get(current.get('alias')) or {}, **current)
+                if current.get('busy'):
+                    agent['status'] = 'busy'
+                elif current.get('stopped'):
+                    agent['status'] = 'unavailable'
+                elif agent.get('status') == 'busy':
+                    agent['status'] = 'available' if agent.get('availability') == 'available' else 'unavailable'
+                agents.append(agent)
+            view['multi_agents'] = dict(agents=agents, global_stop=activity['global_stop'],
+                                        default_alias=activity['default_alias'])
+            for agent in view['multi_agents']['agents']:
+                if agent.get('executor') == 'codex':
+                    agent['session'] = self._codex_auto_executor.session_view(agent['alias'], agent['repo'])
         except Exception as exc:
             view['multi_agents'] = dict(agents=[], global_stop=False, error=type(exc).__name__)
         return view
@@ -2130,6 +2154,29 @@ class DesktopService:
 
     def list_multi_agents(self):
         return self._multi_agent().snapshot()
+
+    def select_default_agent(self, alias=''):
+        hub = self._multi_agent()
+        if any(lane.busy for lane in hub._lanes.values()):
+            raise ValueError('Дождитесь завершения текущей задачи')
+        hub.registry.set_default(str(alias or ''))
+        return self.automatic_cursor_view(refresh=False)
+
+    def select_codex_session(self, alias, session_id=''):
+        hub = self._multi_agent()
+        with hub._lock:
+            agent = hub.registry.get(alias)
+            if agent.executor != 'codex':
+                raise ValueError('Сессии доступны только для Codex')
+            lane = hub._lanes.get(alias)
+            if lane:
+                with lane.lock:
+                    if lane.busy or lane.queue:
+                        raise ValueError('Дождитесь завершения задачи Codex')
+                    self._codex_auto_executor.select_session(alias, agent.repo, str(session_id or ''))
+            else:
+                self._codex_auto_executor.select_session(alias, agent.repo, str(session_id or ''))
+        return self.automatic_cursor_view(refresh=False)
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         agent = self._multi_agent().register(
@@ -3461,6 +3508,12 @@ class DesktopApi:
 
     def list_multi_agents(self):
         return self._call('list_multi_agents')
+
+    def select_default_agent(self, alias=''):
+        return self._call('select_default_agent', alias)
+
+    def select_codex_session(self, alias, session_id=''):
+        return self._call('select_codex_session', alias, session_id)
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         return self._call('register_multi_agent', alias, chat_id, repo, title, project_id)

@@ -1,4 +1,4 @@
-"""Canonical mini DIP contract: 280–400 × Home 560, host.size on every dock path."""
+"""Canonical mini DIP contract: 280–400 × Home 680, host.size on every dock path."""
 from cli_dispatcher.mini_geometry import (
     BASE_HEIGHT,
     BASE_WIDTH,
@@ -12,7 +12,7 @@ from cli_dispatcher.window_behavior import dock_rect
 
 
 def test_default_and_clamp_contract():
-    assert DEFAULT_SIZE == (338, 560) == (BASE_WIDTH, BASE_HEIGHT)
+    assert DEFAULT_SIZE == (338, 680) == (BASE_WIDTH, BASE_HEIGHT)
     assert clamp_size(200, 100) == (280, 320)
     assert clamp_size(720, 2000) == (400, 900)
     assert clamp_size(338, 560) == (338, 560)
@@ -28,7 +28,7 @@ def test_dock_rect_uses_host_size_not_legacy_330x420():
     assert x == 1920 - 338
     # Missing size falls back to baseline Home, never 330×420.
     _, _, dw, dh = dock_rect(area, (0, 0), 'left', 1.0, size=None)
-    assert (dw, dh) == (338, 560)
+    assert (dw, dh) == (338, 680)
 
 
 def test_dock_rect_shrinks_native_viewport_to_work_area():

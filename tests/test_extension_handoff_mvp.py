@@ -61,6 +61,45 @@ def test_capture_deduplicates_across_restart_and_invalidates_old_document(tmp_pa
         restarted.receive(dict(event,response_id='new'))
 
 
+@pytest.mark.parametrize('explicit,expected', [('', 'Codex'), ('Other', 'Other')])
+def test_selected_default_and_explicit_target_route_without_cursor(tmp_path, explicit, expected):
+    from cli_dispatcher.multi_agent import MultiAgentHub
+    delivered=[]
+    hub=MultiAgentHub(tmp_path/'agents', probe_executor=lambda _a: {'available':True},
+                      deliver=lambda task: delivered.append(task.alias) or {'status':'sent','text':'ok'})
+    hub.register(alias='Codex', repo=str(tmp_path), executor='codex')
+    hub.register(alias='Other', repo=str(tmp_path), executor='codex')
+    hub.registry.set_default('Codex')
+    store,event=inbox(tmp_path)
+    text='<<<CURSOR_TASK>>>\n'+(('target: '+explicit+'\n') if explicit else '')+'offline\n<<<END_CURSOR_TASK>>>'
+    event.update(text=text,sha256=hashlib.sha256(text.encode()).hexdigest())
+    event_id=store.receive(event)['event_id']
+    arm_once()
+    p=pair(); p.delivery_ledger=tmp_path/'seen.json'
+    assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
+                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='sent'
+    assert delivered == [expected]
+    assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
+                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='duplicate_or_uncertain'
+
+
+def test_default_change_does_not_redirect_already_captured_event(tmp_path):
+    from cli_dispatcher.multi_agent import MultiAgentHub
+    hub=MultiAgentHub(tmp_path/'agents', probe_executor=lambda _a: {'available':True},
+                      deliver=lambda _task: pytest.fail('must not deliver'))
+    hub.register(alias='Codex', repo=str(tmp_path), executor='codex')
+    store,event=inbox(tmp_path)
+    event_id=store.receive(event)['event_id']
+    hub.registry.set_default('Codex')
+    with store.connect() as db:
+        received=json.loads(db.execute('SELECT envelope FROM events WHERE id=?',(event_id,)).fetchone()['envelope'])['native_received_at_ms']
+    hub.registry.default_selected_at_ms=received+1
+    arm_once()
+    p=pair(); p.delivery_ledger=tmp_path/'seen.json'
+    assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
+                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='executor_retargeted'
+
+
 @pytest.mark.parametrize('changes',[
     dict(chat_id='different'),dict(complete=False),dict(sha256='wrong'),
     dict(anchor_id='response-a'),dict(transition='unknown'),dict(lease='wrong'),

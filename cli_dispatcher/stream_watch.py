@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import IO
 
@@ -46,16 +47,21 @@ def iter_stdout_lines(
 
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
+    deadline = time.monotonic() + idle_timeout
     while True:
         if should_stop and should_stop():
             return
-        try:
-            kind, payload = q.get(timeout=idle_timeout)
-        except queue.Empty:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise StreamStall(idle_timeout) from None
+        try:
+            kind, payload = q.get(timeout=min(remaining, 0.25))
+        except queue.Empty:
+            continue
         if kind == "eof":
             return
         if kind == "err":
             raise OSError(payload or "stdout read failed")
         if kind == "line" and payload is not None:
+            deadline = time.monotonic() + idle_timeout
             yield payload

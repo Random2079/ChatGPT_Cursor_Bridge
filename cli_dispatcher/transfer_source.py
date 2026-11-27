@@ -45,7 +45,7 @@ def inbox_view(config_path) -> dict:
         return dict(empty, installed=True, pin=pin if isinstance(pin, str) else None)
     db = None
     try:
-        db = sqlite3.connect(f"file:{Path(inbox).as_posix()}?mode=ro", uri=True, timeout=2)
+        db = sqlite3.connect(Path(inbox).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         db.row_factory = sqlite3.Row
         source = db.execute("SELECT pin, doc, lease FROM source WHERE id=1").fetchone()
         counts = {row["state"]: row["n"] for row in db.execute(

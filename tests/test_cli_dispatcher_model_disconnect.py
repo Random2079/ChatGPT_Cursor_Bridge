@@ -94,6 +94,33 @@ def test_iter_stdout_stall() -> None:
     assert raised
 
 
+def test_codex_stop_interrupts_silent_stdout_without_waiting_for_idle_timeout(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=10.0)
+    stopped = threading.Event()
+
+    class SilentOutput:
+        def __iter__(self):
+            threading.Event().wait(timeout=3)
+            return
+            yield
+
+    proc = MagicMock()
+    proc.stdout = SilentOutput()
+    proc.stderr.read.return_value = ''
+    proc.wait.return_value = 0
+    timer = threading.Timer(.05, stopped.set)
+    with (patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('C:/fake/codex.exe')),
+          patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc),
+          patch.object(provider, 'stop') as stop_proc):
+        timer.start()
+        started = time.monotonic()
+        result = provider.send('test', session_id='existing', should_stop=stopped.is_set)
+        timer.join()
+    assert time.monotonic() - started < 2
+    assert result.stopped is True and result.session_id == 'existing'
+    stop_proc.assert_called_once()
+
+
 def test_list_codex_choices_from_cache(tmp_path: Path, monkeypatch) -> None:
     cache = tmp_path / "models_cache.json"
     cache.write_text(

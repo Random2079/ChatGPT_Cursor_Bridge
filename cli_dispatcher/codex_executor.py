@@ -34,12 +34,40 @@ class CodexAutomaticExecutor:
     def _session_key(alias: str, repo: str) -> str:
         return alias + '|' + str(Path(repo).resolve()).casefold()
 
+    def session_view(self, alias: str, repo: str) -> dict:
+        with self._lock:
+            raw = self._sessions().get(self._session_key(alias, repo), '')
+            if isinstance(raw, str):
+                return dict(active=raw, known=[raw] if raw else [])
+            if not isinstance(raw, dict):
+                return dict(active='', known=[])
+            known = list(dict.fromkeys(s for s in raw.get('known', []) if isinstance(s, str) and s))
+            active = raw.get('active') if isinstance(raw.get('active'), str) else ''
+            if active and active not in known:
+                raise ValueError('Сохранённая сессия Codex не подтверждена')
+            return dict(active=active, known=known)
+
+    def select_session(self, alias: str, repo: str, session_id: str = '') -> dict:
+        with self._lock:
+            view = self.session_view(alias, repo)
+            if session_id and session_id not in view['known']:
+                raise ValueError('Сессия Codex не принадлежит этому исполнителю')
+            view['active'] = session_id
+            data = self._sessions()
+            data[self._session_key(alias, repo)] = view
+            write_state(self.path, json.dumps(data, ensure_ascii=False, indent=2))
+            return view
+
     def _save_session(self, alias: str, repo: str, session_id: str):
         if not session_id:
             return
         with self._lock:
+            view = self.session_view(alias, repo)
+            if session_id not in view['known']:
+                view['known'].append(session_id)
+            view['active'] = session_id
             data = self._sessions()
-            data[self._session_key(alias, repo)] = session_id
+            data[self._session_key(alias, repo)] = view
             write_state(self.path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def probe(self, agent) -> dict:
@@ -72,7 +100,7 @@ class CodexAutomaticExecutor:
         if probe.get('available') is not True:
             return dict(status='unavailable', text='', detail=probe.get('detail') or 'codex_unavailable')
         with self._lock:
-            session_id = str(self._sessions().get(self._session_key(task.alias, task.repo)) or '') or None
+            session_id = self.session_view(task.alias, task.repo)['active'] or None
         provider = CodexCliProvider(
             Path(task.repo), sandbox='workspace-write', approve_for_me=True)
         result = provider.send(

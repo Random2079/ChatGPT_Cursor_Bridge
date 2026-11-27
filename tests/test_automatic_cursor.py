@@ -547,6 +547,22 @@ def test_view_reverifies_until_the_chat_recovers(tmp_path):
     assert lost['reason'] == 'not_in_window' and not lost['verified']
 
 
+def test_fast_status_refresh_does_not_repeat_slow_cursor_or_agent_probes(tmp_path, monkeypatch):
+    service = DesktopService(tmp_path / 'state', [], lambda *_args: pytest.fail('provider'), '', is_fixture=True)
+    calls = []
+    monkeypatch.setattr('bridge.cdp.launch.diagnose_cursor', lambda _port: calls.append('diagnose') or {'state':'not_running'})
+    hub = service._multi_agent()
+    original = hub.snapshot
+    def snapshot():
+        calls.append('agents')
+        return original()
+    monkeypatch.setattr(hub, 'snapshot', snapshot)
+    service.automatic_cursor_view(refresh=True)
+    assert calls == ['diagnose', 'agents']
+    service.automatic_cursor_view(refresh=False)
+    assert calls == ['diagnose', 'agents']
+
+
 def test_one_shot_service_arm_does_not_touch_protected_files(tmp_path):
     service = DesktopService(tmp_path / 'state', [], lambda *_args: pytest.fail('provider'), '', is_fixture=True)
     chats = service.data_dir / 'auto_transfer_chats.json'

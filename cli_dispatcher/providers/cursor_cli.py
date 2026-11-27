@@ -304,6 +304,10 @@ class CursorCliProvider:
                     if ev.get("is_error"):
                         err = str(ev.get("result") or "cursor agent error")
                         outcome = "error"
+            if not stopped and should_stop and should_stop():
+                stopped = True
+                outcome = "stopped"
+                self.stop()
             stderr = ""
             if proc.stderr:
                 stderr = proc.stderr.read()

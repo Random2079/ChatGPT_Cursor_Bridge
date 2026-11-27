@@ -1,7 +1,7 @@
 """Canonical DIP geometry for the Bridge mini overlay.
 
 One source for create / restore / resize / dock timer. Product range is 280–400
-wide; Home baseline height is 560. Never silently fall back to 330×420.
+wide; Home baseline height is 680. Never silently fall back to 330×420.
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ MIN_WIDTH = 280
 BASE_WIDTH = 338
 MAX_WIDTH = 400
 MIN_HEIGHT = 320
-BASE_HEIGHT = 560
+BASE_HEIGHT = 680
 MAX_HEIGHT = 900
 DEFAULT_SIZE = (BASE_WIDTH, BASE_HEIGHT)
 

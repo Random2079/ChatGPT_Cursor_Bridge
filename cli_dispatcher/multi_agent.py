@@ -75,6 +75,8 @@ class AgentRegistry:
         self.path = Path(path)
         self._lock = threading.RLock()
         self.agents: dict[str, AgentRecord] = {}
+        self.default_alias = ''
+        self.default_selected_at_ms = 0
         self._load()
 
     def _load(self):
@@ -84,6 +86,10 @@ class AgentRegistry:
             return
         if not isinstance(data, dict) or not isinstance(data.get('agents'), dict):
             return
+        saved_default = data.get('default_alias', '')
+        self.default_alias = saved_default if isinstance(saved_default, str) else ''
+        selected_at = data.get('default_selected_at_ms', 0)
+        self.default_selected_at_ms = selected_at if type(selected_at) is int and selected_at >= 0 else 0
         for alias, raw in data['agents'].items():
             if not isinstance(raw, dict):
                 continue
@@ -102,6 +108,8 @@ class AgentRegistry:
     def _save(self):
         payload = json.dumps(dict(
             version=1,
+            default_alias=self.default_alias,
+            default_selected_at_ms=self.default_selected_at_ms,
             agents={alias: agent.public() for alias, agent in sorted(self.agents.items())},
         ), ensure_ascii=False, indent=2)
         write_state(self.path, payload)
@@ -167,6 +175,14 @@ class AgentRegistry:
     def list(self):
         with self._lock:
             return [agent.public() for agent in sorted(self.agents.values(), key=lambda a: a.alias)]
+
+    def set_default(self, alias: str):
+        with self._lock:
+            if alias and alias not in self.agents:
+                raise ValueError('Исполнитель не найден')
+            self.default_alias = alias
+            self.default_selected_at_ms = int(time.time() * 1000)
+            self._save()
 
 
 @dataclass
@@ -493,7 +509,8 @@ class MultiAgentHub:
                 availability, detail = ('unavailable', chat_error or 'cdp_down') if chat_error else probe_chat_availability(chats, lane.agent.chat_id)
             status = lane.status(
                 chat_available=(availability == 'available'),
-                chat_error=detail if availability == 'error' else (chat_error or ''),
+                chat_error=(detail if availability == 'error' else (chat_error or ''))
+                if lane.agent.executor != 'codex' else '',
             )
             if availability == 'needs_open' and status == 'unavailable':
                 # Openable but not proven mounted — still unavailable for Send.
@@ -507,7 +524,24 @@ class MultiAgentHub:
                 detail=detail or lane.last_error,
                 stopped=lane.stop.is_set(),
             ))
-        return dict(agents=rows, global_stop=self.global_stop.is_set())
+        return dict(agents=rows, global_stop=self.global_stop.is_set(),
+                    default_alias=self.registry.default_alias)
+
+    def activity_snapshot(self):
+        """Fast in-memory activity read; never probes Cursor or starts an agent."""
+        with self._lock:
+            lanes = list(self._lanes.values())
+        rows = []
+        for lane in lanes:
+            with lane.lock:
+                task = lane.current
+                rows.append(dict(
+                    **lane.agent.public(), busy=bool(lane.busy),
+                    queue_length=len(lane.queue), stopped=lane.stop.is_set(),
+                    current_title=(task.body[:180] if task else ''),
+                ))
+        return dict(agents=rows, global_stop=self.global_stop.is_set(),
+                    default_alias=self.registry.default_alias)
 
     def history(self, alias: str | None = None, limit: int = 30):
         if alias:

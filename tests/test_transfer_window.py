@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import json
 import threading
 import time
 
@@ -25,6 +26,21 @@ class Window:
     def load_url(self,url):self.calls.append('load_url')
 
 
+def test_existing_small_panel_grows_once_and_later_resize_is_preserved(tmp_path):
+    prefs=tmp_path/'mini.json'
+    prefs.write_text(json.dumps({'layout_version':2,'size':[330,480],
+                                 'position':[100,200],'side':'right','docked':True}), encoding='utf-8')
+    host=TransferWindowHost(SimpleNamespace(), lambda: None, preferences=prefs)
+    assert host.size==(330,680)
+    assert host.position==(100,200) and host.side=='right'
+    host._save_preferences()
+    saved=json.loads(prefs.read_text(encoding='utf-8'))
+    assert saved['layout_version']==3 and saved['size']==[330,680]
+    saved['size']=[330,500]
+    prefs.write_text(json.dumps(saved), encoding='utf-8')
+    assert TransferWindowHost(SimpleNamespace(), lambda: None, preferences=prefs).size==(330,500)
+
+
 def test_lifecycle_diagnostics_distinguish_autohide_load_and_creation(monkeypatch):
     rows=[]
     service=SimpleNamespace(events=SimpleNamespace(append=lambda *a,**kw:rows.append((a,kw))))
@@ -45,6 +61,39 @@ def test_lifecycle_diagnostics_distinguish_autohide_load_and_creation(monkeypatc
     snapshot['created']=99
     assert host.snapshot()['mini_window_lifecycle']['created']==1
     host.shutdown();worker.join(1)
+
+
+def test_snapshot_shows_codex_while_poll_waits_for_its_turn(tmp_path):
+    from cli_dispatcher.multi_agent import MultiAgentHub, ParsedCommand
+
+    entered, release = threading.Event(), threading.Event()
+    def deliver(_task):
+        entered.set()
+        assert release.wait(3)
+        return {'status': 'sent', 'text': 'ok'}
+
+    hub=MultiAgentHub(tmp_path, deliver=deliver,
+                      probe_executor=lambda _agent: {'available': True})
+    hub.register(alias='Codex', executor='codex', repo=str(tmp_path), project_id='Bridge')
+    hub.route(ParsedCommand(body='Адаптировать интерфейс', target='Codex'), source_id='event-1')
+    service=SimpleNamespace(_multi_agent_hub=hub,
+        automatic_cursor_view=lambda **_kw: {'multi_agents': {'agents': [{
+            'alias':'Codex', 'status':'available', 'availability':'available'}]}},
+        get_auto_transfer_live_state=lambda: (hub.process_ready() and
+            {'transfer_source':'extension', 'state':'watching', 'extension':{}}))
+    host=TransferWindowHost(service, lambda: None)
+    thread=threading.Thread(target=host.poll_once)
+    thread.start()
+    try:
+        assert entered.wait(3)
+        agent=host.snapshot()['multi_agents']['agents'][0]
+        assert agent['alias']=='Codex' and agent['busy'] is True
+        assert agent['status']=='busy' and agent['current_title']=='Адаптировать интерфейс'
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    assert host.snapshot()['multi_agents']['agents'][0]['busy'] is False
 
 
 def test_poll_publishes_an_arm_that_happened_during_the_slow_read():
@@ -109,7 +158,8 @@ def test_one_window_one_poll_owner_close_minimize_restore_never_stop_or_send():
         worker=host.worker
         assert windows[0].events.closing.handlers[0]() is False
         api.minimize_transfer_window()
-        before=len(polls);time.sleep(.06)
+        before=len(polls);deadline=time.monotonic()+1
+        while len(polls)==before and time.monotonic()<deadline:time.sleep(.01)
         assert len(polls)>before and host.worker is worker and worker.is_alive()
         # Two view readers receive copies, without causing observer polls.
         with host.poll_lock:

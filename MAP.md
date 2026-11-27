@@ -1,6 +1,11 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-11-27**.
+Обновлено: **2026-11-28**.
+
+### ✅ Checkpoint WIP before connection/catalog stability — 2026-11-28
+- 🎯 Сохранён незакоммиченный слой (Codex sessions UI/backend, geometry prefs, multi-agent/Codex disconnect, TransferMini) отдельным checkpoint до правок каталогов/CLI-ACP/HOL.
+- 🧪 Python 160 PASS (`test_automatic_cursor`/`multi_agent`/`extension_handoff_mvp`/`transfer_window`/`codex_sessions`/`model_disconnect`/`mini_geometry`/`mini_preferences`/`cdp_launch`) с private `--basetemp`; Vitest 106 PASS (9 files); `tsc`+Vite build+CSS isolation PASS; `git diff --check` clean.
+- ⬜ Дальше по плану: единый GPT/Cursor каталог → CLI/ACP resume fail-closed → per-lane workers → live verify без Codex spend.
 
 ### 🟡 Daily stabilization: Cursor recovery + Codex executor — 2026-11-27
 - Актуализация: Cursor 3.32.10 в обычной сборке отклоняет `--remote-debugging-port`; запуск без флага работает, пользователь подтвердил видимость истории. Автоподключение Cursor через CDP не работает, прежнее утверждение о запуске 3.32.10 с :9226 ниже устарело. Профиль сохранён в `work/cursor-profile-backup-20261127`, старые установки не удалены.

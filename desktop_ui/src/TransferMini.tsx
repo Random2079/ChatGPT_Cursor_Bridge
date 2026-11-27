@@ -65,7 +65,7 @@ function deliveryLabel(item:any){
  if(!item)return 'Нет записей';
  const del=deliveryStatus(item);
  if(del==='доставлено'||item.status==='answered'||item.status==='done')return 'Ответ доставлен';
- if(item.status==='sent')return 'Отправлено в Cursor';
+ if(item.status==='sent')return 'Передано исполнителю';
  return execStatus(item)+(del?' · '+del:'');
 }
 
@@ -80,10 +80,10 @@ function workHeadline(data:any,active:boolean){
  return 'Ожидание задачи';
 }
 
-function workSubline(data:any,active:boolean,lastTitle:string){
+function workSubline(data:any,active:boolean){
  if(active){
   const agent=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
-  return (agent?.title||agent?.alias||data?.automatic_cursor?.title||'Bridge')+' · '+(lastTitle!=='—'?lastTitle:'текущая передача');
+  return (agent?.title||agent?.alias||data?.automatic_cursor?.title||'Bridge')+' · '+(agent?.current_title||'текущая передача');
  }
  return 'Нет активной передачи';
 }
@@ -182,6 +182,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
  const cursorOptions=cursorChatOptions(data?.automatic_cursor_chats||[],data?.automatic_cursor);
  const agents=data?.multi_agents?.agents||[];
+ const codexAgent=agents.find((a:any)=>a.executor==='codex');
+ const codexOk=!!codexAgent&&(codexAgent.availability==='available'||codexAgent.status==='available'||codexAgent.busy===true);
+ const defaultAlias=String(data?.multi_agents?.default_alias||'');
+ const defaultAgent=agents.find((a:any)=>a.alias===defaultAlias);
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
@@ -305,7 +309,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     <div className="mini-activity-body">
      <div className="mini-activity-copy">
       <b>{workHeadline(data,active)}</b>
-      <small>{workSubline(data,active,lastTitle)}</small>
+      <small>{workSubline(data,active)}</small>
      </div>
      <DotMatrix active={active&&!hiddenDoc}/>
     </div>
@@ -317,8 +321,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
    <div className="mini-status-row" aria-label="Подключение">
     <span className={'mini-chip '+(gptOk?'ok':'warn')} title={data?.extension?.pin||''}><i/>GPT {gptOk?'онлайн':'нет наблюдения'}</span>
+    <span className={'mini-chip '+(codexOk?'ok':'warn')}><i/>Codex {codexOk?'онлайн':'недоступен'}</span>
     <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={cursorDetail}><i/>Cursor {cursorState}</span>
    </div>
+   <p className="muted">Без target → {defaultAlias?(defaultAgent?.title||defaultAlias+' · не найден'):'Cursor'}</p>
 
    <div className="mini-toggle-card" aria-label="Режимы">
     <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
@@ -377,7 +383,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <button type="button" disabled={!request} onClick={()=>void copyText('Задание скопировано',request)}>Копировать задание</button>
        </div>
        <div className="mini-block">
-        <strong>Ответ Cursor</strong>
+        <strong>Ответ {item.alias||'исполнителя'}</strong>
         <pre>{answer||'—'}</pre>
         <button type="button" disabled={!answer} onClick={()=>void copyText('Ответ скопирован',answer)}>Копировать ответ</button>
        </div>
@@ -416,6 +422,15 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='agents'&&<div className="mini-page mini-agents-page" onPointerDown={stopProp}>
    <p className="mini-section-label">Исполнители</p>
+   <label>Исполнитель по умолчанию
+    <select aria-label="Исполнитель по умолчанию" disabled={pending||active} value={defaultAlias}
+     onChange={e=>void act('select_default_agent',e.target.value)}>
+     <option value="">Cursor · выбранный чат</option>
+     {defaultAlias&&!defaultAgent&&<option value={defaultAlias}>{defaultAlias} · не найден</option>}
+     {agents.map((a:any)=><option key={a.alias} value={a.alias}>{a.title||a.alias} · {a.executor||'cursor'}</option>)}
+    </select>
+   </label>
+   <p className="muted">Явный target в команде имеет приоритет. При ошибке замены не будет.</p>
    {agents.length===0&&!adding&&<p className="mini-empty">Нет зарегистрированных агентов</p>}
    <ul className="mini-agent-cards">
     {agents.map((agent:any)=>{
@@ -465,7 +480,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='settings'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    {([
-    ['settings-connections','Подключения','GPT, Cursor, смена чатов'],
+    ['settings-connections','Подключения','GPT, Codex, Cursor'],
     ['settings-automation','Автоматизация','Сохранение режимов, поведение при запуске'],
     ['settings-appearance','Внешний вид','Размер, автоскрытие'],
     ['settings-context','Контекст','Сохранение и перенос между GPT-чатами'],
@@ -478,9 +493,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-connections'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <button type="button" className="primary mini-wide" disabled={pending||active}
-    onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
-   {data?.cursor_recovery?.message&&<p className="muted">{String(data.cursor_recovery.message)}</p>}
    <div className="mini-agent-head"><strong>GPT-чат</strong>
     <button type="button" disabled={pending||gptBusy} onClick={()=>void (async()=>{
      setGptBusy(true);setError('');
@@ -507,11 +519,27 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        })();}}>{chat.title||chat.pin}{chat.pin===(data?.extension?.pin||gptChats.current_pin)?' · текущий':''}</button>
      </li>)}
    </ul>}
+   <div className="mini-agent-head"><strong>Codex</strong><span>{codexOk?'Доступен':'Недоступен'}</span></div>
+   {codexAgent?<>
+    <p className="muted">CLI · {codexAgent.detail==='chatgpt_login'?'вход через ChatGPT подтверждён':String(codexAgent.detail||'статус уточняется')}</p>
+    <label>Сессия Codex
+     <select aria-label="Сессия Codex" value={codexAgent.session?.active||''} disabled={pending||active}
+      onChange={e=>void act('select_codex_session',codexAgent.alias,e.target.value)}>
+      <option value="">Новая · при следующей задаче</option>
+      {(codexAgent.session?.known||[]).map((id:string)=><option key={id} value={id}>{id.slice(0,12)}…</option>)}
+     </select>
+    </label>
+   </>:<p className="muted">Добавьте Codex в разделе «Агенты».</p>}
+   <div className="mini-agent-head"><strong>Cursor</strong><span>{cursorOk?'Доступен':'Недоступен'}</span></div>
    <CursorChatPicker rows={cursorOptions.rows} value={cursorOptions.value} disabled={pending||active}
     onSelect={key=>void act('select_automatic_cursor_chat',key)}/>
    <button type="button" disabled={pending||active} onClick={()=>void (data?.automatic_cursor?.reason==='panel_not_found'?act('select_automatic_cursor_chat',data.automatic_cursor.key):act('list_automatic_cursor_chats'))}>
     {data?.automatic_cursor?.reason==='panel_not_found'?'Открыть выбранный чат':'Обновить чаты Cursor'}
    </button>
+   <details className="mini-tech"><summary>Восстановление Cursor и диагностика</summary>
+    <button type="button" disabled={pending||active} onClick={()=>void act('recover_connections').then(ok=>{if(ok)setFeedback('Подключения проверены');})}>Восстановить подключения</button>
+    {data?.cursor_recovery?.message&&<p className="muted">{String(data.cursor_recovery.message)}</p>}
+   </details>
   </div>}
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>

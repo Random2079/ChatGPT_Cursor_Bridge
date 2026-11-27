@@ -50,6 +50,14 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         if not parsed or not parsed.body:
             return 'invalid_command'
         body, target = parsed.body, parsed.target
+        if target is None and multi_agent is not None and not multi_agent.is_agents_status_request(body):
+            registry = getattr(multi_agent, 'registry', None)
+            target = getattr(registry, 'default_alias', '') or None
+            if target is not None:
+                selected_at = getattr(registry, 'default_selected_at_ms', 0)
+                if selected_at and int(event.get('native_received_at_ms') or 0) < selected_at:
+                    return 'executor_retargeted'
+                parsed = parsed.__class__(body=body, target=target)
         # Targeted route: resolve before default Cursor verify. Unknown target must
         # not fall through to the currently selected chat.
         routed = None

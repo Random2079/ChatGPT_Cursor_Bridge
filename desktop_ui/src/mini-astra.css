@@ -36,9 +36,9 @@ body{-webkit-font-smoothing:antialiased}
 }
 .transfer-mini.mini-astra .mini-top{display:flex;align-items:center;gap:8px;flex:none;min-width:0;width:100%;min-height:32px;padding:0;margin:0;background:transparent;border:0}
 .transfer-mini.mini-astra .mini-brand{flex:1;min-width:0;display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.2px;user-select:none;cursor:move}
-.transfer-mini.mini-astra .mini-page-title{cursor:default;gap:6px}
+.transfer-mini.mini-astra .mini-page-title{cursor:default;gap:6px;flex:0 0 auto}
 .transfer-mini.mini-astra .mini-crumb{color:var(--a-muted);font-weight:560;font-size:12.5px}
-.transfer-mini.mini-astra .mini-page-heading{flex:1;min-width:0;font-size:22px;font-weight:700;letter-spacing:-.4px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-page-heading{flex:1;min-width:0;font-size:18px;font-weight:700;letter-spacing:-.4px;margin:0;overflow-wrap:anywhere;white-space:normal}
 .transfer-mini.mini-astra .mini-logo-mark{display:inline-flex;align-items:flex-end;gap:2px;height:14px}
 .transfer-mini.mini-astra .mini-logo-mark i{display:block;width:3px;border-radius:2px;background:var(--a-ink)}
 .transfer-mini.mini-astra .mini-logo-mark i:nth-child(1){height:6px}
@@ -58,7 +58,7 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-notices [role=alert]{border-left:3px solid var(--a-stop)}
 .transfer-mini.mini-astra .mini-progress{margin:0;color:var(--a-muted);font-size:12px;overflow-wrap:anywhere}
 
-.transfer-mini.mini-astra .mini-activity{position:relative;display:block;width:100%;margin:0;padding:12px 14px;border-radius:var(--a-r);background:var(--a-card);color:var(--a-ink);overflow:hidden;min-width:0}
+.transfer-mini.mini-astra .mini-activity{position:relative;display:block;flex:0 0 auto;width:100%;margin:0;padding:12px 14px;border-radius:var(--a-r);background:var(--a-card);color:var(--a-ink);overflow:hidden;min-width:0}
 .transfer-mini.mini-astra .mini-activity.is-run{background:var(--a-accent);color:#202320}
 .transfer-mini.mini-astra .mini-activity-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline;min-width:0}
 .transfer-mini.mini-astra .mini-activity-meta{font-size:11px;letter-spacing:.06em;text-transform:uppercase;opacity:.75;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

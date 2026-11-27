@@ -15,6 +15,36 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+test('shows live Codex separately and selects the default without hiding Cursor failure',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),automatic_cursor:{available:false},
+   multi_agents:{default_alias:'Codex',agents:[{alias:'Codex',executor:'codex',status:'busy',busy:true,current_title:'Работа над интерфейсом'}]}}:{};
+ });
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText('Codex онлайн')).toBeTruthy();
+ expect(screen.getByText(/Codex · Работа над интерфейсом/)).toBeTruthy();
+ expect(screen.getByText(/Без target → Codex/)).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Агенты'}));
+ expect((screen.getByLabelText('Исполнитель по умолчанию') as HTMLSelectElement).value).toBe('Codex');
+});
+
+test('Codex session selection keeps known session identifiers',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[{
+   alias:'Codex',executor:'codex',status:'available',availability:'available',detail:'chatgpt_login',
+   session:{active:'old-session',known:['old-session','other-session']}}]}}:{};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
+ const select=await screen.findByLabelText('Сессия Codex');
+ expect((select as HTMLSelectElement).value).toBe('old-session');
+ fireEvent.change(select,{target:{value:'other-session'}});
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('select_codex_session','Codex','other-session'));
+});
+
 test('reveal immediately refreshes shared state without waiting for the one second timer',async()=>{
  let collapsed=true;
  const call=vi.fn(async(method:string)=>{
