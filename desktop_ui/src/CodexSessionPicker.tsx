@@ -22,11 +22,12 @@ function lastActivity(session:Session){
   :'Дата неизвестна';
 }
 
-export function CodexSessionPicker({agents,call,disabled,onSelect,onAddProject}:{
+export function CodexSessionPicker({agents,call,disabled,onSelect,onCreate,onAddProject}:{
  agents:Agent[];
  call:(method:string,...args:any[])=>Promise<any>;
  disabled:boolean;
  onSelect:(alias:string,id:string)=>Promise<boolean>;
+ onCreate:(alias:string)=>Promise<boolean>;
  onAddProject:(cwd:string)=>void;
 }){
  const [project,setProject]=useState('');
@@ -63,11 +64,14 @@ export function CodexSessionPicker({agents,call,disabled,onSelect,onAddProject}:
     <option value="">Новая · при следующей задаче</option>
     {id&&!row&&<option value={id}>Сохранённая сессия · {id.slice(0,12)}…</option>}
     {rows.map(item=><option key={item.id} value={item.id}>
-     {item.title} · {item.cwd} · {lastActivity(item)}{item.writer==='busy'?' · занята':''}
+     {item.title} · {item.cwd} · {lastActivity(item)} · {item.id.slice(0,8)}{item.writer==='busy'?' · занята':''}
     </option>)}
    </select>
   </label>
   <button type="button" disabled={!listed} onClick={()=>setRevision(value=>value+1)}>Обновить список Codex</button>
+  {!!alias&&<button type="button" disabled={disabled} onClick={()=>void onCreate(alias).then(ok=>{
+   if(ok){setChoice(null);setRevision(value=>value+1);}
+  })}>Создать сессию Codex</button>}
   {!listed&&<small role="status">Загружаю сессии Codex…</small>}
   {listed?.error&&<small role="status">{listed.error}</small>}
   {listed&&!listed.error&&!rows.length&&<small>Локальных сессий не найдено</small>}

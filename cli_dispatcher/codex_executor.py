@@ -136,6 +136,8 @@ class CodexAutomaticExecutor:
             # acquires ownership in the interval between the check and resume.
             if 'already has an active writer' in (result.error or '').casefold():
                 return dict(status='unavailable', text='', detail='codex_active_writer')
+            if session_id and result.session_id and result.session_id != session_id:
+                return dict(status='uncertain', text=result.text or '', detail='codex_resume_session_mismatch')
             if result.session_id:
                 self._save_session(task.alias, task.repo, result.session_id)
         finally:

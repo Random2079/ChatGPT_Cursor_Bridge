@@ -110,3 +110,53 @@ def test_resume_refuses_writer_conflict_without_retry_or_switch(tmp_path, monkey
     assert executor.run(task, should_stop=lambda: False)['detail'] == 'codex_active_writer'
     assert calls == [SESSION_ID]
     assert executor.session_view(task.alias, task.repo)['active'] == SESSION_ID
+
+
+def test_create_named_thread_discover_switch_and_resume_after_restart(tmp_path, monkeypatch):
+    workspace = tmp_path / 'project'
+    workspace.mkdir()
+    (tmp_path / 'thread-writer-locks').mkdir()
+    threads = {}
+    calls = []
+
+    @contextmanager
+    def server(*args, **kwargs):
+        def request(method, **params):
+            calls.append(method)
+            if method == 'thread/start':
+                assert params == dict(cwd=str(workspace), ephemeral=False)
+                sid = (SESSION_ID, OTHER_ID)[len(threads)]
+                threads[sid] = dict(id=sid, cwd=str(workspace), path=str(tmp_path / (sid + '.jsonl')))
+                return dict(thread=threads[sid])
+            if method == 'thread/name/set':
+                threads[params['threadId']]['name'] = params['name']
+                return {}
+            if method == 'thread/list':
+                return dict(data=[threads[SESSION_ID]])  # Codex can omit a thread before its first turn.
+            assert method == 'thread/read'
+            return dict(thread=threads[params['threadId']])
+        yield request, dict(codexHome=str(tmp_path))
+
+    monkeypatch.setattr(codex_catalog, 'app_server', server)
+    existing = codex_catalog.create_session(workspace, 'Existing')
+    created = codex_catalog.create_session(workspace, 'New project chat')
+    assert [row['title'] for row in codex_catalog.list_sessions(str(workspace), known=[created])] == [
+        'Existing', 'New project chat']
+    path = tmp_path / 'selected.json'
+    executor = CodexAutomaticExecutor(path)
+    for sid in (existing, created):
+        executor.select_session('Codex', str(workspace), sid)
+    executor = CodexAutomaticExecutor(path)
+    monkeypatch.setattr(executor, 'probe', lambda task: {'available': True})
+    task = SimpleNamespace(alias='Codex', repo=str(workspace), body='test')
+    launched = []
+
+    def send(prompt, **kwargs):
+        launched.append((kwargs['session_id'], kwargs['workspace']))
+        return TurnResult(text='answer', session_id=created, outcome='ok')
+
+    monkeypatch.setattr(codex_executor, 'CodexCliProvider', lambda *args, **kw: SimpleNamespace(send=send))
+    assert executor.run(task, should_stop=lambda: False)['status'] == 'sent'
+    assert launched == [(created, workspace)]
+    assert calls.count('thread/start') == 2 and 'turn/start' not in calls
+    assert executor.session_view(task.alias, task.repo) == dict(active=created, known=[existing, created])

@@ -249,6 +249,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  // Home chips: CursorCLI = selected CLI session readiness, not Desktop CDP (:9226).
  const cursorCliAgent=agents.find((a:any)=>a.executor==='cursor_cli'||String(a.alias||'')==='CursorCLI');
  const cliSessions=data?.cursor_cli_sessions;
+ const [cursorCliProject,setCursorCliProject]=useState('');
+ const cursorCliProjects=cliSessions?.projects||[];
+ const cursorCliProjectId=cursorCliProjects.some((project:any)=>project.id===cursorCliProject)
+  ?cursorCliProject:cursorCliProjects.find((project:any)=>project.cwd===cliSessions?.selected?.cwd)?.id||cursorCliProjects[0]?.id||'';
  const cursorCliOk=!!(
   (cursorCliAgent&&(cursorCliAgent.availability==='available'||cursorCliAgent.status==='available'||cursorCliAgent.busy===true))
   ||(cliSessions?.available===true&&cliSessions?.selected_session_id)
@@ -618,6 +622,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    {codexAgent&&<p className="muted">CLI · {codexAgent.detail==='chatgpt_login'?'вход через ChatGPT подтверждён':String(codexAgent.detail||'статус уточняется')}</p>}
    <CodexSessionPicker agents={agents.filter((agent:any)=>agent.executor==='codex')} call={call}
     disabled={pending||active} onSelect={(alias,id)=>act('select_codex_session',alias,id)}
+    onCreate={alias=>act('create_codex_session',alias)}
     onAddProject={cwd=>{
      const name=cwd.split(/[/\\]/).filter(Boolean).at(-1)||'Проект';
      const alias=('Codex-'+name).replace(/[^A-Za-z0-9_.-]/g,'-').slice(0,54);
@@ -635,6 +640,16 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <button type="button" disabled={pending||active} onClick={()=>void (data?.automatic_cursor?.reason==='panel_not_found'?act('select_automatic_cursor_chat',data.automatic_cursor.key):act('list_automatic_cursor_chats'))}>
     {data?.automatic_cursor?.reason==='panel_not_found'?'Открыть выбранный чат':'Обновить чаты Cursor'}
    </button>
+   {!!cursorCliProjects.length&&<section className="mini-session-picker" aria-label="Новая сессия CursorCLI">
+    <label>Проект CursorCLI
+     <select aria-label="Проект CursorCLI" value={cursorCliProjectId} disabled={pending||active}
+      onChange={event=>setCursorCliProject(event.target.value)}>
+      {cursorCliProjects.map((project:any)=><option key={project.id} value={project.id}>{project.title} · {project.cwd}</option>)}
+     </select>
+    </label>
+    <button type="button" disabled={pending||active||!cursorCliProjectId}
+     onClick={()=>void act('create_cursor_cli_session',cursorCliProjectId)}>Создать сессию CursorCLI</button>
+   </section>}
    {!!(data?.cursor_cli_sessions?.sessions||[]).length&&<>
     <p className="muted">target: CursorCLI · модель {data.cursor_cli_sessions.model||'auto'}
      {data?.cursor_cli_sessions?.unavailable_reason?` · ${String(data.cursor_cli_sessions.unavailable_reason)}`:data?.cursor_cli_sessions?.available?' · сессия найдена':' · выберите сессию'}</p>

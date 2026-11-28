@@ -142,6 +142,26 @@ test('Cursor CLI catalog opens during unrelated activity and leaves selection bl
  expect(screen.queryByRole('listbox',{name:'CLI-сессии Cursor'})).toBeNull();
 });
 
+test('session creation uses the explicitly chosen project without sending a task',async()=>{
+ const call=vi.fn(async(method:string,..._args:any[])=>method==='get_transfer_window_state'?{
+  ...state(),multi_agents:{agents:[{alias:'Codex',repo:'C:/Bridge',executor:'codex'},
+   {alias:'CodexDemo',repo:'C:/Demo',executor:'codex'}]},
+  cursor_cli_sessions:{projects:[{id:'bridge',cwd:'C:/Bridge',title:'Bridge'},{id:'demo',cwd:'C:/Demo',title:'Demo'}]},
+ }:{});
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
+ fireEvent.change(screen.getByLabelText('Проект Codex'),{target:{value:'CodexDemo'}});
+ fireEvent.change(screen.getByLabelText('Проект CursorCLI'),{target:{value:'demo'}});
+ expect(call.mock.calls.some(([method])=>method.startsWith('create_'))).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Создать сессию Codex'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('create_codex_session','CodexDemo'));
+ await waitFor(()=>expect((screen.getByRole('button',{name:'Создать сессию CursorCLI'}) as HTMLButtonElement).disabled).toBe(false));
+ fireEvent.click(screen.getByRole('button',{name:'Создать сессию CursorCLI'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('create_cursor_cli_session','demo'));
+ expect(call.mock.calls.some(([method])=>method.startsWith('send_'))).toBe(false);
+});
+
 test('reveal immediately refreshes shared state without waiting for the one second timer',async()=>{
  let collapsed=true;
  const call=vi.fn(async(method:string)=>{

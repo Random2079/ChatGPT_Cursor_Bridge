@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,10 @@ from cli_dispatcher.cursor_cli_sessions import (
     list_cli_sessions,
     require_resume_session_id,
 )
+from cli_dispatcher import cursor_cli_sessions
+from cli_dispatcher.desktop_service import DesktopService
+from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS, MultiAgentHub, ParsedCommand
+from cli_dispatcher.providers import cursor_cli
 
 
 SID = '019e9d8b-9b1d-4234-b0c6-7a3204ee376c'
@@ -82,3 +87,51 @@ def test_saved_missing_row_is_unavailable(tmp_path):
     assert view['available'] is False
     assert view['unavailable_reason'] == 'saved_missing'
     assert view['sessions'][0]['session_id'] == SID
+
+
+def test_new_cursor_cli_session_persists_switches_and_uses_exact_resume_project(tmp_path, monkeypatch):
+    old_project = tmp_path / 'old'
+    new_project = tmp_path / 'new'
+    old_project.mkdir()
+    new_project.mkdir()
+    root = tmp_path / 'chats'
+    _write_meta(root, SID, cwd=str(old_project))
+    monkeypatch.setattr(cursor_cli_sessions, 'default_chats_root', lambda: root)
+    monkeypatch.setattr(cursor_cli_sessions, 'create_cli_session',
+                        lambda project: SID2 if project == new_project else pytest.fail('wrong project'))
+    monkeypatch.setattr(cursor_cli, 'find_agent_cmd', lambda: ['agent.exe'])
+
+    def open_service():
+        service = DesktopService.__new__(DesktopService)
+        service.data_dir = tmp_path / 'bridge'
+        service.projects = {'old': old_project, 'new': new_project}
+        service.lock = threading.RLock()
+        service.busy = False
+        hub = MultiAgentHub(service.data_dir / 'multi_agent')
+        service._multi_agent = lambda: hub
+        service.automatic_cursor_view = lambda **kwargs: service._attach_cursor_catalog({})
+        return service, hub
+
+    service, hub = open_service()
+    service.select_cursor_cli_session(SID)
+    with pytest.raises(ValueError, match='Выберите доступный проект'):
+        service.create_cursor_cli_session('unknown')
+    view = service.create_cursor_cli_session('new')['cursor_cli_sessions']
+    assert view['selected_session_id'] == SID2
+    assert view['selected']['cwd'] == str(new_project)
+    assert not list_cli_sessions(session_id_filter=SID2)
+    service, hub = open_service()
+    assert service._cursor_cli_store().session_id == SID2
+    assert service._probe_cursor_cli_task(hub.registry.get(CURSOR_CLI_ALIAS))['available']
+    service.select_cursor_cli_session(SID)
+    service.select_cursor_cli_session(SID2)
+    agent = hub.registry.get(CURSOR_CLI_ALIAS)
+    assert (agent.chat_id, agent.repo) == (SID2, str(new_project))
+    assert hub.route(ParsedCommand(body='task', target=CURSOR_CLI_ALIAS), source_id='test',
+                     received_at_ms=agent.bound_at_ms + 1)['result'] == 'queued'
+    with pytest.raises(ValueError, match='занят'):
+        service.select_cursor_cli_session(SID)
+
+    _write_meta(root, SID2, cwd=str(new_project))
+    assert service._probe_cursor_cli_task(agent)['available']
+    assert SID2 not in json.loads(service._cursor_cli_store().path.read_text(encoding='utf-8'))['created']

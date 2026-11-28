@@ -1,4 +1,4 @@
-"""Read-only catalog of official Cursor CLI/ACP sessions.
+"""Catalog and explicit creation of official Cursor CLI/ACP sessions.
 
 Desktop IDE DOM chats are a separate source (desktop-cdp). This module never
 claims a CLI session is the same thing as an open Agents panel chat.
@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -16,6 +18,26 @@ SESSION_RE = re.compile(
     r'(?ai)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 )
 SOURCE = 'cli-acp'
+
+
+def create_cli_session(workspace: Path) -> str:
+    from cli_dispatcher.providers.cursor_cli import CREATE_NO_WINDOW, find_agent_cmd
+
+    cwd = Path(workspace).resolve()
+    command = find_agent_cmd()
+    if not cwd.is_dir() or not command:
+        raise ValueError('Рабочая папка или Cursor CLI недоступны')
+    try:
+        response = subprocess.run([*command, '--workspace', str(cwd), 'create-chat'], cwd=cwd,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  encoding='utf-8', errors='replace', timeout=15,
+                                  creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError('CursorCLI не подтвердил создание чата') from exc
+    ids = [line.strip() for line in response.stdout.splitlines() if SESSION_RE.fullmatch(line.strip())]
+    if response.returncode != 0 or len(ids) != 1:
+        raise ValueError('CursorCLI не подтвердил ID нового чата')
+    return ids[0].lower()
 
 
 def default_chats_root() -> Path:
@@ -95,6 +117,8 @@ class CursorCliSessionStore:
         self.session_id = ''
         self.cwd = ''
         self.title = ''
+        self._created: dict[str, str] = {}
+        self._lock = threading.RLock()
         self._load()
 
     def _load(self):
@@ -104,6 +128,10 @@ class CursorCliSessionStore:
             return
         if not isinstance(data, dict):
             return
+        created = data.get('created')
+        if isinstance(created, dict):
+            self._created = {sid: cwd for sid, cwd in created.items() if SESSION_RE.fullmatch(sid)
+                             and isinstance(cwd, str) and Path(cwd).is_absolute()}
         sid = data.get('session_id')
         if isinstance(sid, str) and SESSION_RE.fullmatch(sid):
             self.session_id = sid
@@ -117,18 +145,54 @@ class CursorCliSessionStore:
             cwd=self.cwd,
             title=self.title,
             saved_at_ms=int(time.time() * 1000),
-            source=SOURCE,
+            source=SOURCE, created=self._created,
         ), ensure_ascii=False))
 
     def clear(self):
-        self.session_id = ''
-        self.cwd = ''
-        self.title = ''
-        if self.path.is_file():
-            try:
-                self.path.unlink()
-            except OSError:
+        with self._lock:
+            self.session_id = self.cwd = self.title = ''
+            if self._created:
                 self._save()
+            elif self.path.is_file():
+                try:
+                    self.path.unlink()
+                except OSError:
+                    self._save()
+
+    def remember_created(self, session_id: str, workspace: Path):
+        with self._lock:
+            if not SESSION_RE.fullmatch(session_id) or session_id in self._created:
+                raise ValueError('CursorCLI вернул неподтверждённый ID нового чата')
+            self._created[session_id] = str(workspace.resolve())
+            try:
+                self._save()
+            except OSError:
+                self._created.pop(session_id)
+                raise
+
+    def catalog(self, rows: list[dict], *, session_id='') -> list[dict]:
+        with self._lock:
+            result = list(rows)
+            changed = False
+            for sid, cwd in list(self._created.items()):
+                if session_id and sid != session_id:
+                    continue
+                matches = [row for row in rows if row.get('session_id') == sid]
+                if not matches and not session_id:
+                    matches = list_cli_sessions(session_id_filter=sid)
+                    result.extend(matches)
+                if matches:
+                    if any(row.get('available') for row in matches):
+                        self._created.pop(sid)
+                        changed = True
+                    continue
+                available = Path(cwd).is_dir()
+                result.insert(0, dict(key='cursor-cli:' + sid, session_id=sid, cwd=cwd,
+                                      title=f'{Path(cwd).name} · CLI · новая', available=available,
+                                      selectable=available, source=SOURCE, unavailable_reason=None if available else 'workspace_missing'))
+            if changed:
+                self._save()
+            return result
 
     def select(self, session_id: str, *, rows: list[dict] | None = None):
         if session_id in ('', None):
@@ -136,7 +200,7 @@ class CursorCliSessionStore:
             return self.view(rows=rows)
         if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
             raise ValueError('Нужен ID официальной CLI-сессии')
-        catalog = rows if rows is not None else list_cli_sessions()
+        catalog = rows if rows is not None else self.catalog(list_cli_sessions(session_id_filter=session_id), session_id=session_id)
         matches = [
             row for row in catalog
             if row.get('session_id') == session_id and row.get('selectable') is True
@@ -144,14 +208,20 @@ class CursorCliSessionStore:
         if len(matches) != 1:
             raise ValueError('CLI-сессия недоступна — выбор не сохранён')
         chosen = matches[0]
-        self.session_id = chosen['session_id']
-        self.cwd = str(chosen.get('cwd') or '')
-        self.title = str(chosen.get('title') or chosen['session_id'])
-        self._save()
+        with self._lock:
+            previous = self.session_id, self.cwd, self.title
+            self.session_id = chosen['session_id']
+            self.cwd = str(chosen.get('cwd') or '')
+            self.title = str(chosen.get('title') or chosen['session_id'])
+            try:
+                self._save()
+            except OSError:
+                self.session_id, self.cwd, self.title = previous
+                raise
         return self.view(rows=catalog)
 
     def view(self, *, rows: list[dict] | None = None, probe=None) -> dict:
-        catalog = list(rows) if rows is not None else list_cli_sessions()
+        catalog = list(rows) if rows is not None else self.catalog(list_cli_sessions())
         selected = None
         unavailable_reason = None
         available = False

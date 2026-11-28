@@ -117,7 +117,10 @@ def _thread(row, home):
             or row.get('ephemeral') or row.get('parentThreadId')
             or row.get('canAcceptDirectInput') is False):
         return None
-    session_id = _id(row.get('id'))
+    try:
+        session_id = _id(row.get('id'))
+    except CatalogError:
+        return None
     name = row.get('name') or row.get('title') or row.get('preview') or 'Без названия'
     updated = row.get('updatedAt')
     return dict(id=session_id, cwd=cwd, title=' '.join(str(name).split())[:120] or 'Без названия',
@@ -125,7 +128,7 @@ def _thread(row, home):
                 writer=writer_status(home, session_id))
 
 
-def list_sessions(project=''):
+def list_sessions(project='', *, known=()):
     rows = {}
     filters = dict(limit=100, sortKey='updated_at',
                    sourceKinds=['cli', 'vscode', 'exec', 'appServer', 'unknown'])
@@ -142,10 +145,23 @@ def list_sessions(project=''):
                     rows[row['id']] = row
             cursor = response.get('nextCursor')
             if not cursor:
-                return list(rows.values())
+                break
             if cursor in seen:
                 raise CatalogError('Codex повторил страницу каталога')
             seen.add(cursor)
+        # The native list can omit named threads until their first turn.
+        # Confirm previously selected IDs against this project before showing them.
+        for session_id in known:
+            if session_id in rows:
+                continue
+            try:
+                response = request('thread/read', threadId=session_id, includeTurns=False)
+            except CatalogError:
+                continue
+            row = _thread(response.get('thread'), info.get('codexHome'))
+            if row and row['id'] == session_id and project_key == path_key(row['cwd']):
+                rows[session_id] = dict(row, project_matches=True)
+    return list(rows.values())
 
 
 def read_session(session_id, project):
@@ -163,3 +179,17 @@ def read_session(session_id, project):
         raise CatalogError('Сессия Codex занята другим окном или процессом' if row['writer'] == 'busy'
                            else 'Не удалось проверить владельца записи сессии Codex')
     return row
+
+
+def create_session(project, title):
+    workspace = Path(project).resolve()
+    if not workspace.is_dir():
+        raise CatalogError('Рабочая папка проекта Codex недоступна')
+    with app_server(find_codex_exe(), client='bridge_session_catalog') as (request, info):
+        response = request('thread/start', cwd=str(workspace), ephemeral=False)
+        row = _thread(response.get('thread'), info.get('codexHome'))
+        if not row or path_key(row['cwd']) != path_key(workspace):
+            raise CatalogError('Codex не подтвердил создание сессии для проекта')
+        # Setting a name materializes the empty thread on disk before the app-server exits.
+        request('thread/name/set', threadId=row['id'], name=title)
+    return row['id']

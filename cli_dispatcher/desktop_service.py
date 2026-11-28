@@ -1484,7 +1484,7 @@ class DesktopService:
         if (not store.cwd or store.session_id != task.chat_id
                 or Path(store.cwd).resolve() != Path(task.repo)):
             return dict(available=False, detail='cursor_cli_binding_changed')
-        rows = list_cli_sessions(session_id_filter=task.chat_id)
+        rows = store.catalog(list_cli_sessions(session_id_filter=task.chat_id), session_id=task.chat_id)
         if (len(rows) != 1 or rows[0].get('selectable') is not True or not rows[0].get('cwd')
                 or Path(rows[0]['cwd']).resolve() != Path(task.repo) or not Path(task.repo).is_dir()):
             return dict(available=False, detail='cursor_cli_session_unavailable')
@@ -2268,7 +2268,25 @@ class DesktopService:
         agent = self._multi_agent().registry.get(alias) if alias else None
         if agent is not None and agent.executor != 'codex':
             raise ValueError('Сессии доступны только для Codex')
-        return dict(sessions=list_sessions(agent.repo if agent else ''))
+        known = self._codex_auto_executor.session_view(alias, agent.repo)['known'] if agent else ()
+        return dict(sessions=list_sessions(agent.repo if agent else '', known=known))
+
+    def create_codex_session(self, alias):
+        from cli_dispatcher.codex_catalog import create_session
+
+        hub = self._multi_agent()
+        agent = hub.registry.get(alias)
+        if agent.executor != 'codex':
+            raise ValueError('Сессии доступны только для Codex')
+        with hub._lock:
+            lane = hub._lanes.get(alias)
+            if lane:
+                with lane.lock:
+                    if lane.busy or lane.queue:
+                        raise ValueError('Дождитесь завершения задачи Codex')
+        session_id = create_session(agent.repo, agent.title or alias)
+        # The ordinary picker rechecks the project, writer and lane before saving.
+        return self.select_codex_session(alias, session_id)
 
     def select_codex_session(self, alias, session_id=''):
         hub = self._multi_agent()
@@ -2401,7 +2419,10 @@ class DesktopService:
     def _attach_cursor_catalog(self, view):
         """Desktop CDP rows stay separate from official CLI/ACP sessions."""
         from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
-        cli = self._cursor_cli_store().view(rows=list_cli_sessions())
+        store = self._cursor_cli_store()
+        cli = store.view(rows=store.catalog(list_cli_sessions()))
+        cli['projects'] = [dict(id=key, cwd=str(repo), title=repo.name)
+                           for key, repo in self._cursor_cli_projects().items()]
         from cli_dispatcher.model_prefs import ModelPrefs
         cli['model'] = ModelPrefs().effective('Cursor') or 'auto'
         view['cursor_cli_sessions'] = cli
@@ -2409,6 +2430,32 @@ class DesktopService:
         auto.setdefault('source', 'desktop-cdp')
         view['automatic_cursor'] = auto
         return view
+
+    def _cursor_cli_projects(self):
+        projects = {key: repo for key, repo in self.projects.items() if repo.is_dir()}
+        cwd = self._cursor_cli_store().cwd
+        if cwd and Path(cwd).is_dir():
+            repo = Path(cwd).resolve()
+            key = hashlib.sha256(str(repo).encode()).hexdigest()[:16]
+            projects.setdefault(key, repo)
+        return projects
+
+    def create_cursor_cli_session(self, project_id):
+        from cli_dispatcher.cursor_cli_sessions import create_cli_session, list_cli_sessions
+        from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
+
+        workspace = self._cursor_cli_projects().get(project_id)
+        if workspace is None:
+            raise ValueError('Выберите доступный проект CursorCLI')
+        hub = self._multi_agent()
+        lane = hub._lanes.get(CURSOR_CLI_ALIAS)
+        if self.busy or (lane and (lane.busy or lane.queue)):
+            raise ValueError('Дождитесь завершения задачи CursorCLI')
+        session_id = create_cli_session(workspace)
+        if list_cli_sessions(session_id_filter=session_id):
+            raise ValueError('CursorCLI вернул ID уже существующей сессии')
+        self._cursor_cli_store().remember_created(session_id, workspace)
+        return self.select_cursor_cli_session(session_id)
 
     def list_automatic_cursor_chats(self):
         cursor = self._automatic()
@@ -2456,6 +2503,7 @@ class DesktopService:
                     hub.unregister(CURSOR_CLI_ALIAS)
                 store.clear()
             else:
+                rows = store.catalog(rows, session_id=session_id)
                 if (len(rows) != 1 or rows[0]['selectable'] is not True or not rows[0]['cwd']
                         or not Path(rows[0]['cwd']).is_dir()):
                     raise ValueError('CLI-сессия или её папка недоступна')
@@ -3725,6 +3773,9 @@ class DesktopApi:
     def select_cursor_cli_session(self, session_id=''):
         return self._call('select_cursor_cli_session', session_id)
 
+    def create_cursor_cli_session(self, project_id):
+        return self._call('create_cursor_cli_session', project_id)
+
     def arm_automatic_send_once(self):
         return self._call('arm_automatic_send_once')
 
@@ -3751,6 +3802,9 @@ class DesktopApi:
 
     def list_codex_sessions(self, alias=''):
         return self._call('list_codex_sessions', alias)
+
+    def create_codex_session(self, alias):
+        return self._call('create_codex_session', alias)
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         return self._call('register_multi_agent', alias, chat_id, repo, title, project_id)
