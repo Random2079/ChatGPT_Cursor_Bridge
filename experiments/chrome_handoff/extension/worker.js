@@ -6,7 +6,7 @@ const enqueue=work=>{const run=serial.then(work,work);serial=run;return run;};
 const native=message=>chrome.runtime.sendNativeMessage(HOST,message);
 const setStatus=status=>chrome.storage.session.set({status});
 const hostGranted=()=>chrome.permissions.contains({origins:[ORIGIN]});
-const returnKinds=new Set(['return_poll','return_commit','return_ack']);
+const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack']);
 let returnRevision=0,returnPaused=0;
 const pendingReturns=new Set();
 const validReturn=pending=>!returnPaused && !pending.invalid && pending.revision===returnRevision;
@@ -49,17 +49,19 @@ async function relayReturn(message,sender){
       return {ok:false,error:'return_source_changed'};
     }
     const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease};
-    if(message.kind!=='return_poll') {
+    if(message.kind==='return_poll') request.insert_guard=message.insert_guard;
+    else {
       Object.assign(request,{item_id:message.item_id,binding_id:source.bindingId,
         grant:message.grant,payload_sha256:message.payload_sha256});
     }
     if(message.kind==='return_ack') Object.assign(request,{outcome:message.outcome,turn_id:message.turn_id});
+    if(message.reason!==undefined && ['return_fail','return_ack'].includes(message.kind)) request.reason=message.reason;
     const result=await native(request).catch(error=>{
       console.debug('Bridge return native',message.kind,'native_message_failed');
       throw error;
     });
     console.debug('Bridge return native',message.kind,result?.ok?'ok':result?.error||'reply_missing');
-    if(!result?.ok || message.kind==='return_ack') return result;
+    if(!result?.ok || ['return_fail','return_ack'].includes(message.kind)) return result;
     const current=await returnSource(sender,message.scope,pending);
     if(!current || !validReturn(pending) || current.lease!==source.lease ||
        (result.offer && result.offer.binding_id!==source.bindingId))

@@ -33,7 +33,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}=
   w.TextEncoder=TextEncoder;
   w.HTMLElement.prototype.focus=()=>{throw Error('focus is forbidden');};
   w.eval(script('core.js'));w.eval(script('return_dom.js'));
-  let clock=1000, clicks=0, committed=false, appeared=false;
+  let clock=1000, clicks=0, reserved=false, committed=false, appeared=false;
   const source=()=>d.querySelector('#prompt-textarea');
   const addTurn=(id,text)=>{
     const node=d.createElement('div');
@@ -41,7 +41,11 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}=
     node.textContent=text;d.querySelector('.thread-scroll-container').append(node);
   };
   const send=async msg=>{
-    if(msg.kind==='return_poll') return {ok:true,scope,offer:committed?null:offer};
+    if(msg.kind==='return_poll') return {ok:true,scope,offer:reserved?null:offer};
+    if(msg.kind==='return_prepare'){
+      reserved=true;
+      return {ok:true,scope,prepared:true,item_id:offer.item_id};
+    }
     if(msg.kind==='return_commit'){
       if(committed) return {ok:false,error:'return_grant_invalid'};
       committed=true;
@@ -76,9 +80,47 @@ async function domTests(){
   let runner=f.runNew();
   await runner.run();
   assert.equal(f.clicks,1);
-  assert.deepEqual(f.calls.map(m=>m.kind),['return_poll','return_commit','return_ack']);
+  assert.deepEqual(f.calls.map(m=>m.kind),['return_poll','return_prepare','return_commit','return_ack']);
   assert.equal(f.calls.at(-1).outcome,'sent');
   assert.equal(f.calls.at(-1).turn_id,'new-user');
+  f.w.close();
+
+  // The site leaves the draft visible but never enables Send. After manual clearing
+  // and a new controller, a previously reserved result cannot fill the draft again.
+  let inserts=0;
+  f=browser({edit:({d,source})=>{
+    d.querySelector('[data-testid="send-button"]').disabled=true;
+    source().addEventListener('input',event=>{
+      if(event.data===payload){inserts++; source().value+='\n';}
+    });
+  }});
+  runner=f.runNew();
+  await runner.run();
+  assert.equal(f.calls.at(-1).kind,'return_fail');
+  assert.equal(f.calls.at(-1).reason,'preflight_composer_text_mismatch');
+  assert.equal(f.source().value,payload+'\n');
+  f.source().value='';
+  runner.stop();
+  await f.runNew().run();
+  assert.equal(inserts,1);
+  assert.equal(f.clicks,0);
+  assert.equal(f.source().value,'');
+  assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,0);
+  f.w.close();
+
+  f=browser({edit:({d})=>{d.querySelector('[data-testid="send-button"]').disabled=true;}});
+  await f.runNew().run();
+  assert.equal(f.calls.at(-1).reason,'preflight_send_button_disabled');
+  assert.equal(f.source().value,'');
+  f.w.close();
+
+  f=browser({request:async (msg,send)=>msg.kind==='return_commit'
+    ?{ok:false,error:'return_bridge_busy'}:send(msg)});
+  await f.runNew().run();
+  assert.equal(f.calls.at(-1).reason,'permit_return_bridge_busy');
+  await f.runNew().run();
+  assert.equal(f.calls.filter(m=>m.kind==='return_prepare').length,1);
+  assert.equal(f.clicks,0);
   f.w.close();
 
   for(const edit of [
@@ -112,7 +154,7 @@ async function domTests(){
   assert.equal(f.calls.at(-1).outcome,'sent');
   f.w.close();
 
-  for(const phase of ['return_poll','return_commit']){
+  for(const phase of ['return_poll','return_prepare','return_commit']){
     const waiting=deferred(),release=deferred();
     f=browser({request:async (msg,send)=>{
       if(msg.kind===phase){waiting.resolve();await release.promise;}
@@ -126,6 +168,7 @@ async function domTests(){
     assert.equal(f.clicks,0);
     assert.match(f.source().value,/^draft typed/);
     if(phase==='return_commit') assert.equal(f.calls.at(-1).outcome,'not_attempted');
+    else if(phase==='return_prepare') assert.equal(f.calls.at(-1).reason,'insert_draft_present');
     else assert.deepEqual(f.calls.map(m=>m.kind),['return_poll']);
     f.w.close();
   }
@@ -150,23 +193,24 @@ async function domTests(){
     assert.equal(f.clicks,0,mutation);
     if(mutation==='document') assert.equal(f.calls.at(-1).kind,'return_commit');
     else assert.equal(f.calls.at(-1).outcome,'not_attempted',mutation);
+    if(mutation==='expired') assert.equal(f.calls.at(-1).reason,'send_permit_expired');
     if(['stop','generation','button','expired'].includes(mutation)) assert.equal(f.source().value,'');
     f.w.close();
   }
 
-  for(const what of ['commit response','receipt response']){
+  for(const lost of ['return_prepare','return_commit','return_ack']){
     f=browser({request:async (msg,send)=>{
       const reply=await send(msg);
-      if(msg.kind===(what==='commit response'?'return_commit':'return_ack')) throw Error('disconnected');
+      if(msg.kind===lost) throw Error('disconnected');
       return reply;
     }});
     runner=f.runNew();await runner.run();runner.stop();
-    if(what==='receipt response') f.d.querySelector('.thread-scroll-container').insertAdjacentHTML(
+    if(lost==='return_ack') f.d.querySelector('.thread-scroll-container').insertAdjacentHTML(
       'beforeend','<div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="new-agent">done</div></div>');
     await f.runNew().run(); // Extension/content restarted against the same durable mock.
-    assert.equal(f.clicks,what==='commit response'?0:1);
+    assert.equal(f.clicks,lost==='return_ack'?1:0);
     assert.equal(f.calls.filter(m=>m.kind==='return_poll').length,2);
-    assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,1);
+    assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,lost==='return_prepare'?0:1);
     f.w.close();
   }
   for(const newMessage of [{id:'old-user',text:payload},{id:'new-user',text:'other text'},null]){
@@ -247,11 +291,15 @@ async function connectedDocumentTest(){
   bridge.setNative(async msg=>{
     if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
     if(msg.kind==='return_poll') return {ok:true,offer:committed?null:offer};
+    if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id};
     if(msg.kind==='return_commit'){
       committed=true;
       return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
     }
-    if(msg.kind==='return_ack') received.resolve(msg);
+    if(msg.kind==='return_ack'){
+      received.resolve(msg);
+      return {ok:true,recorded:true};
+    }
     return {ok:true};
   });
   page.w.chrome={runtime:{id:'extension',sendMessage:msg=>bridge.send(msg),
@@ -277,7 +325,7 @@ async function connectedDocumentTest(){
 
 async function workerTests(){
   let w=worker();
-  const request={kind:'return_poll',scope};
+  const request={kind:'return_poll',scope,insert_guard:true};
   for(const sender of [{...w.sender,frameId:1},{...w.sender,documentId:'other'},
     {...w.sender,documentLifecycle:'cached'},{...w.sender,url:'https://example.com/'}]){
     assert.equal((await w.send(request,sender)).ok,false);
@@ -289,7 +337,7 @@ async function workerTests(){
   assert.equal(response.offer.payload,payload);
   assert.equal(response.scope.document_id,scope.document_id);
   assert.deepEqual(JSON.parse(JSON.stringify(w.calls.at(-1))),{
-    kind:'return_poll',chat_id:pin,document_id:scope.document_id,lease:'lease-one'});
+    kind:'return_poll',chat_id:pin,document_id:scope.document_id,lease:'lease-one',insert_guard:true});
   await w.listeners.alarm({name:'bridge-resume'});
   const [tab,notice,options]=w.sent.at(-1);
   assert.equal(tab,1);

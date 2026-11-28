@@ -21,6 +21,7 @@ _SOURCE_FIELDS = frozenset(('kind', 'chat_id', 'document_id', 'lease'))
 _OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
 _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
+_REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
 _OFFER_SECONDS = 30
 _SEND_SECONDS = 2
 _RECEIPT_SECONDS = 60
@@ -57,12 +58,22 @@ class GptReturnProtocol:
             return _denied('invalid_return_request')
         kind = message.get('kind')
         fields = _SOURCE_FIELDS
-        if kind == 'return_commit':
+        if kind == 'return_poll':
+            if message.get('insert_guard') is not True:
+                return _denied('return_extension_update_required')
+            fields = fields | {'insert_guard'}
+        elif kind in ('return_prepare', 'return_commit', 'return_fail'):
             fields = fields | _OFFER_FIELDS
+            if kind == 'return_fail':
+                fields = fields | {'reason'}
         elif kind == 'return_ack':
             fields = fields | _OFFER_FIELDS | {'outcome', 'turn_id'}
-        elif kind != 'return_poll':
+            if 'reason' in message:
+                fields = fields | {'reason'}
+        else:
             return _denied('invalid_return_request')
+        if 'reason' in fields and not _matches(_REASON, message.get('reason')):
+            return _denied('invalid_return_reason')
         if (set(message) != fields or not _matches(_ID, message.get('chat_id'))
                 or not _matches(_ID, message.get('document_id'))
                 or not _matches(_TOKEN, message.get('lease'))):
@@ -88,6 +99,11 @@ class GptReturnProtocol:
                               document_id=message['document_id'], lease_sha256=_digest(message['lease']))
                 if kind == 'return_ack':
                     return self._ack(message, source)
+                if kind == 'return_fail':
+                    identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
+                    if self.queue.note_extension_failure(message['item_id'], identity, message['reason']):
+                        return dict(ok=True, recorded=True)
+                    return _denied('return_insert_conflict')
                 # The auth lock covers the durable commit, so STOP can revoke all
                 # uncommitted grants and re-arming cannot revive an old offer.
                 with gpt_return_auth.extension_authorization() as generation:
@@ -97,7 +113,19 @@ class GptReturnProtocol:
                         return _denied('return_bridge_busy')
                     if kind == 'return_poll':
                         return self._poll(source, generation, now)
-                    result = self._commit(message, source, generation, now)
+                    offer = self.offer
+                    identity = dict(source, item_id=message['item_id'], payload_sha256=message['payload_sha256'],
+                                    generation=generation, grant=message['grant'])
+                    if (offer is None or offer['identity'] != {k: v for k, v in identity.items() if k != 'grant'}
+                            or not hmac.compare_digest(offer['grant'], message['grant'])):
+                        return _denied('return_grant_invalid')
+                    if now >= offer['deadline']:
+                        return _denied('return_grant_expired')
+                    if kind == 'return_prepare':
+                        if not self.queue.reserve_extension_insert(message['item_id'], identity):
+                            return _denied('return_insert_already_reserved_or_unavailable')
+                        return dict(ok=True, prepared=True, item_id=message['item_id'])
+                    result = self._commit(message, identity, now)
                     if result.get('committed') and release_commit is not None:
                         # Order the wire reply itself against STOP and rebind.
                         release_commit(result)
@@ -148,17 +176,10 @@ class GptReturnProtocol:
             return _denied('return_payload_too_large')
         return result
 
-    def _commit(self, message, source, generation, now):
-        offer = self.offer
-        identity = dict(source, item_id=message['item_id'], payload_sha256=message['payload_sha256'],
-                        generation=generation)
-        if (offer is None or offer['identity'] != identity or now >= offer['deadline']
-                or not hmac.compare_digest(offer['grant'], message['grant'])):
-            return _denied('return_grant_invalid')
+    def _commit(self, message, identity, now):
         deadline = now + _SEND_SECONDS
         receipt_deadline = now + _RECEIPT_SECONDS
-        attempt = dict(identity, owner=self.owner, grant=offer['grant'],
-                       receipt_deadline=receipt_deadline)
+        attempt = dict(identity, owner=self.owner, receipt_deadline=receipt_deadline)
         if not self.queue.begin_extension_attempt(message['item_id'], attempt):
             return _denied('return_attempt_already_committed_or_unavailable')
         self.offer = None
@@ -169,7 +190,7 @@ class GptReturnProtocol:
     def _ack(self, message, source):
         identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
         if not self.queue.finish_extension_attempt(message['item_id'], identity,
-                                                   message['outcome'], message['turn_id']):
+                                                   message['outcome'], message['turn_id'], message.get('reason', '')):
             return _denied('return_receipt_conflict')
         return dict(ok=True, recorded=True)
 

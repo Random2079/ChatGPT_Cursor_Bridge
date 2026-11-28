@@ -56,7 +56,7 @@ def rig(tmp_path):
 
 
 def poll(rig):
-    return native(rig.config, dict(rig.source, kind='return_poll'))
+    return native(rig.config, dict(rig.source, kind='return_poll', insert_guard=True))
 
 
 def commit_request(rig, offer):
@@ -68,17 +68,23 @@ def state(rig):
     return GptReturnQueue(rig.queue.root).snapshot()['items'][0]
 
 
+def prepare(rig, commit):
+    return native(rig.config, dict(commit, kind='return_prepare'))
+
+
 def test_native_host_process_relays_offer_and_durable_commit_once(rig):
     assert poll(rig)['error'] == 'return_disarmed'
     gpt_return_auth.arm_on()
     wire = Path(native_host.__file__).resolve()
     run = subprocess.run([sys.executable, '-I', str(wire), str(rig.config), ORIGIN],
-                         input=frame(dict(rig.source, kind='return_poll')), capture_output=True, timeout=12)
+                         input=frame(dict(rig.source, kind='return_poll', insert_guard=True)), capture_output=True, timeout=12)
     assert run.returncode == 0, run.stderr
     offer = native_host.read_message(io.BytesIO(run.stdout))['offer']
     assert offer['payload'] == rig.item['payload']
     assert poll(rig)['offer']['grant'] == offer['grant']
     commit = commit_request(rig, offer)
+    assert not native(rig.config, commit)['ok']
+    assert prepare(rig, commit)['prepared']
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda _: native(rig.config, commit), range(2)))
     assert sum(reply.get('committed') is True for reply in replies) == 1
@@ -99,8 +105,9 @@ def test_exact_source_and_offer_required(rig, changed):
     gpt_return_auth.arm_on()
     commit = commit_request(rig, poll(rig)['offer'])
     replacement = 'b' * 64 if changed in ('lease', 'grant', 'payload_sha256') else 'different'
-    assert not native(rig.config, dict(commit, **{changed: replacement}))['ok']
+    assert not prepare(rig, dict(commit, **{changed: replacement}))['ok']
     assert state(rig)['status'] == 'pending'
+    assert prepare(rig, commit)['prepared']
     assert native(rig.config, commit)['committed']
 
 
@@ -113,6 +120,7 @@ def test_stop_and_rearm_invalidate_old_offer(rig):
     assert native(rig.config, commit)['error'] == 'return_grant_invalid'
     new_commit = commit_request(rig, poll(rig)['offer'])
     assert new_commit['grant'] != commit['grant']
+    assert prepare(rig, new_commit)['prepared']
     assert native(rig.config, new_commit)['committed']
     gpt_return_auth.stop()
     rig.queue.cancel_all()
@@ -146,6 +154,7 @@ def test_lost_commit_response_is_uncertain_and_survives_owner_restart(rig):
 
     gpt_return_auth.arm_on()
     commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
     with pytest.raises(BrokenPipeError):
         native(rig.config, commit, target=ClosedChromePipe())
     assert state(rig)['status'] == 'sending'
@@ -153,19 +162,22 @@ def test_lost_commit_response_is_uncertain_and_survives_owner_restart(rig):
     assert poll(rig)['offer'] is None
     protocol = GptReturnProtocol(GptReturnQueue(rig.queue.root), rig.config, clock=lambda: rig.clock.now)
     assert state(rig)['status'] == 'uncertain'
-    assert protocol.handle(dict(rig.source, kind='return_poll'))['offer'] is None
+    assert protocol.handle(dict(rig.source, kind='return_poll', insert_guard=True))['offer'] is None
     assert not protocol.handle(commit)['ok']
 
 
 def test_expired_receipt_never_requeues_and_pre_click_decline_is_terminal(rig):
     gpt_return_auth.arm_on()
     commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
     assert native(rig.config, commit)['committed']
     rig.clock.now += 61
     assert poll(rig)['offer'] is None
     assert state(rig)['status'] == 'uncertain'
-    assert native(rig.config, dict(commit, kind='return_ack', outcome='not_attempted', turn_id=''))['recorded']
+    assert native(rig.config, dict(commit, kind='return_ack', outcome='not_attempted', turn_id='',
+                                  reason='send_permit_expired'))['recorded']
     assert state(rig)['status'] == 'not_attempted'
+    assert state(rig)['detail'] == 'send_permit_expired'
     assert poll(rig)['offer'] is None
 
 
@@ -176,20 +188,58 @@ def test_expired_offer_can_be_replaced_before_any_attempt(rig):
     assert not native(rig.config, commit_request(rig, offer))['ok']
     replacement = poll(rig)['offer']
     assert replacement['grant'] != offer['grant']
-    assert native(rig.config, commit_request(rig, replacement))['committed']
+    commit = commit_request(rig, replacement)
+    assert prepare(rig, commit)['prepared']
+    assert native(rig.config, commit)['committed']
 
 
-def test_failed_durable_commit_never_grants_send(rig, monkeypatch):
+@pytest.mark.parametrize('reserved', [False, True])
+def test_failed_write_never_grants_insert_or_send(rig, monkeypatch, reserved):
     gpt_return_auth.arm_on()
     commit = commit_request(rig, poll(rig)['offer'])
+    if reserved:
+        assert prepare(rig, commit)['prepared']
 
     def fail_write():
         raise OSError('write failed')
 
     monkeypatch.setattr(rig.queue, '_save', fail_write)
-    assert native(rig.config, commit)['error'] == 'return_state_unavailable'
-    assert state(rig)['status'] == 'pending'
-    assert rig.queue.ready_items()[0]['item_id'] == rig.item['item_id']
+    operation = native(rig.config, commit) if reserved else prepare(rig, commit)
+    assert operation['error'] == 'return_state_unavailable'
+    assert state(rig)['status'] == ('not_attempted' if reserved else 'pending')
+    assert bool(rig.queue.ready_items()) is not reserved
+
+
+def test_reserved_insert_failure_is_retained_and_never_reoffered(rig):
+    gpt_return_auth.arm_on()
+    assert native(rig.config, dict(rig.source, kind='return_poll'))['error'] == 'return_extension_update_required'
+    commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
+    assert poll(rig)['offer'] is None
+    assert state(rig)['detail'] == 'insert_outcome_unreported'
+    assert not prepare(rig, commit)['ok']
+    failure = dict(commit, kind='return_fail', reason='preflight_send_button_disabled')
+    assert not native(rig.config, dict(failure, grant='b'*64))['ok']
+    assert native(rig.config, failure)['recorded']
+    assert not native(rig.config, commit)['ok']
+    gpt_return_auth.stop()
+    rig.queue.cancel_all()
+    assert state(rig)['status'] == 'not_attempted'
+    assert state(rig)['detail'] == failure['reason']
+    assert state(rig)['payload'] == rig.item['payload']
+    assert GptReturnQueue(rig.queue.root).ready_items() == []
+
+
+def test_lost_prepare_reply_and_stop_never_release_reserved_result(rig):
+    gpt_return_auth.arm_on()
+    commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
+    gpt_return_auth.stop()
+    assert native(rig.config, commit)['error'] == 'return_disarmed'
+    gpt_return_auth.arm_on()
+    protocol = GptReturnProtocol(GptReturnQueue(rig.queue.root), rig.config, clock=lambda: rig.clock.now)
+    assert protocol.handle(dict(rig.source, kind='return_poll', insert_guard=True))['offer'] is None
+    assert not protocol.handle(commit)['ok']
 
 
 def test_native_host_cannot_grant_when_bridge_endpoint_is_closed(tmp_path):

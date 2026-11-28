@@ -59,17 +59,18 @@
     }
     return {...shot,root};
   }
-  function idle(shot){
-    if(!shot || shot.busy || !shot.atLatest || shot.rows.at(-1)?.role!=='assistant' || shot.rows.at(-1).state!=='complete')
-      return false;
+  function idleBlocker(shot){
+    if(shot.busy) return 'streaming';
+    if(!shot.atLatest) return 'not_at_latest';
+    if(shot.rows.at(-1)?.role!=='assistant' || shot.rows.at(-1).state!=='complete') return 'latest_assistant_not_complete';
     // Composer controls may live outside the <main> inspected by the watcher.
     const blockers='[data-testid="stop-button"],[data-is-streaming="true"],'+
       '[data-testid="attachment"],[data-testid*="attachment-preview"],[data-testid*="file-pill"],[aria-busy="true"]';
     if(shot.root.matches('[aria-busy="true"]') || [...shot.root.querySelectorAll(blockers)].some(visible) ||
-       [...shot.root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length)) return false;
+       [...shot.root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length)) return 'composer_blocker';
     const stopOrFile=/^(stop (generation|streaming)|остановить генерацию|remove (file|attachment)|удалить (файл|вложение))(?:$|[\s:])/i;
-    return ![...shot.root.querySelectorAll('button[aria-label]')].some(
-      node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''));
+    return [...shot.root.querySelectorAll('button[aria-label]')].some(
+      node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''))?'composer_blocker':'';
   }
 
   function matchingTurn(shot,operation){
@@ -98,11 +99,20 @@
     const call=(kind,fields={})=>request({kind,scope,...fields});
     const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
     function check(op){
-      const shot=surface(scope);
-      if(!current(op.revision) || trustedEdit!==op.edits || composing || !sameEditor(shot,op) ||
-         !idle(shot) || read(op.composer)!==op.payload || !sameRows(shot.rows,op.rows)) return null;
+      if(!current(op.revision)) return {reason:'document_or_stop_changed'};
+      if(trustedEdit!==op.edits || composing) return {reason:'user_edit_or_composition'};
+      let reason;
+      const shot=surface(scope,value=>{reason=value;});
+      if(!shot) return {reason};
+      if(!sameEditor(shot,op)) return {reason:'composer_replaced'};
+      reason=idleBlocker(shot);
+      if(reason) return {reason};
+      if(read(op.composer)!==op.payload) return {reason:'composer_text_mismatch'};
+      if(!sameRows(shot.rows,op.rows)) return {reason:'thread_changed'};
       const buttons=sendButtons(shot.root);
-      return buttons.length===1 && enabled(buttons[0])?buttons[0]:null;
+      if(!buttons.length) return {reason:'send_button_missing'};
+      if(buttons.length!==1) return {reason:'send_button_ambiguous'};
+      return enabled(buttons[0])?{button:buttons[0]}:{reason:'send_button_disabled'};
     }
     function cleanup(op){
       // Only restore our own unchanged draft in the original composer.
@@ -126,22 +136,28 @@
         if(turnId) return {outcome:'sent',turn_id:turnId};
         await sleep(limits.stepMs);
       } while(now()<deadline);
-      return {outcome:'uncertain',turn_id:''};
+      return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
     }
     async function run(){
       if(running || !active || !scope.binding_id || !scope.document_id) return;
       running=true;
       const token=revision, edits=trustedEdit;
+      let identity, prepared=false, phase='prepare';
+      const fail=async reason=>{
+        trace('held',reason);
+        try {
+          if(prepared && pinOf(location.href)===scope.pin) await call('return_fail',{...identity,reason});
+        } catch (_) {
+          // The durable reservation still prevents another insertion.
+        }
+      };
       try {
         const before=surface(scope,reason=>trace('before_poll',reason));
         if(!before) return;
-        if(before.busy) return trace('before_poll','streaming');
-        if(!before.atLatest) return trace('before_poll','not_at_latest');
-        if(before.rows.at(-1)?.role!=='assistant' || before.rows.at(-1).state!=='complete')
-          return trace('before_poll','latest_assistant_not_complete');
-        if(!idle(before)) return trace('before_poll','composer_blocker');
+        const blocker=idleBlocker(before);
+        if(blocker) return trace('before_poll',blocker);
         if(!empty(before.composer) || composing) return trace('before_poll','draft_or_composition');
-        const reply=await call('return_poll');
+        const reply=await call('return_poll',{insert_guard:true});
         const offer=reply?.offer;
         if(!reply?.ok || !offer) return trace('return_poll',reply?.error||'no_offer');
         if(!sameScope(reply.scope,scope) || offer.binding_id!==scope.binding_id ||
@@ -153,51 +169,72 @@
           .map(byte=>byte.toString(16).padStart(2,'0')).join('');
         if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing)
           return trace('after_poll','payload_scope_or_edit_changed');
-        const confirm=surface(scope);
-        if(!sameEditor(confirm,before) || !idle(confirm) || !empty(confirm.composer) ||
-           !sameRows(before.rows,confirm.rows)) return trace('before_insert','composer_or_thread_changed');
+        const candidate=surface(scope);
+        if(!sameEditor(candidate,before) || idleBlocker(candidate) || !empty(candidate.composer) ||
+           !sameRows(before.rows,candidate.rows)) return trace('before_prepare','composer_or_thread_changed');
+        identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
+        const reservation=await call('return_prepare',identity);
+        if(!reservation?.ok || reservation.prepared!==true || reservation.item_id!==offer.item_id ||
+           !sameScope(reservation.scope,scope)) return trace('prepare',reservation?.error||'reply_unusable');
+        prepared=true;
+        spent.add(offer.item_id);
+        if(spent.size>128) spent.delete(spent.values().next().value);
+        if(!current(token) || trustedEdit!==edits || composing) return await fail('insert_document_or_user_edit_changed');
+        let surfaceReason;
+        const confirm=surface(scope,reason=>{surfaceReason=reason;});
+        if(!confirm) return await fail('insert_'+surfaceReason);
+        if(!sameEditor(confirm,before)) return await fail('insert_composer_replaced');
+        const insertBlocker=idleBlocker(confirm);
+        if(insertBlocker) return await fail('insert_'+insertBlocker);
+        if(!empty(confirm.composer)) return await fail('insert_draft_present');
+        if(!sameRows(before.rows,confirm.rows)) return await fail('insert_thread_changed');
+        phase='insert';
         const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
           revision:token,edits,initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
         setComposer(op.composer,op.payload);
+        phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
         await sleep(limits.stepMs);
         const readyUntil=now()+limits.readyMs;
-        let button=check(op);
-        while(!button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
+        let checked=check(op);
+        while(!checked.button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
           await sleep(limits.stepMs);
-          button=check(op);
+          checked=check(op);
         }
-        if(!button) return trace('before_commit','composer_or_send_button_not_proven');
-        const identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
-        // The Bridge persists the attempt before it answers. A lost answer is never retried.
-        spent.add(offer.item_id);
-        if(spent.size>128) spent.delete(spent.values().next().value);
+        if(!checked.button) return await fail('preflight_'+checked.reason);
+        phase='permit';
         const permit=await call('return_commit',identity);
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
-        if(permit?.ok===false && ['return_grant_invalid','return_disarmed','return_bridge_busy'].includes(permit.error)){
-          // The owner explicitly refused this commit. Only a fresh offer may be tried.
-          spent.delete(offer.item_id);
-          return;
-        }
         if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
-           !sameScope(permit.scope,scope)) return;
+           !sameScope(permit.scope,scope)) return await fail('permit_'+(permit?.error||'reply_unusable'));
+        phase='send';
         let receipt={outcome:'not_attempted',turn_id:''};
+        let sendPhase='preflight';
         try {
           // No await between the last checks and click.
-          if(Number.isFinite(permit.send_before_ms) && now()<permit.send_before_ms && check(op)===button){
-            op.clicked=true;
-            button.click();
-            receipt=await observeReceipt(op, permit.receipt_before_ms);
+          const final=check(op);
+          if(!Number.isFinite(permit.send_before_ms) || now()>=permit.send_before_ms){
+            receipt.reason='send_permit_expired';
+          } else if(final.button!==checked.button){
+            receipt.reason='send_'+(final.reason||'button_replaced');
           } else {
-            trace('send','permit_expired_or_surface_changed');
+            sendPhase='click';
+            op.clicked=true;
+            final.button.click();
+            sendPhase='receipt';
+            receipt=await observeReceipt(op, permit.receipt_before_ms);
           }
         } catch (_) {
-          if(op.clicked) receipt={outcome:'uncertain',turn_id:''};
+          receipt={outcome:op.clicked?'uncertain':'not_attempted',turn_id:'',
+            reason:'send_'+sendPhase+'_exception'};
         }
-        if(pinOf(location.href)===scope.pin) await call('return_ack',{...identity,...receipt});
+        if(pinOf(location.href)===scope.pin){
+          phase='send_ack';
+          const ack=await call('return_ack',{...identity,...receipt});
+          if(!ack?.recorded) await fail('send_ack_'+(ack?.error||'reply_unusable'));
+        }
       } catch (_) {
-        trace('run','exception');
-        // The return channel can disappear without stopping the command observer.
+        await fail(phase+'_exception');
       } finally {
         cleanup(operation);
         operation=null;running=false;

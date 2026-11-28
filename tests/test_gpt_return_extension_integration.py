@@ -122,7 +122,7 @@ def test_completed_cli_task_survives_missing_extension_and_both_restarts(rig, al
     history = svc.list_multi_agent_history(alias)['items'][0]
     assert history['gpt_return_status'] == 'pending'
     assert history['text'] == f'Offline answer from {alias}'
-    assert request(rig.config, dict(source, kind='return_poll'))['error'] == 'return_connection_lost'
+    assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['error'] == 'return_connection_lost'
     svc.close()
     gpt_return_auth.reset_process_state()
     svc = rig.start()
@@ -130,10 +130,11 @@ def test_completed_cli_task_survives_missing_extension_and_both_restarts(rig, al
     assert svc._poll_gpt_return()['gpt_return']['pending'] == 1
     # Reloading the extension rotates the lease. Its old document cannot poll or Send.
     replacement = attach(rig.config, 'doc-after-restart')
-    assert not request(rig.config, dict(source, kind='return_poll'))['ok']
-    offer = request(rig.config, dict(replacement, kind='return_poll'))['offer']
+    assert not request(rig.config, dict(source, kind='return_poll', insert_guard=True))['ok']
+    offer = request(rig.config, dict(replacement, kind='return_poll', insert_guard=True))['offer']
     assert 'Offline answer from ' + alias in offer['payload']
     commit = commit_request(replacement, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
     assert request(rig.config, commit)['committed']
     assert request(rig.config, dict(commit, kind='return_ack', outcome='sent', turn_id='posted-user-turn'))['recorded']
     assert not request(rig.config, commit)['ok']
@@ -156,8 +157,9 @@ def test_uncertain_attempt_is_terminal_after_bridge_restart(rig):
     gpt_return_auth.arm_on()
     svc._poll_gpt_return()
     queue_reply(svc)
-    offer = request(rig.config, dict(source, kind='return_poll'))['offer']
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
     commit = commit_request(source, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
 
     class ClosedChromePipe:
         def write(self, _):
@@ -171,7 +173,7 @@ def test_uncertain_attempt_is_terminal_after_bridge_restart(rig):
     view = svc._poll_gpt_return()['gpt_return']
     assert view['uncertain'] == 1 and view['pending'] == 0
     queue_reply(svc)  # A duplicate completion cannot revive uncertain work.
-    assert request(rig.config, dict(source, kind='return_poll'))['offer'] is None
+    assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer'] is None
     assert not request(rig.config, commit)['ok']
     assert len(svc._gpt_return().queue.snapshot()['items']) == 1
 
@@ -183,8 +185,9 @@ def test_existing_desktop_owner_revokes_offer_before_send(rig, action):
     gpt_return_auth.arm_on()
     queue_reply(svc)
     svc._poll_gpt_return()
-    offer = request(rig.config, dict(source, kind='return_poll'))['offer']
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
     commit = commit_request(source, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
     if action == 'stop':
         svc.stop_multi_agent()
     elif action == 'rebind':
@@ -202,9 +205,9 @@ def test_existing_desktop_owner_revokes_offer_before_send(rig, action):
     assert not queue.snapshot()['items'][0].get('extension_attempt')
     if action == 'rebind':
         new_source = attach(rig.config, 'new-doc')
-        assert request(rig.config, dict(new_source, kind='return_poll'))['offer'] is None
+        assert request(rig.config, dict(new_source, kind='return_poll', insert_guard=True))['offer'] is None
     if action == 'stop':
-        assert queue.snapshot()['items'][0]['status'] == 'cancelled'
+        assert queue.snapshot()['items'][0]['status'] == 'not_attempted'
 
 
 def test_legacy_history_retained_without_replaying_ambiguous_cdp_results(rig):
@@ -222,7 +225,7 @@ def test_legacy_history_retained_without_replaying_ambiguous_cdp_results(rig):
     assert (view['sent'], view['uncertain'], view['pending']) == (1, 3, 1)
     assert [row['text'] for row in svc._gpt_return().queue.snapshot()['items']] == [
         f'archived {status}' for status in statuses]
-    offer = request(rig.config, dict(source, kind='return_poll'))['offer']
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
     assert 'archived held_draft' in offer['payload']
 
 
