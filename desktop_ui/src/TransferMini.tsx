@@ -203,11 +203,26 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
+ // Home chips: CursorCLI = selected CLI session readiness, not Desktop CDP (:9226).
+ const cursorCliAgent=agents.find((a:any)=>a.executor==='cursor_cli'||String(a.alias||'')==='CursorCLI');
+ const cliSessions=data?.cursor_cli_sessions;
+ const cursorCliOk=!!(
+  (cursorCliAgent&&(cursorCliAgent.availability==='available'||cursorCliAgent.status==='available'||cursorCliAgent.busy===true))
+  ||(cliSessions?.available===true&&cliSessions?.selected_session_id)
+ );
+ const cursorCliState=cursorCliOk?'онлайн'
+  :(cliSessions&&!cliSessions.selected_session_id?'нет сессии':'недоступен');
+ const cursorCliDetail=String(
+  cursorCliAgent?.detail
+  ||cliSessions?.unavailable_reason
+  ||(cliSessions?.selected_session_id?`CLI ${String(cliSessions.selected_session_id).slice(0,8)}`:'')
+  ||cursorCliState
+ );
+ // Desktop CDP / IDE catalog — connections + diagnostics only.
  const cursorOk=data?.automatic_cursor?.reason==='same_chat'||data?.automatic_cursor?.available===true;
- const cursorRaw=String(data?.automatic_cursor?.status||data?.automatic_cursor?.detail||'не найден');
- // Product label is rendered separately; never show "Cursor Cursor …".
- const cursorState=cursorOk?'онлайн':cursorRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
- const cursorDetail=String(data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||cursorRaw);
+ const desktopCdpRaw=String(data?.automatic_cursor?.status||data?.automatic_cursor?.detail||data?.cursor_recovery?.message||'не проверен');
+ const desktopCdpState=cursorOk?'доступен':desktopCdpRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
+ const desktopCdpDetail=String(data?.cursor_recovery?.message||data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||desktopCdpRaw);
  const size=data?.mini_size||[338,560];
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
@@ -336,8 +351,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
    <div className="mini-status-row" aria-label="Подключение">
     <span className={'mini-chip '+(gptOk?'ok':'warn')} title={data?.extension?.pin||''}><i/>GPT {gptOk?'онлайн':'нет наблюдения'}</span>
+    <span className={'mini-chip '+(cursorCliOk?'ok':'warn')} title={cursorCliDetail}><i/>CursorCLI {cursorCliState}</span>
     <span className={'mini-chip '+(codexOk?'ok':'warn')}><i/>Codex {codexOk?'онлайн':'недоступен'}</span>
-    <span className={'mini-chip '+(cursorOk?'ok':'warn')} title={cursorDetail}><i/>Cursor {cursorState}</span>
    </div>
    <p className="muted">Без target → {defaultAlias?(defaultAgent?.title||defaultAlias+' · не найден'):'Cursor'}</p>
 
@@ -619,6 +634,11 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <p className="muted">Pin: {(data?.extension?.pin||'—').toString().slice(0,12)}…</p>
    <p className="muted">Recording: {String(!!data?.extension?.recording)} · match: {String(!!data?.extension?.pin_match)}</p>
    <p className="muted">gpt_return: {data?.gpt_return?.mode||'—'} · pending {data?.gpt_return?.pending??'—'}</p>
+   <p className="muted" title={desktopCdpDetail}>Desktop CDP (:9226): {desktopCdpState}
+    {data?.cursor_recovery?.state?` · ${String(data.cursor_recovery.state)}`:''}
+    {data?.automatic_cursor?.source?` · ${String(data.automatic_cursor.source)}`:''}</p>
+   {!!data?.cursor_recovery?.message&&<p className="muted" role="note">{String(data.cursor_recovery.message)}</p>}
+   <p className="muted">CursorCLI: {cursorCliState}{cliSessions?.selected_session_id?` · ${String(cliSessions.selected_session_id).slice(0,12)}…`:''}</p>
    <button type="button" disabled={pending} onClick={()=>void copyLogs()}>Скопировать диагностику</button>
   </div>}
 

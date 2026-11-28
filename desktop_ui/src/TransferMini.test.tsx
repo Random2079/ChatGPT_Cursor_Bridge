@@ -379,18 +379,41 @@ test('logs page shows timeline and keeps sticky STOP',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('copy_auto_transfer_diagnostics',expect.anything()));
 });
 
-test('Cursor chip uses short status without product-name duplication',async()=>{
+test('home CursorCLI chip uses CLI session readiness, not Desktop CDP',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
   return method==='get_transfer_window_state'?{
    ...state(),
    automatic_cursor:{status:'Cursor недоступен',detail:'CDP down',available:false,reason:'cdp_down'},
+   cursor_recovery:{state:'desktop_cdp_unsupported',message:'Desktop CDP на этой сборке Cursor не поддержан'},
+   cursor_cli_sessions:{available:true,selected_session_id:'sess-ready-001',sessions:[{session_id:'sess-ready-001',selectable:true,title:'CLI'}],model:'auto'},
+   multi_agents:{agents:[{alias:'CursorCLI',executor:'cursor_cli',status:'available',availability:'available',detail:'cursor_cli_ready'}]},
   }:{};
  });
  render(<TransferMini call={call}/>);
- const chip=await screen.findByText(/^Cursor недоступен$/);
- expect(chip.textContent).toBe('Cursor недоступен');
- expect(chip.textContent).not.toMatch(/Cursor Cursor/);
+ expect(await screen.findByText('CursorCLI онлайн')).toBeTruthy();
+ expect(screen.getByText('GPT онлайн')).toBeTruthy();
+ expect(screen.queryByText(/^Cursor недоступен$/)).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Диагностика/}));
+ expect(await screen.findByText(/Desktop CDP \(:9226\):/)).toBeTruthy();
+ expect(screen.getByText(/Desktop CDP на этой сборке Cursor не поддержан/)).toBeTruthy();
+ expect(screen.getByText(/CursorCLI: онлайн/)).toBeTruthy();
+});
+
+test('home CursorCLI chip warns when CLI session is missing even if Desktop CDP is up',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{
+   ...state(),
+   automatic_cursor:{status:'ok',available:true,reason:'same_chat',pin:'abc'},
+   cursor_cli_sessions:{available:false,selected_session_id:'',sessions:[],model:'auto'},
+   multi_agents:{agents:[]},
+  }:{};
+ });
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText('CursorCLI нет сессии')).toBeTruthy();
+ expect(screen.queryByText('CursorCLI онлайн')).toBeNull();
 });
 
 test.each([280,338,400])('home at %spx keeps controls without horizontal overflow',async(width)=>{
