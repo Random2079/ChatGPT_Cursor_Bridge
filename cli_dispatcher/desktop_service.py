@@ -2263,20 +2263,31 @@ class DesktopService:
         hub.registry.set_default(str(alias or ''))
         return self.automatic_cursor_view(refresh=False)
 
+    def list_codex_sessions(self, alias=''):
+        from cli_dispatcher.codex_catalog import list_sessions
+        agent = self._multi_agent().registry.get(alias) if alias else None
+        if agent is not None and agent.executor != 'codex':
+            raise ValueError('Сессии доступны только для Codex')
+        return dict(sessions=list_sessions(agent.repo if agent else ''))
+
     def select_codex_session(self, alias, session_id=''):
         hub = self._multi_agent()
+        agent = hub.registry.get(alias)
+        if agent.executor != 'codex':
+            raise ValueError('Сессии доступны только для Codex')
+        executor = self._codex_auto_executor
+        selected = executor.check_session(agent.repo, str(session_id or ''))
         with hub._lock:
-            agent = hub.registry.get(alias)
-            if agent.executor != 'codex':
-                raise ValueError('Сессии доступны только для Codex')
+            if hub.registry.get(alias) != agent:
+                raise ValueError('Привязка исполнителя изменилась. Обновите список.')
             lane = hub._lanes.get(alias)
             if lane:
                 with lane.lock:
                     if lane.busy or lane.queue:
                         raise ValueError('Дождитесь завершения задачи Codex')
-                    self._codex_auto_executor.select_session(alias, agent.repo, str(session_id or ''))
+                    executor._persist_selection(alias, agent.repo, selected)
             else:
-                self._codex_auto_executor.select_session(alias, agent.repo, str(session_id or ''))
+                executor._persist_selection(alias, agent.repo, selected)
         return self.automatic_cursor_view(refresh=False)
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
@@ -3737,6 +3748,9 @@ class DesktopApi:
 
     def select_codex_session(self, alias, session_id=''):
         return self._call('select_codex_session', alias, session_id)
+
+    def list_codex_sessions(self, alias=''):
+        return self._call('list_codex_sessions', alias)
 
     def register_multi_agent(self, alias, chat_id, repo, title='', project_id=''):
         return self._call('register_multi_agent', alias, chat_id, repo, title, project_id)

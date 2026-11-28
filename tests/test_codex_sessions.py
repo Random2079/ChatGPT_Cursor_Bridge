@@ -1,23 +1,112 @@
 import json
+import os
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
+from cli_dispatcher import codex_catalog, codex_executor
 from cli_dispatcher.codex_executor import CodexAutomaticExecutor
+from cli_dispatcher.providers.base import TurnResult
 
 
-def test_existing_session_is_preserved_when_creating_and_switching(tmp_path):
+SESSION_ID = '01a20000-0000-7000-8000-000000000001'
+OTHER_ID = '01a20000-0000-7000-8000-000000000002'
+
+
+def test_existing_session_is_preserved_when_creating_and_switching(tmp_path, monkeypatch):
     path = tmp_path / 'sessions.json'
     executor = CodexAutomaticExecutor(path)
     key = executor._session_key('Codex', str(tmp_path))
-    path.write_text(json.dumps({key: 'original-session'}), encoding='utf-8')
+    path.write_text(json.dumps({key: SESSION_ID}), encoding='utf-8')
 
+    def read(session_id, repo):
+        if session_id not in (SESSION_ID, OTHER_ID):
+            raise codex_catalog.CatalogError('Сессия не найдена')
+        return dict(id=session_id)
+
+    monkeypatch.setattr(codex_executor, 'read_session', read)
     assert executor.session_view('Codex', str(tmp_path)) == {
-        'active': 'original-session', 'known': ['original-session']}
+        'active': SESSION_ID, 'known': [SESSION_ID]}
     executor.select_session('Codex', str(tmp_path), '')
-    assert executor.session_view('Codex', str(tmp_path))['known'] == ['original-session']
-    executor._save_session('Codex', str(tmp_path), 'new-session')
-    assert executor.select_session('Codex', str(tmp_path), 'original-session')['active'] == 'original-session'
-    assert executor.session_view('Codex', str(tmp_path))['known'] == ['original-session', 'new-session']
+    assert executor.session_view('Codex', str(tmp_path))['known'] == [SESSION_ID]
+    executor.select_session('Codex', str(tmp_path), OTHER_ID)
+    restarted = CodexAutomaticExecutor(path)
+    assert restarted.session_view('Codex', str(tmp_path)) == {
+        'active': OTHER_ID, 'known': [SESSION_ID, OTHER_ID]}
+    assert executor.select_session('Codex', str(tmp_path), SESSION_ID)['active'] == SESSION_ID
     with pytest.raises(ValueError):
         executor.select_session('Codex', str(tmp_path), 'unknown-session')
-    assert executor.session_view('Codex', str(tmp_path))['active'] == 'original-session'
+    assert executor.session_view('Codex', str(tmp_path))['active'] == SESSION_ID
+
+
+def test_catalog_search_jf_and_writer_lock(tmp_path, monkeypatch):
+    project = tmp_path / 'Search_JF'
+    project.mkdir()
+    lock_dir = tmp_path / 'thread-writer-locks'
+    lock_dir.mkdir()
+    lockfile = lock_dir / (SESSION_ID + '.lock')
+    lockfile.touch()
+    calls = []
+    thread = dict(id=SESSION_ID, name='Search JF', cwd=str(project),
+                  path=str(tmp_path / 'rollout.jsonl'), updatedAt=1795892309)
+
+    @contextmanager
+    def server(*args, **kwargs):
+        def request(method, **params):
+            calls.append((method, params))
+            if method == 'thread/read':
+                return dict(thread=thread)
+            if params['cursor'] is None:
+                return dict(data=[], nextCursor='page-two')
+            return dict(data=[thread], nextCursor=None)
+        yield request, dict(codexHome=str(tmp_path))
+
+    monkeypatch.setattr(codex_catalog, 'find_codex_exe', lambda: 'codex')
+    monkeypatch.setattr(codex_catalog, 'app_server', server)
+    row = codex_catalog.list_sessions(str(project))[0]
+    assert row == dict(id=SESSION_ID, title='Search JF', cwd=str(project),
+                       updated_at=1795892309, writer='free', project_matches=True)
+    assert calls[1][1]['cursor'] == 'page-two'
+    assert 'exec' in calls[0][1]['sourceKinds']
+    executor = CodexAutomaticExecutor(tmp_path / 'bridge.json')
+    with pytest.raises(ValueError, match='не совпадает'):
+        executor.select_session('Codex', str(tmp_path), SESSION_ID)
+    with lockfile.open('r+b') as held:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert codex_catalog.list_sessions(str(project))[0]['writer'] == 'busy'
+        with pytest.raises(ValueError, match='занята'):
+            executor.select_session('Codex-Search_JF', str(project), SESSION_ID)
+    executor.select_session('Codex-Search_JF', str(project), SESSION_ID)
+    assert CodexAutomaticExecutor(executor.path).session_view(
+        'Codex-Search_JF', str(project))['active'] == SESSION_ID
+    assert calls[-1] == ('thread/read', dict(threadId=SESSION_ID, includeTurns=False))
+
+
+def test_resume_refuses_writer_conflict_without_retry_or_switch(tmp_path, monkeypatch):
+    executor = CodexAutomaticExecutor(tmp_path / 'bridge.json')
+    executor._save_session('Codex', str(tmp_path), SESSION_ID)
+    monkeypatch.setattr(executor, 'probe', lambda task: {'available': True})
+    task = SimpleNamespace(alias='Codex', repo=str(tmp_path), body='test')
+    calls = []
+
+    def unavailable(*args):
+        raise codex_catalog.CatalogError('Сессия занята')
+
+    def send(prompt, **kwargs):
+        calls.append(kwargs['session_id'])
+        return TurnResult(text='', error='thread already has an active writer', outcome='error')
+
+    monkeypatch.setattr(codex_executor, 'CodexCliProvider', lambda *args, **kw: SimpleNamespace(send=send))
+    monkeypatch.setattr(codex_executor, 'read_session', unavailable)
+    assert executor.run(task, should_stop=lambda: False)['status'] == 'unavailable'
+    assert calls == []
+    monkeypatch.setattr(codex_executor, 'read_session', lambda session_id, repo: dict(id=session_id))
+    assert executor.run(task, should_stop=lambda: False)['detail'] == 'codex_active_writer'
+    assert calls == [SESSION_ID]
+    assert executor.session_view(task.alias, task.repo)['active'] == SESSION_ID

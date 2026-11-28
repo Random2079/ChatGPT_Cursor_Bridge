@@ -88,20 +88,42 @@ test('shows live Codex separately and selects the default without hiding Cursor 
  expect((screen.getByLabelText('Исполнитель по умолчанию') as HTMLSelectElement).value).toBe('Codex');
 });
 
-test('Codex session selection keeps known session identifiers',async()=>{
- const call=vi.fn(async(method:string)=>{
+test('Codex catalog previews another project and saves only an explicit, free selection',async()=>{
+ const bridgeRepo='C:/Dev/DS/ChatGPT_Cursor_Bridge';
+ const searchRepo='C:/Dev/DS/Search_JF';
+ const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
-  return method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[{
-   alias:'Codex',executor:'codex',status:'available',availability:'available',detail:'chatgpt_login',
-   session:{active:'old-session',known:['old-session','other-session']}}]}}:{};
+  if(method==='list_codex_sessions')return {sessions:[
+   {id:'search-session',title:'Разбор вакансий',cwd:searchRepo,updated_at:1795892309,writer:'free',project_matches:args[0]==='Search'},
+   {id:'locked-session',title:'Занятый чат',cwd:searchRepo,updated_at:null,writer:'busy',project_matches:args[0]==='Search'},
+  ]};
+  return method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[
+   {alias:'Codex',repo:bridgeRepo,executor:'codex',status:'available',session:{active:'old-session'}},
+   {alias:'Search',repo:searchRepo,executor:'codex',status:'available'},
+  ]}}:{};
  });
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
  const select=await screen.findByLabelText('Сессия Codex');
  expect((select as HTMLSelectElement).value).toBe('old-session');
- fireEvent.change(select,{target:{value:'other-session'}});
- await waitFor(()=>expect(call).toHaveBeenCalledWith('select_codex_session','Codex','other-session'));
+ const option=await screen.findByRole('option',{name:/Разбор вакансий.*Search_JF.*(28|29)\.11\.(20)?26/});
+ expect(option).toBeTruthy();
+ fireEvent.change(select,{target:{value:'search-session'}});
+ expect(screen.queryByRole('button',{name:'Выбрать сессию Codex'})).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Перейти к проекту сессии'}));
+ await screen.findByRole('button',{name:'Выбрать сессию Codex'});
+ fireEvent.change(select,{target:{value:'locked-session'}});
+ expect((screen.getByRole('button',{name:'Выбрать сессию Codex'}) as HTMLButtonElement).disabled).toBe(true);
+ const listCount=()=>call.mock.calls.filter(([method])=>method==='list_codex_sessions').length;
+ const before=listCount();
+ fireEvent.click(screen.getByRole('button',{name:'Обновить список Codex'}));
+ await waitFor(()=>expect(listCount()).toBeGreaterThan(before));
+ await screen.findByRole('option',{name:/Разбор вакансий/});
+ fireEvent.change(select,{target:{value:'search-session'}});
+ expect(call.mock.calls.some(([method])=>method==='select_codex_session')).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Выбрать сессию Codex'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('select_codex_session','Search','search-session'));
 });
 
 test('Cursor CLI catalog opens during unrelated activity and leaves selection blocked',async()=>{

@@ -134,6 +134,9 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-kv b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%}
 .transfer-mini.mini-astra .mini-wide{width:100%}
 .transfer-mini.mini-astra .mini-settings-page{gap:0}
+.transfer-mini.mini-astra .mini-session-picker{display:grid;gap:6px;min-width:0;margin-bottom:7px}
+.transfer-mini.mini-astra .mini-session-picker select{display:block;width:100%;min-width:0}
+.transfer-mini.mini-astra .mini-session-picker small{overflow-wrap:anywhere}
 .transfer-mini.mini-astra .mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;border:0;border-bottom:1px solid #3a403a;border-radius:0;background:transparent;text-align:left;color:inherit;min-width:0}
 .transfer-mini.mini-astra .mini-settings-row span{display:flex;flex-direction:column;gap:2px;min-width:0}
 .transfer-mini.mini-astra .mini-settings-row b{font-size:14px;font-weight:700}

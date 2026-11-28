@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
+from cli_dispatcher.codex_catalog import CatalogError, read_session
 from cli_dispatcher.providers.codex_cli import CodexCliProvider, find_codex_exe
 
 
@@ -22,6 +23,7 @@ class CodexAutomaticExecutor:
         self._lock = threading.RLock()
         self._probe_at = 0.0
         self._probe = {}
+        self._running = set()
 
     def _sessions(self) -> dict:
         try:
@@ -48,13 +50,25 @@ class CodexAutomaticExecutor:
             return dict(active=active, known=known)
 
     def select_session(self, alias: str, repo: str, session_id: str = '') -> dict:
+        session_id = self.check_session(repo, session_id)
+        return self._persist_selection(alias, repo, session_id)
+
+    @staticmethod
+    def check_session(repo, session_id):
+        return read_session(session_id, repo)['id'] if session_id else ''
+
+    def _persist_selection(self, alias, repo, session_id):
         with self._lock:
             view = self.session_view(alias, repo)
-            if session_id and session_id not in view['known']:
-                raise ValueError('Сессия Codex не принадлежит этому исполнителю')
-            view['active'] = session_id
             data = self._sessions()
-            data[self._session_key(alias, repo)] = view
+            key = self._session_key(alias, repo)
+            if session_id:
+                if session_id in self._running:
+                    raise CatalogError('Сессия Codex уже используется другим исполнителем Bridge')
+                if session_id not in view['known']:
+                    view['known'].append(session_id)
+            view['active'] = session_id
+            data[key] = view
             write_state(self.path, json.dumps(data, ensure_ascii=False, indent=2))
             return view
 
@@ -101,13 +115,32 @@ class CodexAutomaticExecutor:
             return dict(status='unavailable', text='', detail=probe.get('detail') or 'codex_unavailable')
         with self._lock:
             session_id = self.session_view(task.alias, task.repo)['active'] or None
-        provider = CodexCliProvider(
-            Path(task.repo), sandbox='workspace-write', approve_for_me=True)
-        result = provider.send(
-            task.body, session_id=session_id, workspace=Path(task.repo),
-            should_stop=should_stop)
-        if result.session_id:
-            self._save_session(task.alias, task.repo, result.session_id)
+            if session_id and session_id in self._running:
+                return dict(status='unavailable', text='', detail='codex_active_writer')
+            if session_id:
+                self._running.add(session_id)
+        try:
+            if session_id:
+                try:
+                    self.check_session(task.repo, session_id)
+                except CatalogError as exc:
+                    return dict(status='unavailable', text='', detail=str(exc))
+            if should_stop():
+                return dict(status='stopped', text='', detail='stopped')
+            provider = CodexCliProvider(
+                Path(task.repo), sandbox='workspace-write', approve_for_me=True)
+            result = provider.send(
+                task.body, session_id=session_id, workspace=Path(task.repo),
+                should_stop=should_stop)
+            # Codex's native writer lock is authoritative if another process
+            # acquires ownership in the interval between the check and resume.
+            if 'already has an active writer' in (result.error or '').casefold():
+                return dict(status='unavailable', text='', detail='codex_active_writer')
+            if result.session_id:
+                self._save_session(task.alias, task.repo, result.session_id)
+        finally:
+            with self._lock:
+                self._running.discard(session_id)
         if result.stopped or should_stop():
             return dict(status='stopped', text=result.text or '', detail='stopped')
         if result.outcome == 'ok' and result.text.strip():

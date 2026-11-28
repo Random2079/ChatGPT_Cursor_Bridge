@@ -3,6 +3,7 @@ import {rpc,copyToClipboard} from './bridgeRpc';
 import {cursorChatOptions} from './cursorChatOptions';
 import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
+import {CodexSessionPicker} from './CodexSessionPicker';
 
 type Page='home'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
@@ -614,16 +615,17 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
      </li>;})}
    </ul>}
    <div className="mini-agent-head"><strong>Codex</strong><span>{codexOk?'Доступен':'Недоступен'}</span></div>
-   {codexAgent?<>
-    <p className="muted">CLI · {codexAgent.detail==='chatgpt_login'?'вход через ChatGPT подтверждён':String(codexAgent.detail||'статус уточняется')}</p>
-    <label>Сессия Codex
-     <select aria-label="Сессия Codex" value={codexAgent.session?.active||''} disabled={pending||active}
-      onChange={e=>void act('select_codex_session',codexAgent.alias,e.target.value)}>
-      <option value="">Новая · при следующей задаче</option>
-      {(codexAgent.session?.known||[]).map((id:string)=><option key={id} value={id}>{id.slice(0,12)}…</option>)}
-     </select>
-    </label>
-   </>:<p className="muted">Добавьте Codex в разделе «Агенты».</p>}
+   {codexAgent&&<p className="muted">CLI · {codexAgent.detail==='chatgpt_login'?'вход через ChatGPT подтверждён':String(codexAgent.detail||'статус уточняется')}</p>}
+   <CodexSessionPicker agents={agents.filter((agent:any)=>agent.executor==='codex')} call={call}
+    disabled={pending||active} onSelect={(alias,id)=>act('select_codex_session',alias,id)}
+    onAddProject={cwd=>{
+     const name=cwd.split(/[/\\]/).filter(Boolean).at(-1)||'Проект';
+     const alias=('Codex-'+name).replace(/[^A-Za-z0-9_.-]/g,'-').slice(0,54);
+     let candidate=alias,index=2;
+     while(agents.some((agent:any)=>agent.alias===candidate))candidate=alias+'-'+index++;
+     setRegAlias(candidate);setRegRepo(cwd);setRegExecutor('codex');setRegChatKey('');
+     setRebindAlias('');setAdding(true);setPage('agents');
+    }}/>
    <div className="mini-agent-head"><strong>Cursor</strong><span>{cursorOk?'Доступен':'Недоступен'}</span></div>
    <p className="muted">Источник: {String(data?.automatic_cursor?.source||'desktop-cdp')}
     {data?.automatic_cursor?.unavailable_reason?` · ${String(data.automatic_cursor.unavailable_reason)}`:''}
