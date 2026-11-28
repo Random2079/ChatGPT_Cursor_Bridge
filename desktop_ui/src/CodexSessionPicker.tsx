@@ -1,4 +1,5 @@
 import {useEffect,useState} from 'react';
+import {folderKey,folderName,SessionDirectory} from './SessionDirectory';
 
 type Agent={
  alias:string;
@@ -22,13 +23,15 @@ function lastActivity(session:Session){
   :'Дата неизвестна';
 }
 
-export function CodexSessionPicker({agents,call,disabled,onSelect,onCreate,onAddProject}:{
+export function CodexSessionPicker({agents,projects,call,disabled,onSelect,onCreate,onAddProject,onChooseFolder}:{
  agents:Agent[];
+ projects:{cwd:string;title:string}[];
  call:(method:string,...args:any[])=>Promise<any>;
  disabled:boolean;
  onSelect:(alias:string,id:string)=>Promise<boolean>;
  onCreate:(alias:string)=>Promise<boolean>;
  onAddProject:(cwd:string)=>void;
+ onChooseFolder:()=>void;
 }){
  const [project,setProject]=useState('');
  const [revision,setRevision]=useState(0);
@@ -52,22 +55,27 @@ export function CodexSessionPicker({agents,call,disabled,onSelect,onCreate,onAdd
   return()=>{live=false;};
  },[alias,revision,call]);
 
- const matchingAgent=row&&agents.find(item=>item.repo?.replaceAll('/','\\').toLowerCase()===row.cwd.replaceAll('/','\\').toLowerCase());
+ const matchingAgent=row&&agents.find(item=>folderKey(item.repo)===folderKey(row.cwd));
+ const registered=agents.map(item=>({id:item.alias,title:item.title||item.alias,cwd:item.repo}));
+ const folders=new Map<string,{id:string;title:string;cwd:string}>();
+ for(const item of [...projects,...rows.map(row=>({cwd:row.cwd,title:folderName(row.cwd)}))]){
+  const key=folderKey(item.cwd);
+  if(!folders.has(key)&&!registered.some(agent=>folderKey(agent.cwd)===key))folders.set(key,{...item,id:'folder:'+key});
+ }
  return <section className="mini-session-picker" aria-label="Локальные сессии Codex">
-  {agents.length>0&&<label>Проект Codex
-   <select aria-label="Проект Codex" value={alias} onChange={event=>{setProject(event.target.value);setChoice(null);}}>
-    {agents.map(item=><option key={item.alias} value={item.alias}>{item.title||item.alias} · {item.repo}</option>)}
-   </select>
-  </label>}
-  <label>Сессия Codex
-   <select aria-label="Сессия Codex" value={id} onChange={event=>setChoice({alias,id:event.target.value})}>
-    <option value="">Новая · при следующей задаче</option>
-    {id&&!row&&<option value={id}>Сохранённая сессия · {id.slice(0,12)}…</option>}
-    {rows.map(item=><option key={item.id} value={item.id}>
-     {item.title} · {item.cwd} · {lastActivity(item)} · {item.id.slice(0,8)}{item.writer==='busy'?' · занята':''}
-    </option>)}
-   </select>
-  </label>
+  <SessionDirectory label="Проекты Codex" projects value={alias} entries={[...registered,...folders.values()]} onSelect={key=>{
+   if(key.startsWith('folder:')){
+    const folder=folders.get(key.slice(7));
+    if(folder&&!disabled)onAddProject(folder.cwd);
+   }else{setProject(key);setChoice(null);}
+  }}/>
+  <SessionDirectory label="Сессии Codex" value={id} onSelect={id=>setChoice({alias,id})} entries={[
+   ...(active?[{id:'',title:'Новая · при следующей задаче',cwd:agent?.repo||''}]:[]),
+   ...(id&&!row?[{id,title:'Сохранённая сессия',cwd:agent?.repo||''}]:[]),
+   ...rows.map(item=>({...item,updated:item.updated_at==null?null:item.updated_at*1000,
+    status:item.writer==='busy'?'Занята':item.writer==='unknown'?'Запись не подтверждена':undefined})),
+  ]}/>
+  <button type="button" disabled={disabled} onClick={onChooseFolder}>Выбрать папку для Codex</button>
   <button type="button" disabled={!listed} onClick={()=>setRevision(value=>value+1)}>Обновить список Codex</button>
   {!!alias&&<button type="button" disabled={disabled} onClick={()=>void onCreate(alias).then(ok=>{
    if(ok){setChoice(null);setRevision(value=>value+1);}

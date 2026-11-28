@@ -15,6 +15,12 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+function openDirectory(label:string){
+ const summary=screen.getByText(label,{selector:'summary'});
+ (summary.parentElement as HTMLDetailsElement).open=true;
+ return within(screen.getByRole('group',{name:label}));
+}
+
 test('Codex quota displays measured windows and manually refreshes to unknown',async()=>{
  const reset=Math.floor(Date.now()/1000)+3600;
  let windows=[
@@ -94,7 +100,7 @@ test('Codex catalog previews another project and saves only an explicit, free se
  const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='list_codex_sessions')return {sessions:[
-   {id:'search-session',title:'Разбор вакансий',cwd:searchRepo,updated_at:1795892309,writer:'free',project_matches:args[0]==='Search'},
+   {id:'search-session',title:'Разбор вакансий',cwd:searchRepo,updated_at:Math.floor(Date.now()/1000),writer:'free',project_matches:args[0]==='Search'},
    {id:'locked-session',title:'Занятый чат',cwd:searchRepo,updated_at:null,writer:'busy',project_matches:args[0]==='Search'},
   ]};
   return method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[
@@ -105,22 +111,20 @@ test('Codex catalog previews another project and saves only an explicit, free se
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
- const select=await screen.findByLabelText('Сессия Codex');
- expect((select as HTMLSelectElement).value).toBe('old-session');
- const option=await screen.findByRole('option',{name:/Разбор вакансий.*Search_JF.*(28|29)\.11\.(20)?26/});
- expect(option).toBeTruthy();
- fireEvent.change(select,{target:{value:'search-session'}});
+ const list=openDirectory('Сессии Codex');
+ const option=await list.findByRole('button',{name:/Разбор вакансий/});
+ expect(list.getByRole('button',{name:/Сохранённая сессия/}).getAttribute('aria-pressed')).toBe('true');
+ fireEvent.click(option);
  expect(screen.queryByRole('button',{name:'Выбрать сессию Codex'})).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'Перейти к проекту сессии'}));
  await screen.findByRole('button',{name:'Выбрать сессию Codex'});
- fireEvent.change(select,{target:{value:'locked-session'}});
+ fireEvent.click(list.getByRole('button',{name:/Занятый чат/}));
  expect((screen.getByRole('button',{name:'Выбрать сессию Codex'}) as HTMLButtonElement).disabled).toBe(true);
  const listCount=()=>call.mock.calls.filter(([method])=>method==='list_codex_sessions').length;
  const before=listCount();
  fireEvent.click(screen.getByRole('button',{name:'Обновить список Codex'}));
  await waitFor(()=>expect(listCount()).toBeGreaterThan(before));
- await screen.findByRole('option',{name:/Разбор вакансий/});
- fireEvent.change(select,{target:{value:'search-session'}});
+ fireEvent.click(await list.findByRole('button',{name:/Разбор вакансий/}));
  expect(call.mock.calls.some(([method])=>method==='select_codex_session')).toBe(false);
  fireEvent.click(screen.getByRole('button',{name:'Выбрать сессию Codex'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('select_codex_session','Search','search-session'));
@@ -134,12 +138,8 @@ test('Cursor CLI catalog opens during unrelated activity and leaves selection bl
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
- const picker=await screen.findByRole('button',{name:'CLI-сессия Cursor'});
- fireEvent.click(picker);
- expect((within(screen.getByRole('listbox',{name:'CLI-сессии Cursor'}))
-   .getByRole('option',{name:/Project CLI/}) as HTMLButtonElement).disabled).toBe(true);
- fireEvent.click(picker);
- expect(screen.queryByRole('listbox',{name:'CLI-сессии Cursor'})).toBeNull();
+ await screen.findByText('Сессии CursorCLI',{selector:'summary'});
+ expect((openDirectory('Сессии CursorCLI').getByRole('button',{name:/Project CLI/}) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test('session creation uses the explicitly chosen project without sending a task',async()=>{
@@ -151,8 +151,8 @@ test('session creation uses the explicitly chosen project without sending a task
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
- fireEvent.change(screen.getByLabelText('Проект Codex'),{target:{value:'CodexDemo'}});
- fireEvent.change(screen.getByLabelText('Проект CursorCLI'),{target:{value:'demo'}});
+ fireEvent.click(openDirectory('Проекты Codex').getByRole('button',{name:/CodexDemo/}));
+ fireEvent.click(openDirectory('Проекты CursorCLI').getByRole('button',{name:/Demo/}));
  expect(call.mock.calls.some(([method])=>method.startsWith('create_'))).toBe(false);
  fireEvent.click(screen.getByRole('button',{name:'Создать сессию Codex'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('create_codex_session','CodexDemo'));
@@ -160,6 +160,34 @@ test('session creation uses the explicitly chosen project without sending a task
  fireEvent.click(screen.getByRole('button',{name:'Создать сессию CursorCLI'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('create_cursor_cli_session','demo'));
  expect(call.mock.calls.some(([method])=>method.startsWith('send_'))).toBe(false);
+});
+
+test('session directory filters age and test folders, searches and accepts an explicit folder',async()=>{
+ const now=Date.now();
+ const call=vi.fn(async(method:string,..._args:any[])=>{
+  if(method==='choose_cli_project_folder')return {path:'C:/NewFolder'};
+  if(method==='get_transfer_window_state')return {...state(),cursor_cli_sessions:{sessions:[
+   {session_id:'old',title:'Old session',cwd:'C:/Project',updated_at_ms:now-40*86400000,selectable:true},
+   {session_id:'older-recent',title:'Earlier session',cwd:'C:/Project',updated_at_ms:now-100000,selectable:true},
+   {session_id:'recent',title:'Latest session',cwd:'C:/Project',updated_at_ms:now,selectable:true},
+   {session_id:'test',title:'Fixture session',cwd:'C:/Temp/Bridge-Cursor-CLI-fixture',updated_at_ms:now,selectable:true},
+  ]}};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
+ const list=openDirectory('Сессии CursorCLI');
+ expect(list.getAllByRole('button').map(button=>button.textContent?.split(' session')[0])).toEqual(['Latest','Earlier']);
+ fireEvent.click(screen.getByLabelText('Показать старые и тестовые'));
+ expect(list.getByRole('button',{name:/Old session/})).toBeTruthy();
+ expect(list.getByRole('button',{name:/Fixture session/})).toBeTruthy();
+ fireEvent.change(screen.getByRole('searchbox',{name:'Поиск · Сессии CursorCLI'}),{target:{value:'earlier'}});
+ expect(list.getAllByRole('button')).toHaveLength(1);
+ fireEvent.click(screen.getByRole('button',{name:'Выбрать папку для CursorCLI'}));
+ await screen.findByText('C:/NewFolder');
+ fireEvent.click(screen.getByRole('button',{name:'Создать сессию CursorCLI'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('create_cursor_cli_session','','C:/NewFolder'));
 });
 
 test('reveal immediately refreshes shared state without waiting for the one second timer',async()=>{
@@ -224,6 +252,9 @@ test('default cursor chat controls live in settings connections',async()=>{
  expect(screen.queryByRole('button',{name:'Чат Cursor для автоотправки'})).toBeNull();
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
+ const diagnostic=screen.getByText('Диагностика Cursor Desktop CDP').parentElement as HTMLDetailsElement;
+ expect(diagnostic.open).toBe(false);
+ diagnostic.open=true;
  fireEvent.click(await screen.findByRole('button',{name:'Чат Cursor для автоотправки'}));
  fireEvent.click(within(screen.getByRole('listbox',{name:'Чаты Cursor'})).getByRole('option',{name:/First/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('select_automatic_cursor_chat','cursor-chat:wb:cur-a'));
@@ -260,6 +291,7 @@ test('missing default chat refresh stays in settings',async()=>{
  render(<TransferMini call={call}/>);
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
+ (screen.getByText('Диагностика Cursor Desktop CDP').parentElement as HTMLDetailsElement).open=true;
  expect(screen.getAllByText(/нет в текущем окне/).length).toBeGreaterThan(0);
  fireEvent.click(screen.getByText('Обновить чаты Cursor'));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('list_automatic_cursor_chats'));

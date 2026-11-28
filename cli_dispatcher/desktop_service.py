@@ -2440,12 +2440,15 @@ class DesktopService:
             projects.setdefault(key, repo)
         return projects
 
-    def create_cursor_cli_session(self, project_id):
+    def create_cursor_cli_session(self, project_id, folder=''):
         from cli_dispatcher.cursor_cli_sessions import create_cli_session, list_cli_sessions
         from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
 
-        workspace = self._cursor_cli_projects().get(project_id)
-        if workspace is None:
+        if folder:
+            workspace = Path(folder).resolve() if Path(folder).is_absolute() else None
+        else:
+            workspace = self._cursor_cli_projects().get(project_id)
+        if workspace is None or not workspace.is_dir():
             raise ValueError('Выберите доступный проект CursorCLI')
         hub = self._multi_agent()
         lane = hub._lanes.get(CURSOR_CLI_ALIAS)
@@ -3773,8 +3776,8 @@ class DesktopApi:
     def select_cursor_cli_session(self, session_id=''):
         return self._call('select_cursor_cli_session', session_id)
 
-    def create_cursor_cli_session(self, project_id):
-        return self._call('create_cursor_cli_session', project_id)
+    def create_cursor_cli_session(self, project_id, folder=''):
+        return self._call('create_cursor_cli_session', project_id, folder)
 
     def arm_automatic_send_once(self):
         return self._call('arm_automatic_send_once')
@@ -3956,6 +3959,17 @@ class DesktopApi:
             return {'ok':True,'data':{'path':self._on_choose_folder() or ''}}
         except Exception as exc:
             return {'ok':False,'error':{'message':str(exc)}}
+
+    def choose_cli_project_folder(self):
+        try:
+            window = self._window_host.window if self._window_host else None
+            if self._service.busy or window is None:
+                raise ValueError('Выбор папки сейчас недоступен')
+            import webview
+            result = window.create_file_dialog(webview.FileDialog.FOLDER, allow_multiple=False)
+            return {'ok': True, 'data': {'path': result[0] if result else ''}}
+        except Exception as exc:
+            return {'ok': False, 'error': {'message': str(exc)}}
 
     def archive_project(self, project_id, archived=True):
         return self._call('archive_project', project_id, archived)

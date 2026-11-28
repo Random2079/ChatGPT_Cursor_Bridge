@@ -135,8 +135,19 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-wide{width:100%}
 .transfer-mini.mini-astra .mini-settings-page{gap:0}
 .transfer-mini.mini-astra .mini-session-picker{display:grid;gap:6px;min-width:0;margin-bottom:7px}
-.transfer-mini.mini-astra .mini-session-picker select{display:block;width:100%;min-width:0}
 .transfer-mini.mini-astra .mini-session-picker small{overflow-wrap:anywhere}
+.transfer-mini.mini-astra .mini-directory{display:grid;min-width:0;border:1px solid #3a403a;border-radius:10px;padding:7px 8px}
+.transfer-mini.mini-astra .mini-directory summary{cursor:pointer;font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.transfer-mini.mini-astra .mini-directory summary small{display:block;margin-top:3px;color:var(--a-muted);font-weight:400}
+.transfer-mini.mini-astra .mini-directory input[type="search"]{margin:6px 0}
+.transfer-mini.mini-astra .mini-directory-filter{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-directory-filter input{width:auto;margin:0;accent-color:var(--a-accent)}
+.transfer-mini.mini-astra .mini-directory-scroll{max-height:196px;overflow:auto;overscroll-behavior:contain;min-width:0;margin-top:5px}
+.transfer-mini.mini-astra .mini-directory-group{display:grid;gap:3px;margin-bottom:5px;min-width:0}
+.transfer-mini.mini-astra .mini-directory-folder{font-size:12px;color:var(--a-muted);overflow-wrap:anywhere}
+.transfer-mini.mini-astra .mini-directory-group button{width:100%;min-width:0;text-align:left;overflow-wrap:anywhere}
+.transfer-mini.mini-astra .mini-directory-group button small{display:block;margin-top:2px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-directory-group button[aria-pressed="true"]{outline:1px solid var(--a-accent);outline-offset:-1px}
 .transfer-mini.mini-astra .mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;border:0;border-bottom:1px solid #3a403a;border-radius:0;background:transparent;text-align:left;color:inherit;min-width:0}
 .transfer-mini.mini-astra .mini-settings-row span{display:flex;flex-direction:column;gap:2px;min-width:0}
 .transfer-mini.mini-astra .mini-settings-row b{font-size:14px;font-weight:700}
