@@ -25,11 +25,14 @@ def iter_stdout_lines(
     *,
     idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
     should_stop: Callable[[], bool] | None = None,
+    on_idle: Callable[[], bool] | None = None,
+    process_exited: Callable[[], bool] | None = None,
 ) -> Iterator[str]:
     """Yield lines until EOF, stop, or idle stall.
 
-    Raises StreamStall if the process goes silent longer than ``idle_timeout``
-    before EOF. Caller must kill the process and treat outcome as uncertain.
+    Raises StreamStall on silence unless the caller explicitly keeps waiting.
+    If the caller observes process exit, allow a quiet read interval to drain
+    buffered lines even when a descendant still holds the pipe open.
     """
     if idle_timeout <= 0:
         idle_timeout = DEFAULT_IDLE_TIMEOUT_S
@@ -53,10 +56,15 @@ def iter_stdout_lines(
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise StreamStall(idle_timeout) from None
+            if not on_idle or not on_idle():
+                raise StreamStall(idle_timeout) from None
+            deadline = time.monotonic() + idle_timeout
+            continue
         try:
             kind, payload = q.get(timeout=min(remaining, 0.25))
         except queue.Empty:
+            if process_exited and process_exited():
+                return
             continue
         if kind == "eof":
             return

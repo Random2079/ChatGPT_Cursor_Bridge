@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -287,8 +288,99 @@ def test_codex_stall_preserves_session_no_auto_retry(tmp_path: Path) -> None:
 
     assert result.outcome == "stalled"
     assert result.session_id == "sess-keep"
-    assert result.error and "Manual Resume" in result.error
-    assert "auto-retry" in result.error.lower() or "Manual Resume" in result.error
+    assert result.error and "start unconfirmed" in result.error and "no auto-retry" in result.error
+
+
+@pytest.mark.parametrize('mode', ['complete', 'budget', 'stop'])
+def test_codex_active_turn_is_not_killed_for_stdout_silence(tmp_path: Path, mode: str) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=0.04, timeout=0.2 if mode == 'budget' else 5)
+    quiet = threading.Event()
+    cancelled = threading.Event()
+    closed = threading.Event()
+
+    def stdout():
+        yield '{"type":"turn.started"}\n'
+        if mode == 'complete':
+            assert quiet.wait(timeout=2)
+            yield '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n'
+            yield '{"type":"turn.completed"}\n'
+        else:
+            closed.wait(timeout=2)
+
+    def status(detail):
+        if detail == 'Turn active; no stdout':
+            quiet.set()
+            if mode == 'stop':
+                cancelled.set()
+
+    proc = MagicMock(stdout=stdout(), stderr=io.StringIO())
+    proc.poll.return_value = None
+    proc.wait.return_value = 0
+    with (
+        patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('codex.exe')),
+        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc) as launch,
+        patch.object(provider, 'stop', side_effect=closed.set) as stop_proc,
+    ):
+        result = provider.send('test', session_id='existing', on_status=status, should_stop=cancelled.is_set)
+
+    assert quiet.is_set()
+    launch.assert_called_once()
+    assert result.session_id == 'existing'
+    if mode == 'complete':
+        assert (result.outcome, result.text) == ('ok', 'done')
+        stop_proc.assert_not_called()
+    else:
+        stop_proc.assert_called_once()
+        assert result.outcome == ('uncertain' if mode == 'budget' else 'stopped')
+        if mode == 'budget':
+            assert 'execution budget' in result.error and 'no auto-retry' in result.error
+
+
+def test_codex_observes_exit_even_if_stdout_is_still_open(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=0.05)
+    closed = threading.Event()
+
+    def stdout():
+        yield '{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}\n'
+        closed.wait(timeout=2)
+
+    proc = MagicMock(stdout=stdout(), stderr=io.StringIO('explicit process error'))
+    proc.poll.return_value = proc.wait.return_value = 7
+    with (
+        patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('codex.exe')),
+        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc),
+        patch.object(provider, 'stop') as stop_proc,
+    ):
+        try:
+            result = provider.send('test', session_id='existing')
+        finally:
+            closed.set()
+
+    assert result.outcome == 'error'
+    assert result.error == 'explicit process error'
+    stop_proc.assert_not_called()
+
+
+def test_codex_process_that_never_exits_after_terminal_event_is_uncertain(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=0.04)
+    proc = MagicMock(stdout=io.StringIO('{"type":"turn.completed"}\n'), stderr=io.StringIO())
+    proc.poll.return_value = None
+    def wait_for_exit(timeout):
+        time.sleep(min(timeout, 0.01))
+        raise subprocess.TimeoutExpired('codex', timeout)
+
+    proc.wait.side_effect = wait_for_exit
+    with (
+        patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('codex.exe')),
+        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc),
+        patch('cli_dispatcher.providers.codex_cli._EXIT_GRACE_S', 0.05),
+        patch.object(provider, 'stop') as stop_proc,
+    ):
+        result = provider.send('test', session_id='existing')
+
+    assert result.outcome == 'uncertain'
+    assert 'did not exit' in result.error
+    stop_proc.assert_called_once()
 
 
 def test_codex_reports_config_model(tmp_path: Path) -> None:

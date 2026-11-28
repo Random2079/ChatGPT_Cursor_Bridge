@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -17,6 +18,7 @@ from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
 from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, iter_stdout_lines
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_EXIT_GRACE_S = 5.0
 
 
 def find_codex_exe() -> Path | None:
@@ -152,6 +154,9 @@ class CodexCliProvider:
         stopped = False
         err: str | None = None
         outcome = "ok"
+        turn_started = False
+        exit_deadline = None
+        deadline = t0 + self.timeout
 
         proc = subprocess.Popen(
             cmd,
@@ -166,17 +171,44 @@ class CodexCliProvider:
         with self._lock:
             self._proc = proc
 
+        stderr_lines: deque[str] = deque(maxlen=80)
+
+        def drain_stderr() -> None:
+            if proc.stderr is not None:
+                try:
+                    for line in proc.stderr:
+                        stderr_lines.append(line)
+                except OSError:
+                    pass
+
+        stderr_reader = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_reader.start()
+
+        def interrupted() -> bool:
+            now = time.monotonic()
+            return (bool(should_stop and should_stop()) or now >= deadline
+                    or (exit_deadline is not None and now >= exit_deadline))
+
+        def keep_waiting_on_idle() -> bool:
+            if not turn_started:
+                return False
+            detail = "Waiting for CLI exit" if exit_deadline else "Turn active; no stdout"
+            if on_event:
+                on_event(CliEvent("status", "CLI quiet", detail, provider=self.name))
+            if on_status:
+                on_status(detail)
+            return True
+
         try:
             assert proc.stdout is not None
             for line in iter_stdout_lines(
                 proc.stdout,
                 idle_timeout=idle,
-                should_stop=should_stop,
+                should_stop=interrupted,
+                on_idle=keep_waiting_on_idle,
+                process_exited=lambda: proc.poll() is not None,
             ):
-                if should_stop and should_stop():
-                    stopped = True
-                    outcome = "stopped"
-                    self.stop()
+                if interrupted():
                     break
                 line = line.strip()
                 if not line:
@@ -197,6 +229,11 @@ class CodexCliProvider:
                     if ne:
                         on_event(ne)
                 et = ev.get("type")
+                if et in ("turn.started", "item.started", "item.updated", "item.completed"):
+                    turn_started = True
+                elif et in ("turn.completed", "turn.failed"):
+                    turn_started = True
+                    exit_deadline = exit_deadline or (time.monotonic() + _EXIT_GRACE_S)
                 if et == "thread.started" and ev.get("thread_id"):
                     thread_id = str(ev["thread_id"])
                     if on_status:
@@ -211,21 +248,33 @@ class CodexCliProvider:
                 elif et == "error" or et == "turn.failed":
                     err = str(ev.get("message") or ev.get("error") or ev)
                     outcome = "error"
-            if not stopped and should_stop and should_stop():
+            exit_deadline = exit_deadline or (time.monotonic() + _EXIT_GRACE_S)
+            exited = False
+            while not interrupted():
+                try:
+                    code = proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    continue
+                exited = True
+                stderr_reader.join(timeout=0.25)
+                if code not in (0, None):
+                    err = err or ("".join(list(stderr_lines)).strip() or f"codex exit {code}")
+                    outcome = "error"
+                break
+            if should_stop and should_stop():
                 stopped = True
                 outcome = "stopped"
                 self.stop()
-            stderr = ""
-            if proc.stderr:
-                stderr = proc.stderr.read()
-            code = proc.wait(timeout=5)
-            if code not in (0, None) and not stopped and not parts:
-                err = err or (stderr.strip() or f"codex exit {code}")
-                outcome = "error"
+            elif not exited:
+                outcome = "uncertain"
+                reason = (f"Codex exceeded the {self.timeout:g}s execution budget; completion unconfirmed."
+                          if deadline <= exit_deadline else "Codex did not exit after the turn ended or stdout closed.")
+                err = f"{reason} Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
+                self.stop()
         except StreamStall as stall:
             outcome = "stalled"
             err = (
-                f"Connection stalled: no CLI output for {stall.idle_timeout:.0f}s. "
+                f"Codex start unconfirmed: no CLI output for {stall.idle_timeout:g}s before turn activity. "
                 f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
             )
             if on_event:
