@@ -6,6 +6,57 @@ const enqueue=work=>{const run=serial.then(work,work);serial=run;return run;};
 const native=message=>chrome.runtime.sendNativeMessage(HOST,message);
 const setStatus=status=>chrome.storage.session.set({status});
 const hostGranted=()=>chrome.permissions.contains({origins:[ORIGIN]});
+const returnKinds=new Set(['return_poll','return_commit','return_ack']);
+let returnRevision=0,returnPaused=0;
+const pendingReturns=new Set();
+const validReturn=pending=>!returnPaused && !pending.invalid && pending.revision===returnRevision;
+const returnScope=session=>({pin:session.pin,binding_id:session.bindingId,document_id:session.documentId});
+const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
+async function sendToReturnDocument(kind){
+  const {session}=await chrome.storage.session.get('session');
+  if(!session?.bindingId || !session.documentId) return;
+  await chrome.tabs.sendMessage(session.tabId,{kind,scope:returnScope(session)},
+    {documentId:session.documentId,frameId:0}).catch(()=>{});
+}
+async function returnSource(sender,scope,pending){
+  if(!validReturn(pending) || !sender.tab || sender.frameId!==0 ||
+     sender.documentLifecycle!=='active' || !sender.documentId) return null;
+  const {selected,session}=await chrome.storage.session.get(['selected','session']);
+  if(!session?.bindingId || !session.lease || selected?.tabId!==sender.tab.id ||
+     session.tabId!==sender.tab.id || selected.pin!==session.pin ||
+     session.documentId!==sender.documentId || BridgeHandoff.pinOf(sender.url)!==session.pin ||
+     !sameScope(scope,returnScope(session))) return null;
+  const tab=await chrome.tabs.get(session.tabId).catch(()=>null);
+  if(!validReturn(pending) || !tab || tab.discarded || tab.status==='loading' ||
+     BridgeHandoff.pinOf(tab.url)!==session.pin) return null;
+  return session;
+}
+async function relayReturn(message,sender){
+  const pending={revision:returnRevision,tabId:sender.tab?.id,invalid:false};
+  pendingReturns.add(pending);
+  try {
+    const source=await returnSource(sender,message.scope,pending);
+    if(!source || !validReturn(pending)) return {ok:false,error:'return_source_changed'};
+    const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease};
+    if(message.kind!=='return_poll') {
+      Object.assign(request,{item_id:message.item_id,binding_id:source.bindingId,
+        grant:message.grant,payload_sha256:message.payload_sha256});
+    }
+    if(message.kind==='return_ack') Object.assign(request,{outcome:message.outcome,turn_id:message.turn_id});
+    const result=await native(request);
+    if(!result?.ok || message.kind==='return_ack') return result;
+    const current=await returnSource(sender,message.scope,pending);
+    if(!current || !validReturn(pending) || current.lease!==source.lease ||
+       (result.offer && result.offer.binding_id!==source.bindingId))
+      return {ok:false,error:'return_source_changed'};
+    return {...result,scope:returnScope(source)};
+  } finally {
+    pendingReturns.delete(pending);
+  }
+}
+function invalidateReturnTab(tabId){
+  for(const pending of pendingReturns) if(pending.tabId===tabId) pending.invalid=true;
+}
 async function revoke(session){
   if(!session?.lease) return;
   try {await native({kind:'stop',chat_id:session.pin,document_id:session.documentId,lease:session.lease});}
@@ -20,7 +71,7 @@ async function attach(tabId,pin){
     await revoke(session);
   }
   await chrome.storage.session.set({selected:{tabId,pin},status:'Проверка выбранного чата…'});
-  await chrome.scripting.executeScript({target:{tabId},files:['core.js','content.js']});
+  await chrome.scripting.executeScript({target:{tabId},files:['core.js','return_dom.js','content.js']});
 }
 async function contentAlive(tabId){
   try { return (await chrome.tabs.sendMessage(tabId,{kind:'ping'}))?.ok===true; }
@@ -53,6 +104,18 @@ async function resumeSaved(){
   catch(_) {await setStatus('Сохранённый чат открыт, но наблюдение не внедрилось');}
 }
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+  if(sender.id===chrome.runtime.id && returnKinds.has(message?.kind)){
+    // Do not hold the capture/STOP queue while Native Messaging is in flight.
+    relayReturn(message,sender).then(reply,()=>reply({ok:false,error:'return_connection_lost'}));
+    return true;
+  }
+  const switching=sender.id===chrome.runtime.id && !sender.tab &&
+    sender.url===chrome.runtime.getURL('popup.html') && ['stop','rebind','select'].includes(message?.kind);
+  if(switching){
+    returnRevision++;
+    returnPaused++;
+    sendToReturnDocument('return_cancel').catch(()=>{});
+  }
   const work=async()=>{
     if(sender.id!==chrome.runtime.id) throw Error('foreign_extension');
     if(!sender.tab) {
@@ -105,12 +168,13 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       const nativeStarted=Date.now();
       const result=await native({kind:'hello',chat_id:selected.pin,tab_id:sender.tab.id,document_id:sender.documentId});
       if(!result.ok) throw Error(result.error||'native_refused');
-      await chrome.storage.session.set({session:{...selected,documentId:sender.documentId,lease:result.lease}});
+      const bindingId=typeof result.binding_id==='string'?result.binding_id:'';
+      await chrome.storage.session.set({session:{...selected,documentId:sender.documentId,lease:result.lease,bindingId}});
       // Native pin and this document are verified now. DOM readiness is a separate step:
       // a reply can still be streaming and must not delay chat confirmation.
       await setStatus('Чат подтверждён · проверяю наблюдение');
       console.debug('Bridge hello native', {nativeMs:Math.round(Date.now()-nativeStarted)});
-      return {ok:true};
+      return {ok:true,scope:{pin:selected.pin,binding_id:bindingId,document_id:sender.documentId}};
     }
     if(message.kind==='blocked') {
       const labels={
@@ -188,11 +252,15 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     await setStatus(result.ok?'Получено Bridge · офлайн-архив, Send выключен':'Отказ: '+result.error);
     return result;
   };
-  enqueue(work).then(reply,error=>{setStatus('Ошибка/неопределённость: '+error.message);reply({ok:false,error:error.message});});
+  enqueue(work).finally(()=>{if(switching) returnPaused--;}).then(reply,error=>{
+    setStatus('Ошибка/неопределённость: '+error.message);reply({ok:false,error:error.message});
+  });
   return true;
 });
 // A new document gets a new lease and a new baseline. Saved watch survives Chrome restart.
-chrome.tabs.onUpdated.addListener((tabId,change)=>enqueue(async()=>{
+chrome.tabs.onUpdated.addListener((tabId,change)=>{
+ if(change.status==='loading' || change.url) invalidateReturnTab(tabId);
+ return enqueue(async()=>{
   const {watch}=await chrome.storage.local.get('watch');
   const stored=await chrome.storage.session.get(['selected','session']);
   const selected=stored.selected, session=stored.session;
@@ -222,13 +290,17 @@ chrome.tabs.onUpdated.addListener((tabId,change)=>enqueue(async()=>{
   if(selected?.tabId!==tabId && (!watch?.enabled || !await hostGranted())) return;
   try {await attach(tabId,pin);}
   catch(_) {await setStatus('После перезагрузки наблюдение не восстановилось');}
-}));
-chrome.tabs.onRemoved.addListener(tabId=>enqueue(async()=>{
+ });
+});
+chrome.tabs.onRemoved.addListener(tabId=>{
+ invalidateReturnTab(tabId);
+ return enqueue(async()=>{
   const {session,selected}=await chrome.storage.session.get(['session','selected']);
   if(selected?.tabId!==tabId) return;
   await chrome.storage.session.set({selected:null,session:null});
   await revoke(session);
-}));
+ });
+});
 chrome.runtime.onStartup.addListener(()=>enqueue(resumeSaved));
 // Self-restore observation without the user re-pressing «Наблюдать»: on extension
 // install/update, on returning to a GPT tab, on window focus, and on a periodic alarm that
@@ -238,6 +310,9 @@ chrome.runtime.onStartup.addListener(()=>enqueue(resumeSaved));
 chrome.runtime.onInstalled?.addListener?.(()=>enqueue(resumeSaved));
 chrome.tabs.onActivated?.addListener?.(()=>enqueue(resumeSaved));
 chrome.windows?.onFocusChanged?.addListener?.(()=>enqueue(resumeSaved));
-chrome.alarms?.onAlarm?.addListener?.(alarm=>{ if(alarm?.name==='bridge-resume') enqueue(resumeSaved); });
+chrome.alarms?.onAlarm?.addListener?.(alarm=>{
+  if(alarm?.name==='bridge-resume')
+    return enqueue(resumeSaved).then(()=>sendToReturnDocument('return_tick')).catch(()=>{});
+});
 chrome.alarms?.create?.('bridge-resume',{periodInMinutes:1});
 enqueue(resumeSaved);

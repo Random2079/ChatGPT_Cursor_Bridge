@@ -125,12 +125,15 @@ def test_same_pin_rebind_and_document_replacement(rig):
     offer = poll(rig)['offer']
     commit = commit_request(rig, offer)
     replaced = native(rig.config, dict(rig.hello, document_id='doc-two'))
+    assert replaced['binding_id'] == 'original'
     assert not native(rig.config, commit)['ok']
     rig.source.update(document_id='doc-two', lease=replaced['lease'])
     new_offer = poll(rig)['offer']
     assert new_offer['grant'] != offer['grant']
     assert native(rig.config, dict(kind='rebind', chat_id=PIN))['ok']
-    rig.source['lease'] = native(rig.config, dict(rig.hello, document_id='doc-two'))['lease']
+    rebound = native(rig.config, dict(rig.hello, document_id='doc-two'))
+    assert rebound['binding_id'] != 'original'
+    rig.source['lease'] = rebound['lease']
     assert not native(rig.config, commit_request(rig, new_offer))['ok']
     assert poll(rig)['offer'] is None
     assert state(rig)['status'] == 'pending'

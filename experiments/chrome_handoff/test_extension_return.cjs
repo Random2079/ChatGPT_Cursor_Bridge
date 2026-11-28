@@ -1,0 +1,303 @@
+const assert=require('node:assert/strict');
+const {createHash,webcrypto}=require('node:crypto');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {JSDOM}=require('../../desktop_ui/node_modules/jsdom');
+const script=name=>fs.readFileSync(path.join(__dirname,'extension',name),'utf8');
+const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
+const url='https://chatgpt.com/c/'+pin;
+const scope={pin,binding_id:'binding-one',document_id:'doc-one'};
+const payload='<<<BRIDGE_RESULT>>>\nanswer\n<<<END_BRIDGE_RESULT>>>';
+const offer={item_id:'item-one',binding_id:scope.binding_id,grant:'a'.repeat(64),payload,
+  payload_sha256:createHash('sha256').update(payload).digest('hex')};
+function deferred(){
+  let resolve;
+  const promise=new Promise(done=>{resolve=done;});
+  return {promise,resolve};
+}
+const turns='<div class="thread-scroll-container">'+
+  '<div data-message-author-role="user" data-message-id="old-user">question</div>'+
+  '<div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="old-agent">answer</div></div>'+
+'</div>';
+const composer='<form data-testid="composer"><textarea id="prompt-textarea"></textarea>'+
+  '<button data-testid="send-button" type="button">Send</button></form>';
+
+function browser({edit=()=>{},onClick,request}={}){
+  const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url,runScripts:'outside-only'});
+  const w=dom.window,d=w.document, calls=[];
+  w.HTMLElement.prototype.getClientRects=()=>[{}];
+  Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
+  Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
+  Object.defineProperty(d,'readyState',{value:'complete'});
+  Object.defineProperty(d,'hidden',{value:true});
+  Object.defineProperty(w,'crypto',{value:webcrypto});
+  w.TextEncoder=TextEncoder;
+  w.HTMLElement.prototype.focus=()=>{throw Error('focus is forbidden');};
+  w.eval(script('core.js'));w.eval(script('return_dom.js'));
+  let clock=1000, clicks=0, committed=false;
+  const source=()=>d.querySelector('#prompt-textarea');
+  const addTurn=(id,text)=>{
+    const node=d.createElement('div');
+    node.setAttribute('data-message-author-role','user');node.setAttribute('data-message-id',id);
+    node.textContent=text;d.querySelector('.thread-scroll-container').append(node);
+  };
+  const send=async msg=>{
+    if(msg.kind==='return_poll') return {ok:true,scope,offer:committed?null:offer};
+    if(msg.kind==='return_commit'){
+      if(committed) return {ok:false,error:'return_grant_invalid'};
+      committed=true;
+      return {ok:true,scope,committed:true,item_id:offer.item_id,send_before_ms:clock+20};
+    }
+    return {ok:true,recorded:true};
+  };
+  const runNew=()=>w.BridgeHandoffReturn.create(scope,{
+    request:msg=>{calls.push(msg);return request?request(msg,send):send(msg);},
+    now:()=>clock,sleep:async ms=>{clock+=ms;},limits:{readyMs:15,ackMs:25,stepMs:5}
+  });
+  const fixture={w,d,calls,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;}};
+  edit(fixture);
+  d.querySelector('[data-testid="send-button"]').addEventListener('click',()=>{
+    clicks++;
+    if(onClick) onClick(fixture);
+    else {addTurn('new-user',payload);source().value='';}
+  });
+  return fixture;
+}
+
+async function domTests(){
+  let f=browser();
+  let runner=f.runNew();
+  await runner.run();
+  assert.equal(f.clicks,1);
+  assert.deepEqual(f.calls.map(m=>m.kind),['return_poll','return_commit','return_ack']);
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  assert.equal(f.calls.at(-1).turn_id,'new-user');
+  f.w.close();
+
+  for(const edit of [
+    ({source})=>{source().value='existing draft';},
+    ({source})=>{source().value=' ';},
+    ({d})=>{d.querySelector('form').insertAdjacentHTML('beforeend','<button data-testid="stop-button">Stop</button>');},
+    ({d})=>{d.querySelector('form').insertAdjacentHTML('beforeend','<div data-testid="file-pill">attachment</div>');},
+    ({d})=>{d.querySelector('[data-talvt-turn-state]').setAttribute('data-talvt-turn-state','in_progress');},
+    ({d})=>{d.querySelector('.thread-scroll-container').scrollTop=200;},
+    ({d})=>{d.querySelector('form').setAttribute('data-chatgpt-selection-conversation-id','wrong-pin');}
+  ]){
+    f=browser({edit});
+    const previous=f.source().value;
+    await f.runNew().run();
+    assert.equal(f.calls.length,0);
+    assert.equal(f.source().value,previous);
+    f.w.close();
+  }
+
+  // A genuine inline composer placeholder stays usable without focusing it.
+  f=browser({edit:({d,w})=>{
+    d.querySelector('textarea').outerHTML='<div id="prompt-textarea" contenteditable="true"><p><br></p></div>';
+    Object.defineProperty(w.HTMLElement.prototype,'innerText',{get(){
+      return [...this.childNodes].map(n=>n.nodeName==='BR'?'\n':n.textContent).join('');
+    }});
+  },onClick:({source,addTurn})=>{
+    assert.equal(source().innerText,payload);addTurn('new-user',payload);
+  }});
+  await f.runNew().run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  f.w.close();
+
+  for(const phase of ['return_poll','return_commit']){
+    const waiting=deferred(),release=deferred();
+    f=browser({request:async (msg,send)=>{
+      if(msg.kind===phase){waiting.resolve();await release.promise;}
+      return send(msg);
+    }});
+    runner=f.runNew();
+    const attempt=runner.run();
+    await waiting.promise;
+    f.source().value='draft typed while awaiting '+phase;
+    release.resolve();await attempt;
+    assert.equal(f.clicks,0);
+    assert.match(f.source().value,/^draft typed/);
+    if(phase==='return_commit') assert.equal(f.calls.at(-1).outcome,'not_attempted');
+    else assert.deepEqual(f.calls.map(m=>m.kind),['return_poll']);
+    f.w.close();
+  }
+
+  for(const mutation of ['stop','document','composer','generation','button','expired']){
+    const waiting=deferred(),release=deferred();
+    f=browser({request:async (msg,send)=>{
+      const reply=await send(msg);
+      if(msg.kind==='return_commit'){waiting.resolve();await release.promise;}
+      return reply;
+    }});
+    runner=f.runNew();
+    const attempt=runner.run();
+    await waiting.promise;
+    if(mutation==='stop') runner.cancel();
+    if(mutation==='document') f.w.history.pushState({},'', '/c/6ad9065a-8d94-83ed-82dd-f713b472d8df');
+    if(mutation==='composer') f.source().replaceWith(f.source().cloneNode());
+    if(mutation==='generation') f.d.querySelector('form').setAttribute('aria-busy','true');
+    if(mutation==='button') f.d.querySelector('button').replaceWith(f.d.querySelector('button').cloneNode());
+    if(mutation==='expired') f.clock(21);
+    release.resolve();await attempt;
+    assert.equal(f.clicks,0,mutation);
+    if(mutation==='document') assert.equal(f.calls.at(-1).kind,'return_commit');
+    else assert.equal(f.calls.at(-1).outcome,'not_attempted',mutation);
+    if(['stop','generation','button','expired'].includes(mutation)) assert.equal(f.source().value,'');
+    f.w.close();
+  }
+
+  for(const what of ['commit response','receipt response']){
+    f=browser({request:async (msg,send)=>{
+      const reply=await send(msg);
+      if(msg.kind===(what==='commit response'?'return_commit':'return_ack')) throw Error('disconnected');
+      return reply;
+    }});
+    runner=f.runNew();await runner.run();runner.stop();
+    if(what==='receipt response') f.d.querySelector('.thread-scroll-container').insertAdjacentHTML(
+      'beforeend','<div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="new-agent">done</div></div>');
+    await f.runNew().run(); // Extension/content restarted against the same durable mock.
+    assert.equal(f.clicks,what==='commit response'?0:1);
+    assert.equal(f.calls.filter(m=>m.kind==='return_poll').length,2);
+    assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,1);
+    f.w.close();
+  }
+  for(const newMessage of [{id:'old-user',text:payload},{id:'new-user',text:'other text'},null]){
+    f=browser({onClick:({addTurn})=>{if(newMessage) addTurn(newMessage.id,newMessage.text);}});
+    await f.runNew().run();
+    assert.equal(f.clicks,1);
+    assert.equal(f.calls.at(-1).outcome,'uncertain');
+    f.w.close();
+  }
+  f=browser({onClick:({source,addTurn})=>{
+    source().value='';addTurn('new-user',payload);
+    runner.cancel(); // STOP arrived after the irreversible click.
+  }});
+  runner=f.runNew();
+  await runner.run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.at(-1).outcome,'uncertain');
+  await runner.run();
+  assert.equal(f.clicks,1);
+  f.w.close();
+}
+
+function worker(){
+  const listeners={},calls=[],sent=[];
+  const data={selected:{tabId:1,pin},session:{tabId:1,pin,documentId:scope.document_id,
+    bindingId:scope.binding_id,lease:'lease-one'}}, local={watch:{pin,enabled:true}};
+  const storage=values=>({get:async key=>typeof key==='string'?{[key]:values[key]}:{...values},
+    set:async patch=>Object.assign(values,patch),clear:async()=>{for(const k of Object.keys(values)) delete values[k];}});
+  let native=async message=>({ok:true,pin:message.chat_id});
+  const chrome={
+    runtime:{id:'extension',getURL:p=>'chrome-extension://extension/'+p,
+      onMessage:{addListener:f=>listeners.message=f},onStartup:{addListener:f=>listeners.startup=f},
+      sendNativeMessage:async(_host,msg)=>{calls.push(msg);return native(msg);}},
+    permissions:{contains:async()=>true},storage:{session:storage(data),local:storage(local)},
+    scripting:{executeScript:async()=>{}},
+    tabs:{query:async()=>[{id:1,url,status:'complete'}],get:async()=>({url,status:'complete'}),
+      sendMessage:async (...args)=>{sent.push(args);return {ok:true};},
+      onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}},
+    alarms:{create:()=>{},onAlarm:{addListener:f=>listeners.alarm=f}}
+  };
+  const start=()=>{
+    const context=vm.createContext({chrome,URL,console});
+    context.importScripts=name=>vm.runInContext(script(name),context);
+    vm.runInContext(script('worker.js'),context);
+  };
+  const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:scope.document_id,
+    documentLifecycle:'active',url};
+  const popup={id:chrome.runtime.id,url:chrome.runtime.getURL('popup.html')};
+  const send=(msg,from=sender)=>new Promise(resolve=>listeners.message(msg,from,resolve));
+  start();
+  return {start,listeners,data,calls,sent,sender,popup,send,setNative:fn=>{native=fn;}};
+}
+
+async function connectedDocumentTest(){
+  const bridge=worker(), page=browser(), received=deferred();
+  let committed=false;
+  bridge.setNative(async msg=>{
+    if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
+    if(msg.kind==='return_poll') return {ok:true,offer:committed?null:offer};
+    if(msg.kind==='return_commit'){
+      committed=true;
+      return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
+    }
+    if(msg.kind==='return_ack') received.resolve(msg);
+    return {ok:true};
+  });
+  page.w.chrome={runtime:{id:'extension',sendMessage:msg=>bridge.send(msg),
+    onMessage:{addListener:()=>{}}}};
+  page.w.eval(script('content.js'));
+  let timeout;
+  try {
+    const receipt=await Promise.race([received.promise,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('document did not acknowledge result')),3500);
+    })]);
+    assert.equal(receipt.document_id,scope.document_id);
+    assert.equal(receipt.binding_id,scope.binding_id);
+    assert.equal(receipt.turn_id,'new-user');
+    assert.equal(receipt.outcome,'sent');
+    assert.equal(page.clicks,1);
+    assert.equal(bridge.calls.filter(m=>m.kind==='candidate').length,0);
+  } finally {
+    clearTimeout(timeout);
+    page.w.bridgeHandoffStop?.();
+    page.w.close();
+  }
+}
+
+async function workerTests(){
+  let w=worker();
+  const request={kind:'return_poll',scope};
+  for(const sender of [{...w.sender,frameId:1},{...w.sender,documentId:'other'},
+    {...w.sender,documentLifecycle:'cached'},{...w.sender,url:'https://example.com/'}]){
+    assert.equal((await w.send(request,sender)).ok,false);
+  }
+  assert.equal((await w.send({...request,scope:{...scope,binding_id:'old'}})).ok,false);
+  assert.equal(w.calls.length,0);
+  w.setNative(async()=>({ok:true,offer}));
+  const response=await w.send(request);
+  assert.equal(response.offer.payload,payload);
+  assert.equal(response.scope.document_id,scope.document_id);
+  assert.deepEqual(JSON.parse(JSON.stringify(w.calls.at(-1))),{
+    kind:'return_poll',chat_id:pin,document_id:scope.document_id,lease:'lease-one'});
+  await w.listeners.alarm({name:'bridge-resume'});
+  const [tab,notice,options]=w.sent.at(-1);
+  assert.equal(tab,1);
+  assert.equal(notice.kind,'return_tick');
+  assert.equal(options.documentId,scope.document_id);
+  assert.equal(options.frameId,0);
+  w.start();
+  assert.equal((await w.send(request)).offer.item_id,offer.item_id);
+  w.setNative(async()=>({ok:true,offer:{...offer,binding_id:'old'}}));
+  assert.equal((await w.send(request)).ok,false);
+  w.setNative(async()=>{throw Error('native host disconnected');});
+  assert.equal((await w.send(request)).error,'return_connection_lost');
+
+  for(const action of ['stop','rebind','document']){
+    w=worker();
+    const waiting=deferred(),release=deferred();
+    w.setNative(async message=>{
+      if(message.kind!=='return_commit') return {ok:true,pin};
+      waiting.resolve();await release.promise;
+      return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
+    });
+    const pending=w.send({kind:'return_commit',scope,item_id:offer.item_id,grant:offer.grant,
+      payload_sha256:offer.payload_sha256});
+    await waiting.promise;
+    assert.equal(w.calls.at(-1).binding_id,scope.binding_id);
+    assert.equal(w.calls.at(-1).document_id,scope.document_id);
+    if(action==='document') await w.listeners.update(1,{status:'loading'});
+    else assert.equal((await w.send({kind:action},w.popup)).ok,true);
+    release.resolve();
+    assert.equal((await pending).ok,false,action);
+    assert.equal((await w.send(request)).ok,false);
+  }
+}
+
+(async()=>{
+  await domTests();
+  await workerTests();
+  await connectedDocumentTest();
+  console.log('Extension return DOM, document binding, STOP/rebind and recovery: PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});

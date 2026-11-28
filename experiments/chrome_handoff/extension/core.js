@@ -131,7 +131,7 @@
       && reason!=='conversation_scope_pin_mismatch'
       && reason!=='message_pin_mismatch';
   }
-  function snapshot(doc, url) {
+  function snapshot(doc, url, {includeDom=false}={}) {
     const pin=pinOf(url),visible=e=>!!e && e.getClientRects().length && !e.closest('[aria-hidden="true"],[inert]') &&
       getComputedStyle(e).display!=='none' && getComputedStyle(e).visibility!=='hidden';
     if(!pin) return fail('not_gpt_conversation');
@@ -218,7 +218,7 @@
       });
     const view=lastContent.closest('.thread-scroll-container');
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
-    return {ok:true,pin,rows,busy,atLatest};
+    return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0]}:{})};
   }
   root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText};
   if(typeof module!=='undefined') module.exports=root.BridgeHandoff;

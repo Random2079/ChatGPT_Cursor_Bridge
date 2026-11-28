@@ -71,6 +71,8 @@ def serve(config,origin,source,target,config_path=None):
                 result = relay(config_path, message) if config_path is not None else dict(ok=False, error='return_unavailable')
             else:
                 result=store.receive(message)
+                if message.get('kind') == 'hello' and config.get('binding_id'):
+                    result['binding_id'] = config['binding_id']
         except (ValueError,TypeError,UnicodeError) as error:
             result=dict(ok=False,error=str(error) if str(error).isidentifier() else type(error).__name__)
         data=json.dumps(result,separators=(',',':')).encode('utf-8')

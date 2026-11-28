@@ -3,8 +3,9 @@
   const {pinOf,Tracker,snapshot}=globalThis.BridgeHandoff;
   const pin=pinOf(location.href); if(!pin) return;
   let observer,timer,doubt,seeded=false,closed=false,lastNoteKey='';
+  let returner,returnScope;
   const tracker=new Tracker(pin);
-  const stop=()=>{closed=true;observer?.disconnect();clearTimeout(timer);clearTimeout(doubt);};
+  const stop=()=>{closed=true;observer?.disconnect();clearTimeout(timer);clearTimeout(doubt);returner?.stop();};
   globalThis.bridgeHandoffStop=stop;
   const block=(reason,detail)=>{
     stop();
@@ -15,6 +16,10 @@
     // Answer even after a hard stop, so a dead document is the only reason to inject again.
     if(message.kind==='ping') reply({ok:true});
     if(message.kind==='stop') stop();
+    if(!closed && returner && globalThis.BridgeHandoffReturn.sameScope(message.scope,returnScope)){
+      if(message.kind==='return_cancel') returner.cancel();
+      if(message.kind==='return_tick' && seeded){returner.run();reply({ok:true});}
+    }
   });
   const scan=()=>{
     if(closed) return;
@@ -47,6 +52,7 @@
         return;
       }
       chrome.runtime.sendMessage({kind:'ready',chat_id:pin}).catch(()=>{});
+      returner?.run();
     }
     const events=tracker.update(shot,Date.now());
     // Diagnostic trace only (why a row was/wasn't emitted). Never sent to native.
@@ -63,6 +69,12 @@
       const helloStarted=Date.now();
       const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin});
       if(!hello?.ok) throw Error(hello?.error || 'not_selected');
+      if(hello.scope?.pin===pin && hello.scope.binding_id && hello.scope.document_id && globalThis.BridgeHandoffReturn){
+        returnScope=hello.scope;
+        returner=globalThis.BridgeHandoffReturn.create(returnScope,{
+          request:message=>chrome.runtime.sendMessage(message)
+        });
+      }
       console.debug('Bridge source verified', {helloMs:Math.round(Date.now()-helloStarted)});
       observer=new MutationObserver(()=>{
         // Observe streaming immediately; debounce only completion reconciliation.

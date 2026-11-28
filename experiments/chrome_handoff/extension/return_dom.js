@@ -1,0 +1,194 @@
+(() => {
+  const {pinOf,snapshot}=globalThis.BridgeHandoff;
+  const lineEndings=text=>text.replace(/\r\n?/g,'\n');
+  const timing={readyMs:1500,ackMs:5000,stepMs:100};
+  const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
+  const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  function visible(node){
+    if(!node.isConnected || !node.getClientRects().length || node.closest('[aria-hidden="true"],[inert]')) return false;
+    for(let parent=node;parent;parent=parent.parentElement){
+      const style=getComputedStyle(parent);
+      if(style.display==='none' || style.visibility==='hidden' || style.opacity==='0') return false;
+    }
+    return true;
+  }
+  const read=el=>lineEndings(el.tagName==='TEXTAREA'?el.value:el.innerText);
+  const empty=el=>el.tagName==='TEXTAREA'?el.value==='':
+    !el.textContent && [...el.querySelectorAll('*')].every(node=>node.matches('br,p,div')) &&
+    el.querySelectorAll('br').length<=1;
+  const scopeOf=el=>el.closest('[data-composer-body]') || el.closest('[class*="ComposerLayoutRoot-"]') ||
+    el.closest('[data-testid="composer"],[data-testid="composer-container"]') || el.closest('form');
+  const sendButtons=root=>[...root.querySelectorAll('button')].filter(button=>{
+    if(!visible(button) || button.closest('form')!==root.closest('form')) return false;
+    const label=(button.getAttribute('aria-label')||'').trim();
+    return button.getAttribute('data-testid')==='send-button' || /^(send( message)?|отправить( сообщение)?)$/i.test(label);
+  });
+  const enabled=button=>!button.disabled && button.getAttribute('aria-disabled')!=='true';
+  const users=rows=>rows.filter(row=>row.role==='user').map(({id,text})=>({id,text}));
+  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+  function setComposer(el,payload,initialNodes){
+    if(el.tagName==='TEXTAREA'){
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(el,payload);
+    } else if(initialNodes) {
+      el.replaceChildren(...initialNodes);
+    } else {
+      const nodes=[];
+      payload.split('\n').forEach((line,index)=>{
+        if(index) nodes.push(document.createElement('br'));
+        nodes.push(document.createTextNode(line));
+      });
+      el.replaceChildren(...nodes);
+    }
+    el.dispatchEvent(new InputEvent('input',{bubbles:true,data:payload,inputType:'insertText'}));
+  }
+
+  function surface(scope){
+    if(pinOf(location.href)!==scope.pin) return null;
+    const shot=snapshot(document,location.href,{includeDom:true});
+    if(!shot.ok || shot.pin!==scope.pin) return null;
+    const composer=shot.composer, root=scopeOf(composer);
+    if(!root || root===document.body || !visible(root) || composer.disabled || composer.readOnly ||
+       composer.getAttribute('contenteditable')==='false') return null;
+    const editorMain=composer.closest('main');
+    if(editorMain && editorMain!==shot.main) return null;
+    for(const attr of ['data-chatgpt-conversation-selection-target','data-chatgpt-selection-conversation-id']){
+      const owner=composer.closest('['+attr+']');
+      if(owner && owner.getAttribute(attr)!==scope.pin) return null;
+    }
+    return {...shot,root};
+  }
+  function idle(shot){
+    if(!shot || shot.busy || !shot.atLatest || shot.rows.at(-1)?.role!=='assistant' || shot.rows.at(-1).state!=='complete')
+      return false;
+    // Composer controls may live outside the <main> inspected by the watcher.
+    const blockers='[data-testid="stop-button"],[data-is-streaming="true"],'+
+      '[data-testid="attachment"],[data-testid*="attachment-preview"],[data-testid*="file-pill"],[aria-busy="true"]';
+    if(shot.root.matches('[aria-busy="true"]') || [...shot.root.querySelectorAll(blockers)].some(visible) ||
+       [...shot.root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length)) return false;
+    const stopOrFile=/^(stop (generation|streaming)|остановить генерацию|remove (file|attachment)|удалить (файл|вложение))(?:$|[\s:])/i;
+    return ![...shot.root.querySelectorAll('button[aria-label]')].some(
+      node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''));
+  }
+
+  function matchingTurn(shot,operation){
+    if(!shot || shot.main!==operation.main) return '';
+    const current=users(shot.rows), baseline=operation.users;
+    const last=current.at(-1), prefix=current.slice(0,-1), dropped=baseline.length-prefix.length;
+    if(!last || dropped<0 || (baseline.length && !prefix.length) ||
+       !sameRows(prefix,baseline.slice(dropped)) || baseline.some(row=>row.id===last.id)) return '';
+    return lineEndings(last.text)===operation.payload?last.id:'';
+  }
+
+  function create(scope,{request,sleep=wait,now=Date.now,limits=timing}={}){
+    let active=true, revision=0, running=false, operation=null, trustedEdit=0, composing=false;
+    const spent=new Set();
+    const onInput=event=>{
+      if(!event.isTrusted) return;
+      const el=event.target;
+      if (!el?.closest || !scopeOf(el)) return;
+      trustedEdit++;
+      if(event.type==='compositionstart') composing=true;
+      if(event.type==='compositionend') composing=false;
+    };
+    const watched=['beforeinput','input','compositionstart','compositionend','paste','drop'];
+    watched.forEach(type=>document.addEventListener(type,onInput,true));
+    const current=token=>active && revision===token && pinOf(location.href)===scope.pin;
+    const call=(kind,fields={})=>request({kind,scope,...fields});
+    const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
+    function check(op){
+      const shot=surface(scope);
+      if(!current(op.revision) || trustedEdit!==op.edits || composing || !sameEditor(shot,op) ||
+         !idle(shot) || read(op.composer)!==op.payload || !sameRows(shot.rows,op.rows)) return null;
+      const buttons=sendButtons(shot.root);
+      return buttons.length===1 && enabled(buttons[0])?buttons[0]:null;
+    }
+    function cleanup(op){
+      // Only restore our own unchanged draft in the original composer.
+      try {
+        if(!op?.inserted || op.clicked || trustedEdit!==op.edits || !sameEditor(surface(scope),op) ||
+           read(op.composer)!==op.payload) return;
+        setComposer(op.composer,'',op.initialNodes);
+      } catch (_) {
+        // An unreadable or disconnected editor is left untouched.
+      }
+    }
+    async function observeReceipt(op){
+      const deadline=now()+limits.ackMs;
+      do {
+        if(!current(op.revision)) break;
+        const turnId=matchingTurn(surface(scope),op);
+        if(turnId) return {outcome:'sent',turn_id:turnId};
+        await sleep(limits.stepMs);
+      } while(now()<deadline);
+      return {outcome:'uncertain',turn_id:''};
+    }
+    async function run(){
+      if(running || !active || !scope.binding_id || !scope.document_id) return;
+      running=true;
+      const token=revision, edits=trustedEdit;
+      try {
+        const before=surface(scope);
+        if(!idle(before) || !empty(before.composer) || composing) return;
+        const reply=await call('return_poll');
+        const offer=reply?.offer;
+        if(!reply?.ok || !sameScope(reply.scope,scope) || offer?.binding_id!==scope.binding_id ||
+           typeof offer.payload!=='string' || !offer.payload ||
+           typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
+           typeof offer.grant!=='string' || !/^[0-9a-f]{64}$/.test(offer.grant) ||
+           spent.has(offer.item_id)) return;
+        const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(offer.payload)))]
+          .map(byte=>byte.toString(16).padStart(2,'0')).join('');
+        if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing) return;
+        const confirm=surface(scope);
+        if(!sameEditor(confirm,before) || !idle(confirm) || !empty(confirm.composer) ||
+           !sameRows(before.rows,confirm.rows)) return;
+        const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
+          revision:token,edits,initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
+        setComposer(op.composer,op.payload);
+        // Give the editor one turn to process input/enable its existing Send button.
+        await sleep(limits.stepMs);
+        const readyUntil=now()+limits.readyMs;
+        let button=check(op);
+        while(!button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
+          await sleep(limits.stepMs);
+          button=check(op);
+        }
+        if(!button) return;
+        const identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
+        // The Bridge persists the attempt before it answers. A lost answer is never retried.
+        spent.add(offer.item_id);
+        if(spent.size>128) spent.delete(spent.values().next().value);
+        const permit=await call('return_commit',identity);
+        if(permit?.ok===false && ['return_grant_invalid','return_disarmed'].includes(permit.error)){
+          // The owner explicitly refused this commit. Only a fresh offer may be tried.
+          spent.delete(offer.item_id);
+          return;
+        }
+        if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
+           !sameScope(permit.scope,scope)) return;
+        let receipt={outcome:'not_attempted',turn_id:''};
+        try {
+          // No await between the last checks and click.
+          if(Number.isFinite(permit.send_before_ms) && now()<permit.send_before_ms && check(op)===button){
+            op.clicked=true;
+            button.click();
+            receipt=await observeReceipt(op);
+          }
+        } catch (_) {
+          if(op.clicked) receipt={outcome:'uncertain',turn_id:''};
+        }
+        if(pinOf(location.href)===scope.pin) await call('return_ack',{...identity,...receipt});
+      } catch (_) {
+        // The return channel can disappear without stopping the command observer.
+      } finally {
+        cleanup(operation);
+        operation=null;running=false;
+      }
+    }
+    const cancel=()=>{revision++;cleanup(operation);};
+    return {run,cancel,stop:()=>{active=false;cancel();watched.forEach(type=>document.removeEventListener(type,onInput,true));}};
+  }
+
+  globalThis.BridgeHandoffReturn={create,sameScope};
+})();
