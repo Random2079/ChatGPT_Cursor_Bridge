@@ -1280,12 +1280,6 @@ class DesktopService:
         from cli_dispatcher.automatic_send_auth import disarm as disarm_send, status as send_status
         was_armed = send_status().get('mode') in ('once', 'on')
         disarm_send()
-        try:
-            # Drop expects/pending for the previous chat; on-screen history becomes
-            # baseline only after the owner re-observes the new tab.
-            self._gpt_return().queue.cancel_all('gpt_rebound')
-        except Exception:
-            pass
         result = confirm(
             config_path=self._extension_config(),
             pin=str(pin or ''),
@@ -1455,6 +1449,7 @@ class DesktopService:
                 reports = [report for report in reports if not (report.get('task') or {}).get('manual')]
                 if not reports:
                     return
+                self._note_gpt_return_expects(reports)
                 config_path = self._extension_config()
                 if config_path.is_file():
                     import json as _json
@@ -1464,7 +1459,6 @@ class DesktopService:
                     if isinstance(inbox, str) and isinstance(pin, str) and Path(inbox).is_file():
                         from experiments.chrome_handoff.native_store import NativeStore
                         self._reconcile_multi_agent_pending(NativeStore(inbox, pin), reports)
-                    self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
             except Exception:
                 pass
             finally:
@@ -1627,7 +1621,7 @@ class DesktopService:
     def _dispatch_extension_inbox(self):
         """Deliver each still-fresh captured command while auto-send is armed."""
         from cli_dispatcher.automatic_send_auth import status
-        if status().get('mode') not in ('once', 'on'):
+        if self.closed or status().get('mode') not in ('once', 'on'):
             return 'disarmed'
         config_path = self._extension_config()
         if not config_path.is_file():
@@ -1650,22 +1644,22 @@ class DesktopService:
         hub = self._multi_agent()
         result = 'idle'
         for event_id in ids:
-            if status().get('mode') not in ('once', 'on'):
+            if self.closed or status().get('mode') not in ('once', 'on'):
                 break
             def on_cursor_sent(task):
-                self._note_gpt_return_expects([dict(result='sent', task=task)], gpt_binding=config.get('binding_id', ''))
+                self._note_gpt_return_expects([dict(result='sent', task=task)])
 
             result = dispatch_once(
                 store, event_id, cursor, journal=journal, ledger=ledger,
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
-                on_cursor_sent=on_cursor_sent)
+                on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
-        if status().get('mode') in ('once', 'on'):
+        if not self.closed and status().get('mode') in ('once', 'on'):
             reports = hub.process_ready(wait=False)
             # Also collect turns that finished since the previous poll.
             reports = list(reports) + hub.drain_completions()
+            self._note_gpt_return_expects(reports)
             self._reconcile_multi_agent_pending(store, reports)
-            self._note_gpt_return_expects(reports, gpt_binding=config.get('binding_id', ''))
             if reports and result == 'idle':
                 result = reports[-1].get('result') or result
         return result
@@ -1681,7 +1675,7 @@ class DesktopService:
             hub.process_ready(wait=False, manual_only=True)
         # After command delivery: one completed-answer check. Does not arm send or touch inbox.
         state.update(self._poll_answer_auto_copy(busy=busy))
-        state.update(self._poll_gpt_return(busy=busy, extension=state.get('extension') or {}))
+        state.update(self._poll_gpt_return(busy=busy))
         return state
 
     def _answer_copy(self):
@@ -1693,35 +1687,7 @@ class DesktopService:
         return watcher
 
     def _gpt_return(self):
-        service = getattr(self, '_gpt_return_service', None)
-        if service is not None:
-            return service
         from cli_dispatcher.gpt_return import GptReturnService
-        from cli_dispatcher.gpt_return_deliver import deliver_via_cdp, inspect_extension_gpt
-
-        def read_answer(chat_id):
-            return self._read_cursor_answer_for_return(chat_id)
-
-        def inspect_gpt():
-            ext = (self._extension_poll() or {}).get('extension') or {}
-            return inspect_extension_gpt(ext, page_probe=self._probe_gpt_composer_for_return)
-
-        def deliver(payload, item=None, ticket=None):
-            from cli_dispatcher.extension_gpt_bind import read_config
-            config = read_config(self._extension_config())
-            if (item or {}).get('gpt_binding', '') != config.get('binding_id', ''):
-                return 'gpt_rebound'
-            ext = (self._extension_poll() or {}).get('extension') or {}
-            pin = ext.get('pin') if (ext.get('recording') and ext.get('pin_match')) else ''
-            if not pin:
-                return 'pin_missing'
-            if pin != config.get('pin'):
-                return 'pin_mismatch'
-            return deliver_via_cdp(
-                payload,
-                pin=pin,
-                open_page=lambda pinned: self._open_gpt_page_for_return(pinned),
-            )
 
         def on_answered(item):
             try:
@@ -1738,15 +1704,18 @@ class DesktopService:
             except Exception:
                 pass
 
-        service = GptReturnService(
-            self.data_dir / 'gpt_return',
-            read_answer=read_answer,
-            inspect_gpt=inspect_gpt,
-            deliver=deliver,
-            on_answered=on_answered,
-        )
-        self._gpt_return_service = service
-        return service
+        with self.lock:
+            service = getattr(self, '_gpt_return_service', None)
+            if service is None:
+                service = GptReturnService(
+                    self.data_dir / 'gpt_return',
+                    read_answer=self._read_cursor_answer_for_return,
+                    on_answered=on_answered,
+                    extension_config=None if self.is_fixture else self._extension_config(),
+                    allow_extension_return=lambda: not self.closed and not self.busy,
+                )
+                self._gpt_return_service = service
+            return service
 
     def _read_cursor_answer_for_return(self, chat_id: str) -> dict:
         from cli_dispatcher.gpt_return import read_cursor_answer_js
@@ -1770,25 +1739,6 @@ class DesktopService:
                 except Exception:
                     pass
 
-    def _probe_gpt_composer_for_return(self, pin: str) -> dict:
-        from cli_dispatcher.gpt_return_deliver import probe_composer_js
-        client = self._open_gpt_page_for_return(pin)
-        from bridge.cdp.background import background_page
-        try:
-            with background_page(client):
-                return client.evaluate(probe_composer_js(pin), await_promise=False, timeout=6)
-        finally:
-            closer = getattr(client, 'close', None)
-            if callable(closer):
-                try:
-                    closer()
-                except Exception:
-                    pass
-
-    def _open_gpt_page_for_return(self, pin: str):
-        from cli_dispatcher.gpt_return_deliver import open_chatgpt_page_for_pin
-        return open_chatgpt_page_for_pin(pin, port=9222)
-
     def _poll_answer_auto_copy(self, *, busy=False):
         watcher = self._answer_copy()
         if busy:
@@ -1801,9 +1751,9 @@ class DesktopService:
         except Exception:
             return watcher.view()
 
-    def _poll_gpt_return(self, *, busy=False, extension=None):
+    def _poll_gpt_return(self, *, busy=False):
         service = self._gpt_return()
-        if busy:
+        if busy or self.closed:
             return service.view()
         try:
             return service.poll()
@@ -1813,7 +1763,7 @@ class DesktopService:
             return view
 
     def _note_gpt_return_expects(self, reports, *, gpt_binding=''):
-        if not reports:
+        if not reports or self.closed:
             return
         service = self._gpt_return()
         for report in reports:
@@ -1824,19 +1774,20 @@ class DesktopService:
                 continue
             answer = str(report.get('answer') or task.get('text') or '').strip()
             chat_id = task.get('chat_id') or ('codex-' + str(task.get('alias') or 'executor'))
-            service.expect(
+            origin_binding = task.get('gpt_binding', gpt_binding or None)
+            if origin_binding is None or not task.get('task_id'):
+                continue
+            identity = dict(
                 project_id=task.get('project_id') or '',
                 chat_id=chat_id,
                 task_id=task.get('task_id') or '',
                 alias=task.get('alias') or '',
-                gpt_binding=gpt_binding,
+                gpt_binding=origin_binding,
             )
             if answer:
-                from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
-                if task.get('alias') == CURSOR_CLI_ALIAS:
-                    service.note_answer(chat_id, answer, task_id=task['task_id'])
-                else:
-                    service.note_answer(chat_id, answer)
+                service.note_completed_answer(**identity, text=answer)
+            else:
+                service.expect(**identity)
 
     def set_answer_auto_copy(self, enabled):
         """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
@@ -1886,9 +1837,13 @@ class DesktopService:
 
     def stop_gpt_return(self):
         """User Stop for automatic GPT returns. Also clears pending return queue expects."""
-        view = self._gpt_return().stop()
         from cli_dispatcher import transfer_mode_prefs as mode_prefs
-        mode_prefs.save(self._transfer_mode_prefs_path(), auto_return=False)
+        from cli_dispatcher.gpt_return_auth import stop
+        stop()
+        try:
+            view = self._gpt_return().stop()
+        finally:
+            mode_prefs.save(self._transfer_mode_prefs_path(), auto_return=False)
         view.update(self.automatic_cursor_view(refresh=False))
         return view
 
@@ -2374,6 +2329,9 @@ class DesktopService:
 
     def stop_multi_agent(self, alias=''):
         from cli_dispatcher.automatic_send_auth import stop
+        if not alias:
+            from cli_dispatcher.gpt_return_auth import stop as stop_return
+            stop_return()
         with self.lock:
             hub = self._multi_agent()
             if alias:
@@ -2397,7 +2355,19 @@ class DesktopService:
         return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
 
     def list_multi_agent_history(self, alias='', limit=30):
-        return self._multi_agent().history(alias or None, limit=limit)
+        history = self._multi_agent().history(alias or None, limit=limit)
+        from cli_dispatcher.extension_gpt_bind import read_config
+        binding = read_config(self._extension_config()).get('binding_id')
+        returns = {}
+        for row in self._gpt_return().queue.snapshot()['items']:
+            status = row['status']
+            if status in ('pending', 'held_busy', 'held_draft', 'held_streaming') and row.get('gpt_binding') != binding:
+                status = 'held_pin'
+            returns[row['task_id']] = status
+        for item in history['items']:
+            if item.get('task_id') in returns:
+                item['gpt_return_status'] = returns[item['task_id']]
+        return history
 
     def _cursor_cli_store(self):
         store = getattr(self, '_cursor_cli_session_store', None)
@@ -2526,6 +2496,8 @@ class DesktopService:
     def stop_automatic_send(self):
         """User Stop for automatic sends. Does not rewrite the GPT baseline or the journal."""
         from cli_dispatcher.automatic_send_auth import stop
+        from cli_dispatcher.gpt_return_auth import stop as stop_return
+        stop_return()
         with self.lock:
             stop()
             try:
@@ -3576,6 +3548,9 @@ class DesktopService:
             if self.busy:
                 raise RuntimeError('Сначала остановите текущую задачу')
             self.closed = True
+            return_service = getattr(self, '_gpt_return_service', None)
+            if return_service is not None:
+                return_service.close()
             if self.auto_unsent_close:self.auto_unsent_close.cancel()
             if self.auto_transfer_live:
                 self.auto_transfer_live.close()

@@ -165,7 +165,10 @@ def launch(service, root, *, ready_callback=None,
     def restore_panel_view():
         if not restore_started.is_set():
             restore_started.set()
-            try:window_host.restore_view()
+            try:
+                if isinstance(service, DesktopService) and not service.is_fixture:
+                    window_host.start_polling()
+                window_host.restore_view()
             except Exception as exc:window_host.window_error=str(exc)
     window.events.loaded += lambda: threading.Thread(target=restore_panel_view,daemon=True).start()
     if ready_callback:

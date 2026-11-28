@@ -160,7 +160,7 @@
         spent.add(offer.item_id);
         if(spent.size>128) spent.delete(spent.values().next().value);
         const permit=await call('return_commit',identity);
-        if(permit?.ok===false && ['return_grant_invalid','return_disarmed'].includes(permit.error)){
+        if(permit?.ok===false && ['return_grant_invalid','return_disarmed','return_bridge_busy'].includes(permit.error)){
           // The owner explicitly refused this commit. Only a fresh offer may be tried.
           spent.delete(offer.item_id);
           return;

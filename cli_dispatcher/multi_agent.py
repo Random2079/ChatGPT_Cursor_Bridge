@@ -214,6 +214,7 @@ class QueuedTask:
     repo: str = ''
     enqueued_at: float = field(default_factory=time.time)
     manual_permit: object | None = None
+    gpt_binding: str | None = None
 
 
 class AgentResultStore:
@@ -671,7 +672,7 @@ class MultiAgentHub:
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
     def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
-              manual_permit=None) -> dict:
+              manual_permit=None, gpt_binding=None) -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
@@ -698,6 +699,7 @@ class MultiAgentHub:
             executor=agent.executor,
             repo=agent.repo,
             manual_permit=manual_permit,
+            gpt_binding=gpt_binding,
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -869,4 +871,6 @@ class MultiAgentHub:
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:
             payload['manual'] = True
+        if task.gpt_binding is not None:
+            payload['gpt_binding'] = task.gpt_binding
         return dict(ok=ok, result=status, task=payload, answer=answer)

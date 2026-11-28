@@ -39,16 +39,20 @@ def _digest(value):
 
 
 class GptReturnProtocol:
-    def __init__(self, queue, config_path, *, clock=time.time):
+    def __init__(self, queue, config_path, *, clock=time.time, allow_return=None):
         self.queue = queue
         self.config_path = Path(config_path)
         self.clock = clock
+        self.allow_return = allow_return
         self.owner = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.offer = None
+        self.reconcile()
+
+    def reconcile(self):
         self.queue.expire_extension_attempts(self.owner, self.clock())
 
-    def handle(self, message):
+    def handle(self, message, *, release_commit=None):
         if not isinstance(message, dict):
             return _denied('invalid_return_request')
         kind = message.get('kind')
@@ -89,9 +93,16 @@ class GptReturnProtocol:
                 with gpt_return_auth.extension_authorization() as generation:
                     if generation is None:
                         return _denied('return_disarmed')
+                    if self.allow_return is not None and not self.allow_return():
+                        return _denied('return_bridge_busy')
                     if kind == 'return_poll':
                         return self._poll(source, generation, now)
-                    return self._commit(message, source, generation, now)
+                    result = self._commit(message, source, generation, now)
+                    if result.get('committed') and release_commit is not None:
+                        # Order the wire reply itself against STOP and rebind.
+                        release_commit(result)
+                        return None
+                    return result
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return _denied('return_state_unavailable')
 
@@ -190,7 +201,12 @@ def extension_return_endpoint(protocol):
                 self.send_error(400)
                 return
             with requests:
-                reply = _denied('return_connection_lost') if closing.is_set() else protocol.handle(message)
+                reply = (_denied('return_connection_lost') if closing.is_set()
+                         else protocol.handle(message, release_commit=self._reply))
+            if reply is not None:
+                self._reply(reply)
+
+        def _reply(self, reply):
             result = json.dumps(reply).encode('utf-8')
             try:
                 self.send_response(200)

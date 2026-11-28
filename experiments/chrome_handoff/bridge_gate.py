@@ -13,7 +13,8 @@ from cli_dispatcher.automatic_send_auth import claim, status, stopped
 from cli_dispatcher.delivery_dedupe import remember, seen
 
 
-def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False, approved_event_id=None, multi_agent=None, on_cursor_sent=None):
+def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
+                  approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
@@ -69,7 +70,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             if multi_agent is None:
                 return 'unknown_target'
             routed = multi_agent.route(parsed, source_id=event['response_id'],
-                                       received_at_ms=event['native_received_at_ms'])
+                                       received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding)
             if not routed.get('ok'):
                 return routed.get('result') or 'unknown_target'
         elif not cursor.verify():
@@ -139,6 +140,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                             task_id=event['response_id'],
                             alias='default',
                             status='sent',
+                            gpt_binding=gpt_binding,
                         ))
                     except Exception:
                         pass

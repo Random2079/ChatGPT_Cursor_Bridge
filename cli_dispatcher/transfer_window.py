@@ -78,9 +78,13 @@ class TransferWindowHost:
             self.window.events.closing+=self._hide_on_close
             self.window.events.loaded+=self._view_loaded
             self._window_event('created')
-        if self.worker is None:
-            self.worker=threading.Thread(target=self._run,name='transfer-view-owner',daemon=True)
-            self.worker.start()
+        self.start_polling()
+
+    def start_polling(self):
+        with self.lock:
+            if self.worker is None and not self.closed.is_set():
+                self.worker=threading.Thread(target=self._run,name='transfer-view-owner',daemon=True)
+                self.worker.start()
 
     def open(self,from_handle=False):
         # Explicit click only; top-edge hover can reveal only the tab.

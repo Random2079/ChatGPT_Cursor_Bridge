@@ -15,6 +15,17 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+test('a pending GPT return is not shown as delivered',async()=>{
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'
+  ?{items:[{task_id:'reply',status:'answered',delivery:'sent',gpt_return_status:'pending',title:'CLI answer'}]}
+  :state());
+ render(<TransferMini call={call}/>);
+ await screen.findByText('Ожидает возврата в GPT');
+ expect(screen.queryByText(/Ответ доставлен/)).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'История'}));
+ await screen.findByText(/Ответ получен · Ожидает возврата в GPT/);
+});
+
 test('manual send uses the selected agent and clears only an accepted draft',async()=>{
  let reject=true;
  const call=vi.fn(async(method:string)=>{

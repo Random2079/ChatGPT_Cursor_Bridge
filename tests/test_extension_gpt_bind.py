@@ -100,4 +100,5 @@ def test_write_pin_keeps_inbox_and_extension_id(tmp_path):
     pin = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
     write_pin(config, pin)
     data = json.loads(config.read_text(encoding='utf-8'))
+    assert data.pop('binding_id')
     assert data == dict(extension_id='abc', pin=pin, inbox=inbox)

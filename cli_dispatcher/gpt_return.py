@@ -112,12 +112,15 @@ class AnswerTracker:
 class GptReturnQueue:
     """Durable expect list + result queue + sent digests."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, extension=False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / 'queue.json'
         self._lock = threading.RLock()
         self._data = self._load()
+        self.extension = extension
+        if extension:
+            self._recover_legacy_attempts()
 
     def _load(self) -> dict:
         try:
@@ -142,6 +145,7 @@ class GptReturnQueue:
                 items=list(self._data['items']),
                 pending=sum(1 for item in self._data['items'] if item.get('status') in _READY_TO_RETURN),
                 sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
+                uncertain=sum(1 for item in self._data['items'] if item.get('status') == 'uncertain'),
             )
 
     def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
@@ -182,36 +186,72 @@ class GptReturnQueue:
                         and (task_id is None or item.get('task_id') == task_id)), None)
             if idx is None:
                 return None
-            expect = self._data['expects'].pop(idx)
-            digest = sha(expect['task_id'] + '\0' + expect['chat_id'] + '\0' + body)
-            if digest in self._data['sent_digests']:
-                self._save()
-                return dict(status='duplicate_sent', digest=digest, **expect)
-            for item in self._data['items']:
-                if item.get('digest') == digest and item.get('status') not in ('error', 'cancelled'):
-                    self._save()
-                    return dict(item, duplicate=True)
-            payload = format_return(
-                project_id=expect['project_id'], chat_id=expect['chat_id'],
-                task_id=expect['task_id'], alias=expect.get('alias') or '', text=body)
-            item = dict(
-                item_id=uuid.uuid4().hex,
-                project_id=expect['project_id'],
-                chat_id=expect['chat_id'],
-                task_id=expect['task_id'],
-                alias=expect.get('alias') or '',
-                gpt_binding=expect.get('gpt_binding', ''),
-                text=body,
-                payload=payload,
-                digest=digest,
-                status='pending',
-                detail='',
-                created_at=time.time(),
-                updated_at=time.time(),
-            )
-            self._data['items'].append(item)
-            self._save()
-            return dict(item)
+            expects = list(self._data['expects'])
+            expect = expects.pop(idx)
+            return self._record_answer(expect, body, expects)
+
+    def record_completed_answer(self, *, project_id, chat_id, task_id, alias, gpt_binding, text):
+        """Save a CLI result directly, without a durable intermediate expect."""
+        body = sanitize_answer(text)
+        if not body or looks_like_bridge_result(text):
+            return None
+        with self._lock:
+            expects = list(self._data['expects'])
+            expect = dict(project_id=project_id, chat_id=chat_id, task_id=task_id,
+                          alias=alias, gpt_binding=gpt_binding)
+            expects = [row for row in expects if (row.get('task_id'), row.get('chat_id')) != (task_id, chat_id)]
+            return self._record_answer(expect, body, expects)
+
+    def _record_answer(self, expect, body, expects):
+        digest = sha(expect['task_id'] + '\0' + expect['chat_id'] + '\0' + body)
+        if digest in self._data['sent_digests']:
+            self._save_extension_changes(dict(expects=expects))
+            return dict(status='duplicate_sent', digest=digest, **expect)
+        for item in self._data['items']:
+            same_task = (item.get('task_id'), item.get('chat_id')) == (expect['task_id'], expect['chat_id'])
+            if ((self.extension and same_task) or (
+                    item.get('digest') == digest and item.get('status') not in ('error', 'cancelled'))):
+                self._save_extension_changes(dict(expects=expects))
+                return dict(item, duplicate=True)
+        payload = format_return(
+            project_id=expect['project_id'], chat_id=expect['chat_id'],
+            task_id=expect['task_id'], alias=expect.get('alias') or '', text=body)
+        item = dict(
+            item_id=uuid.uuid4().hex,
+            project_id=expect['project_id'],
+            chat_id=expect['chat_id'],
+            task_id=expect['task_id'],
+            alias=expect.get('alias') or '',
+            gpt_binding=expect.get('gpt_binding', ''),
+            text=body,
+            payload=payload,
+            digest=digest,
+            status='pending',
+            detail='',
+            created_at=time.time(),
+            updated_at=time.time(),
+        )
+        if self.extension:
+            item['return_transport'] = 'extension'
+        self._save_extension_changes(dict(expects=expects, items=[*self._data['items'], item]))
+        return dict(item)
+
+    def _recover_legacy_attempts(self):
+        """Older CDP could put an attempted delivery back in pending."""
+        items = list(self._data['items'])
+        for index, item in enumerate(items):
+            if item.get('return_transport') == 'extension' or item.get('extension_attempt'):
+                continue
+            status = item.get('status')
+            if status in ('pending', 'sending', 'held_pin'):
+                # Legacy entries lack an attempt latch. Only the other held
+                # states prove that Send had not been reached.
+                items[index] = dict(item, status='uncertain', detail='legacy_send_unproven',
+                                    previous_detail=item.get('detail', ''), updated_at=time.time())
+            elif status in _READY_TO_RETURN:
+                items[index] = dict(item, return_transport='extension')
+        if items != self._data['items']:
+            self._save_extension_changes(dict(items=items))
 
     def ready_items(self) -> list[dict]:
         with self._lock:
@@ -319,15 +359,22 @@ class GptReturnService:
         inspect_gpt=None,
         deliver=None,
         on_answered=None,
+        extension_config=None,
+        allow_extension_return=None,
     ):
         self.root = Path(root)
-        self.queue = GptReturnQueue(self.root)
+        self.extension_config = Path(extension_config) if extension_config is not None else None
+        self.queue = GptReturnQueue(self.root, extension=self.extension_config is not None)
         self.tracker = AnswerTracker()
         self.read_answer = read_answer
         self.inspect_gpt = inspect_gpt
         self.deliver = deliver
         self.on_answered = on_answered
         self._lock = threading.RLock()
+        self._extension_protocol = None
+        self._extension_endpoint = None
+        self._closed = False
+        self._allow_extension_return = allow_extension_return
         self.detail = 'Автовозврат в GPT выключен'
         self.last_error = ''
 
@@ -343,21 +390,24 @@ class GptReturnService:
                 pending=snap['pending'],
                 expects=len(snap['expects']),
                 sent=snap['sent'],
+                uncertain=snap['uncertain'],
                 last_error=self.last_error,
             )
         )
 
     def arm(self) -> dict:
         from cli_dispatcher import gpt_return_auth
-        gpt_return_auth.arm_on()
-        self.detail = 'Автовозврат в GPT включён'
+        with self._lock:
+            gpt_return_auth.arm_on()
+            self.detail = 'Автовозврат в GPT включён'
         return self.view()
 
     def stop(self) -> dict:
         from cli_dispatcher import gpt_return_auth
-        gpt_return_auth.stop()
-        self.queue.cancel_all('stopped')
-        self.detail = 'Автовозврат в GPT выключен'
+        with self._lock:
+            gpt_return_auth.stop()
+            self.queue.cancel_all('stopped')
+            self.detail = 'Автовозврат в GPT выключен'
         return self.view()
 
     def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
@@ -365,7 +415,16 @@ class GptReturnService:
             project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias, gpt_binding=gpt_binding)
 
     def note_answer(self, chat_id: str, text: str, *, task_id=None) -> dict | None:
-        item = self.queue.match_answer(chat_id, text, task_id=task_id)
+        return self._answer_saved(self.queue.match_answer(chat_id, text, task_id=task_id))
+
+    def note_completed_answer(self, **answer):
+        with self._lock:
+            if self._closed:
+                return None
+            item = self.queue.record_completed_answer(**answer)
+        return self._answer_saved(item)
+
+    def _answer_saved(self, item):
         if item and item.get('status') not in ('duplicate_sent',) and not item.get('duplicate'):
             callback = self.on_answered
             if callable(callback):
@@ -397,6 +456,9 @@ class GptReturnService:
     def process_ready(self, *, max_items=4) -> list[dict]:
         """Deliver pending returns when GPT is idle, pinned, and draft-free."""
         from cli_dispatcher import gpt_return_auth
+        if self.extension_config is not None:
+            self._ensure_extension_endpoint()
+            return []
         reports = []
         if gpt_return_auth.stopped() or not gpt_return_auth.status().get('armed'):
             self.detail = gpt_return_auth.status().get('detail') or self.detail
@@ -410,9 +472,40 @@ class GptReturnService:
         return reports
 
     def poll(self) -> dict:
+        if self.extension_config is not None:
+            self._ensure_extension_endpoint()
+            self.poll_answers()
+            return self.view()
         self.poll_answers()
         self.process_ready()
         return self.view()
+
+    def _ensure_extension_endpoint(self):
+        from cli_dispatcher.gpt_return_protocol import GptReturnProtocol, extension_return_endpoint
+
+        with self._lock:
+            if self._closed:
+                return
+            if self._extension_protocol is None:
+                self._extension_protocol = GptReturnProtocol(
+                    self.queue, self.extension_config, allow_return=self._allow_extension_return)
+            self._extension_protocol.reconcile()
+            if self._extension_endpoint is None and self.extension_config.is_file():
+                endpoint = extension_return_endpoint(self._extension_protocol)
+                try:
+                    endpoint.__enter__()
+                except OSError:
+                    self.last_error = 'extension_return_endpoint_unavailable'
+                else:
+                    self._extension_endpoint = endpoint
+                    self.last_error = ''
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._extension_endpoint is not None:
+                self._extension_endpoint.__exit__(None, None, None)
+                self._extension_endpoint = None
 
     def _deliver_one(self, item: dict) -> dict:
         from cli_dispatcher import gpt_return_auth

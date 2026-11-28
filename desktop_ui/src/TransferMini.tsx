@@ -22,6 +22,13 @@ const EXEC_LABEL:Record<string,string>={
 const DELIVERY_LABEL:Record<string,string>={
  sent:'доставлено',queued:'в очереди',cancelled:'отменено',held:'удержано',error:'ошибка доставки',
 };
+const GPT_RETURN_LABEL:Record<string,string>={
+ pending:'Ожидает возврата в GPT',sending:'Возврат в GPT',sent:'Ответ доставлен',
+ held_pin:'Возврат привязан к прежнему чату',held_busy:'Ожидает GPT',
+ held_draft:'Ожидает пустого поля GPT',held_streaming:'Ожидает конца генерации GPT',
+ uncertain:'Доставка в GPT не подтверждена',cancelled:'Возврат отменён',
+ not_attempted:'Возврат не отправлен',
+};
 
 function statusClass(status:string){
  if(status==='available')return 'ok';
@@ -56,6 +63,8 @@ function execStatus(item:any){
 }
 
 function deliveryStatus(item:any){
+ const returned=GPT_RETURN_LABEL[item?.gpt_return_status];
+ if(returned)return returned;
  const key=String(item?.delivery||'');
  if(!key)return '';
  return DELIVERY_LABEL[key]||key;
@@ -63,6 +72,7 @@ function deliveryStatus(item:any){
 
 function deliveryLabel(item:any){
  if(!item)return 'Нет записей';
+ if(GPT_RETURN_LABEL[item.gpt_return_status])return GPT_RETURN_LABEL[item.gpt_return_status];
  const del=deliveryStatus(item);
  if(del==='доставлено'||item.status==='answered'||item.status==='done')return 'Ответ доставлен';
  if(item.status==='sent')return 'Передано исполнителю';
@@ -201,6 +211,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const size=data?.mini_size||[338,560];
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
+ const lastDelivered=lastItem?.gpt_return_status
+  ?lastItem.gpt_return_status==='sent'
+  :lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent');
  const activityWho=(agentBusy?.alias||data?.automatic_cursor?.title||'CURSOR').toString().toUpperCase();
  const activityWhere='BRIDGE';
 
@@ -345,8 +358,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <section className="mini-last" aria-label="Последняя задача">
     <span className="mini-last-label">Последняя задача</span>
     <b className="mini-clamp">{lastTitle}</b>
-    <small className={lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent')?'ok':''}>
-     {lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent')?'✓ ':''}{deliveryLabel(lastItem)}
+    <small className={lastDelivered?'ok':''}>
+     {lastDelivered?'✓ ':''}{deliveryLabel(lastItem)}
     </small>
    </section>
 

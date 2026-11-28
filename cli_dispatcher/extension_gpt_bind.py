@@ -12,8 +12,6 @@ import threading
 import time
 from pathlib import Path
 
-from cli_dispatcher.atomic_state import write_state
-
 PIN_RE = re.compile(r'(?ai)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 CONV_RE = re.compile(r'(?ai)/c/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')
 
@@ -35,6 +33,9 @@ def read_config(path: Path) -> dict:
 
 
 def write_pin(path: Path, pin: str) -> dict:
+    from experiments.chrome_handoff.native_host import rebind
+    from experiments.chrome_handoff.native_store import NativeStore
+
     if not PIN_RE.fullmatch(pin or ''):
         raise ValueError('Нужен conversation id вида /c/<uuid>')
     path = Path(path)
@@ -42,9 +43,9 @@ def write_pin(path: Path, pin: str) -> dict:
     if not data.get('extension_id') or not data.get('inbox'):
         raise ValueError('Файл native-host config повреждён')
     previous = data.get('pin') if isinstance(data.get('pin'), str) else ''
-    data['pin'] = pin
-    write_state(path, json.dumps(data, ensure_ascii=False))
-    return dict(pin=pin, previous_pin=previous, config=str(path))
+    store = NativeStore(data['inbox'], previous or pin)
+    updated = rebind(data, path, store, dict(kind='rebind', chat_id=pin.lower()))
+    return dict(pin=updated['pin'], previous_pin=previous, config=str(path))
 
 
 def list_open_chatgpt(*, port: int = 9222, list_chats=None) -> list[dict]:
@@ -279,7 +280,7 @@ def confirm(
     written = write_pin(config_path, chosen['pin'])
     return dict(
         ok=True,
-        pin=chosen['pin'],
+        pin=written['pin'],
         previous_pin=written['previous_pin'],
         target_id=chosen.get('target_id') or target_id or '',
         title=chosen.get('title') or 'ChatGPT',
