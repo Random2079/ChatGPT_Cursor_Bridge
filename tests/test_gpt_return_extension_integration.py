@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import socket
 import struct
 import threading
 import time
@@ -63,6 +64,14 @@ def rig(tmp_path, monkeypatch):
     def cdp_forbidden(*args, **kwargs):
         pytest.fail('Automatic GPT return must not touch CDP')
 
+    connect = socket.socket.connect
+
+    def connect_without_cdp(sock, address):
+        if isinstance(address, tuple) and address[1] in (9222, 9226):
+            cdp_forbidden()
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, 'connect', connect_without_cdp)
     monkeypatch.setattr('cli_dispatcher.gpt_return_deliver.open_chatgpt_page_for_pin', cdp_forbidden)
     monkeypatch.setattr('cli_dispatcher.gpt_return_deliver.deliver_via_cdp', cdp_forbidden)
     monkeypatch.setattr('bridge.cdp.discover.list_chatgpt_chats', cdp_forbidden)

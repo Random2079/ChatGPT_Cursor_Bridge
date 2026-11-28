@@ -143,14 +143,17 @@ def test_mismatch_or_false_not_attempted_keeps_uncertain(gpt, change):
 
 def test_service_rpc_requires_consent_and_does_not_send(gpt, monkeypatch):
     s = gpt
+    monkeypatch.setattr('bridge.cdp.launch.list_cursor_processes', lambda: [])
     service = DesktopService(s.path.parent.parent, [], lambda *_: pytest.fail('No provider'), '',
                              is_fixture=False, chrome_session_id='gpt')
+    monkeypatch.setattr(service, '_extension_config', lambda: None)
     service.auto_unsent_close = s.close
     s.close.guard = service._unsent_close_guard
     api = DesktopApi(service)
     try:
         state = api.get_auto_transfer_live_state()['data']
-        assert state['unsent_close_kind'] == 'gpt_return_ack'
+        assert state['transfer_source'] == 'extension'
+        assert 'unsent_close_kind' not in state  # The old CDP record is not part of the extension queue.
         p = api.prepare_auto_transfer_unsent(); assert p['ok'], p
         assert p['data']['kind'] == 'gpt_return_ack'
         assert record(s)['result'] == 'uncertain'

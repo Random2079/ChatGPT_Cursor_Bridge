@@ -195,8 +195,11 @@ function worker(){
     permissions:{contains:async()=>true},storage:{session:storage(data),local:storage(local)},
     scripting:{executeScript:async()=>{}},
     tabs:{query:async()=>[{id:1,url,status:'complete'}],get:async()=>({url,status:'complete'}),
+      update:()=>assert.fail('Return must not activate or navigate a tab'),
       sendMessage:async (...args)=>{sent.push(args);return {ok:true};},
       onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}},
+    windows:{update:()=>assert.fail('Return must not foreground Chrome')},
+    debugger:{attach:()=>assert.fail('Return must not attach a debugger')},
     alarms:{create:()=>{},onAlarm:{addListener:f=>listeners.alarm=f}}
   };
   const start=()=>{
