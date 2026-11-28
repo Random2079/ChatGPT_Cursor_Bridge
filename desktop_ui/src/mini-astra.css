@@ -82,6 +82,16 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-chip.ok{color:var(--a-ok)}
 .transfer-mini.mini-astra .mini-chip.warn{color:var(--a-accent)}
 
+.transfer-mini.mini-astra .mini-rate-limits{width:100%;min-width:0;padding:5px 10px 8px;border-radius:var(--a-r);background:var(--a-card);font-size:12px}
+.transfer-mini.mini-astra .mini-rate-limits-head,.transfer-mini.mini-astra .mini-rate-window>div{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.transfer-mini.mini-astra .mini-rate-limits-head .mini-icon{width:26px;height:26px;min-width:26px;min-height:26px;padding:0}
+.transfer-mini.mini-astra .mini-rate-limits-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,100px),1fr));gap:6px 12px}
+.transfer-mini.mini-astra .mini-rate-window{display:grid;gap:2px;min-width:0}
+.transfer-mini.mini-astra .mini-rate-limits small{font-size:11px;color:var(--a-muted)}
+.transfer-mini.mini-astra .mini-rate-window meter{display:block;width:100%;height:5px}
+.transfer-mini.mini-astra .mini-rate-window meter::-webkit-meter-bar{background:#3d4540;border:0}
+.transfer-mini.mini-astra .mini-rate-window meter::-webkit-meter-optimum-value{background:var(--a-accent)}
+
 .transfer-mini.mini-astra .mini-toggle-card{background:var(--a-card);border-radius:var(--a-r);padding:4px 6px;min-width:0;width:100%}
 .transfer-mini.mini-astra .mini-switch-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:40px;padding:6px 8px;border:0;border-radius:12px;background:transparent;color:var(--a-ink);font-weight:560}
 .transfer-mini.mini-astra .mini-switch-track{position:relative;display:block;width:40px;height:22px;border-radius:999px;background:#3d4540;flex:none;transition:background-color var(--a-toggle)}

@@ -6,6 +6,48 @@ import {PendingAction} from './PendingAction';
 
 type Page='home'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
+type CodexLimitWindow={
+ period:'primary'|'secondary';
+ remaining_percent:number|null;
+ duration_minutes:number|null;
+ resets_at:number|null;
+};
+
+function limitPeriod(minutes:number|null,period:CodexLimitWindow['period']){
+ if(!minutes)return period==='primary'?'Основной':'Дополнительный';
+ if(minutes%1440===0)return minutes/1440+' д';
+ if(minutes%60===0)return minutes/60+' ч';
+ return minutes+' мин';
+}
+
+function CodexLimits({view,pending,onRefresh}:{
+ view?:{windows:CodexLimitWindow[];refreshing:boolean};
+ pending:boolean;
+ onRefresh:()=>void;
+}){
+ return <section className="mini-rate-limits" aria-label="Лимиты Codex" aria-busy={!!view?.refreshing}>
+  <div className="mini-rate-limits-head">
+   <b>Лимиты Codex</b>
+   <button type="button" className="mini-icon" aria-label="Обновить лимиты Codex"
+    title="Обновить лимиты Codex" disabled={pending||view?.refreshing} onClick={onRefresh}>↻</button>
+  </div>
+  {view?.windows.length?<div className="mini-rate-limits-grid">
+   {view.windows.map(window=>{
+    const period=limitPeriod(window.duration_minutes,window.period);
+    const reset=window.resets_at===null?null:new Date(window.resets_at*1000);
+    const remaining=reset&&reset.getTime()<=Date.now()?null:window.remaining_percent;
+    return <div className="mini-rate-window" key={window.period}>
+     <div><b>{period}</b><span>{remaining===null?'Неизвестно':remaining.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%'}</span></div>
+     {remaining!==null&&<meter min={0} max={100} value={remaining} aria-label={period+' · осталось'}/>}
+     <small>{reset
+      ?<time dateTime={reset.toISOString()}>Сброс {reset.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</time>
+      :'Сброс неизвестен'}</small>
+    </div>;
+   })}
+  </div>:<small>{view?.refreshing?'Обновление…':'Неизвестно'}</small>}
+ </section>;
+}
+
 const PRESETS=[
  {alias:'Bridge',repo:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge'},
  {alias:'SubRipper',repo:'C:\\Dev\\DS\\YouTube_Translator'},
@@ -355,6 +397,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     <span className={'mini-chip '+(codexOk?'ok':'warn')}><i/>Codex {codexOk?'онлайн':'недоступен'}</span>
    </div>
    <p className="muted">Без target → {defaultAlias?(defaultAgent?.title||defaultAlias+' · не найден'):'Cursor'}</p>
+
+   <CodexLimits view={data?.codex_rate_limits} pending={pending||!data} onRefresh={()=>void act('refresh_codex_rate_limits')}/>
 
    <div className="mini-toggle-card" aria-label="Режимы">
     <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}

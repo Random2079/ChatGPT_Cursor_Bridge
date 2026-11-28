@@ -15,6 +15,29 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+test('Codex quota displays measured windows and manually refreshes to unknown',async()=>{
+ const reset=Math.floor(Date.now()/1000)+3600;
+ let windows=[
+  {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:reset},
+  {period:'secondary',remaining_percent:0,duration_minutes:10080,resets_at:reset},
+ ];
+ const call=vi.fn(async(method:string)=>{
+  if(method==='refresh_codex_rate_limits'){windows=[];return {};}
+  if(method==='list_multi_agent_history')return {items:[]};
+  return {...state(),codex_rate_limits:{windows,refreshing:false}};
+ });
+ render(<TransferMini call={call}/>);
+ const limits=within(screen.getByRole('region',{name:'Лимиты Codex'}));
+ expect(await limits.findByText('73%')).toBeTruthy();
+ expect(limits.getByText('0%')).toBeTruthy();
+ expect(limits.getByRole('meter',{name:'5 ч · осталось'}).getAttribute('value')).toBe('73');
+ expect(limits.getAllByText(/Сброс/)[0].getAttribute('datetime')).toBe(new Date(reset*1000).toISOString());
+ fireEvent.click(limits.getByRole('button',{name:'Обновить лимиты Codex'}));
+ await limits.findByText('Неизвестно');
+ expect(limits.queryAllByRole('meter')).toHaveLength(0);
+ expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits');
+});
+
 test('a pending GPT return is not shown as delivered',async()=>{
  const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'
   ?{items:[{task_id:'reply',status:'answered',delivery:'sent',gpt_return_status:'pending',title:'CLI answer'}]}

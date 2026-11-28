@@ -208,6 +208,13 @@ class DesktopService:
                         'Выберите тестовый проект и опишите цель.')
         self.closed = False
         self.connection = None
+        from cli_dispatcher.codex_rate_limits import CodexRateLimits
+        self.codex_rate_limits = None if self.is_fixture else CodexRateLimits()
+
+    def refresh_codex_rate_limits(self):
+        if self.codex_rate_limits is not None:
+            self.codex_rate_limits.refresh()
+        return {}
 
     def ensure_connection(self):
         with self.lock:
@@ -1532,7 +1539,10 @@ class DesktopService:
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
-        return executor.run(task, should_stop=should_stop)
+        try:
+            return executor.run(task, should_stop=should_stop)
+        finally:
+            self.refresh_codex_rate_limits()
 
     def _deliver_worker_task(self, task):
         """Run one targeted task through local Direct Worker or Ollama Worker AI."""
@@ -3605,7 +3615,13 @@ class DesktopApi:
         result=self._window_call('snapshot')
         if result.get('ok'):
             result['data']['connection_timing']=public_trace(getattr(self._service,'_connection_trace',None))
+            limits = getattr(self._service, 'codex_rate_limits', None)
+            if isinstance(self._service, DesktopService) and limits is not None:
+                result['data']['codex_rate_limits'] = limits.view()
         return result
+
+    def refresh_codex_rate_limits(self):
+        return self._call('refresh_codex_rate_limits')
 
     def hide_transfer_window(self):
         return self._window_call('hide')
