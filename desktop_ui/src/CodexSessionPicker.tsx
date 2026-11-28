@@ -84,7 +84,9 @@ export function CodexSessionPicker({agents,projects,call,disabled,onSelect,onCre
   {listed?.error&&<small role="status">{listed.error}</small>}
   {listed&&!listed.error&&!rows.length&&<small>Локальных сессий не найдено</small>}
   {row&&<>
-   <small className="muted">{row.title} · {row.cwd} · {lastActivity(row)}</small>
+   <strong className="mini-directory-title" title={row.title}>{row.title}</strong>
+   <small className="mini-directory-path" title={row.cwd}>{row.cwd}</small>
+   <small className="muted">{lastActivity(row)}</small>
    {row.writer!=='free'&&<small className="muted">{row.writer==='busy'?'Сессия открыта другим процессом':'Владелец записи не подтверждён'}</small>}
    {!row.project_matches&&<button type="button" disabled={disabled} onClick={()=>{
     if(matchingAgent){setProject(matchingAgent.alias);setChoice({alias:matchingAgent.alias,id:row.id});}

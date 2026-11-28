@@ -404,16 +404,38 @@ test('history is a separate page and expanding a row does not hide it',async()=>
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
 });
 
-test('resize handle asks backend to persist size',async()=>{
- const call=vi.fn(async(method:string)=>{
+test('secondary pages expand, keep one size between pages, and restore the compact Home',async()=>{
+ const call=vi.fn(async(method:string,..._args:any[])=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
-  return method==='get_transfer_window_state'?state():method==='resize_transfer_window'?{size:[400,500]}:{};
+  return method==='get_transfer_window_state'?state():{};
  });
  render(<TransferMini call={call}/>);
- const handle=await screen.findByLabelText('Изменить размер');
- fireEvent.pointerDown(handle,{clientX:10,clientY:10,buttons:1,pointerId:1});
- fireEvent.pointerMove(handle,{clientX:80,clientY:90,buttons:1,pointerId:1});
- await waitFor(()=>expect(call.mock.calls.some(c=>c[0]==='resize_transfer_window')).toBe(true));
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_transfer_window_expanded',true));
+ fireEvent.click(screen.getByRole('button',{name:/Подключения/}));
+ fireEvent.click(screen.getByRole('button',{name:'Назад'}));
+ fireEvent.click(screen.getByRole('button',{name:'Назад'}));
+ fireEvent.click(screen.getByRole('button',{name:'История'}));
+ await screen.findByText('История',{selector:'.mini-page-heading'});
+ fireEvent.click(screen.getByRole('button',{name:'Назад'}));
+ await waitFor(()=>expect(call.mock.calls.filter(([method])=>method==='set_transfer_window_expanded'))
+  .toEqual([['set_transfer_window_expanded',true],
+   ['set_transfer_window_expanded',false],['set_transfer_window_expanded',true],['set_transfer_window_expanded',false]]));
+});
+
+test('expanded right-docked resize persists the dragged size once on release',async()=>{
+ setView(680,680);
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{...state(),mini_side:'right'}:{};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ const handle=screen.getByLabelText('Изменить размер');
+ await waitFor(()=>expect(handle.classList.contains('mini-resize-left')).toBe(true));
+ fireEvent(handle,new MouseEvent('pointerdown',{bubbles:true,screenX:500,screenY:680}));
+ fireEvent(handle,new MouseEvent('pointerup',{bubbles:true,screenX:430,screenY:720}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('resize_transfer_window',750,720));
 });
 
 test('a large window shows the controls even when the snapshot still says collapsed',async()=>{

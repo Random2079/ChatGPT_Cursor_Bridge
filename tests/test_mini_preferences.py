@@ -26,6 +26,18 @@ def test_position_persistence_ignores_old_topmost_and_keeps_picker(tmp_path):
     host.open_chat_picker();assert shown==[1] and host.worker is None
 
 
+def test_expanded_size_is_independent_and_restored_after_restart(tmp_path):
+    prefs=tmp_path/'mini.json'
+    host=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)
+    host.resize_panel(365,610)
+    assert host.set_panel_expanded(True)['size']==[680,680]
+    assert host.resize_panel(740,755)['size']==[740,755]
+    assert host.set_panel_expanded(False)['size']==[365,610]
+    restarted=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)
+    assert restarted.size==(365,610)
+    assert restarted.set_panel_expanded(True)['size']==[740,755]
+
+
 def test_selected_chat_name_pin_target_loss_and_refresh_without_another_observer():
     state=dict(state='observing',cursor_transport='acp',selected_gpt_pin='main',confirmed_gpt_pin='main')
     service=SimpleNamespace(get_auto_transfer_live_state=lambda:dict(state),acp_pair=None,auto_transfer_live=None,
@@ -75,7 +87,7 @@ def test_production_drag_always_docks_and_saves_snapped_coordinates(tmp_path,mon
  host.window=Window();host.collapsed=False
  host.begin_drag()
  assert host.docked and host.side==side and host.position==position
- assert calls==[dict(position=rect[:2],side=side,size=(338,680),raise_window=False)]
+ assert calls==[dict(position=rect[:2],side=side,size=(338,680),expanded=False,raise_window=False)]
  assert json.loads(host.preferences.read_text())['position']==list(position)
  assert host.collapsed and host.mode=='hidden' and host.window.calls[-1]=='hide'
 

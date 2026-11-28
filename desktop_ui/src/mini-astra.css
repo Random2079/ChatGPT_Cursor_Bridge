@@ -34,6 +34,7 @@ body{-webkit-font-smoothing:antialiased}
  flex:1 1 auto;width:100%;min-height:0;min-width:0;overflow:auto;overflow-x:hidden;
  display:flex;flex-direction:column;gap:10px;animation:mini-page-in var(--a-page) ease;
 }
+.transfer-mini.mini-astra .mini-page>*{flex-shrink:0}
 .transfer-mini.mini-astra .mini-top{display:flex;align-items:center;gap:8px;flex:none;min-width:0;width:100%;min-height:32px;padding:0;margin:0;background:transparent;border:0}
 .transfer-mini.mini-astra .mini-brand{flex:1;min-width:0;display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:-.2px;user-select:none;cursor:move}
 .transfer-mini.mini-astra .mini-page-title{cursor:default;gap:6px;flex:0 0 auto}
@@ -123,6 +124,7 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-history-body{padding:0 12px 12px;display:flex;flex-direction:column;gap:8px;border-top:1px solid #3a403a}
 .transfer-mini.mini-astra .mini-block{display:flex;flex-direction:column;gap:4px;min-width:0}
 .transfer-mini.mini-astra .mini-block pre,.transfer-mini.mini-astra pre{max-height:120px;margin:0;padding:8px;font-size:12px;line-height:1.4;background:#1a1e1a;border-radius:10px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-family:"Cascadia Mono","Cascadia Code",Consolas,monospace}
+.transfer-mini.mini-astra .mini-page pre{max-height:none;overflow:visible}
 .transfer-mini.mini-astra .mini-tech{font-size:12px;color:var(--a-muted)}
 .transfer-mini.mini-astra .mini-chevron{color:var(--a-muted);flex:none}
 .transfer-mini.mini-astra .mini-card{position:relative;padding:12px;display:flex;flex-direction:column;gap:5px}
@@ -137,15 +139,20 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-session-picker{display:grid;gap:6px;min-width:0;margin-bottom:7px}
 .transfer-mini.mini-astra .mini-session-picker small{overflow-wrap:anywhere}
 .transfer-mini.mini-astra .mini-directory{display:grid;min-width:0;border:1px solid #3a403a;border-radius:10px;padding:7px 8px}
-.transfer-mini.mini-astra .mini-directory summary{cursor:pointer;font-size:13px;font-weight:650;overflow-wrap:anywhere}
-.transfer-mini.mini-astra .mini-directory summary small{display:block;margin-top:3px;color:var(--a-muted);font-weight:400}
+.transfer-mini.mini-astra .mini-directory summary{cursor:pointer;font-size:13px;font-weight:650}
+.transfer-mini.mini-astra .mini-directory summary .mini-directory-title{margin-top:3px}
 .transfer-mini.mini-astra .mini-directory input[type="search"]{margin:6px 0}
 .transfer-mini.mini-astra .mini-directory-filter{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--a-muted)}
 .transfer-mini.mini-astra .mini-directory-filter input{width:auto;margin:0;accent-color:var(--a-accent)}
-.transfer-mini.mini-astra .mini-directory-scroll{max-height:196px;overflow:auto;overscroll-behavior:contain;min-width:0;margin-top:5px}
+.transfer-mini.mini-astra .mini-directory-results{min-width:0;margin-top:5px}
 .transfer-mini.mini-astra .mini-directory-group{display:grid;gap:3px;margin-bottom:5px;min-width:0}
-.transfer-mini.mini-astra .mini-directory-folder{font-size:12px;color:var(--a-muted);overflow-wrap:anywhere}
-.transfer-mini.mini-astra .mini-directory-group button{width:100%;min-width:0;text-align:left;overflow-wrap:anywhere}
+.transfer-mini.mini-astra :is(.mini-session-picker,.mini-directory,.mini-directory-group){grid-template-columns:minmax(0,1fr)}
+.transfer-mini.mini-astra .mini-directory-folder{font-size:12px;color:var(--a-muted);min-width:0}
+.transfer-mini.mini-astra .mini-directory-title,.transfer-mini.mini-astra .mini-directory-path{
+ display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.transfer-mini.mini-astra .mini-directory-path{font-size:11.5px;color:var(--a-muted);font-weight:400}
+.transfer-mini.mini-astra .mini-directory-group button{display:block;width:100%;min-width:0;text-align:left;padding:7px 9px;background:var(--a-card);border-radius:8px}
 .transfer-mini.mini-astra .mini-directory-group button small{display:block;margin-top:2px;color:var(--a-muted)}
 .transfer-mini.mini-astra .mini-directory-group button[aria-pressed="true"]{outline:1px solid var(--a-accent);outline-offset:-1px}
 .transfer-mini.mini-astra .mini-settings-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;border:0;border-bottom:1px solid #3a403a;border-radius:0;background:transparent;text-align:left;color:inherit;min-width:0}
@@ -178,6 +185,7 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .primary{display:inline-flex;align-items:center;justify-content:center;background:var(--a-accent);border:0;color:#202320;border-radius:12px;font-weight:700;min-height:34px;padding:6px 13px}
 .transfer-mini.mini-astra .primary:hover:not(:disabled){filter:brightness(1.05)}
 .transfer-mini.mini-astra .mini-resize{position:absolute;right:2px;bottom:2px;width:14px;height:14px;cursor:nwse-resize;border-right:2px solid #5a635a;border-bottom:2px solid #5a635a;opacity:.55}
+.transfer-mini.mini-astra .mini-resize-left{right:auto;left:2px;cursor:nesw-resize;border-right:0;border-left:2px solid #5a635a}
 .transfer-mini.mini-astra .muted,.transfer-mini.mini-astra .mini-page>.muted{color:var(--a-muted)}
 .transfer-mini.mini-astra button{transition:background-color var(--a-hover),border-color var(--a-hover),color var(--a-hover),transform var(--a-press),filter var(--a-hover),opacity var(--a-hover)}
 .transfer-mini.mini-astra .cursor-chat-picker{display:flex;flex-direction:column;gap:4px;min-width:0;margin:8px 0}

@@ -3703,6 +3703,9 @@ class DesktopApi:
     def resize_transfer_window(self, width, height):
         return self._window_call('resize_panel', width, height)
 
+    def set_transfer_window_expanded(self, expanded):
+        return self._window_call('set_panel_expanded', expanded)
+
     def move_transfer_window(self, dx, dy):
         return self._window_call('move',dx,dy)
 

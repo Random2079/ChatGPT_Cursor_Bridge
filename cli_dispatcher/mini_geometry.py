@@ -1,7 +1,6 @@
 """Canonical DIP geometry for the Bridge mini overlay.
 
-One source for create / restore / resize / dock timer. Product range is 280–400
-wide; Home baseline height is 680. Never silently fall back to 330×420.
+Shared DIP sizes for the compact Home and expanded secondary pages.
 """
 from __future__ import annotations
 
@@ -12,21 +11,26 @@ MIN_HEIGHT = 320
 BASE_HEIGHT = 680
 MAX_HEIGHT = 900
 DEFAULT_SIZE = (BASE_WIDTH, BASE_HEIGHT)
+EXPANDED_SIZE = (680, BASE_HEIGHT)
+EXPANDED_MIN_WIDTH = 480
+EXPANDED_MAX_WIDTH = 1200
+EXPANDED_MAX_HEIGHT = 1200
 
 
-def clamp_size(width, height) -> tuple[int, int]:
+def clamp_size(width, height, *, expanded=False) -> tuple[int, int]:
     if type(width) is not int or type(height) is not int:
         raise ValueError('Неверный размер пульта')
-    return (
-        max(MIN_WIDTH, min(MAX_WIDTH, width)),
-        max(MIN_HEIGHT, min(MAX_HEIGHT, height)),
-    )
+    min_width, max_width = (EXPANDED_MIN_WIDTH, EXPANDED_MAX_WIDTH) if expanded else (MIN_WIDTH, MAX_WIDTH)
+    max_height = EXPANDED_MAX_HEIGHT if expanded else MAX_HEIGHT
+    return max(min_width, min(max_width, width)), max(MIN_HEIGHT, min(max_height, height))
 
 
-def parse_size(value, fallback=DEFAULT_SIZE) -> tuple[int, int]:
+def parse_size(value, fallback=None, *, expanded=False) -> tuple[int, int]:
+    if fallback is None:
+        fallback = EXPANDED_SIZE if expanded else DEFAULT_SIZE
     if isinstance(value, (list, tuple)) and len(value) == 2:
         try:
-            return clamp_size(int(value[0]), int(value[1]))
-        except (TypeError, ValueError):
+            return clamp_size(int(value[0]), int(value[1]), expanded=expanded)
+        except (TypeError, ValueError, OverflowError):
             pass
-    return clamp_size(int(fallback[0]), int(fallback[1]))
+    return clamp_size(int(fallback[0]), int(fallback[1]), expanded=expanded)

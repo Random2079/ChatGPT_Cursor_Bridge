@@ -4,7 +4,7 @@ import {cursorChatOptions} from './cursorChatOptions';
 import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
 import {CodexSessionPicker} from './CodexSessionPicker';
-import {SessionDirectory,testFolder} from './SessionDirectory';
+import {folderName,SessionDirectory,testFolder} from './SessionDirectory';
 
 type Page='home'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
@@ -183,7 +183,21 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const activeSince=useRef<number|null>(null);
  const [pendingAction,setPendingAction]=useState('');
  const [fitsPanel,setFitsPanel]=useState(()=>{const w=window.innerWidth,h=window.innerHeight;return w<1||h<1||(w>=100&&h>=70);});
- const resizeRef=useRef<{x:number,y:number,w:number,h:number}|null>(null);
+ const resizeRef=useRef<{x:number,y:number,w:number,h:number,direction:number}|null>(null);
+ const geometryQueue=useRef<Promise<void>>(Promise.resolve());
+ const requestedWide=useRef(false);
+ const wide=page!=='home';
+ function changeGeometry(method:string,...args:any[]){
+  geometryQueue.current=geometryQueue.current.then(async()=>{
+   const result=await call(method,...args);
+   if(mounted.current&&result?.size)setData((prev:any)=>prev?{...prev,mini_size:result.size}:prev);
+  }).catch(err=>{if(mounted.current)setError(String(err));});
+ }
+ useEffect(()=>{
+  if(requestedWide.current===wide)return;
+  requestedWide.current=wide;
+  changeGeometry('set_transfer_window_expanded',wide);
+ },[wide,call]);
 
  useEffect(()=>{const check=()=>{const w=window.innerWidth,h=window.innerHeight;setFitsPanel(w<1||h<1||(w>=100&&h>=70));};check();window.addEventListener('resize',check);const id=window.setInterval(check,200);return()=>{window.removeEventListener('resize',check);window.clearInterval(id);};},[]);
  useEffect(()=>{const onVis=()=>setHiddenDoc(document.hidden);document.addEventListener('visibilitychange',onVis);return()=>document.removeEventListener('visibilitychange',onVis);},[]);
@@ -289,6 +303,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const desktopCdpState=cursorOk?'доступен':desktopCdpRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
  const desktopCdpDetail=String(data?.cursor_recovery?.message||data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||desktopCdpRaw);
  const size=data?.mini_size||[338,560];
+ const gripOnLeft=data?.mini_side==='right';
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
  const lastDelivered=lastItem?.gpt_return_status
@@ -333,19 +348,15 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  function beginResize(e:React.PointerEvent){
   e.preventDefault();e.stopPropagation();
   (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-  resizeRef.current={x:e.clientX,y:e.clientY,w:Number(size[0])||338,h:Number(size[1])||520};
- }
- function moveResize(e:React.PointerEvent){
-  if(!resizeRef.current)return;
-  const nextW=Math.max(280,Math.min(400,resizeRef.current.w+(e.clientX-resizeRef.current.x)));
-  const nextH=Math.max(320,Math.min(900,resizeRef.current.h+(e.clientY-resizeRef.current.y)));
-  void call('resize_transfer_window',nextW,nextH).then(r=>{
-   if(mounted.current&&r)setData((prev:any)=>({...(prev||{}),mini_size:r.size||[nextW,nextH]}));
-  }).catch(()=>{});
+  resizeRef.current={x:e.screenX,y:e.screenY,w:window.innerWidth,h:window.innerHeight,direction:gripOnLeft?-1:1};
  }
  function endResize(e:React.PointerEvent){
+  const start=resizeRef.current;
   resizeRef.current=null;
-  try{(e.target as HTMLElement).releasePointerCapture?.(e.pointerId);}catch{/* ignore */}
+  if(e.type!=='pointerup'||!start)return;
+  const dx=(e.screenX-start.x)*start.direction,dy=e.screenY-start.y;
+  if(dx||dy)changeGeometry('resize_transfer_window',
+   dx?Math.round(start.w+dx):size[0],dy?Math.round(start.h+dy):size[1]);
  }
  function goHome(){setPage('home');setAdding(false);setMenuFor('');}
  function stopProp(e:React.SyntheticEvent){e.stopPropagation();}
@@ -557,7 +568,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       </div>
       <div className={'mini-dot '+statusClass(agent.status)}>{agent.busy?'Выполняет задачу':connected?'Подключён':(STATUS_LABEL[agent.status]||agent.status)}</div>
       <div className="mini-kv"><span>Источник</span><b>{String(agent.source||(agent.executor==='codex'?'codex':'desktop-cdp'))}{agent.unavailable_reason?` · ${agent.unavailable_reason}`:''}</b></div>
-      <div className="mini-kv"><span>Проект</span><b>{String(agent.repo||'').split(/[/\\]/).filter(Boolean).slice(-1)[0]||'—'}</b></div>
+      <div className="mini-card-project">
+       <b className="mini-directory-title" title={agent.repo}>{agent.repo?folderName(agent.repo):'—'}</b>
+       {agent.repo&&<small className="mini-directory-path" title={agent.repo}>{agent.repo}</small>}
+      </div>
       <div className="mini-kv"><span>{agent.executor==='codex'?'CLI':'Чат'}</span><b>{agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
       <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
       {menuFor===agent.alias&&<div className="mini-menu" role="menu">
@@ -686,7 +700,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-appearance'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <p className="muted">Размер: {size[0]}×{size[1]} · край: {data?.mini_placement||'—'} · целевой диапазон 280–400 CSS px</p>
+   <p className="muted">Сохранённый размер: {size[0]}×{size[1]} · край: {data?.mini_placement||'—'}</p>
    <p className="muted">Автоскрытие: курсор ушёл с панели → свернуть к краю. Клики внутри панели скрытие не запускают.</p>
    <button type="button" disabled={pending} onClick={()=>void act('hide_transfer_window')}>Скрыть пульт сейчас</button>
   </div>}
@@ -715,7 +729,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <span>Остановить</span>
   </button>
 
-  <div className="mini-resize" aria-label="Изменить размер" title="Потяните угол"
-   onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}/>
+  <div className={'mini-resize'+(gripOnLeft?' mini-resize-left':'')} aria-label="Изменить размер" title="Потяните угол"
+   onPointerDown={beginResize} onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={()=>{resizeRef.current=null;}}/>
  </main>;
 }

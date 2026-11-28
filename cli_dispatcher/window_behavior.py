@@ -65,10 +65,10 @@ def on_ui(window, action):
     else:physical()
 
 
-def dock_rect(area,position,side,scale,collapsed=False,size=None):
-    from cli_dispatcher.mini_geometry import DEFAULT_SIZE, parse_size
+def dock_rect(area,position,side,scale,collapsed=False,size=None,*,expanded=False):
+    from cli_dispatcher.mini_geometry import parse_size
     x,y=position or (area[0],area[1])
-    dip_w,dip_h=parse_size(size, DEFAULT_SIZE)
+    dip_w,dip_h=parse_size(size, expanded=expanded and not collapsed)
     w,h=int(dip_w*scale),int(dip_h*scale)
     if side=='top':y=area[1]
     elif side=='left':x=area[0]
@@ -130,15 +130,18 @@ def capture_position(window):
     return result[0]
 
 
-def place(window, *, position=None, tab_at=None, side=None, collapsed=False, attention=False, raise_window=True, handle_point=None, size=None):
+def place(window, *, position=None, tab_at=None, side=None, collapsed=False, attention=False, raise_window=True,
+          handle_point=None, size=None, expanded=False, show=True):
     def apply():
         import win32gui,win32con
         from cli_dispatcher.mini_native import independent
         form=window.native;hwnd=int(form.Handle.ToInt64())
         if win32gui.IsIconic(hwnd):
+            if not show:return
             from System.Windows.Forms import FormWindowState
             form.Hide();form.WindowState=FormWindowState.Normal
-        independent(window);scale=form._scale
+        if show:independent(window)
+        scale=form._scale
         current=win32gui.GetWindowRect(hwnd)
         pos=position or tab_at or current[:2]
         area=monitor(point=tab_at or pos)['Work']
@@ -146,15 +149,18 @@ def place(window, *, position=None, tab_at=None, side=None, collapsed=False, att
             pos=(tab_at[0]-int(165*scale),tab_at[1]) if side in (None,'top') else (tab_at[0],tab_at[1]-int(210*scale))
         effective_side=side or ('top' if tab_at is not None else None)
         is_tab=collapsed or tab_at is not None
-        rect=dock_rect(area,pos,effective_side,scale,is_tab,size=None if is_tab else size)
+        rect=dock_rect(area,pos,effective_side,scale,is_tab,size=None if is_tab else size,expanded=expanded)
         if is_tab and handle_point is not None:
             x,y,w,h=rect
             x=handle_point[0]-w//2 if effective_side=='top' else x
             y=handle_point[1]-h//2 if effective_side!='top' else y
             rect=fit_rect((x,y,w,h),area)
-        order=win32con.HWND_TOPMOST if is_tab and attention else win32con.HWND_NOTOPMOST
         from System.Drawing import Size
         form.MinimumSize=Size(1,1)
+        if not show:
+            win32gui.SetWindowPos(hwnd,0,*rect,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)
+            return
+        order=win32con.HWND_TOPMOST if is_tab and attention else win32con.HWND_NOTOPMOST
         win32gui.SetWindowPos(hwnd,order,*rect,win32con.SWP_NOACTIVATE)
         win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
         if not is_tab and raise_window:
@@ -237,9 +243,11 @@ class WindowBehavior:
                 hwnd=int(mini.native.Handle.ToInt64());area=monitor(hwnd=hwnd)['Work']
                 if not int(Control.MouseButtons):
                     r=win32gui.GetWindowRect(hwnd);rect=(r[0],r[1],r[2]-r[0],r[3]-r[1])
-                    fixed=dock_rect(area,rect[:2],host.side,mini.native._scale,size=getattr(host,'size',None)) if getattr(host,'docked',False) else fit_rect(rect,area)
+                    expanded=getattr(host,'expanded',False)
+                    anchor=(host.position or rect[:2]) if expanded else rect[:2]
+                    fixed=dock_rect(area,anchor,host.side,mini.native._scale,size=getattr(host,'size',None),expanded=expanded) if getattr(host,'docked',False) else fit_rect(rect,area)
                     if rect!=fixed:win32gui.SetWindowPos(hwnd,0,*fixed,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)
-                    host.remember_position(fixed[0],fixed[1])
+                    if not expanded:host.remember_position(fixed[0],fixed[1])
                     # No pointer → keep dock clamp, skip hover auto-hide (CDP unaffected).
                     if point is None:
                         if _is_cursor_pos_error(getattr(host,'window_error','')):

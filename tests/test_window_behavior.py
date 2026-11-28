@@ -64,6 +64,10 @@ def test_explicit_place_raises_normal_panel_without_focus_and_restores_hidden(mo
  assert events[-1]==('position',win32con.HWND_TOP,
      win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)
  assert all(e[2]&win32con.SWP_NOACTIVATE for e in events if isinstance(e,tuple) and e[0]=='position')
+ events.clear()
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:False)
+ module.place(SimpleNamespace(native=form),position=(224,224),expanded=True,show=False)
+ assert events==[('position',0,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)]
 
 
 @pytest.mark.parametrize('side',["top","left","right"])

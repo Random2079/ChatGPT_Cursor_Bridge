@@ -30,8 +30,10 @@ class TransferWindowHost:
         self.lifecycle=dict(created=0,loaded=0,opened=0,hidden=0)
         self.from_handle=False
         self.position=None;self.side='right';self.mode='hidden';self.docked=True;self.tab_point=None;self.tab_anchor=None;self.collapsed=True;self.chat_list={};self._chat_refresh=0.
-        from cli_dispatcher.mini_geometry import BASE_HEIGHT, DEFAULT_SIZE, parse_size
-        self.size=DEFAULT_SIZE
+        from cli_dispatcher.mini_geometry import BASE_HEIGHT, DEFAULT_SIZE, EXPANDED_SIZE, parse_size
+        self.compact_size=DEFAULT_SIZE
+        self.expanded_size=EXPANDED_SIZE
+        self.expanded=False
         if preferences and preferences.is_file():
             try:
                 prefs=json.loads(preferences.read_text(encoding='utf-8'))
@@ -40,9 +42,10 @@ class TransferWindowHost:
                 if isinstance(pos,list) and len(pos)==2 and all(type(v) is int and abs(v)<100000 for v in pos):self.position=tuple(pos)
                 size=prefs.get('size')
                 if isinstance(size,list) and len(size)==2 and all(type(v) is int for v in size):
-                    self.size=parse_size(size)
+                    self.compact_size=parse_size(size)
                     if prefs.get('layout_version') in (None, 1, 2):
-                        self.size=parse_size((self.size[0], max(self.size[1], BASE_HEIGHT)))
+                        self.compact_size=parse_size((self.compact_size[0], max(self.compact_size[1], BASE_HEIGHT)))
+                self.expanded_size=parse_size(prefs.get('expanded_size'),expanded=True)
                 self.side=prefs.get('side') if prefs.get('side') in ('top','left','right') else 'right'
                 self.mode=prefs.get('mode') if prefs.get('mode') in ('hidden','tab','panel') else 'hidden'
                 if self.mode=='tab':self.mode='hidden'  # Legacy persistent handle becomes edge-reveal.
@@ -93,7 +96,7 @@ class TransferWindowHost:
             self._window_event('opened')
             if getattr(self.window,'native',None) is not None:
                 from cli_dispatcher.window_behavior import place
-                place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size)
+                place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size,expanded=self.expanded)
                 self._remember_current()
             else:self.window.show()
         return dict(open=True)
@@ -150,7 +153,7 @@ class TransferWindowHost:
         from cli_dispatcher.window_behavior import capture_position,nearest_side,place
         rect,area,scale=capture_position(self.window)
         self.side=nearest_side(rect,area);self.docked=True
-        place(self.window,position=rect[:2],side=self.side,size=self.size,raise_window=False)
+        place(self.window,position=rect[:2],side=self.side,size=self.size,expanded=self.expanded,raise_window=False)
         # Save the snapped native coordinates, not the arbitrary drop point.
         snapped,_,_=capture_position(self.window)
         self.position=snapped[:2]
@@ -166,7 +169,7 @@ class TransferWindowHost:
         return False
 
     def _remember_current(self):
-        if self.window is not None and getattr(self.window,'native',None) is not None and not self.collapsed:
+        if self.window is not None and getattr(self.window,'native',None) is not None and not self.collapsed and not self.expanded:
             from cli_dispatcher.window_behavior import capture_position
             rect,_,_=capture_position(self.window);self.remember_position(rect[0],rect[1])
 
@@ -203,21 +206,37 @@ class TransferWindowHost:
             from cli_dispatcher.atomic_state import write_state
             write_state(self.preferences,json.dumps(dict(
                 layout_version=3,position=self.position,side=self.side,mode=self.mode,docked=self.docked,
-                size=list(self.size))))
+                size=list(self.compact_size),expanded_size=list(self.expanded_size))))
+
+    @property
+    def size(self):
+        return self.expanded_size if self.expanded else self.compact_size
+
+    def _apply_panel_size(self):
+        if self.window and not self.collapsed and getattr(self.window,'native',None) is not None:
+            from cli_dispatcher.window_behavior import place
+            place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size,
+                  expanded=self.expanded,show=False)
+
+    def set_panel_expanded(self, expanded):
+        if type(expanded) is not bool:raise ValueError('Неверный режим размера пульта')
+        with self.lock:
+            if self.expanded != expanded:
+                self.expanded=expanded
+                self._apply_panel_size()
+            return dict(size=list(self.size))
 
     def resize_panel(self, width, height):
         """Owner-driven DIP size. Does not arm send or touch journals."""
-        if type(width) is not int or type(height) is not int:
-            raise ValueError('Неверный размер пульта')
         from cli_dispatcher.mini_geometry import clamp_size
-        width,height=clamp_size(width,height)
         with self.lock:
-            self.size=(width,height)
-            self._save_preferences()
-            if self.window and not self.collapsed and getattr(self.window,'native',None) is not None:
-                from cli_dispatcher.window_behavior import place
-                place(self.window,position=self.position or self.tab_anchor,side=self.side,size=self.size,raise_window=False)
-        return dict(size=list(self.size))
+            size=clamp_size(width,height,expanded=self.expanded)
+            if size != self.size:
+                if self.expanded:self.expanded_size=size
+                else:self.compact_size=size
+                self._save_preferences()
+                self._apply_panel_size()
+            return dict(size=list(self.size))
 
     def snapshot(self):
         # Rendering either window never invokes the observer or creates a grant.

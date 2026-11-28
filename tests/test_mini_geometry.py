@@ -44,3 +44,11 @@ def test_dpi_scales_physical_pixels():
     _, _, w, h = dock_rect(area, (0, 0), 'left', 1.5, size=(338, 560))
     assert (w, h) == (int(338 * 1.5), int(560 * 1.5))
     assert MIN_WIDTH <= MAX_WIDTH
+
+
+def test_expanded_window_fits_monitor_at_high_dpi_without_changing_edge_handle():
+    area = (-1000, 40, 0, 690)
+    position = (-338, 150)
+    assert dock_rect(area, position, 'right', 1.5, expanded=True) == (-1000, 40, 1000, 650)
+    assert dock_rect(area, position, 'right', 1.5, True, expanded=True) == dock_rect(
+        area, position, 'right', 1.5, True)
