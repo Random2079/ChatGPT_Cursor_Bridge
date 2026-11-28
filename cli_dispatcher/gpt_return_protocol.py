@@ -1,0 +1,221 @@
+"""Bridge-owned request/commit/receipt protocol for GPT returns."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from cli_dispatcher import gpt_return_auth
+from cli_dispatcher.atomic_state import write_state
+from experiments.chrome_handoff.return_wire import AUTH_HEADER, MAX_FRAME, RETURN_PATH, endpoint_path
+
+_SOURCE_FIELDS = frozenset(('kind', 'chat_id', 'document_id', 'lease'))
+_OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
+_ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
+_TOKEN = re.compile(r'[0-9a-f]{64}')
+_OFFER_SECONDS = 30
+_SEND_SECONDS = 2
+_RECEIPT_SECONDS = 60
+
+
+def _denied(error):
+    return dict(ok=False, error=error)
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+class GptReturnProtocol:
+    def __init__(self, queue, config_path, *, clock=time.time):
+        self.queue = queue
+        self.config_path = Path(config_path)
+        self.clock = clock
+        self.owner = secrets.token_hex(16)
+        self.lock = threading.Lock()
+        self.offer = None
+        self.queue.expire_extension_attempts(self.owner, self.clock())
+
+    def handle(self, message):
+        if not isinstance(message, dict):
+            return _denied('invalid_return_request')
+        kind = message.get('kind')
+        fields = _SOURCE_FIELDS
+        if kind == 'return_commit':
+            fields = fields | _OFFER_FIELDS
+        elif kind == 'return_ack':
+            fields = fields | _OFFER_FIELDS | {'outcome', 'turn_id'}
+        elif kind != 'return_poll':
+            return _denied('invalid_return_request')
+        if (set(message) != fields or not _matches(_ID, message.get('chat_id'))
+                or not _matches(_ID, message.get('document_id'))
+                or not _matches(_TOKEN, message.get('lease'))):
+            return _denied('invalid_return_request')
+        if kind != 'return_poll' and (
+                not _matches(_ID, message.get('item_id'))
+                or not _matches(_ID, message.get('binding_id'))
+                or not _matches(_TOKEN, message.get('grant'))
+                or not _matches(_TOKEN, message.get('payload_sha256'))):
+            return _denied('invalid_return_request')
+        if kind == 'return_ack':
+            outcome, turn_id = message['outcome'], message['turn_id']
+            if outcome not in ('sent', 'uncertain', 'not_attempted') or (
+                    not _matches(_ID, turn_id) if outcome == 'sent' else turn_id != ''):
+                return _denied('invalid_return_receipt')
+        try:
+            with self.lock, self._bound_source(message) as binding:
+                if not binding:
+                    return _denied('return_source_unverified')
+                now = self.clock()
+                self.queue.expire_extension_attempts(self.owner, now)
+                source = dict(pin=message['chat_id'], binding_id=binding,
+                              document_id=message['document_id'], lease_sha256=_digest(message['lease']))
+                if kind == 'return_ack':
+                    return self._ack(message, source)
+                # The auth lock covers the durable commit, so STOP can revoke all
+                # uncommitted grants and re-arming cannot revive an old offer.
+                with gpt_return_auth.extension_authorization() as generation:
+                    if generation is None:
+                        return _denied('return_disarmed')
+                    if kind == 'return_poll':
+                        return self._poll(source, generation, now)
+                    return self._commit(message, source, generation, now)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            return _denied('return_state_unavailable')
+
+    @contextmanager
+    def _bound_source(self, message):
+        initial = json.loads(self.config_path.read_text(encoding='utf-8'))
+        path = Path(initial['inbox']).resolve()
+        conn = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=3)
+        try:
+            # Same lock as Native Messaging hello, stop and rebind. Read config
+            # after acquiring it so an in-progress rebind cannot issue a grant.
+            conn.execute('BEGIN IMMEDIATE')
+            config = json.loads(self.config_path.read_text(encoding='utf-8'))
+            binding_id = config.get('binding_id')
+            lease = conn.execute('SELECT pin, doc, lease FROM source WHERE id=1').fetchone()
+            if (initial['inbox'] != config['inbox'] or not _matches(_ID, binding_id)
+                    or config.get('pin') != message['chat_id'] or not lease
+                    or lease[:2] != (message['chat_id'], message['document_id'])
+                    or not isinstance(lease[2], str) or not hmac.compare_digest(lease[2], message['lease'])
+                    or ('binding_id' in message and message['binding_id'] != binding_id)):
+                yield None
+            else:
+                yield binding_id
+        finally:
+            conn.close()
+
+    def _poll(self, source, generation, now):
+        if any(item.get('status') == 'sending' for item in self.queue.snapshot()['items']):
+            return dict(ok=True, offer=None)
+        item = next((item for item in self.queue.ready_items()
+                     if item.get('gpt_binding') == source['binding_id']), None)
+        if item is None:
+            return dict(ok=True, offer=None)
+        identity = dict(source, item_id=item['item_id'], payload_sha256=_digest(item['payload']),
+                        generation=generation)
+        if (self.offer is None or self.offer['identity'] != identity
+                or now >= self.offer['deadline']):
+            self.offer = dict(identity=identity, grant=secrets.token_hex(32), deadline=now + _OFFER_SECONDS)
+        result = dict(ok=True, offer=dict(item_id=item['item_id'], binding_id=source['binding_id'],
+                      payload=item['payload'], payload_sha256=identity['payload_sha256'],
+                      grant=self.offer['grant']))
+        if len(json.dumps(result).encode('utf-8')) > MAX_FRAME:
+            return _denied('return_payload_too_large')
+        return result
+
+    def _commit(self, message, source, generation, now):
+        offer = self.offer
+        identity = dict(source, item_id=message['item_id'], payload_sha256=message['payload_sha256'],
+                        generation=generation)
+        if (offer is None or offer['identity'] != identity or now >= offer['deadline']
+                or not hmac.compare_digest(offer['grant'], message['grant'])):
+            return _denied('return_grant_invalid')
+        deadline = now + _SEND_SECONDS
+        attempt = dict(identity, owner=self.owner, grant=offer['grant'],
+                       receipt_deadline=now + _RECEIPT_SECONDS)
+        if not self.queue.begin_extension_attempt(message['item_id'], attempt):
+            return _denied('return_attempt_already_committed_or_unavailable')
+        self.offer = None
+        return dict(ok=True, committed=True, item_id=message['item_id'],
+                    send_before_ms=int(deadline * 1000))
+
+    def _ack(self, message, source):
+        identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
+        if not self.queue.finish_extension_attempt(message['item_id'], identity,
+                                                   message['outcome'], message['turn_id']):
+            return _denied('return_receipt_conflict')
+        return dict(ok=True, recorded=True)
+
+
+@contextmanager
+def extension_return_endpoint(protocol):
+    """Explicit Bridge-owned lifetime. Native-host requests cannot start it."""
+    key = secrets.token_hex(32)
+    requests = threading.Lock()
+    closing = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(6)
+            super().setup()
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            supplied = self.headers.get(AUTH_HEADER, '')
+            if self.path != RETURN_PATH or not supplied.isascii() or not hmac.compare_digest(supplied, key):
+                self.send_error(403)
+                return
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= MAX_FRAME:
+                    raise ValueError('invalid_length')
+                message = json.loads(self.rfile.read(size))
+            except (OSError, ValueError):
+                self.send_error(400)
+                return
+            with requests:
+                reply = _denied('return_connection_lost') if closing.is_set() else protocol.handle(message)
+            result = json.dumps(reply).encode('utf-8')
+            try:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(result)))
+                self.end_headers()
+                self.wfile.write(result)
+            except OSError:
+                pass  # A committed attempt remains durable if the response was lost.
+
+    discovery = endpoint_path(protocol.config_path)
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        write_state(discovery, json.dumps(dict(port=server.server_port, key=key)))
+        thread = threading.Thread(target=server.serve_forever, name='bridge-return-endpoint', daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            closing.set()
+            with requests:
+                pass  # Finish the one handler that already entered the owner.
+            server.shutdown()
+            thread.join()
+            try:
+                if json.loads(discovery.read_text(encoding='utf-8')).get('key') == key:
+                    discovery.unlink()
+            except (OSError, ValueError):
+                pass

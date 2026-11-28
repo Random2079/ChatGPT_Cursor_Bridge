@@ -18,6 +18,7 @@ from cli_dispatcher.atomic_state import write_state
 
 RESULT_OPEN = '<<<BRIDGE_RESULT>>>'
 RESULT_CLOSE = '<<<END_BRIDGE_RESULT>>>'
+_READY_TO_RETURN = ('pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')
 _CURSOR_OPEN = '<<<CURSOR_TASK>>>'
 _CURSOR_CLOSE = '<<<END_CURSOR_TASK>>>'
 
@@ -139,8 +140,7 @@ class GptReturnQueue:
             return dict(
                 expects=list(self._data['expects']),
                 items=list(self._data['items']),
-                pending=sum(1 for item in self._data['items'] if item.get('status') in (
-                    'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')),
+                pending=sum(1 for item in self._data['items'] if item.get('status') in _READY_TO_RETURN),
                 sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
             )
 
@@ -216,8 +216,69 @@ class GptReturnQueue:
     def ready_items(self) -> list[dict]:
         with self._lock:
             return [dict(item) for item in self._data['items']
-                    if item.get('status') in (
-                        'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')]
+                    if item.get('status') in _READY_TO_RETURN]
+
+    def _save_extension_changes(self, updates):
+        previous = self._data
+        candidate = dict(previous, **updates)
+        self._data = candidate
+        try:
+            self._save()
+        except Exception:
+            self._data = previous
+            raise
+
+    def begin_extension_attempt(self, item_id, attempt) -> bool:
+        """Persist the sole possible submit for this result before granting Send."""
+        with self._lock:
+            items = list(self._data['items'])
+            if any(item.get('status') == 'sending' for item in items):
+                return False
+            for index, item in enumerate(items):
+                if (item.get('item_id') == item_id and item.get('gpt_binding') == attempt['binding_id']
+                        and item.get('status') in _READY_TO_RETURN
+                        and not item.get('extension_attempt')
+                        and item.get('digest') not in self._data['sent_digests']):
+                    items[index] = dict(item, status='sending', detail='extension_attempt_committed',
+                                        extension_attempt=attempt, updated_at=time.time())
+                    self._save_extension_changes(dict(items=items))
+                    return True
+            return False
+
+    def finish_extension_attempt(self, item_id, identity, outcome, turn_id='') -> bool:
+        with self._lock:
+            items = list(self._data['items'])
+            for index, item in enumerate(items):
+                attempt = item.get('extension_attempt') or {}
+                if item.get('item_id') != item_id or not all(attempt.get(k) == v for k, v in identity.items()):
+                    continue
+                receipt = attempt.get('receipt')
+                if receipt is not None:
+                    return receipt == [outcome, turn_id]
+                if item.get('status') not in ('sending', 'uncertain'):
+                    return False
+                items[index] = dict(item, status=outcome, detail='extension_receipt', updated_at=time.time(),
+                                    extension_attempt=dict(attempt, receipt=[outcome, turn_id]))
+                digests = self._data['sent_digests']
+                if outcome == 'sent' and item.get('digest') and item['digest'] not in digests:
+                    digests = ([item['digest']] + digests)[:500]
+                self._save_extension_changes(dict(items=items, sent_digests=digests))
+                return True
+            return False
+
+    def expire_extension_attempts(self, owner, now):
+        with self._lock:
+            items = list(self._data['items'])
+            changed = False
+            for index, item in enumerate(items):
+                attempt = item.get('extension_attempt')
+                if (item.get('status') == 'sending' and attempt
+                        and (attempt['owner'] != owner or now >= attempt['receipt_deadline'])):
+                    items[index] = dict(item, status='uncertain', detail='extension_receipt_missing',
+                                        updated_at=now)
+                    changed = True
+            if changed:
+                self._save_extension_changes(dict(items=items))
 
     def mark(self, item_id: str, status: str, detail: str = '') -> dict | None:
         with self._lock:
@@ -241,7 +302,7 @@ class GptReturnQueue:
             for item in self._data['items']:
                 if item.get('status') in (
                         'pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy', 'sending'):
-                    item['status'] = 'cancelled'
+                    item['status'] = 'uncertain' if item.get('extension_attempt') else 'cancelled'
                     item['detail'] = detail
                     item['updated_at'] = time.time()
             self._save()

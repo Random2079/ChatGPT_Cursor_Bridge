@@ -1,4 +1,4 @@
-"""Chrome stdio host: bounded capture only. It cannot arm or call Cursor."""
+"""Chrome stdio host: bounded capture and relay for the Bridge return owner."""
 import json
 import os
 from pathlib import Path
@@ -9,8 +9,7 @@ from uuid import UUID, uuid4
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from native_store import NativeStore
-
-MAX_FRAME=128000
+from return_wire import MAX_FRAME, RETURN_KINDS, relay
 
 
 def read_message(stream):
@@ -68,6 +67,8 @@ def serve(config,origin,source,target,config_path=None):
                 config = rebind(config, config_path, store, message)
                 store.pin = config['pin']
                 result = dict(ok=True, pin=store.pin)
+            elif isinstance(message, dict) and isinstance(message.get('kind'), str) and message['kind'] in RETURN_KINDS:
+                result = relay(config_path, message) if config_path is not None else dict(ok=False, error='return_unavailable')
             else:
                 result=store.receive(message)
         except (ValueError,TypeError,UnicodeError) as error:
