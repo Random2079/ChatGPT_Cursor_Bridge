@@ -73,8 +73,19 @@
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }
-        this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
         const markerOk=addressedBody(r.text)!==null;
+        if(!markerOk) {
+          // ChatGPT can flip a turn to complete before the closing fence is mounted.
+          // Tombstoning that snapshot as marker_missing permanently dropped the later END.
+          const sample=String(r.text||'');
+          const opens=sample.split(CURSOR_TASK_START).length-1;
+          const closes=sample.split(CURSOR_TASK_END).length-1;
+          if(opens===1 && closes===0) {
+            note('marker_incomplete',{id:r.id,prefix:prefix(r.text)});
+            continue;
+          }
+        }
+        this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
         if(this.anchor && this.anchor!==r.id && markerOk) {
           note('emitted',{id:r.id});
           events.push({chat_id:this.pin,response_id:r.id,text:r.text,complete:true,

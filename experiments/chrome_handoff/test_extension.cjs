@@ -207,7 +207,36 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(t.update(snap([old,row('n','complete','@cursor\nB')]),600).length,1);
 }
 {
- // CURSOR_TASK block answer streams then completes -> emits one command (full text).
+ 
+// Early complete without END must not tombstone; later END still emits once.
+{
+  const pin='6b0a920f-2028-83ed-9bb6-f030da887f6e';
+  const tracker=new (require('./extension/core.js').Tracker)(pin);
+  const row=(id,state,text)=>({id,role:'assistant',state,text});
+  const snap=rows=>({ok:true,pin,rows,busy:false,atLatest:true});
+  const early='<<<CURSOR_TASK>>>\ntarget: Codex\nНе изменяй файлы и не запускай команды. Ответь ровно одной строкой:\nBRIDGE_M2_CODEX_FINAL_8F31C2';
+  const full=early+'\n<<<END_CURSOR_TASK>>>';
+  tracker.seed(snap([row('anchor','complete','baseline')]));
+  let now=1000;
+  assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','in_progress',early)]),now),[]);
+  now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',early)]),now),[]);
+  now+=400; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',early)]),now),[]);
+  assert.equal(tracker.lastNote.reason,'marker_incomplete');
+  assert.equal(tracker.seen.has('x'),false);
+  now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full)]),now),[]);
+  now+=400; const got=tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full)]),now);
+  assert.equal(got.length,1);
+  assert.match(got[0].text,/BRIDGE_M2_CODEX_FINAL_8F31C2/);
+  assert.equal(tracker.seen.has('x'),true);
+  // Ordinary non-command complete still seals once and never re-emits.
+  now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','in_progress','просто текст')]),now),[]);
+  now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','complete','просто текст')]),now),[]);
+  now+=400; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','complete','просто текст')]),now),[]);
+  assert.equal(tracker.lastNote.reason,'marker_missing');
+  assert.equal(tracker.seen.has('y'),true);
+}
+
+// CURSOR_TASK block answer streams then completes -> emits one command (full text).
  const block='Вот план.\n<<<CURSOR_TASK>>>\nСделай рефактор\n<<<END_CURSOR_TASK>>>\nГотово.';
  const t=new Tracker(pin);t.seed(snap([old]));
  t.update(snap([old,row('n','in_progress',block)],true),0);

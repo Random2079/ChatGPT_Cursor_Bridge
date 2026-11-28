@@ -233,6 +233,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         no_streaming_seen:'ответ не прошёл стриминг на глазах расширения (старый или подгруженный из истории)',
         is_baseline_anchor:'это последнее сообщение на момент старта наблюдения — не новая команда',
         marker_missing:'нет маркера @cursor / <<<CURSOR_TASK>>>',
+        marker_incomplete:'блок <<<CURSOR_TASK>>> ещё без <<<END_CURSOR_TASK>>>',
         anchor_unset:'базовая точка наблюдения не задана',
         snapshot_unproven:'снимок DOM не подтверждён',
         emitted:'команда распознана и передана в Bridge'
