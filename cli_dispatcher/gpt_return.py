@@ -268,7 +268,7 @@ class GptReturnQueue:
             self._data = previous
             raise
 
-    def reserve_extension_insert(self, item_id, identity) -> bool:
+    def reserve_extension_insert(self, item_id, identity, timings) -> bool:
         """Remove the result from polling before the document can touch its composer."""
         with self._lock:
             items = list(self._data['items'])
@@ -277,12 +277,12 @@ class GptReturnQueue:
                         and item.get('status') in _READY_TO_RETURN and not item.get('extension_attempt')
                         and item.get('digest') not in self._data['sent_digests']):
                     items[index] = dict(item, status='not_attempted', detail='insert_outcome_unreported',
-                                        extension_insert=identity, updated_at=time.time())
+                                        extension_insert=identity, extension_timing_ms=timings, updated_at=time.time())
                     self._save_extension_changes(dict(items=items))
                     return True
             return False
 
-    def note_extension_failure(self, item_id, identity, reason) -> bool:
+    def note_extension_failure(self, item_id, identity, reason, timings) -> bool:
         with self._lock:
             items = list(self._data['items'])
             for index, item in enumerate(items):
@@ -291,12 +291,13 @@ class GptReturnQueue:
                     continue
                 if item.get('status') in ('not_attempted', 'sending', 'uncertain') and not (
                         item.get('extension_attempt') or {}).get('receipt'):
-                    items[index] = dict(item, detail=reason, updated_at=time.time())
+                    items[index] = dict(item, detail=reason, updated_at=time.time(),
+                                        extension_timing_ms={**item.get('extension_timing_ms', {}), **timings})
                     self._save_extension_changes(dict(items=items))
                     return True
             return False
 
-    def begin_extension_attempt(self, item_id, attempt) -> bool:
+    def begin_extension_attempt(self, item_id, attempt, timings) -> bool:
         """Persist the sole possible submit for this result before granting Send."""
         with self._lock:
             items = list(self._data['items'])
@@ -309,7 +310,8 @@ class GptReturnQueue:
                         and item.get('status') == 'not_attempted' and item.get('detail') == 'insert_outcome_unreported'
                         and item.get('digest') not in self._data['sent_digests']):
                     items[index] = dict(item, status='sending', detail='extension_attempt_committed',
-                                        extension_attempt=attempt, updated_at=time.time())
+                                        extension_attempt=attempt, updated_at=time.time(),
+                                        extension_timing_ms={**item.get('extension_timing_ms', {}), **timings})
                     self._save_extension_changes(dict(items=items))
                     return True
             return False

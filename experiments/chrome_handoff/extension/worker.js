@@ -55,6 +55,8 @@ async function relayReturn(message,sender){
         grant:message.grant,payload_sha256:message.payload_sha256});
     }
     if(message.kind==='return_ack') Object.assign(request,{outcome:message.outcome,turn_id:message.turn_id});
+    if(Number.isSafeInteger(message.insert_at_ms) && ['return_commit','return_fail'].includes(message.kind))
+      request.insert_at_ms=message.insert_at_ms;
     if(message.reason!==undefined && ['return_fail','return_ack'].includes(message.kind)) request.reason=message.reason;
     const result=await native(request).catch(error=>{
       console.debug('Bridge return native',message.kind,'native_message_failed');

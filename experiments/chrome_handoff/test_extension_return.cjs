@@ -291,7 +291,7 @@ async function connectedDocumentTest(){
   bridge.setNative(async msg=>{
     if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
     if(msg.kind==='return_poll') return {ok:true,offer:committed?null:offer};
-    if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id};
+    if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id,record_insert_time:true};
     if(msg.kind==='return_commit'){
       committed=true;
       return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
@@ -314,6 +314,7 @@ async function connectedDocumentTest(){
     assert.equal(receipt.binding_id,scope.binding_id);
     assert.equal(receipt.turn_id,'new-user');
     assert.equal(receipt.outcome,'sent');
+    assert.ok(Number.isSafeInteger(bridge.calls.find(msg=>msg.kind==='return_commit').insert_at_ms));
     assert.equal(page.clicks,1);
     assert.equal(bridge.calls.filter(m=>m.kind==='candidate').length,0);
   } finally {

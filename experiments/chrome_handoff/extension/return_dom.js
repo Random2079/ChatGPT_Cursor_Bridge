@@ -142,11 +142,11 @@
       if(running || !active || !scope.binding_id || !scope.document_id) return;
       running=true;
       const token=revision, edits=trustedEdit;
-      let identity, prepared=false, phase='prepare';
+      let identity, insertTiming={}, prepared=false, phase='prepare';
       const fail=async reason=>{
         trace('held',reason);
         try {
-          if(prepared && pinOf(location.href)===scope.pin) await call('return_fail',{...identity,reason});
+          if(prepared && pinOf(location.href)===scope.pin) await call('return_fail',{...identity,...insertTiming,reason});
         } catch (_) {
           // The durable reservation still prevents another insertion.
         }
@@ -192,6 +192,7 @@
         const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
           revision:token,edits,initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
         setComposer(op.composer,op.payload);
+        if(reservation.record_insert_time===true) insertTiming={insert_at_ms:now()};
         phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
         await sleep(limits.stepMs);
@@ -203,7 +204,7 @@
         }
         if(!checked.button) return await fail('preflight_'+checked.reason);
         phase='permit';
-        const permit=await call('return_commit',identity);
+        const permit=await call('return_commit',{...identity,...insertTiming});
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
         if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
            !sameScope(permit.scope,scope)) return await fail('permit_'+(permit?.error||'reply_unusable'));

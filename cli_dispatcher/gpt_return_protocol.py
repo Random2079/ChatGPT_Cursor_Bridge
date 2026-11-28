@@ -66,6 +66,8 @@ class GptReturnProtocol:
             fields = fields | _OFFER_FIELDS
             if kind == 'return_fail':
                 fields = fields | {'reason'}
+            if kind in ('return_commit', 'return_fail') and 'insert_at_ms' in message:
+                fields = fields | {'insert_at_ms'}
         elif kind == 'return_ack':
             fields = fields | _OFFER_FIELDS | {'outcome', 'turn_id'}
             if 'reason' in message:
@@ -94,6 +96,9 @@ class GptReturnProtocol:
                 if not binding:
                     return _denied('return_source_unverified')
                 now = self.clock()
+                insert_at_ms = message.get('insert_at_ms')
+                timings = ({'insert': insert_at_ms} if type(insert_at_ms) is int
+                           and 0 < insert_at_ms <= 9_007_199_254_740_991 else {})
                 self.queue.expire_extension_attempts(self.owner, now)
                 source = dict(pin=message['chat_id'], binding_id=binding,
                               document_id=message['document_id'], lease_sha256=_digest(message['lease']))
@@ -101,7 +106,7 @@ class GptReturnProtocol:
                     return self._ack(message, source)
                 if kind == 'return_fail':
                     identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
-                    if self.queue.note_extension_failure(message['item_id'], identity, message['reason']):
+                    if self.queue.note_extension_failure(message['item_id'], identity, message['reason'], timings):
                         return dict(ok=True, recorded=True)
                     return _denied('return_insert_conflict')
                 # The auth lock covers the durable commit, so STOP can revoke all
@@ -122,10 +127,11 @@ class GptReturnProtocol:
                     if now >= offer['deadline']:
                         return _denied('return_grant_expired')
                     if kind == 'return_prepare':
-                        if not self.queue.reserve_extension_insert(message['item_id'], identity):
+                        timings = dict(poll=offer['poll_at_ms'], return_prepare=int(now * 1000))
+                        if not self.queue.reserve_extension_insert(message['item_id'], identity, timings):
                             return _denied('return_insert_already_reserved_or_unavailable')
-                        return dict(ok=True, prepared=True, item_id=message['item_id'])
-                    result = self._commit(message, identity, now)
+                        return dict(ok=True, prepared=True, item_id=message['item_id'], record_insert_time=True)
+                    result = self._commit(message, identity, now, timings)
                     if result.get('committed') and release_commit is not None:
                         # Order the wire reply itself against STOP and rebind.
                         release_commit(result)
@@ -174,13 +180,15 @@ class GptReturnProtocol:
                       grant=self.offer['grant']))
         if len(json.dumps(result).encode('utf-8')) > MAX_FRAME:
             return _denied('return_payload_too_large')
+        self.offer['poll_at_ms'] = int(now * 1000)
         return result
 
-    def _commit(self, message, identity, now):
+    def _commit(self, message, identity, now, timings):
         deadline = now + _SEND_SECONDS
         receipt_deadline = now + _RECEIPT_SECONDS
         attempt = dict(identity, owner=self.owner, receipt_deadline=receipt_deadline)
-        if not self.queue.begin_extension_attempt(message['item_id'], attempt):
+        timings = dict(timings, return_commit=int(now * 1000))
+        if not self.queue.begin_extension_attempt(message['item_id'], attempt, timings):
             return _denied('return_attempt_already_committed_or_unavailable')
         self.offer = None
         return dict(ok=True, committed=True, item_id=message['item_id'],
