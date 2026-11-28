@@ -16,7 +16,12 @@
     // Answer even after a hard stop, so a dead document is the only reason to inject again.
     if(message.kind==='ping') reply({ok:true});
     if(message.kind==='stop') stop();
-    if(!closed && returner && globalThis.BridgeHandoffReturn.sameScope(message.scope,returnScope)){
+    const canReturn=!closed && returner && globalThis.BridgeHandoffReturn.sameScope(message.scope,returnScope);
+    if(message.kind==='return_tick' && (!canReturn || !seeded)){
+      console.debug('Bridge return document','return_tick',closed?'observer_closed':
+        !returner?'return_scope_missing':!canReturn?'return_scope_changed':'baseline_not_seeded');
+    }
+    if(canReturn){
       if(message.kind==='return_cancel') returner.cancel();
       if(message.kind==='return_tick' && seeded){returner.run();reply({ok:true});}
     }

@@ -4,6 +4,7 @@
   const timing={readyMs:1500,ackMs:5000,stepMs:100};
   const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
   const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
   function visible(node){
     if(!node.isConnected || !node.getClientRects().length || node.closest('[aria-hidden="true"],[inert]')) return false;
     for(let parent=node;parent;parent=parent.parentElement){
@@ -43,18 +44,18 @@
     el.dispatchEvent(new InputEvent('input',{bubbles:true,data:payload,inputType:'insertText'}));
   }
 
-  function surface(scope){
-    if(pinOf(location.href)!==scope.pin) return null;
+  function surface(scope,blocked=()=>{}){
+    if(pinOf(location.href)!==scope.pin) { blocked('pin_changed'); return null; }
     const shot=snapshot(document,location.href,{includeDom:true});
-    if(!shot.ok || shot.pin!==scope.pin) return null;
+    if(!shot.ok || shot.pin!==scope.pin) { blocked(shot.reason||'pin_changed'); return null; }
     const composer=shot.composer, root=scopeOf(composer);
     if(!root || root===document.body || !visible(root) || composer.disabled || composer.readOnly ||
-       composer.getAttribute('contenteditable')==='false') return null;
+       composer.getAttribute('contenteditable')==='false') { blocked('composer_root_unavailable'); return null; }
     const editorMain=composer.closest('main');
-    if(editorMain && editorMain!==shot.main) return null;
+    if(editorMain && editorMain!==shot.main) { blocked('composer_outside_chat'); return null; }
     for(const attr of ['data-chatgpt-conversation-selection-target','data-chatgpt-selection-conversation-id']){
       const owner=composer.closest('['+attr+']');
-      if(owner && owner.getAttribute(attr)!==scope.pin) return null;
+      if(owner && owner.getAttribute(attr)!==scope.pin) { blocked('composer_owner_changed'); return null; }
     }
     return {...shot,root};
   }
@@ -128,21 +129,29 @@
       running=true;
       const token=revision, edits=trustedEdit;
       try {
-        const before=surface(scope);
-        if(!idle(before) || !empty(before.composer) || composing) return;
+        const before=surface(scope,reason=>trace('before_poll',reason));
+        if(!before) return;
+        if(before.busy) return trace('before_poll','streaming');
+        if(!before.atLatest) return trace('before_poll','not_at_latest');
+        if(before.rows.at(-1)?.role!=='assistant' || before.rows.at(-1).state!=='complete')
+          return trace('before_poll','latest_assistant_not_complete');
+        if(!idle(before)) return trace('before_poll','composer_blocker');
+        if(!empty(before.composer) || composing) return trace('before_poll','draft_or_composition');
         const reply=await call('return_poll');
         const offer=reply?.offer;
-        if(!reply?.ok || !sameScope(reply.scope,scope) || offer?.binding_id!==scope.binding_id ||
+        if(!reply?.ok || !offer) return trace('return_poll',reply?.error||'no_offer');
+        if(!sameScope(reply.scope,scope) || offer.binding_id!==scope.binding_id ||
            typeof offer.payload!=='string' || !offer.payload ||
            typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
            typeof offer.grant!=='string' || !/^[0-9a-f]{64}$/.test(offer.grant) ||
-           spent.has(offer.item_id)) return;
+           spent.has(offer.item_id)) return trace('return_poll','offer_unusable');
         const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(offer.payload)))]
           .map(byte=>byte.toString(16).padStart(2,'0')).join('');
-        if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing) return;
+        if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing)
+          return trace('after_poll','payload_scope_or_edit_changed');
         const confirm=surface(scope);
         if(!sameEditor(confirm,before) || !idle(confirm) || !empty(confirm.composer) ||
-           !sameRows(before.rows,confirm.rows)) return;
+           !sameRows(before.rows,confirm.rows)) return trace('before_insert','composer_or_thread_changed');
         const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
           revision:token,edits,initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
         setComposer(op.composer,op.payload);
@@ -154,12 +163,13 @@
           await sleep(limits.stepMs);
           button=check(op);
         }
-        if(!button) return;
+        if(!button) return trace('before_commit','composer_or_send_button_not_proven');
         const identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
         // The Bridge persists the attempt before it answers. A lost answer is never retried.
         spent.add(offer.item_id);
         if(spent.size>128) spent.delete(spent.values().next().value);
         const permit=await call('return_commit',identity);
+        trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
         if(permit?.ok===false && ['return_grant_invalid','return_disarmed','return_bridge_busy'].includes(permit.error)){
           // The owner explicitly refused this commit. Only a fresh offer may be tried.
           spent.delete(offer.item_id);
@@ -174,12 +184,15 @@
             op.clicked=true;
             button.click();
             receipt=await observeReceipt(op);
+          } else {
+            trace('send','permit_expired_or_surface_changed');
           }
         } catch (_) {
           if(op.clicked) receipt={outcome:'uncertain',turn_id:''};
         }
         if(pinOf(location.href)===scope.pin) await call('return_ack',{...identity,...receipt});
       } catch (_) {
+        trace('run','exception');
         // The return channel can disappear without stopping the command observer.
       } finally {
         cleanup(operation);

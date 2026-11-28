@@ -14,9 +14,17 @@ const returnScope=session=>({pin:session.pin,binding_id:session.bindingId,docume
 const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
 async function sendToReturnDocument(kind){
   const {session}=await chrome.storage.session.get('session');
-  if(!session?.bindingId || !session.documentId) return;
-  await chrome.tabs.sendMessage(session.tabId,{kind,scope:returnScope(session)},
-    {documentId:session.documentId,frameId:0}).catch(()=>{});
+  if(!session?.bindingId || !session.documentId){
+    if(kind==='return_tick') console.debug('Bridge return worker',kind,'scope_missing');
+    return;
+  }
+  try {
+    const reply=await chrome.tabs.sendMessage(session.tabId,{kind,scope:returnScope(session)},
+      {documentId:session.documentId,frameId:0});
+    if(kind==='return_tick') console.debug('Bridge return worker',kind,reply?.ok?'document_ready':'document_did_not_accept');
+  } catch (_) {
+    if(kind==='return_tick') console.debug('Bridge return worker',kind,'document_message_failed');
+  }
 }
 async function returnSource(sender,scope,pending){
   if(!validReturn(pending) || !sender.tab || sender.frameId!==0 ||
@@ -36,14 +44,21 @@ async function relayReturn(message,sender){
   pendingReturns.add(pending);
   try {
     const source=await returnSource(sender,message.scope,pending);
-    if(!source || !validReturn(pending)) return {ok:false,error:'return_source_changed'};
+    if(!source || !validReturn(pending)){
+      console.debug('Bridge return worker',message.kind,'return_source_changed');
+      return {ok:false,error:'return_source_changed'};
+    }
     const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease};
     if(message.kind!=='return_poll') {
       Object.assign(request,{item_id:message.item_id,binding_id:source.bindingId,
         grant:message.grant,payload_sha256:message.payload_sha256});
     }
     if(message.kind==='return_ack') Object.assign(request,{outcome:message.outcome,turn_id:message.turn_id});
-    const result=await native(request);
+    const result=await native(request).catch(error=>{
+      console.debug('Bridge return native',message.kind,'native_message_failed');
+      throw error;
+    });
+    console.debug('Bridge return native',message.kind,result?.ok?'ok':result?.error||'reply_missing');
     if(!result?.ok || message.kind==='return_ack') return result;
     const current=await returnSource(sender,message.scope,pending);
     if(!current || !validReturn(pending) || current.lease!==source.lease ||
@@ -315,4 +330,5 @@ chrome.alarms?.onAlarm?.addListener?.(alarm=>{
     return enqueue(resumeSaved).then(()=>sendToReturnDocument('return_tick')).catch(()=>{});
 });
 chrome.alarms?.create?.('bridge-resume',{periodInMinutes:1});
+console.debug('Bridge return trace ready',chrome.runtime.getManifest?.().version);
 enqueue(resumeSaved);
