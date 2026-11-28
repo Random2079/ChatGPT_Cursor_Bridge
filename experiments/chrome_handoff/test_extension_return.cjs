@@ -21,7 +21,7 @@ const turns='<div class="thread-scroll-container">'+
 const composer='<form data-testid="composer"><textarea id="prompt-textarea"></textarea>'+
   '<button data-testid="send-button" type="button">Send</button></form>';
 
-function browser({edit=()=>{},onClick,request}={}){
+function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}={}){
   const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url,runScripts:'outside-only'});
   const w=dom.window,d=w.document, calls=[];
   w.HTMLElement.prototype.getClientRects=()=>[{}];
@@ -33,7 +33,7 @@ function browser({edit=()=>{},onClick,request}={}){
   w.TextEncoder=TextEncoder;
   w.HTMLElement.prototype.focus=()=>{throw Error('focus is forbidden');};
   w.eval(script('core.js'));w.eval(script('return_dom.js'));
-  let clock=1000, clicks=0, committed=false;
+  let clock=1000, clicks=0, committed=false, appeared=false;
   const source=()=>d.querySelector('#prompt-textarea');
   const addTurn=(id,text)=>{
     const node=d.createElement('div');
@@ -45,20 +45,28 @@ function browser({edit=()=>{},onClick,request}={}){
     if(msg.kind==='return_commit'){
       if(committed) return {ok:false,error:'return_grant_invalid'};
       committed=true;
-      return {ok:true,scope,committed:true,item_id:offer.item_id,send_before_ms:clock+20};
+      return {ok:true,scope,committed:true,item_id:offer.item_id,
+        send_before_ms:clock+20,receipt_before_ms:clock+receiptBeforeMs};
     }
     return {ok:true,recorded:true};
   };
+  const advance=async ms=>{
+    const start=clock; clock+=ms;
+    if(appearAt!=null && !appeared && start<appearAt && clock>=appearAt){
+      appeared=true; addTurn('late-user',payload); source().value='';
+    }
+  };
   const runNew=()=>w.BridgeHandoffReturn.create(scope,{
     request:msg=>{calls.push(msg);return request?request(msg,send):send(msg);},
-    now:()=>clock,sleep:async ms=>{clock+=ms;},limits:{readyMs:15,ackMs:25,stepMs:5}
+    now:()=>clock,sleep:advance,limits:{readyMs:15,ackMs:25,ackMarginMs:5,stepMs:5}
   });
   const fixture={w,d,calls,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;}};
   edit(fixture);
   d.querySelector('[data-testid="send-button"]').addEventListener('click',()=>{
     clicks++;
     if(onClick) onClick(fixture);
-    else {addTurn('new-user',payload);source().value='';}
+    else if(appearAt==null){addTurn('new-user',payload);source().value='';}
+    else source().value='';
   });
   return fixture;
 }
@@ -172,6 +180,24 @@ async function domTests(){
     source().value='';addTurn('new-user',payload);
     runner.cancel(); // STOP arrived after the irreversible click.
   }});
+  runner=f.runNew();
+  await runner.run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.at(-1).outcome,'uncertain');
+  await runner.run();
+  assert.equal(f.clicks,1);
+  f.w.close();
+
+  // Late DOM user-turn inside Bridge receipt budget still proves sent (no second Send).
+  f=browser({appearAt:1100,receiptBeforeMs:200,onClick:({source})=>{source().value='';}});
+  await f.runNew().run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  assert.equal(f.calls.at(-1).turn_id,'late-user');
+  f.w.close();
+
+  // Past receipt budget → uncertain; matching turn that appears later must not re-click.
+  f=browser({appearAt:1300,receiptBeforeMs:25,onClick:({source})=>{source().value='';}});
   runner=f.runNew();
   await runner.run();
   assert.equal(f.clicks,1);

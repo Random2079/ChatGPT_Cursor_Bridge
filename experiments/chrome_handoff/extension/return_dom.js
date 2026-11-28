@@ -1,7 +1,7 @@
 (() => {
   const {pinOf,snapshot}=globalThis.BridgeHandoff;
   const lineEndings=text=>text.replace(/\r\n?/g,'\n');
-  const timing={readyMs:1500,ackMs:5000,stepMs:100};
+  const timing={readyMs:1500,ackMs:55000,ackMarginMs:5000,stepMs:100};
   const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
   const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
   const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
@@ -114,8 +114,12 @@
         // An unreadable or disconnected editor is left untouched.
       }
     }
-    async function observeReceipt(op){
-      const deadline=now()+limits.ackMs;
+    async function observeReceipt(op, untilMs){
+      // Wait for the exact user-turn proof until the Bridge receipt budget, leaving
+      // ackMarginMs to deliver return_ack before receipt_deadline. Never re-clicks.
+      const margin=Number.isFinite(limits.ackMarginMs)?limits.ackMarginMs:5000;
+      const fallback=now()+(Number.isFinite(limits.ackMs)?limits.ackMs:55000);
+      const deadline=Math.max(now(), Number.isFinite(untilMs)?(untilMs-margin):fallback);
       do {
         if(!current(op.revision)) break;
         const turnId=matchingTurn(surface(scope),op);
@@ -183,7 +187,7 @@
           if(Number.isFinite(permit.send_before_ms) && now()<permit.send_before_ms && check(op)===button){
             op.clicked=true;
             button.click();
-            receipt=await observeReceipt(op);
+            receipt=await observeReceipt(op, permit.receipt_before_ms);
           } else {
             trace('send','permit_expired_or_surface_changed');
           }

@@ -82,6 +82,11 @@
 - Каталог CLI теперь открывается внутри пульта во время работы исполнителя; смена сессии во время задачи по-прежнему запрещена. Некорректное время в метаданных отдельной сессии не срывает чтение списка. Наличие записи не означает успешный resume.
 - Живой изолированный WebView2 с реальным локальным каталогом: два последовательных открытия и закрытия при имитации активной задачи, 19 сессий, выбор заблокирован. 24 Python, 24 UI, сборка и CSS isolation прошли.
 
+### ✅ Return DOM receipt budget — 2026-11-28
+- 🐛 Живой Codex E2E: доставка `BRIDGE_RESULT` / «Принято» состоялась, очередь — `uncertain`/`extension_receipt`. `observeReceipt` сдавался через фиксированные 5 с при Bridge `_RECEIPT_SECONDS=60`.
+- 📁 `return_dom.js`: ждать exact-match user-turn до `receipt_before_ms − ackMarginMs`; без повторного Send. `gpt_return_protocol.py`: commit отдаёт `receipt_before_ms`.
+- 🧪 `test_extension_return.cjs` (поздний DOM → sent; бюджет истёк → uncertain, без 2-го клика) + protocol 15 PASS. Живой ретест — отдельный GO.
+
 ### ✅ Capture: early complete without END — 2026-11-28
 - 🐛 Живой CODEX_FINAL_8F31C2: popup `marker_missing`, inbox не вырос; визуально блок позже был закрыт. Успешный CursorCLI_8C21D7 в inbox валиден для `addressedBody`.
 - 🎯 Офлайн на фактической последовательности: `complete` без `<<<END_CURSOR_TASK>>>` после 300 мс писал id в `seen` → поздний END игнорировался. Финальный текст с END сам по себе проходит `addressedBody`.

@@ -156,13 +156,15 @@ class GptReturnProtocol:
                 or not hmac.compare_digest(offer['grant'], message['grant'])):
             return _denied('return_grant_invalid')
         deadline = now + _SEND_SECONDS
+        receipt_deadline = now + _RECEIPT_SECONDS
         attempt = dict(identity, owner=self.owner, grant=offer['grant'],
-                       receipt_deadline=now + _RECEIPT_SECONDS)
+                       receipt_deadline=receipt_deadline)
         if not self.queue.begin_extension_attempt(message['item_id'], attempt):
             return _denied('return_attempt_already_committed_or_unavailable')
         self.offer = None
         return dict(ok=True, committed=True, item_id=message['item_id'],
-                    send_before_ms=int(deadline * 1000))
+                    send_before_ms=int(deadline * 1000),
+                    receipt_before_ms=int(receipt_deadline * 1000))
 
     def _ack(self, message, source):
         identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
