@@ -498,6 +498,30 @@ test('history requires confirmation to close the exact uncertain incoming event'
  await waitFor(()=>expect(screen.queryByText('Execution budget exceeded')).toBeNull());
 });
 
+test('ACP automation shows a persistent budget and exact IDs from the backend catalogue',async()=>{
+ let budget=1800;
+ const id='deepseek-v41-flash-1017[reasoning_effort=high]';
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='set_cursor_acp_budget')budget=args[0];
+  if(method==='cursor_acp_model_catalog')return {observed_at_ms:1700000000000,models:[{id}]};
+  if(method==='get_transfer_window_state')return {...state(),cursor_acp_budget_s:budget};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Автоматизация/}));
+ const controls=within(await screen.findByRole('group',{name:'Бюджет CursorCLI ACP'}));
+ expect(controls.getByRole('button',{name:'30 мин'}).getAttribute('aria-pressed')).toBe('true');
+ expect(controls.getAllByRole('button')).toHaveLength(5);
+ fireEvent.click(controls.getByRole('button',{name:'5 мин'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_cursor_acp_budget',300));
+ await waitFor(()=>expect(controls.getByRole('button',{name:'5 мин'}).getAttribute('aria-pressed')).toBe('true'));
+ const summary=screen.getByText('Модели CursorCLI ACP',{selector:'summary'});
+ (summary.parentElement as HTMLDetailsElement).open=true;
+ fireEvent.click(screen.getByRole('button',{name:'Показать каталог ACP'}));
+ expect(await screen.findByText(id)).toBeTruthy();
+});
+
 test('automation saves the Codex budget for a specific executor',async()=>{
  let seconds=600;
  const call=vi.fn(async(method:string,...args:any[])=>{

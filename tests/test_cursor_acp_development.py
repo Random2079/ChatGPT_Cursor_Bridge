@@ -67,6 +67,11 @@ if mode == 'new':
         'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'new session'}}})
     respond({'stopReason': 'end_turn'})
     sys.exit(0)
+if mode == 'budget':
+    send(method='session/update', params={'sessionId': session, 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'saved partial'}}})
+    sys.stdin.readline()
+    sys.exit(0)
 
 def permission(number, tool):
     params = {'sessionId': session, 'toolCall': tool, 'options': [
@@ -99,7 +104,9 @@ respond({'stopReason': 'end_turn'})
 @pytest.fixture
 def run_acp(monkeypatch, tmp_path):
     auth.reset_process_state()
-    host = SimpleNamespace(lock=threading.RLock(), _cursor_permissions=acp_cursor.AcpPermissionRequests())
+    host = SimpleNamespace(lock=threading.RLock(), _cursor_permissions=acp_cursor.AcpPermissionRequests(),
+                           data_dir=tmp_path)
+    host._record_cursor_acp_model_catalog = lambda *args: DesktopService._record_cursor_acp_model_catalog(host, *args)
 
     def run(mode, active_limit=None):
         if active_limit is not None:
@@ -151,8 +158,9 @@ def test_owner_gates_file_shell_rejection_and_workspace(run_acp, tmp_path):
             third = pending(broker, result)
             assert 'denied.txt' in third['details']
             broker.answer(third['id'], False)
-            assert result.result(10) == dict(status='sent', text='ACP_SHELL_OK',
-                                             session_id=SESSION, model='test-model')
+            outcome = result.result(10)
+            assert (outcome['status'], outcome['text'], outcome['session_id'], outcome['model']) == (
+                'sent', 'ACP_SHELL_OK', SESSION, 'test-model')
         finally:
             auth.stop()
     assert not (tmp_path / 'denied.txt').exists()
@@ -168,7 +176,7 @@ def test_stop_closes_pending_permission_without_writing(run_acp, tmp_path):
             request = pending(broker, result)
             auth.stop()
             assert broker.view() == []
-            assert result.result(10) == {'status': 'stopped'}
+            assert result.result(10)['status'] == 'stopped'
             with pytest.raises(ValueError, match='закрыт'):
                 broker.answer(request['id'], True)
         finally:
@@ -186,4 +194,17 @@ def test_resume_failure_does_not_create_replacement(run_acp, tmp_path):
 
 def test_explicit_new_session_returns_its_own_id(run_acp):
     _, run = run_acp
-    assert run('new') == dict(status='sent', text='new session', session_id=NEW_SESSION, model='test-model')
+    outcome = run('new')
+    assert (outcome['status'], outcome['text'], outcome['session_id'], outcome['model']) == (
+        'sent', 'new session', NEW_SESSION, 'test-model')
+
+
+def test_budget_exhaustion_saves_partial_response_and_exit_confirmation(run_acp):
+    _, run = run_acp
+    outcome = run('budget', 0.5)
+    assert (outcome['status'], outcome['text'], outcome['model']) == (
+        'budget_exhausted', 'saved partial', 'test-model')
+    trace = outcome['acp_diagnostics']
+    assert trace['prompt']['last_update'] == 'agent_message_chunk'
+    assert trace['prompt']['active_ms'] >= 490
+    assert trace['process']['exit_confirmed']

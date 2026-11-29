@@ -1519,7 +1519,11 @@ class DesktopService:
             if session_id and not hub.results.knows_acp_session(
                     project_id=task.project_id, chat_id=task.chat_id, session_id=session_id):
                 return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
-            return self._develop_with_cursor_acp(task, workspace, revision, should_stop)
+            preferred = ''
+            if not model and task.cursor_mode == 'agent':
+                preferred = hub.results.last_acp_model(
+                    project_id=task.project_id, chat_id=task.chat_id, session_id=session_id or task.chat_id)
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, preferred_model=preferred)
         if model:
             try:
                 if model not in cursor_model_catalog(self.data_dir / 'cursor_models_cache.txt'):
@@ -1544,10 +1548,13 @@ class DesktopService:
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
                     detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model)
 
-    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop):
-        from contextlib import contextmanager
+    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model=''):
+        from contextlib import ExitStack, contextmanager
         from bridge import host_send_gate
-        from cli_dispatcher.acp_cursor import AcpActiveClock, AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
+        from cli_dispatcher.acp_cursor import (
+            DEFAULT_ACP_BUDGET_S, AcpActiveClock, AcpBudgetExhausted, AcpCursorClient,
+            AcpError, hidden_agent_acp_command, isolated_acp_model, protocol_gap,
+        )
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
         origin = getattr(task, 'gpt_binding', None)
         selected = getattr(task, 'acp_session', None)
@@ -1563,6 +1570,15 @@ class DesktopService:
         done = threading.Event()
         active_clock = AcpActiveClock()
         session_id = selected or task.chat_id
+        budget_s = getattr(task, 'budget_s', DEFAULT_ACP_BUDGET_S)
+        model = getattr(task, 'model', None)
+        wanted_model = model or preferred_model
+        actual_model = ''
+        outcome = {}
+
+        def report(status, **fields):
+            outcome.update(status=status, **fields)
+            return outcome
 
         @contextmanager
         def action_guard():
@@ -1571,7 +1587,6 @@ class DesktopService:
 
         try:
             command = hidden_agent_acp_command()
-            model = getattr(task, 'model', None)
             client = AcpCursorClient(command, workspace, action_guard=action_guard, active_clock=active_clock,
                 stop_check=lambda: done.is_set() or should_stop(),
                 permission_handler=lambda tool: self._cursor_permissions.wait(
@@ -1579,38 +1594,90 @@ class DesktopService:
         except AcpError as exc:
             return dict(status='unavailable', detail=str(exc))
         prompted = False
+        resources = ExitStack()
         try:
+            config_dir = None
+            if wanted_model:
+                seed = 'default[]' if wanted_model == 'auto' else wanted_model
+                try:
+                    seed = client.resolve_model(wanted_model, self.cursor_acp_model_catalog()['models'])
+                except (ValueError, AcpError):  # Confirm against the fresh catalogue at session setup.
+                    pass
+                config_dir = resources.enter_context(isolated_acp_model(seed))
             with host_send_gate.bound_automatic_cursor_cli(
                     task.body, workspace, session_id, manual_permit=task.manual_permit):
                 launch = host_send_gate.cursor_process_launch(task.body, workspace, session_id)
-                client.start(launch=launch, timeout=20)
+                client.start(launch=launch, timeout=20, config_dir=config_dir)
             if task.cursor_mode == 'agent_new':
                 client.new_session()
                 session = client.session_setup
             else:
                 session = client.load_session(session_id, development=True)
+            actual_model, _, catalog = client.model_catalog(session)
+            self._record_cursor_acp_model_catalog(actual_model, catalog)
             client.enter_agent_mode(session)
-            actual_model = client.select_model(session, model)
+            actual_model = client.select_model(session, wanted_model)
             if should_stop():
-                return dict(status='stopped')
+                return report('stopped')
             prompted = True
-            result = client.prompt(task.body, timeout=300, should_stop=should_stop)
+            result = client.prompt(task.body, timeout=budget_s, should_stop=should_stop)
             if should_stop():
-                return dict(status='stopped')
+                return report('stopped')
             gap = protocol_gap(result, read_only=False)
             if gap:
-                return dict(status='uncertain', detail=gap)
-            return dict(status='sent', text=result['text'], session_id=client.session_id, model=actual_model)
+                return report('uncertain', detail=gap)
+            return report('sent', text=result['text'])
         except host_send_gate.HostSendDenied:
-            return dict(status='stopped' if should_stop() else 'disarmed')
+            return report('stopped' if should_stop() else 'disarmed')
+        except AcpBudgetExhausted as exc:
+            if should_stop():
+                return report('stopped')
+            return report('budget_exhausted', detail=str(exc), text=client.partial_text())
         except (AcpError, OSError) as exc:
             if should_stop():
-                return dict(status='stopped')
-            return dict(status='uncertain' if prompted else 'unavailable', detail=str(exc),
-                        session_id=client.session_id or '')
+                return report('stopped')
+            return report('uncertain' if prompted else 'unavailable', detail=str(exc),
+                          text=client.partial_text() if prompted else '')
         finally:
             done.set()
             client.close()
+            cleanup_error = None
+            try:
+                resources.close()
+            except OSError as exc:
+                cleanup_error = type(exc).__name__
+            if outcome:
+                if client.session_id:
+                    outcome['session_id'] = client.session_id
+                if actual_model:
+                    outcome['model'] = actual_model
+                outcome['acp_diagnostics'] = dict(
+                    budget_s=budget_s, requested_model=model, expected_model=wanted_model or None,
+                    selected_model=actual_model or None,
+                    prompt=dict(client.prompt_trace), process=dict(client.process_exit))
+                if cleanup_error:
+                    outcome['acp_diagnostics']['profile_cleanup_error'] = cleanup_error
+                if client.process_exit and not client.process_exit['exit_confirmed']:
+                    outcome['unconfirmed_pid'] = client.process_exit['pid']
+
+    def _record_cursor_acp_model_catalog(self, current, models):
+        from cli_dispatcher.atomic_state import write_state
+        if models:
+            try:
+                write_state(self.data_dir / 'cursor_acp_models.json', json.dumps(
+                    dict(models=models, current=current, observed_at_ms=int(time.time() * 1000)),
+                    ensure_ascii=False))
+            except OSError:
+                pass
+
+    def cursor_acp_model_catalog(self):
+        try:
+            data = json.loads((self.data_dir / 'cursor_acp_models.json').read_text(encoding='utf-8'))
+            if isinstance(data, dict) and data.get('models'):
+                return data
+        except (OSError, ValueError):
+            pass
+        raise ValueError('Каталог ACP появится после первой загрузки или создания сессии ACP в Bridge')
 
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
@@ -2620,6 +2687,10 @@ class DesktopService:
 
     def set_codex_budget(self, alias, seconds):
         self._multi_agent().set_codex_budget(alias, seconds)
+        return {}
+
+    def set_cursor_acp_budget(self, seconds):
+        self._multi_agent().set_cursor_acp_budget(seconds)
         return {}
 
     def close_uncertain_inbox_event(self, event_id, response_id):
@@ -3976,6 +4047,7 @@ class DesktopApi:
             if isinstance(self._service, DesktopService):
                 result['data']['cursor_permissions'] = self._service._cursor_permissions.view()
                 result['data']['cursor_permission_sound'] = self._service._cursor_permission_sound()
+                result['data']['cursor_acp_budget_s'] = self._service._multi_agent().registry.cursor_acp_budget_s
         return result
 
     def refresh_codex_rate_limits(self):
@@ -4137,6 +4209,12 @@ class DesktopApi:
 
     def set_codex_budget(self, alias, seconds):
         return self._call('set_codex_budget', alias, seconds)
+
+    def set_cursor_acp_budget(self, seconds):
+        return self._call('set_cursor_acp_budget', seconds)
+
+    def cursor_acp_model_catalog(self):
+        return self._call('cursor_acp_model_catalog')
 
     def close_uncertain_inbox_event(self, event_id, response_id):
         return self._call('close_uncertain_inbox_event', event_id, response_id)

@@ -1,8 +1,9 @@
+import json
 import threading
 
 import pytest
 
-from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError
+from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, isolated_acp_model
 from cli_dispatcher.auto_transfer import addressed_command, parse_addressed_command
 from cli_dispatcher.multi_agent import MultiAgentHub
 
@@ -80,25 +81,65 @@ def test_agent_does_not_block_a_synchronous_inbox_poll(tmp_path):
         release.set()
 
 
-def test_select_acp_model_requires_cli_confirmation(tmp_path, monkeypatch):
+def test_select_acp_model_requires_exact_confirmation(tmp_path):
     client = AcpCursorClient(['test'], tmp_path)
     client.session_id = ACP
     available = {'id': 'model', 'category': 'model', 'currentValue': 'default[]',
-                 'options': [{'value': 'example[fast=true]'}]}
-    request = []
-
-    def confirmed(method, params):
-        request.append((method, params))
-        return {'configOptions': [{'id': 'model', 'currentValue': params['value']}]}
-
-    monkeypatch.setattr(client, 'request', confirmed)
+                 'options': [{'value': 'default[]'}, {'value': 'example[fast=true]'}]}
     session = {'configOptions': [available]}
-    assert client.select_model(session, 'auto') == 'auto'
-    assert client.select_model(session, 'example') == 'example[fast=true]'
-    assert request == [('session/set_config_option', {
-        'sessionId': ACP, 'configId': 'model', 'value': 'example[fast=true]'})]
+    assert client.select_model(session, 'auto') == 'default[]'
     with pytest.raises(AcpError, match='не найдена'):
         client.select_model(session, 'missing')
-    monkeypatch.setattr(client, 'request', lambda *args: {})
     with pytest.raises(AcpError, match='не подтвердил'):
         client.select_model(session, 'example')
+    available['currentValue'] = 'example[fast=true]'
+    assert client.select_model(session, 'example') == 'example[fast=true]'
+    available['options'].append({'value': 'example[fast=false]'})
+    with pytest.raises(AcpError, match='неоднозначна'):
+        client.select_model(session, 'example')
+    assert client.select_model(session, 'example[fast=true]') == 'example[fast=true]'
+
+
+def test_acp_budget_is_snapshotted_and_survives_stop_and_restart(tmp_path):
+    hub = MultiAgentHub(tmp_path)
+    hub.register(alias='CursorCLI', chat_id=BOUND, repo=str(tmp_path), executor='cursor_cli', bound_at_ms=10)
+    parsed = parse_addressed_command(block(f'target: CursorCLI\nmode: Agent\nsession: {ACP}'))
+    assert hub.route(parsed, source_id='a', received_at_ms=11, gpt_binding='binding')['ok']
+    hub.set_cursor_acp_budget(600)
+    assert hub.route(parsed, source_id='b', received_at_ms=11, gpt_binding='binding')['ok']
+    assert [x.budget_s for x in hub._lanes['CursorCLI'].queue] == [1800, 600]
+    with pytest.raises(ValueError):
+        hub.set_cursor_acp_budget(15)
+    hub.stop_all()
+    assert MultiAgentHub(tmp_path).registry.cursor_acp_budget_s == 600
+
+
+def test_acp_model_memory_uses_only_a_confirmed_turn_in_this_session(tmp_path):
+    results = MultiAgentHub(tmp_path).results
+    context = dict(project_id='CursorCLI', chat_id=BOUND, alias='CursorCLI', session_id=ACP)
+    results.store(**context, task_id='completed', status='sent', model='first[]')
+    results.store(**context, task_id='failed-setup', status='unavailable', model='unexpected[]')
+    selector = dict(project_id='CursorCLI', chat_id=BOUND, session_id=ACP)
+    assert results.last_acp_model(**selector) == 'first[]'
+    results.store(**context, task_id='partial', status='budget_exhausted', model='new[]',
+                  acp_diagnostics={'prompt': {'prompt_id': 4}})
+    assert results.last_acp_model(**selector) == 'new[]'
+
+
+def test_profile_override_keeps_permissions_and_shared_session(tmp_path, monkeypatch):
+    monkeypatch.setenv('CURSOR_CONFIG_DIR', str(tmp_path))
+    sessions = tmp_path / 'acp-sessions'
+    sessions.mkdir()
+    (sessions / 'marker').write_text('shared', encoding='utf-8')
+    config = tmp_path / 'acp-config.json'
+    config.write_text('{"selectedModelVariantId":"global[]"}', encoding='utf-8')
+    for name in ('cli-config.json', 'permissions.json'):
+        (tmp_path / name).write_text('{"fixture":"policy"}', encoding='utf-8')
+    with isolated_acp_model('other[]') as private:
+        assert json.loads((private / 'acp-config.json').read_text())['selectedModelVariantId'] == 'other[]'
+        assert (private / 'acp-sessions').resolve() == sessions.resolve()
+        for name in ('cli-config.json', 'permissions.json'):
+            assert (private / name).read_bytes() == (tmp_path / name).read_bytes()
+    assert not private.exists()
+    assert (sessions / 'marker').read_text() == 'shared'
+    assert json.loads(config.read_text())['selectedModelVariantId'] == 'global[]'

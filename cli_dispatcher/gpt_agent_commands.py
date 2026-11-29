@@ -15,6 +15,7 @@ CONTROL_HELP = (
     'bridge: catalog',
     'bridge: sessions <Codex|CursorCLI> <project-id> [page]',
     'bridge: models <Codex|CursorCLI>',
+    'bridge: models ACP',
     'bridge: create <Codex|CursorCLI> <project-id>',
     'bridge: select <Codex|CursorCLI> <project-id> <session-id>',
 )
@@ -48,8 +49,8 @@ def parse_control(parsed):
     if parsed.target is not None or parsed.model is not None or len(args) != _COUNTS[action] or '\n' in body:
         raise ValueError('Некорректный формат команды управления Bridge')
     provider, project, session = (args + [''] * 3)[:3]
-    if provider and provider not in ('Codex', 'CursorCLI'):
-        raise ValueError('Укажите Codex или CursorCLI')
+    if provider and provider not in ('Codex', 'CursorCLI') and (action, provider) != ('models', 'ACP'):
+        raise ValueError('Укажите Codex или CursorCLI. Для каталога ACP используйте bridge: models ACP')
     if project and not _PROJECT.fullmatch(project):
         raise ValueError('Неверный ID проекта Bridge')
     if session and not SESSION_RE.fullmatch(session):
@@ -100,6 +101,8 @@ def execute(service, command, guard):
                              for name, entries in rows.items()},
                 'commands': CONTROL_HELP}
     if command.action == 'models':
+        if command.provider == 'ACP':
+            return dict(provider='ACP', **service.cursor_acp_model_catalog())
         models = codex_catalog.list_models() if command.provider == 'Codex' else cursor_model_catalog(
             service.data_dir / 'cursor_models_cache.txt', refresh=True)
         return dict(provider=command.provider, models=models)

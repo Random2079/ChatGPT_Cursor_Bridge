@@ -62,6 +62,7 @@ const STATUS_LABEL:Record<string,string>={
 const EXEC_LABEL:Record<string,string>={
  sent:'Передано исполнителю',completed:'Выполнено',answered:'Ответ получен',done:'Выполнено',error:'Ошибка',stopped:'Стоп',
  refused:'Отказ',unavailable:'Недоступен',uncertain:'Неясно',queued:'В очереди',
+ budget_exhausted:'Исчерпан бюджет',
 };
 const GPT_RETURN_LABEL:Record<string,string>={
  pending:'Ожидает возврата в GPT',sending:'Возврат в GPT',sent:'Ответ доставлен',
@@ -131,6 +132,7 @@ function technicalHistory(item:any){
   ['delivery_status',gptDeliveryKey(item)],
   ['execution_reason',item.detail==='gpt_return_queued'?'':item.detail],
   ['delivery_reason',item.gpt_return_detail],
+  ...(item.acp_diagnostics?[['acp_diagnostics',JSON.stringify(item.acp_diagnostics,null,2)]]:[]),
  ].map(([key,value])=>key+': '+String(value||'—')).join('\n');
 }
 
@@ -196,6 +198,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [adding,setAdding]=useState(false);
  const [manualAlias,setManualAlias]=useState(''),[manualTask,setManualTask]=useState('');
  const [cursorMode,setCursorMode]=useState('ask');
+ const [acpModels,setAcpModels]=useState<any>(null);
  const [gptChats,setGptChats]=useState<any>(null);
  const [gptBusy,setGptBusy]=useState(false);
  const [menuFor,setMenuFor]=useState('');
@@ -532,7 +535,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        <span className="mini-history-meta">
         <small>{formatTime(item.stored_at)} · {item.alias||'Cursor'}{item.model&&item.model!=='unknown'?` · ${item.model}`:''}</small>
         <b>{historyTitle(item)}</b>
-        <small className={'mini-dot '+statusClass(item.status==='error'||item.status==='refused'?'error':item.status==='busy'?'busy':'available')}>{execStatus(item)}{del?' · '+del:''}</small>
+        <small className={'mini-dot '+statusClass(['error','refused','budget_exhausted'].includes(item.status)?'error':item.status==='busy'?'busy':'available')}>{execStatus(item)}{del?' · '+del:''}</small>
        </span>
        <span className="mini-chevron" aria-hidden>{open?'▴':'›'}</span>
       </button>
@@ -543,7 +546,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <button type="button" disabled={!request} onClick={()=>void copyText('Задание скопировано',request)}>Копировать задание</button>
        </div>
        <div className="mini-block">
-        <strong>Ответ {item.alias||'исполнителя'}</strong>
+        <strong>{executionKey(item)==='budget_exhausted'?'Частичный ответ':'Ответ'} {item.alias||'исполнителя'}</strong>
         <pre>{answer||'—'}</pre>
         <button type="button" disabled={!answer} onClick={()=>void copyText('Ответ скопирован',answer)}>Копировать ответ</button>
        </div>
@@ -559,6 +562,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         {item.detail&&item.detail!=='gpt_return_queued'&&<p><code>detail</code> {String(item.detail)}</p>}
         {item.gpt_return_status&&<p><code>gpt_return_status</code> {String(item.gpt_return_status)}</p>}
         {item.gpt_return_detail&&<p><code>gpt_return_detail</code> {String(item.gpt_return_detail)}</p>}
+        {item.acp_diagnostics&&<pre>{JSON.stringify(item.acp_diagnostics,null,2)}</pre>}
        </details>
       </div>}
      </li>;
@@ -752,6 +756,22 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    <label><input type="checkbox" checked={data?.cursor_permission_sound===true} disabled={pending}
     onChange={e=>void act('set_cursor_permission_sound',e.currentTarget.checked)}/> Звук запросов разрешения CursorCLI</label>
+   <section>
+    <strong>Бюджет выполнения · CursorCLI ACP</strong>
+    <div className="mini-actions" role="group" aria-label="Бюджет CursorCLI ACP">
+     {[300,600,1200,1800,3600].map(seconds=><button type="button" key={seconds}
+      className={seconds===(data?.cursor_acp_budget_s||1800)?'primary':''} disabled={pending||!data}
+      aria-pressed={seconds===(data?.cursor_acp_budget_s||1800)}
+      onClick={()=>void act('set_cursor_acp_budget',seconds)}>{seconds/60} мин</button>)}
+    </div>
+    <details className="mini-tech"><summary>Модели CursorCLI ACP</summary>
+     <button type="button" onClick={()=>void call('cursor_acp_model_catalog').then(setAcpModels).catch(err=>setError(String(err)))}>Показать каталог ACP</button>
+     {acpModels&&<div>
+      <small>Получен {formatTime(acpModels.observed_at_ms/1000)}</small>
+      <pre>{(acpModels.models||[]).map((row:any)=>row.id).join('\n')}</pre>
+     </div>}
+    </details>
+   </section>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
    {agents.filter((agent:any)=>agent.executor==='codex').map((agent:any)=><section key={agent.alias}>
     <strong>Бюджет выполнения · {agent.alias}</strong>

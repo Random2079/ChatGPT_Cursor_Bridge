@@ -17,6 +17,7 @@ from pathlib import Path
 from cli_dispatcher.providers.codex_cli import DEFAULT_BUDGET_S, NEXT_BUDGETS_S
 
 from cli_dispatcher.atomic_state import write_state
+from cli_dispatcher.acp_cursor import ACP_BUDGET_OPTIONS_S, DEFAULT_ACP_BUDGET_S
 
 ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
 CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
@@ -93,6 +94,7 @@ class AgentRegistry:
         self.agents: dict[str, AgentRecord] = {}
         self.default_alias = ''
         self.default_selected_at_ms = 0
+        self.cursor_acp_budget_s = DEFAULT_ACP_BUDGET_S
         self._load()
 
     def _load(self):
@@ -106,6 +108,9 @@ class AgentRegistry:
         self.default_alias = saved_default if isinstance(saved_default, str) else ''
         selected_at = data.get('default_selected_at_ms', 0)
         self.default_selected_at_ms = selected_at if type(selected_at) is int and selected_at >= 0 else 0
+        budget = data.get('cursor_acp_budget_s')
+        if type(budget) is int and budget in ACP_BUDGET_OPTIONS_S:
+            self.cursor_acp_budget_s = budget
         for alias, raw in data['agents'].items():
             if not isinstance(raw, dict):
                 continue
@@ -128,6 +133,7 @@ class AgentRegistry:
             version=1,
             default_alias=self.default_alias,
             default_selected_at_ms=self.default_selected_at_ms,
+            cursor_acp_budget_s=self.cursor_acp_budget_s,
             agents={alias: agent.public() for alias, agent in sorted(self.agents.items())},
         ), ensure_ascii=False, indent=2)
         write_state(self.path, payload)
@@ -203,6 +209,20 @@ class AgentRegistry:
                     agent.budget_s = prior
                     raise
 
+    def set_cursor_acp_budget(self, seconds):
+        if type(seconds) is not int or seconds not in ACP_BUDGET_OPTIONS_S:
+            raise ValueError('Выберите бюджет CursorCLI ACP из списка')
+        with self._lock:
+            prior = self.cursor_acp_budget_s
+            if prior == seconds:
+                return
+            self.cursor_acp_budget_s = seconds
+            try:
+                self._save()
+            except OSError:
+                self.cursor_acp_budget_s = prior
+                raise
+
     def get(self, alias: str) -> AgentRecord:
         with self._lock:
             agent = self.agents.get(alias)
@@ -271,7 +291,7 @@ class AgentResultStore:
 
     def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
               request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None,
-              return_scope=''):
+              return_scope='', acp_diagnostics=None):
         with self._lock:
             existing = {}
             path = self._path(project_id, task_id)
@@ -295,6 +315,8 @@ class AgentResultStore:
                 payload['delivery'] = delivery
             if return_scope:
                 payload['return_scope'] = return_scope
+            if acp_diagnostics is not None:
+                payload['acp_diagnostics'] = acp_diagnostics
             if model:
                 payload['model'] = model
             if session_id:
@@ -339,17 +361,29 @@ class AgentResultStore:
         return rows[: max(1, min(100, int(limit)))]
 
     def knows_acp_session(self, *, project_id, chat_id, session_id):
+        return bool(self._acp_session_results(project_id, chat_id, session_id))
+
+    def last_acp_model(self, *, project_id, chat_id, session_id):
+        rows = self._acp_session_results(project_id, chat_id, session_id)
+        confirmed = [row for row in rows if row.get('model') and (
+            row.get('status') in ('sent', 'answered') or
+            (row.get('acp_diagnostics') or {}).get('prompt', {}).get('prompt_id'))]
+        latest = max(confirmed, key=lambda row: row.get('stored_at') or 0, default={})
+        return latest.get('model') or ''
+
+    def _acp_session_results(self, project_id, chat_id, session_id):
         if not session_id:
-            return False
+            return []
         directory = self._path(project_id, 'lookup').parent
+        matches = []
         with self._lock:
             for path in directory.glob('*.json'):
                 item = self.get(project_id, path.stem)
                 if (item and item.get('project_id') == project_id
                         and item.get('alias') == CURSOR_CLI_ALIAS and item.get('chat_id') == chat_id
                         and item.get('session_id') == session_id):
-                    return True
-        return False
+                    matches.append(item)
+        return matches
 
 
 class AgentContextStore:
@@ -706,6 +740,10 @@ class MultiAgentHub:
         with self._lock:
             self.registry.set_codex_budget(alias, seconds)
 
+    def set_cursor_acp_budget(self, seconds):
+        with self._lock:
+            self.registry.set_cursor_acp_budget(seconds)
+
     def history(self, alias: str | None = None, limit: int = 30):
         if alias:
             try:
@@ -784,7 +822,7 @@ class MultiAgentHub:
             gpt_binding=gpt_binding,
             model=parsed.model,
             received_at_ms=received_at_ms,
-            budget_s=agent.budget_s if agent.executor == 'codex' else DEFAULT_BUDGET_S,
+            budget_s=(self.registry.cursor_acp_budget_s if cursor_mode != 'ask' else agent.budget_s),
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -956,6 +994,7 @@ class MultiAgentHub:
             request_text=task.body, delivery='sent' if ok else status, text=answer,
             model=str(details.get('model') or ''), session_id=details.get('session_id') or '',
             unconfirmed_pid=details.get('unconfirmed_pid'),
+            acp_diagnostics=details.get('acp_diagnostics'),
             return_scope='local' if task.manual_permit is not None else 'gpt' if task.gpt_binding else '')
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:

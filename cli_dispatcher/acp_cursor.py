@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -20,6 +22,8 @@ from cli_dispatcher.atomic_state import write_state
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
+ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
+DEFAULT_ACP_BUDGET_S = 1800
 
 
 class AcpError(RuntimeError):
@@ -27,6 +31,10 @@ class AcpError(RuntimeError):
 
 
 class AcpSessionNotRestored(AcpError):
+    pass
+
+
+class AcpBudgetExhausted(AcpError):
     pass
 
 
@@ -77,6 +85,42 @@ def hidden_agent_acp_command() -> list[str]:
     if names & _TERMINALS:
         raise AcpError("ACP не запускается через окно терминала")
     return [*base, "acp"]
+
+
+@contextmanager
+def isolated_acp_model(model_id):
+    """Override the model file only for the child, keeping the ACP session store."""
+    configured = os.environ.get('CURSOR_CONFIG_DIR', '').strip()
+    xdg = os.environ.get('XDG_CONFIG_HOME', '').strip()
+    source = (Path(configured) if configured else Path(xdg) / 'cursor' if xdg else Path.home() / '.cursor').resolve()
+    sessions = source / 'acp-sessions'
+    if not sessions.is_dir():
+        raise AcpError('Исходное хранилище ACP недоступно')
+    with tempfile.TemporaryDirectory(prefix='bridge-acp-profile-') as temporary:
+        private = Path(temporary)
+        for name in ('cli-config.json', 'permissions.json', 'mcp.json', 'hooks.json', 'grok-switch.json'):
+            try:
+                shutil.copyfile(source / name, private / name)
+            except FileNotFoundError:
+                if (source / name).is_symlink():
+                    raise
+        (private / 'acp-config.json').write_text(
+            json.dumps({'selectedModelVariantId': model_id}), encoding='utf-8')
+        link = private / 'acp-sessions'
+        if os.name == 'nt':
+            from _winapi import CreateJunction
+            CreateJunction(str(sessions), str(link))
+        else:
+            link.symlink_to(sessions, target_is_directory=True)
+        try:
+            if link.resolve() != sessions.resolve():
+                raise AcpError('ACP не подтвердил исходное хранилище сессий')
+            yield private
+        finally:
+            if os.name == 'nt':
+                link.rmdir()
+            else:
+                link.unlink()
 
 
 class AcpActiveClock:
@@ -193,6 +237,8 @@ class AcpCursorClient:
         self.stop_check = stop_check
         self.action_guard = action_guard
         self.active_clock = active_clock
+        self.prompt_trace = {}
+        self.process_exit = {}
         self._tool_details = {}
         self._permission_ids = set()
         self.session_setup = {}
@@ -214,12 +260,14 @@ class AcpCursorClient:
         self._reader: threading.Thread | None = None
         self._stderr: threading.Thread | None = None
 
-    def start(self, *, launch=None, timeout=10) -> None:
+    def start(self, *, launch=None, timeout=10, config_dir=None) -> None:
         if self.proc and self.proc.poll() is None:
             return
         self.cwd.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["NO_OPEN_BROWSER"] = "1"
+        if config_dir is not None:
+            env['CURSOR_CONFIG_DIR'] = str(config_dir)
         if self.permission_handler:
             env = {key: value for key, value in env.items()
                    if key.upper() not in ('CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN')}
@@ -287,33 +335,44 @@ class AcpCursorClient:
             raise AcpError('ACP не подтвердил доступность Agent mode')
         self.request('session/set_mode', {'sessionId': self.session_id, 'modeId': 'agent'})
 
-    def select_model(self, session, requested):
+    @staticmethod
+    def model_catalog(session):
         models = session.get('models') or {}
         options = session.get('configOptions') or []
-        config = next((item for item in options if item.get('category') == 'model'), {})
+        config = next((item for item in options if isinstance(item, dict) and item.get('category') == 'model'), {})
         current = config.get('currentValue') or models.get('currentModelId') or ''
-        if not requested:
-            return 'auto' if current == 'default[]' else current
-        choices = {item.get('modelId') for item in models.get('availableModels', [])
-                   if isinstance(item, dict) and isinstance(item.get('modelId'), str)}
-        choices.update(item['value'] for item in config.get('options', [])
-                       if isinstance(item, dict) and isinstance(item.get('value'), str))
-        if current:
-            choices.add(current)
+        listed = {}
+        for rows, key in ((models.get('availableModels') or [], 'modelId'),
+                          (config.get('options') or [], 'value')):
+            for item in rows:
+                if isinstance(item, dict) and isinstance(item.get(key), str):
+                    identifier = item[key]
+                    listed[identifier] = str(item.get('name') or listed.get(identifier) or identifier)
+        return current, config, [dict(id=identifier, name=name) for identifier, name in listed.items()]
+
+    @staticmethod
+    def resolve_model(requested, catalog):
+        choices = {item['id'] for item in catalog}
         wanted = 'default[]' if requested == 'auto' and 'default[]' in choices else requested
         matches = {wanted} if wanted in choices else {item for item in choices if item.partition('[')[0] == wanted}
+        if not matches:
+            raise AcpError('Модель ACP не найдена: ' + requested + '. Запросите bridge: models ACP')
         if len(matches) != 1:
-            raise AcpError('Модель ACP не найдена или неоднозначна: ' + requested)
-        chosen = matches.pop()
+            raise AcpError('Модель ACP неоднозначна: ' + requested + ' → ' + ', '.join(sorted(matches)))
+        return matches.pop()
+
+    def select_model(self, session, requested):
+        current, config, catalog = self.model_catalog(session)
+        if not requested:
+            return current
+        chosen = self.resolve_model(requested, catalog)
+        legacy_current = (session.get('models') or {}).get('currentModelId')
+        if config.get('currentValue') and legacy_current and legacy_current != current:
+            raise AcpError('Ответы ACP расходятся о текущей модели')
         if current != chosen:
-            if not config.get('id'):
-                raise AcpError('ACP не поддерживает выбор модели в этой сессии')
-            result = self.request('session/set_config_option', {
-                'sessionId': self.session_id, 'configId': config['id'], 'value': chosen})
-            if not any(item.get('id') == config['id'] and item.get('currentValue') == chosen
-                       for item in result.get('configOptions', [])):
-                raise AcpError('ACP не подтвердил выбранную модель ' + requested)
-        return 'auto' if chosen == 'default[]' else chosen
+            raise AcpError('ACP не подтвердил выбранную модель ' + chosen +
+                           ' (сообщил ' + (current or 'неизвестно') + ')')
+        return chosen
 
     def prompt(self, text: str, *, timeout: float = 30, should_stop=None) -> dict:
         if not self.session_id:
@@ -325,6 +384,7 @@ class AcpCursorClient:
         self._foreign = False
         self._missing_session = False
         self._collect_session = self.session_id
+        self.prompt_trace = {'update_count': 0, 'permission_count': 0}
         self._collecting = True
         box: dict = {}
 
@@ -379,6 +439,9 @@ class AcpCursorClient:
         except AcpError:
             self.close()
 
+    def partial_text(self):
+        return '' if self._foreign or self._missing_session else ''.join(self.chunks)
+
     def request(self, method: str, params: dict, timeout: float = 10) -> dict:
         _request_id, result = self._exchange(method, params, timeout)
         return result
@@ -393,12 +456,17 @@ class AcpCursorClient:
             message_id = self._id
             future: Future = Future()
             self._pending[message_id] = future
+            if method == 'session/prompt':
+                wall_start = time.monotonic()
+                active_start = self.active_clock.active_time() if self.active_clock else wall_start
+                self.prompt_trace.update(prompt_id=message_id, budget_s=timeout,
+                                         started_at_ms=int(time.time() * 1000))
             self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
         try:
             clock = self.active_clock if method == 'session/prompt' else None
             if (self.stop_check or clock) and method != 'session/cancel':
                 now = clock.active_time if clock else time.monotonic
-                deadline = now() + timeout
+                deadline = (active_start if method == 'session/prompt' else now()) + timeout
                 while not self.stop_check or not self.stop_check():
                     remaining = deadline - now()
                     if remaining <= 0:
@@ -416,7 +484,16 @@ class AcpCursorClient:
                 message = future.result(timeout=timeout)
         except TimeoutError as exc:
             self._pending.pop(message_id, None)
+            if method == 'session/prompt' and clock:
+                raise AcpBudgetExhausted('Исчерпан бюджет выполнения CursorCLI ACP') from exc
             raise AcpError(f"ACP не ответил: {method}") from exc
+        finally:
+            if method == 'session/prompt':
+                wall_ms = round((time.monotonic() - wall_start) * 1000)
+                active_now = self.active_clock.active_time() if self.active_clock else time.monotonic()
+                active_ms = round((active_now - active_start) * 1000)
+                self.prompt_trace.update(active_ms=active_ms, wall_ms=wall_ms,
+                                         permission_wait_ms=max(0, wall_ms - active_ms))
         if message.get("error"):
             detail = message["error"]
             text = detail.get("message") if isinstance(detail, dict) else str(detail)
@@ -431,22 +508,30 @@ class AcpCursorClient:
     def close(self) -> None:
         proc = self.proc
         self.proc = None
-        if proc and proc.poll() is None:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=CREATE_NO_WINDOW,
-                    check=False,
-                )
-            else:
-                proc.terminate()
-            try:
-                proc.wait(3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        self._fail_pending("ACP процесс закрыт")
+        try:
+            if proc and proc.poll() is None:
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=CREATE_NO_WINDOW, check=False, timeout=5,
+                        )
+                    else:
+                        proc.terminate()
+                    proc.wait(3)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+        finally:
+            if proc:
+                code = proc.poll()
+                self.process_exit = dict(pid=proc.pid, exit_confirmed=code is not None,
+                                         exit_code=code, checked_at_ms=int(time.time() * 1000))
+            self._fail_pending("ACP процесс закрыт")
 
     def _store(self) -> None:
         if self.session_path is None or not self.session_id:
@@ -514,6 +599,9 @@ class AcpCursorClient:
                 return
             if not session_id:
                 self._missing_session = True
+            if session_id == self._collect_session:
+                self.prompt_trace.update(last_update_at_ms=int(time.time() * 1000),
+                                         last_update=kind, update_count=self.prompt_trace.get('update_count', 0) + 1)
             if kind in _ACTION_UPDATES:
                 self._actions.append(str(kind))
                 tool_id = update.get('toolCallId')
@@ -539,6 +627,8 @@ class AcpCursorClient:
                     self._respond(message["id"], {"outcome": {"outcome": "cancelled"}})
                     return
                 params = message.get('params') or {}
+                self.prompt_trace.update(last_permission_at_ms=int(time.time() * 1000),
+                                         permission_count=self.prompt_trace.get('permission_count', 0) + 1)
                 call = params.get('toolCall') or {}
                 if not isinstance(call, dict):
                     self._respond(message["id"], {"outcome": {"outcome": "cancelled"}})
@@ -579,9 +669,11 @@ class AcpCursorClient:
                 option = (one_shot.get('allow_once' if decision else 'reject_once')
                           if allowed and self._collecting and not self._foreign and decision is not None else None)
                 outcome = dict(outcome='selected', optionId=option) if option else dict(outcome='cancelled')
-                self.permission_decisions.append(dict(method='session/request_permission',
-                    decision='allow-once' if option and decision else 'reject-once' if option else 'cancelled'))
+                decision_name = 'allow-once' if option and decision else 'reject-once' if option else 'cancelled'
+                self.permission_decisions.append(dict(method='session/request_permission', decision=decision_name))
                 self._respond(message_id, {'outcome': outcome})
+                self.prompt_trace.update(last_permission_decision=decision_name,
+                                         last_permission_reply_at_ms=int(time.time() * 1000))
         except (AcpError, OSError, ValueError):
             pass
 
