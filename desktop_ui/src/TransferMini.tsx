@@ -140,6 +140,7 @@ function deliveryLabel(item:any){
 }
 
 function workHeadline(data:any,active:boolean){
+ if(data?.cursor_permissions?.length)return 'Ожидает разрешения';
  if(active){
   if(data?.state==='sending_cursor')return 'Передаёт в Cursor';
   if(data?.state==='waiting_cursor')return 'Ждёт ответ Cursor';
@@ -751,6 +752,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
+   <label><input type="checkbox" checked={data?.cursor_permission_sound===true} disabled={pending}
+    onChange={e=>void act('set_cursor_permission_sound',e.currentTarget.checked)}/> Звук запросов разрешения CursorCLI</label>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
    {agents.filter((agent:any)=>agent.executor==='codex').map((agent:any)=><section key={agent.alias}>
     <strong>Бюджет следующей задачи · {agent.alias}</strong>

@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
@@ -79,14 +79,44 @@ def hidden_agent_acp_command() -> list[str]:
     return [*base, "acp"]
 
 
+class AcpActiveClock:
+    """Monotonic active time, with overlapping owner waits charged only once."""
+
+    def __init__(self, now=time.monotonic):
+        self._now = now
+        self._lock = threading.Lock()
+        self._waiting = 0
+        self._started = 0.0
+        self._paused = 0.0
+
+    def active_time(self):
+        with self._lock:
+            return (self._started if self._waiting else self._now()) - self._paused
+
+    @contextmanager
+    def wait_for_owner(self):
+        with self._lock:
+            if not self._waiting:
+                self._started = self._now()
+            self._waiting += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._waiting -= 1
+                if not self._waiting:
+                    self._paused += self._now() - self._started
+
+
 class AcpPermissionRequests:
     """Process-local, one response per owner-visible request."""
 
-    def __init__(self):
+    def __init__(self, notify=None):
         self._lock = threading.Lock()
         self._waiting = {}
+        self._notify = notify
 
-    def wait(self, task_id, workspace, tool, should_stop):
+    def wait(self, task_id, workspace, tool, should_stop, *, clock=None):
         request_id = uuid.uuid4().hex
         display = json.dumps(tool, ensure_ascii=True, indent=2)
         # Refuse an oversize or opaque tool request rather than approving a truncated one.
@@ -95,17 +125,25 @@ class AcpPermissionRequests:
         if not self._within_workspace(workspace, tool):
             return False
         event, choice = threading.Event(), []
-        with self._lock:
-            self._waiting[request_id] = (dict(id=request_id, task_id=task_id,
-                workspace=str(workspace), details=display), event, choice, should_stop)
-        try:
-            while not should_stop():
-                if event.wait(0.1):
-                    return choice[0]
+        if should_stop():
             return None
-        finally:
+        with clock.wait_for_owner() if clock else nullcontext():
             with self._lock:
-                self._waiting.pop(request_id, None)
+                self._waiting[request_id] = (dict(id=request_id, task_id=task_id,
+                    workspace=str(workspace), details=display), event, choice, should_stop)
+            try:
+                if self._notify:
+                    try:
+                        self._notify(lambda: not event.is_set() and not should_stop())
+                    except (OSError, RuntimeError):
+                        pass
+                while not should_stop():
+                    if event.wait(0.1):
+                        return choice[0]
+                return None
+            finally:
+                with self._lock:
+                    self._waiting.pop(request_id, None)
 
     @staticmethod
     def _within_workspace(workspace, tool):
@@ -144,7 +182,7 @@ class AcpCursorClient:
     resume_verified = False
 
     def __init__(self, command: list[str], cwd: Path, *, session_path: Path | None = None,
-                 permission_handler=None, stop_check=None, action_guard=None):
+                 permission_handler=None, stop_check=None, action_guard=None, active_clock=None):
         names = {Path(part).name.lower() for part in list(command)[:2]}
         if names & _TERMINALS:
             raise AcpError("ACP не запускается через окно терминала")
@@ -154,6 +192,7 @@ class AcpCursorClient:
         self.permission_handler = permission_handler
         self.stop_check = stop_check
         self.action_guard = action_guard
+        self.active_clock = active_clock
         self._tool_details = {}
         self._permission_ids = set()
         self.session_setup = {}
@@ -345,7 +384,8 @@ class AcpCursorClient:
         return result
 
     def _exchange(self, method: str, params: dict, timeout: float = 10) -> tuple[int, dict]:
-        guard = self.action_guard() if self.action_guard and method == 'session/prompt' else nullcontext(True)
+        guard = (self.action_guard() if self.action_guard and method.startswith('session/')
+                 and method != 'session/cancel' else nullcontext(True))
         with guard as allowed, self._io:
             if not allowed:
                 raise AcpError('CursorCLI остановлен до передачи задания')
@@ -355,10 +395,12 @@ class AcpCursorClient:
             self._pending[message_id] = future
             self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
         try:
-            if self.stop_check and method != 'session/cancel':
-                deadline = time.monotonic() + timeout
-                while not self.stop_check():
-                    remaining = deadline - time.monotonic()
+            clock = self.active_clock if method == 'session/prompt' else None
+            if (self.stop_check or clock) and method != 'session/cancel':
+                now = clock.active_time if clock else time.monotonic
+                deadline = now() + timeout
+                while not self.stop_check or not self.stop_check():
+                    remaining = deadline - now()
                     if remaining <= 0:
                         raise TimeoutError
                     try:

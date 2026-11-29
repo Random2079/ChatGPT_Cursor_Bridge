@@ -209,7 +209,7 @@ class DesktopService:
         self.closed = False
         self.connection = None
         from cli_dispatcher.acp_cursor import AcpPermissionRequests
-        self._cursor_permissions = AcpPermissionRequests()
+        self._cursor_permissions = AcpPermissionRequests(self._notify_cursor_permission)
         from cli_dispatcher.codex_rate_limits import CodexRateLimits
         self.codex_rate_limits = None if self.is_fixture else CodexRateLimits()
 
@@ -1547,7 +1547,7 @@ class DesktopService:
     def _develop_with_cursor_acp(self, task, workspace, revision, should_stop):
         from contextlib import contextmanager
         from bridge import host_send_gate
-        from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
+        from cli_dispatcher.acp_cursor import AcpActiveClock, AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
         origin = getattr(task, 'gpt_binding', None)
         selected = getattr(task, 'acp_session', None)
@@ -1561,6 +1561,7 @@ class DesktopService:
                 return check_stop() or read_config(self._extension_config()).get('binding_id') != origin
 
         done = threading.Event()
+        active_clock = AcpActiveClock()
         session_id = selected or task.chat_id
 
         @contextmanager
@@ -1571,10 +1572,10 @@ class DesktopService:
         try:
             command = hidden_agent_acp_command()
             model = getattr(task, 'model', None)
-            client = AcpCursorClient(command, workspace, action_guard=action_guard,
+            client = AcpCursorClient(command, workspace, action_guard=action_guard, active_clock=active_clock,
                 stop_check=lambda: done.is_set() or should_stop(),
                 permission_handler=lambda tool: self._cursor_permissions.wait(
-                    task.task_id, workspace, tool, lambda: done.is_set() or should_stop()))
+                    task.task_id, workspace, tool, lambda: done.is_set() or should_stop(), clock=active_clock))
         except AcpError as exc:
             return dict(status='unavailable', detail=str(exc))
         prompted = False
@@ -2570,6 +2571,25 @@ class DesktopService:
             raise ValueError('Некорректное решение по разрешению CursorCLI')
         self._cursor_permissions.answer(request_id, allow)
         return {}
+
+    def _cursor_permission_sound(self):
+        try:
+            return json.loads((self.data_dir / 'cursor_permission_sound.json').read_text(encoding='utf-8')) is True
+        except (OSError, ValueError):
+            return False
+
+    def set_cursor_permission_sound(self, enabled):
+        from cli_dispatcher.atomic_state import write_state
+        if type(enabled) is not bool:
+            raise ValueError('Некорректная настройка звука')
+        with self.lock:
+            write_state(self.data_dir / 'cursor_permission_sound.json', json.dumps(enabled))
+        return {'cursor_permission_sound': enabled}
+
+    def _notify_cursor_permission(self, still_waiting):
+        if not self.closed and not self.is_fixture:
+            from cli_dispatcher.cursor_permission_notify import notify_permission
+            notify_permission(self._cursor_permission_sound(), still_waiting)
 
     def stop_multi_agent(self, alias=''):
         from cli_dispatcher.automatic_send_auth import stop
@@ -3948,6 +3968,7 @@ class DesktopApi:
                 result['data']['codex_rate_limits'] = limits.view()
             if isinstance(self._service, DesktopService):
                 result['data']['cursor_permissions'] = self._service._cursor_permissions.view()
+                result['data']['cursor_permission_sound'] = self._service._cursor_permission_sound()
         return result
 
     def refresh_codex_rate_limits(self):
@@ -4100,6 +4121,9 @@ class DesktopApi:
 
     def answer_cursor_permission(self, request_id, allow):
         return self._call('answer_cursor_permission', request_id, allow)
+
+    def set_cursor_permission_sound(self, enabled):
+        return self._call('set_cursor_permission_sound', enabled)
 
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)

@@ -101,7 +101,12 @@ def run_acp(monkeypatch, tmp_path):
     auth.reset_process_state()
     host = SimpleNamespace(lock=threading.RLock(), _cursor_permissions=acp_cursor.AcpPermissionRequests())
 
-    def run(mode):
+    def run(mode, active_limit=None):
+        if active_limit is not None:
+            prompt = acp_cursor.AcpCursorClient.prompt
+            monkeypatch.setattr(acp_cursor.AcpCursorClient, 'prompt',
+                                lambda self, text, *, timeout, should_stop: prompt(
+                                    self, text, timeout=active_limit, should_stop=should_stop))
         monkeypatch.setattr(acp_cursor, 'hidden_agent_acp_command',
                             lambda: [sys.executable, '-u', '-c', SERVER, SESSION, mode, NEW_SESSION])
         task = SimpleNamespace(task_id='test-task', chat_id=SESSION, body='test only',
@@ -129,9 +134,11 @@ def pending(broker, future):
 def test_owner_gates_file_shell_rejection_and_workspace(run_acp, tmp_path):
     broker, run = run_acp
     with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(run, 'prompt')
+        result = pool.submit(run, 'prompt', 1)
         try:
             first = pending(broker, result)
+            time.sleep(1.1)
+            assert not result.done()
             assert 'allowed.txt' in first['details']
             assert not (tmp_path / 'allowed.txt').exists()
             broker.answer(first['id'], True)
