@@ -386,7 +386,7 @@ test('Codex executor registers through ChatGPT CLI without Cursor chat',async()=
 test('history is a separate page and expanding a row does not hide it',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='get_transfer_window_state')return state();
-  if(method==='list_multi_agent_history')return {alias:null,items:[{task_id:'abc',alias:'Bridge',status:'sent',title:'Проверка обратного канала',request_text:'Верни OK',text:'OK',stored_at:1730000000}]};
+  if(method==='list_multi_agent_history')return {alias:null,items:[{task_id:'abc',alias:'Bridge',status:'sent',title:'Проверка обратного канала',request_text:'Верни OK',text:'OK',stored_at:1730000000,model:'reported-model'}]};
   if(method==='copy_auto_transfer_diagnostics')return {text:'LOG'};
   return {};
  });
@@ -394,6 +394,7 @@ test('history is a separate page and expanding a row does not hide it',async()=>
  fireEvent.click(await screen.findByRole('button',{name:'История'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('list_multi_agent_history','',30));
  expect(await screen.findByText('Проверка обратного канала')).toBeTruthy();
+ expect(screen.getByText(/Bridge · reported-model/)).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:/Проверка обратного канала/}));
  expect(screen.getByText('Задание GPT')).toBeTruthy();
  expect(screen.getByText('Верни OK')).toBeTruthy();

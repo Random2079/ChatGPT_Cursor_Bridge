@@ -478,7 +478,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        onPointerDown={stopProp}
        onClick={e=>{stopProp(e);setExpanded(open?'':id);}}>
        <span className="mini-history-meta">
-        <small>{formatTime(item.stored_at)} · {item.alias||'Cursor'}</small>
+        <small>{formatTime(item.stored_at)} · {item.alias||'Cursor'}{item.model&&item.model!=='unknown'?` · ${item.model}`:''}</small>
         <b>{historyTitle(item)}</b>
         <small className={'mini-dot '+statusClass(item.status==='error'||item.status==='refused'?'error':item.status==='busy'?'busy':'available')}>{execStatus(item)}{del?' · '+del:''}</small>
        </span>
@@ -496,7 +496,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <button type="button" disabled={!answer} onClick={()=>void copyText('Ответ скопирован',answer)}>Копировать ответ</button>
        </div>
        <button type="button" className="primary" onClick={()=>void copyText('Запись скопирована',
-        ['# '+historyTitle(item),formatTime(item.stored_at),item.alias||'',execStatus(item),del,'','## Задание',request||'—','','## Ответ',answer||'—'].join('\n'))}>Копировать всё</button>
+        ['# '+historyTitle(item),formatTime(item.stored_at),item.alias||'',item.model||'',execStatus(item),del,'','## Задание',request||'—','','## Ответ',answer||'—'].join('\n'))}>Копировать всё</button>
        <details className="mini-tech">
         <summary>Технические детали</summary>
         <p><code>task_id</code> {id||'—'}</p>

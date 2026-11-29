@@ -1493,23 +1493,34 @@ class DesktopService:
 
     def _deliver_cursor_cli_task(self, task):
         from bridge import host_send_gate
-        from cli_dispatcher.automatic_send_auth import stopped
-        from cli_dispatcher.model_prefs import ModelPrefs
+        from cli_dispatcher.automatic_send_auth import automatic_revision, stopped
+        from cli_dispatcher.model_prefs import ModelPrefs, cursor_model_catalog
         from cli_dispatcher.providers.cursor_cli import CursorCliProvider
 
         if self.closed or self.is_fixture:
             return dict(status='refused', detail='live_bridge_required')
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
+        revision = automatic_revision()
 
         def should_stop():
-            return self.closed or stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set()
+            return (self.closed or stopped() or automatic_revision() != revision or hub.global_stop.is_set()
+                    or lane is None or lane.stop.is_set())
 
         probe = self._probe_cursor_cli_task(task)
         if not probe['available']:
             return dict(status='unavailable', detail=probe['detail'])
         workspace = Path(task.repo)
-        model = ModelPrefs().effective('Cursor') or 'auto'
+        model = getattr(task, 'model', None)
+        if model:
+            try:
+                if model not in cursor_model_catalog(self.data_dir / 'cursor_models_cache.txt'):
+                    return dict(status='refused', detail='model_unavailable')
+            except ValueError:
+                return dict(status='unavailable', detail='model_catalog_unavailable')
+        model = model or ModelPrefs().effective('Cursor') or 'auto'
+        if should_stop():
+            return dict(status='stopped')
         provider = CursorCliProvider(workspace, model=model)
         try:
             with host_send_gate.bound_automatic_cursor_cli(
@@ -1517,16 +1528,18 @@ class DesktopService:
                 result = provider.send(task.body, session_id=task.chat_id, force=False, should_stop=should_stop)
         except host_send_gate.HostSendDenied:
             return dict(status='stopped' if should_stop() else 'disarmed')
+        selected_model = getattr(result, 'model', None) or ''
         if result.stopped or should_stop():
-            return dict(status='stopped')
+            return dict(status='stopped', model=selected_model)
         if result.outcome == 'ok' and result.session_id == task.chat_id and result.text:
-            return dict(status='sent', text=result.text)
+            return dict(status='sent', text=result.text, model=selected_model)
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
-                    detail=result.error or 'cursor_cli_result_unconfirmed')
+                    detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model)
 
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
-        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
+        from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
+        revision = automatic_revision()
         if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
             return dict(status='stopped', text='')
         permit = task.manual_permit or claim()
@@ -1535,7 +1548,7 @@ class DesktopService:
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
         should_stop = lambda: (
-            stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
+            stopped() or automatic_revision() != revision or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
@@ -1662,7 +1675,9 @@ class DesktopService:
             result = dispatch_once(
                 store, event_id, cursor, journal=journal, ledger=ledger,
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
-                on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''))
+                on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''),
+                on_agent_control=lambda command, response_id, revision: self._run_gpt_agent_command(
+                    command, response_id, revision, pin, config.get('binding_id', '')))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
         if not self.closed and status().get('mode') in ('once', 'on'):
             reports = hub.process_ready(wait=False)
@@ -1673,6 +1688,85 @@ class DesktopService:
             if reports and result == 'idle':
                 result = reports[-1].get('result') or result
         return result
+
+    def _run_gpt_agent_command(self, command, response_id, revision, pin, binding_id):
+        from cli_dispatcher import gpt_agent_commands
+        from cli_dispatcher.automatic_send_auth import automatic_revision, stopped
+        from cli_dispatcher.extension_gpt_bind import read_config
+
+        hub = self._multi_agent()
+
+        def guard():
+            if self.closed or stopped() or hub.global_stop.is_set() or automatic_revision() != revision:
+                raise PermissionError('stopped')
+            config = read_config(self._extension_config())
+            if not binding_id or (config.get('pin'), config.get('binding_id')) != (pin, binding_id):
+                raise PermissionError('gpt_binding_changed')
+
+        try:
+            try:
+                outcome = dict(ok=True, **gpt_agent_commands.execute(self, command, guard))
+            except ValueError as exc:
+                outcome = dict(ok=False, error=str(exc))
+            with self.lock:
+                guard()
+                text = gpt_agent_commands.format_result(dict(action=command.action, **outcome))
+                task_id = 'bridge-control-' + hashlib.sha256((pin+'\0'+response_id).encode()).hexdigest()[:32]
+                task = hub.results.store(project_id='bridge', chat_id='bridge-local', task_id=task_id,
+                                         alias='bridge', title='GPT · '+command.action,
+                                         status='sent', text=text, detail='')
+                self._note_gpt_return_expects([dict(result='sent', task=dict(task, gpt_binding=binding_id))])
+            return 'sent', 'bridge_agent_control' if outcome['ok'] else 'bridge_agent_control_refused'
+        except PermissionError as exc:
+            return 'stopped' if str(exc) == 'stopped' else 'refused', str(exc)
+
+    def _apply_gpt_session_command(self, command, project, guard):
+        from cli_dispatcher.codex_catalog import create_session
+
+        repo = project['cwd']
+        if command.provider == 'CursorCLI':
+            if command.action == 'create':
+                return self.create_cursor_cli_session(command.project, _guard=guard, _expected_repo=repo)
+            else:
+                return self.select_cursor_cli_session(command.session, _guard=guard, _expected_repo=repo)
+
+        hub = self._multi_agent()
+        alias = project['target']
+        with self.lock, hub._lock:
+            guard()
+            agent = self._gpt_codex_binding(hub, alias, repo, project['registered'])
+        session_id = create_session(repo, project['title']) if command.action == 'create' else command.session
+        selected = self._codex_auto_executor.check_session(repo, session_id)
+        with self.lock, hub._lock:
+            guard()
+            if self._gpt_codex_binding(hub, alias, repo, project['registered']) != agent:
+                raise ValueError('Привязка исполнителя изменилась')
+            self._codex_auto_executor._persist_selection(alias, repo, selected)
+            if agent is None:
+                hub.register(alias=alias, repo=repo, title=project['title'], executor='codex')
+        return selected
+
+    def _gpt_codex_binding(self, hub, alias, repo, registered):
+        from cli_dispatcher.codex_catalog import path_key
+
+        self._require_idle_cli_lane(hub, alias)
+        try:
+            agent = hub.registry.get(alias)
+        except KeyError:
+            agent = None
+        if (registered != (agent is not None) or (agent is not None and
+                (agent.executor != 'codex' or path_key(agent.repo) != path_key(repo)))):
+            raise ValueError('Привязка Codex изменилась. Обновите каталог')
+        if not registered and not any(path_key(path) == path_key(repo) for path in self._cursor_cli_projects().values()):
+            raise ValueError('Проект больше не доступен')
+        return agent
+
+    def _require_idle_cli_lane(self, hub, alias):
+        lane = hub._lanes.get(alias)
+        if self.busy or (lane and (lane.busy or lane.queue)):
+            raise ValueError('Дождитесь завершения текущей задачи')
+        if lane and lane.stop.is_set():
+            raise ValueError('Исполнитель остановлен')
 
     def get_auto_transfer_live_state(self, *, status_timeout=None):
         with self.lock:
@@ -1884,7 +1978,12 @@ class DesktopService:
 
     def copy_multi_agent_roster(self):
         """Clipboard paste for GPT. Does not send to Cursor and does not arm auto-send."""
+        from cli_dispatcher.gpt_agent_commands import CONTROL_HELP
+
         text = self._multi_agent().roster_text()
+        text += '\n\nКоманды Bridge (по одной в блоке <<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>>):\n'
+        text += '\n'.join(CONTROL_HELP)
+        text += '\nДля задания CLI: target: <alias>, затем необязательная строка model: <id>, затем текст.'
         return {'text': text, 'multi_agents': self._multi_agent().snapshot()}
 
     def _diagnostic_memory(self):
@@ -2440,7 +2539,7 @@ class DesktopService:
             projects.setdefault(key, repo)
         return projects
 
-    def create_cursor_cli_session(self, project_id, folder=''):
+    def create_cursor_cli_session(self, project_id, folder='', *, _guard=None, _expected_repo=None):
         from cli_dispatcher.cursor_cli_sessions import create_cli_session, list_cli_sessions
         from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
 
@@ -2450,15 +2549,25 @@ class DesktopService:
             workspace = self._cursor_cli_projects().get(project_id)
         if workspace is None or not workspace.is_dir():
             raise ValueError('Выберите доступный проект CursorCLI')
+        if _expected_repo is not None and workspace.resolve() != Path(_expected_repo):
+            raise ValueError('Папка проекта CursorCLI изменилась')
         hub = self._multi_agent()
-        lane = hub._lanes.get(CURSOR_CLI_ALIAS)
-        if self.busy or (lane and (lane.busy or lane.queue)):
-            raise ValueError('Дождитесь завершения задачи CursorCLI')
+        with self.lock, hub._lock:
+            if _guard is not None:
+                _guard()
+                self._require_idle_cli_lane(hub, CURSOR_CLI_ALIAS)
+            else:
+                lane = hub._lanes.get(CURSOR_CLI_ALIAS)
+                if self.busy or (lane and (lane.busy or lane.queue)):
+                    raise ValueError('Дождитесь завершения задачи CursorCLI')
         session_id = create_cli_session(workspace)
         if list_cli_sessions(session_id_filter=session_id):
             raise ValueError('CursorCLI вернул ID уже существующей сессии')
-        self._cursor_cli_store().remember_created(session_id, workspace)
-        return self.select_cursor_cli_session(session_id)
+        with self.lock:
+            if _guard is not None:
+                _guard()
+            self._cursor_cli_store().remember_created(session_id, workspace)
+        return self.select_cursor_cli_session(session_id, _guard=_guard, _expected_repo=_expected_repo)
 
     def list_automatic_cursor_chats(self):
         cursor = self._automatic()
@@ -2485,15 +2594,18 @@ class DesktopService:
         })
         return view
 
-    def select_cursor_cli_session(self, session_id=''):
+    def select_cursor_cli_session(self, session_id='', *, _guard=None, _expected_repo=None):
         """Bind the existing CLI picker to the CursorCLI lane."""
         from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
         from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS
 
         session_id = str(session_id or '')
         rows = list_cli_sessions(session_id_filter=session_id) if session_id else []
-        with self.lock:
-            hub = self._multi_agent()
+        hub = self._multi_agent()
+        with self.lock, hub._lock:
+            if _guard is not None:
+                _guard()
+                self._require_idle_cli_lane(hub, CURSOR_CLI_ALIAS)
             existing = next((agent for agent in hub.activity_snapshot()['agents']
                              if agent['alias'] == CURSOR_CLI_ALIAS), None)
             if self.busy or (existing and (existing['busy'] or existing['queue_length'])):
@@ -2511,11 +2623,15 @@ class DesktopService:
                         or not Path(rows[0]['cwd']).is_dir()):
                     raise ValueError('CLI-сессия или её папка недоступна')
                 repo = str(Path(rows[0]['cwd']).resolve())
+                if _expected_repo is not None and Path(repo) != Path(_expected_repo):
+                    raise ValueError('Папка CLI-сессии не совпадает с проектом CursorCLI')
                 store.select(session_id, rows=rows)
                 if not existing or (existing['chat_id'], existing['repo']) != (session_id, repo):
                     hub.register(alias=CURSOR_CLI_ALIAS, chat_id=session_id, repo=repo,
                                  title=store.title, executor='cursor_cli',
                                  bound_at_ms=time.time_ns() // 1_000_000)
+        if _guard is not None:
+            return session_id
         return self.automatic_cursor_view(refresh=False)
 
     def select_automatic_cursor_chat(self, key):

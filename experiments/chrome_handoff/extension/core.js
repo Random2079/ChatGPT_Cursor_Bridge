@@ -9,9 +9,16 @@
     const lines = String(body||'').split(/\r?\n/);
     if (!lines.length) return null;
     const m = /^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$/i.exec(lines[0].trim());
-    if (!m) return body.trim() ? body : null;
-    const rest = lines.slice(1).join('\n').trim();
-    return rest || null;
+    const content = m ? lines.slice(1).join('\n').trim() : body;
+    const [first,...rest] = content.split(/\r?\n/);
+    if (/^model:/i.test(first.trim())) {
+      const id = first.trim().slice(6).trim();
+      const task = rest.join('\n').trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}$/.test(id) ||
+          !task || /^model:/i.test(task)) return null;
+      return task;
+    }
+    return content || null;
   };
   const addressedBody = text => {
     const s = String(text==null?'':text);

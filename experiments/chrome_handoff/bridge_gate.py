@@ -7,18 +7,22 @@ that permit the function returns before Cursor is touched.
 import hashlib
 import json
 import time
+from dataclasses import replace
 
 from cli_dispatcher.auto_transfer import parse_addressed_command
-from cli_dispatcher.automatic_send_auth import claim, status, stopped
+from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
 from cli_dispatcher.delivery_dedupe import remember, seen
+from cli_dispatcher.gpt_agent_commands import parse_control
 
 
 def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
-                  approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None):
+                  approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None,
+                  on_agent_control=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
         return 'exact_event_approval_required'
+    revision = automatic_revision()
     if stopped():
         return 'source_conflict_or_stop'
     if status()['mode'] not in ('once', 'on'):
@@ -46,24 +50,29 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             return 'pin_content_or_age_unproven'
         try:
             parsed = parse_addressed_command(event['text'])
+            control = parse_control(parsed) if parsed else None
         except ValueError:
             return 'invalid_command'
         if not parsed or not parsed.body:
             return 'invalid_command'
         body, target = parsed.body, parsed.target
-        if target is None and multi_agent is not None and not multi_agent.is_agents_status_request(body):
+        if control is None and target is None and multi_agent is not None and (
+                parsed.model or not multi_agent.is_agents_status_request(body)):
             registry = getattr(multi_agent, 'registry', None)
             target = getattr(registry, 'default_alias', '') or None
             if target is not None:
                 selected_at = getattr(registry, 'default_selected_at_ms', 0)
                 if selected_at and int(event.get('native_received_at_ms') or 0) < selected_at:
                     return 'executor_retargeted'
-                parsed = parsed.__class__(body=body, target=target)
+                parsed = replace(parsed, target=target)
         # Targeted route: resolve before default Cursor verify. Unknown target must
         # not fall through to the currently selected chat.
         routed = None
         status_only = False
-        if multi_agent is not None and target is None and multi_agent.is_agents_status_request(body):
+        if control is not None:
+            if not callable(on_agent_control):
+                return 'control_unavailable'
+        elif multi_agent is not None and target is None and parsed.model is None and multi_agent.is_agents_status_request(body):
             # Local roster request: never deliver to Cursor.
             status_only = True
         elif target is not None:
@@ -73,6 +82,8 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                                        received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding)
             if not routed.get('ok'):
                 return routed.get('result') or 'unknown_target'
+        elif parsed.model:
+            return 'model_requires_cli_target'
         elif not cursor.verify():
             return 'cursor_unverified'
         else:
@@ -90,7 +101,13 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     reason = ''
     roster = ''
     try:
-        if status_only:
+        if control is not None:
+            permit = claim() if automatic_revision() == revision else None
+            if permit is None or not redeem(permit):
+                result = 'stopped'
+            else:
+                result, reason = on_agent_control(control, event['response_id'], revision)
+        elif status_only:
             roster = multi_agent.roster_text()
             multi_agent.results.store(
                 project_id='bridge', chat_id='local', task_id=event['response_id'],

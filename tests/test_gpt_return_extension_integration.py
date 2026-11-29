@@ -37,8 +37,9 @@ def attach(config, doc='doc-one'):
     return dict(chat_id=PIN, document_id=doc, lease=hello['lease'])
 
 
-def capture(config, source, alias, response_id='response-one'):
-    text = f'<<<CURSOR_TASK>>>\ntarget: {alias}\nOffline fixture\n<<<END_CURSOR_TASK>>>'
+def capture(config, source, alias, response_id='response-one', *, body='Offline fixture'):
+    route = f'target: {alias}\n' if alias else ''
+    text = f'<<<CURSOR_TASK>>>\n{route}{body}\n<<<END_CURSOR_TASK>>>'
     now = time.time_ns() // 1_000_000
     return request(config, dict(source, kind='candidate', response_id=response_id,
                                 anchor_id='anchor', text=text, complete=True,
@@ -56,6 +57,7 @@ def rig(tmp_path, monkeypatch):
     all_services = []
     automatic_send_auth.reset_process_state()
     gpt_return_auth.reset_process_state()
+
     set_journal_path(tmp_path / 'journal.sqlite3')
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(dict(pin=PIN, extension_id='a'*32, binding_id='original',
@@ -247,3 +249,137 @@ def test_hidden_transfer_monitor_starts_return_endpoint_without_creating_window(
         assert return_wire.endpoint_path(rig.config).exists()
     finally:
         host.shutdown()
+
+
+def test_control_catalog_and_models_return_to_pinned_source_without_running_an_agent(rig, monkeypatch):
+    svc = rig.start()
+    svc.projects['fixture'] = rig.tmp
+    hub = svc._multi_agent()
+    hub.register(alias='Codex', repo=str(rig.tmp), executor='codex')
+    hub.registry.set_default('Codex')
+    hub.deliver = lambda task: pytest.fail('Control must not execute a task')
+    monkeypatch.setattr('cli_dispatcher.model_prefs.cursor_model_catalog',
+                        lambda path, *, refresh: ['fixture-model'] if refresh else [])
+    source = attach(rig.config)
+    automatic_send_auth.arm_once()
+    assert capture(rig.config, source, '', 'catalog', body='bridge: catalog')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert automatic_send_auth.status()['mode'] == 'disarmed'
+    automatic_send_auth.arm_on()
+    assert capture(rig.config, source, '', 'models', body='bridge: models CursorCLI')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert svc._dispatch_extension_inbox() == 'idle'
+    items = svc._gpt_return().queue.snapshot()['items']
+    assert len(items) == 2 and {item['gpt_binding'] for item in items} == {'original'}
+    replies = [json.loads(item['text'].split('\n', 1)[1]) for item in items]
+    assert replies[0]['projects']['Codex'][0]['target'] == 'Codex'
+    assert replies[0]['projects']['CursorCLI'][0]['id'] == 'fixture'
+    assert replies[1]['models'] == ['fixture-model']
+    gpt_return_auth.arm_on()
+    svc._poll_gpt_return()
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
+    assert 'BRIDGE_AGENT_CONTROL' in offer['payload'] and 'bridge: models' in offer['payload']
+    commit = commit_request(source, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
+    assert request(rig.config, commit)['committed']
+    assert request(rig.config, dict(commit, kind='return_ack', outcome='sent', turn_id='catalog-posted'))['recorded']
+    assert not request(rig.config, commit)['ok']
+
+
+def test_control_cursor_create_list_and_reject_cross_project_selection(rig, monkeypatch):
+    svc = rig.start()
+    other = rig.tmp / 'other'
+    other.mkdir()
+    svc.projects.update(fixture=rig.tmp, other=other)
+    created = []
+    monkeypatch.setattr('cli_dispatcher.cursor_cli_sessions.create_cli_session',
+                        lambda workspace: created.append(workspace) or SESSION)
+    monkeypatch.setattr('cli_dispatcher.cursor_cli_sessions.list_cli_sessions', lambda **_: [])
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    assert capture(rig.config, source, '', 'create', body='bridge: create CursorCLI fixture')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert svc._cursor_cli_store().session_id == SESSION and created == [rig.tmp]
+    assert capture(rig.config, source, '', 'sessions', body='bridge: sessions CursorCLI fixture')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert capture(rig.config, source, '', 'mismatch', body=f'bridge: select CursorCLI other {SESSION}')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    items = svc._gpt_return().queue.snapshot()['items']
+    replies = [json.loads(item['text'].split('\n', 1)[1]) for item in items]
+    assert replies[1]['sessions'][0]['id'] == SESSION
+    assert not replies[2]['ok'] and svc._cursor_cli_store().cwd == str(rig.tmp)
+    assert svc._dispatch_extension_inbox() == 'idle' and created == [rig.tmp]
+
+
+def test_control_stop_and_rearm_between_codex_create_and_select(rig, monkeypatch):
+    svc = rig.start()
+    hub = svc._multi_agent()
+    hub.register(alias='Codex', repo=str(rig.tmp), executor='codex')
+    def interrupted_create(*_):
+        automatic_send_auth.stop()
+        automatic_send_auth.arm_on()
+        return SESSION
+    monkeypatch.setattr('cli_dispatcher.codex_catalog.create_session', interrupted_create)
+    monkeypatch.setattr(svc._codex_auto_executor, 'check_session', lambda *args: SESSION)
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    assert capture(rig.config, source, '', 'create', body='bridge: create Codex Codex')['ok']
+    assert svc._dispatch_extension_inbox() == 'stopped'
+    assert svc._codex_auto_executor.session_view('Codex', str(rig.tmp))['active'] == ''
+    assert not svc._gpt_return().queue.snapshot()['items']
+
+
+def test_control_codex_create_enforces_busy_lane_and_keeps_project_after_restart(rig, monkeypatch):
+    svc = rig.start()
+    hub = svc._multi_agent()
+    hub.register(alias='Codex', repo=str(rig.tmp), executor='codex')
+    lane = hub._lanes['Codex']
+    launches = []
+    monkeypatch.setattr('cli_dispatcher.codex_catalog.create_session',
+                        lambda repo, title: launches.append(repo) or SESSION)
+    monkeypatch.setattr(svc._codex_auto_executor, 'check_session', lambda repo, session: session)
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    lane.busy = True
+    assert capture(rig.config, source, '', 'busy', body='bridge: create Codex Codex')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert not launches
+    lane.busy = False
+    assert capture(rig.config, source, '', 'create', body='bridge: create Codex Codex')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert launches == [str(rig.tmp)]
+    items = svc._gpt_return().queue.snapshot()['items']
+    assert not json.loads(items[0]['text'].split('\n', 1)[1])['ok']
+    assert json.loads(items[1]['text'].split('\n', 1)[1])['selected'] == SESSION
+    svc.close()
+    restarted = rig.start()
+    restarted._multi_agent()
+    assert restarted._codex_auto_executor.session_view('Codex', str(rig.tmp))['active'] == SESSION
+
+
+def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch):
+    from cli_dispatcher.providers.base import TurnResult
+
+    svc = rig.start()
+    row = dict(session_id=SESSION, cwd=str(rig.tmp), title='Fixture', selectable=True, available=True)
+    monkeypatch.setattr('cli_dispatcher.cursor_cli_sessions.list_cli_sessions', lambda **_: [row])
+    monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.find_agent_cmd', lambda: ['fixture'])
+    monkeypatch.setattr('cli_dispatcher.model_prefs.cursor_model_catalog', lambda _: ['requested'])
+    svc.select_cursor_cli_session(SESSION)
+    calls = []
+
+    def provider(workspace, *, model):
+        calls.append((workspace, model))
+        return SimpleNamespace(send=lambda *args, **kwargs: TurnResult(
+            text='answer', session_id=SESSION, model='reported'))
+
+    monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.CursorCliProvider', provider)
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    assert capture(rig.config, source, 'CursorCLI', 'bad-model', body='model: unknown\nRun')['ok']
+    assert svc._dispatch_extension_inbox() == 'refused'
+    assert not calls
+    assert capture(rig.config, source, 'CursorCLI', 'good-model', body='model: requested\nRun')['ok']
+    assert svc._dispatch_extension_inbox() == 'sent'
+    assert calls == [(rig.tmp, 'requested')]
+    assert svc.list_multi_agent_history('CursorCLI')['items'][0]['model'] == 'reported'

@@ -36,8 +36,14 @@ def _command_text_ok(text):
         # Keep this file free of cli_dispatcher imports: native_host runs isolated (-I).
         lines = body.splitlines()
         if lines and re.fullmatch(r'(?ai)target:\s*[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\s*', lines[0].strip()):
-            return bool('\n'.join(lines[1:]).strip())
-        return True
+            body = '\n'.join(lines[1:]).strip()
+        first, _, rest = body.partition('\n')
+        if first.strip().lower().startswith('model:'):
+            model = first.strip()[6:].strip()
+            rest = rest.strip()
+            return bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}', model)
+                        and rest and not rest.splitlines()[0].strip().lower().startswith('model:'))
+        return bool(body)
     return _LEGACY_COMMAND.fullmatch(text) is not None
 
 

@@ -164,6 +164,31 @@ def list_sessions(project='', *, known=()):
     return list(rows.values())
 
 
+def list_models():
+    """Read the current account's visible model slugs through the local CLI."""
+    from cli_dispatcher.multi_agent import MODEL_ID
+
+    models = {}
+    with app_server(find_codex_exe(), client='bridge_model_catalog') as (request, _):
+        cursor = None
+        seen = set()
+        while True:
+            page = request('model/list', cursor=cursor, limit=100, includeHidden=False)
+            for row in page.get('data', []):
+                model = row.get('model') if isinstance(row, dict) else None
+                if isinstance(model, str) and MODEL_ID.fullmatch(model) and not row.get('hidden'):
+                    models[model] = None
+            cursor = page.get('nextCursor')
+            if not cursor:
+                break
+            if cursor in seen:
+                raise CatalogError('Codex повторил страницу моделей')
+            seen.add(cursor)
+    if not models:
+        raise CatalogError('Codex не подтвердил список моделей аккаунта')
+    return list(models)
+
+
 def read_session(session_id, project):
     session_id = _id(session_id)
     if not Path(project).is_dir():

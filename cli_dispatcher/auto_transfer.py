@@ -55,18 +55,25 @@ def _extract_task_block(text: str) -> str | None:
 
 
 def parse_addressed_command(text: str):
-    """Parse one command. Optional ``target: <alias>`` only inside CURSOR_TASK.
+    """Parse one command, with optional target and model inside CURSOR_TASK.
 
-    Returns ``ParsedCommand(body, target)`` or None when the answer is ordinary
+    Returns a ParsedCommand or None when the answer is ordinary
     prose. ``addressed_command`` stays body-only for callers that ignore routing.
     """
-    from cli_dispatcher.multi_agent import ParsedCommand, peel_target
+    from cli_dispatcher.multi_agent import MODEL_ID, ParsedCommand, peel_target
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
     block = _extract_task_block(text)
     if block is not None:
         target, body = peel_target(block)
-        return ParsedCommand(body=body, target=target)
+        first, _, rest = body.partition('\n')
+        model = None
+        if first.strip().lower().startswith('model:'):
+            model = first.strip()[6:].strip()
+            body = rest.strip()
+            if not MODEL_ID.fullmatch(model) or not body or body.splitlines()[0].strip().lower().startswith('model:'):
+                raise ValueError('Нужна одна корректная строка model: и непустое задание')
+        return ParsedCommand(body=body, target=target, model=model, from_block=True)
     if not text.startswith('@'):
         return None
     match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)
@@ -83,6 +90,9 @@ def addressed_command(text: str) -> str | None:
     standalone ASCII @Cursor header on the first line. Body preserved; prose ignored.
     Routing metadata ``target:`` is stripped from the body returned here."""
     parsed = parse_addressed_command(text)
+    from cli_dispatcher.gpt_agent_commands import is_control
+    if parsed and parsed.from_block and (parsed.model is not None or is_control(parsed.body)):
+        raise ValueError('Управление агентами доступно через расширение Bridge')
     return None if parsed is None else parsed.body
 
 

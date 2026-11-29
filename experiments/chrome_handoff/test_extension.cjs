@@ -22,6 +22,9 @@ assert.equal(addressedBody('<<<CURSOR_TASK>>>\nno end'),null);                  
 assert.equal(addressedBody('<<<CURSOR_TASK>>>a<<<CURSOR_TASK>>>b<<<END_CURSOR_TASK>>>'),null); // nested/dup
 assert.equal(addressedBody('<<<CURSOR_TASK>>>a<<<END_CURSOR_TASK>>>b<<<CURSOR_TASK>>>c<<<END_CURSOR_TASK>>>'),null); // two blocks
 assert.equal(addressedBody('@cursor prose\n<<<CURSOR_TASK>>>\nreal task\n<<<END_CURSOR_TASK>>>'),'real task'); // block precedence
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\ntarget: CursorCLI\nmodel: fixture[fast]\nreal task\n<<<END_CURSOR_TASK>>>'),'real task');
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\ntarget: Codex\nmodel: fixture\n<<<END_CURSOR_TASK>>>'),null);
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\nmodel: --invalid\nreal task\n<<<END_CURSOR_TASK>>>'),null);
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});

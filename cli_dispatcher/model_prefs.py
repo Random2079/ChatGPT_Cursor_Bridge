@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 from cli_dispatcher.model_info import read_codex_config_model, read_cursor_env_model
@@ -30,6 +32,8 @@ CODEX_SUGGESTIONS = (
 
 # Verified locally by Cursor CLI; other choices come only from its catalog.
 CURSOR_SUGGESTIONS = ("", "auto", "composer-2.5")
+_CURSOR_CATALOG_LOCK = threading.RLock()
+_CURSOR_CATALOG_TTL = 300
 
 
 class ModelPrefs:
@@ -116,37 +120,61 @@ def list_codex_model_choices() -> list[str]:
     return out
 
 
-def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
-    cached = default_data_dir() / "cursor_models_cache.txt"
-    lines: list[str] = []
-    if refresh:
-        try:
-            from cli_dispatcher.providers.cursor_cli import find_agent_cmd
+def cursor_model_catalog(cached: Path, *, refresh=False) -> list[str]:
+    """Use only a fresh local cache or a successful CLI response."""
+    from cli_dispatcher.atomic_state import write_state
+    from cli_dispatcher.multi_agent import MODEL_ID
+    from cli_dispatcher.providers.cursor_cli import CREATE_NO_WINDOW, find_agent_cmd
 
+    with _CURSOR_CATALOG_LOCK:
+        if not refresh:
+            try:
+                age = time.time() - cached.stat().st_mtime
+                if 0 <= age < _CURSOR_CATALOG_TTL:
+                    models = list(dict.fromkeys(cached.read_text(encoding="utf-8").splitlines()))
+                    if models and all(MODEL_ID.fullmatch(model) for model in models):
+                        return models
+            except (OSError, UnicodeError):
+                pass
+        models = []
+        try:
             base = find_agent_cmd()
             if base:
                 proc = subprocess.run(
                     [*base, "--list-models"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=30,
                     check=False,
+                    creationflags=CREATE_NO_WINDOW,
                 )
                 text = (proc.stdout or "") + "\n" + (proc.stderr or "")
                 for line in (text.splitlines() if proc.returncode == 0 else []):
-                    # "gpt-5.2 - GPT-5.2"
-                    m = re.match(r"^([a-zA-Z0-9._\[\]=,+\-]+)\s+- ", line.strip())
-                    if m:
-                        lines.append(m.group(1))
-                if lines:
+                    line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line).strip()
+                    model, sep, _ = line.partition(' - ')
+                    if sep and MODEL_ID.fullmatch(model):
+                        models.append(model)
+                if models:
+                    models = list(dict.fromkeys(models))
                     cached.parent.mkdir(parents=True, exist_ok=True)
-                    cached.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    write_state(cached, "\n".join(models) + "\n")
+                    return models
         except (OSError, subprocess.SubprocessError):
-            lines = []
-        if not lines:
-            raise RuntimeError('Cursor CLI не подтвердил список моделей аккаунта. Проверьте вход в Cursor и обновите список.')
+            pass
+        raise ValueError('CursorCLI не подтвердил список моделей аккаунта')
+
+
+def list_cursor_model_choices(*, refresh: bool = False) -> list[str]:
+    cached = default_data_dir() / "cursor_models_cache.txt"
+    lines: list[str] = []
+    if refresh:
+        try:
+            lines = cursor_model_catalog(cached, refresh=True)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
     if not lines and cached.is_file():
         try:
             lines = [

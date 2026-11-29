@@ -15,6 +15,7 @@ _mode = 'disarmed'  # disarmed | once | on
 _ticket: str | None = None
 _stopped = False
 _stop_epoch = 0
+_disarm_epoch = 0
 
 
 class ManualPermit:
@@ -59,10 +60,11 @@ def reset_process_state() -> None:
 
 def disarm() -> None:
     """Turn sends off without latching Stop. The next explicit arm is enough."""
-    global _mode, _ticket
+    global _mode, _ticket, _disarm_epoch
     with _LOCK:
         _mode = 'disarmed'
         _ticket = None
+        _disarm_epoch += 1
 
 
 def stop() -> None:
@@ -78,6 +80,11 @@ def stop() -> None:
 def stopped() -> bool:
     with _LOCK:
         return _stopped
+
+
+def automatic_revision() -> tuple[int, int]:
+    with _LOCK:
+        return _stop_epoch, _disarm_epoch
 
 
 def arm_once() -> None:

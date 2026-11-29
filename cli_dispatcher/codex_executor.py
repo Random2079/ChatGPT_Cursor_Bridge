@@ -62,13 +62,17 @@ class CodexAutomaticExecutor:
             view = self.session_view(alias, repo)
             data = self._sessions()
             key = self._session_key(alias, repo)
+            prior = data.get(key)
+            selected_at = prior.get('selected_at_ms', 0) if isinstance(prior, dict) else 0
             if session_id:
                 if session_id in self._running:
                     raise CatalogError('Сессия Codex уже используется другим исполнителем Bridge')
                 if session_id not in view['known']:
                     view['known'].append(session_id)
+            if view['active'] != session_id:
+                selected_at = time.time_ns() // 1_000_000
             view['active'] = session_id
-            data[key] = view
+            data[key] = dict(view, selected_at_ms=selected_at)
             write_state(self.path, json.dumps(data, ensure_ascii=False, indent=2))
             return view
 
@@ -81,7 +85,9 @@ class CodexAutomaticExecutor:
                 view['known'].append(session_id)
             view['active'] = session_id
             data = self._sessions()
-            data[self._session_key(alias, repo)] = view
+            key = self._session_key(alias, repo)
+            prior = data.get(key)
+            data[key] = dict(view, selected_at_ms=prior.get('selected_at_ms', 0) if isinstance(prior, dict) else 0)
             write_state(self.path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def probe(self, agent) -> dict:
@@ -114,6 +120,11 @@ class CodexAutomaticExecutor:
         if probe.get('available') is not True:
             return dict(status='unavailable', text='', detail=probe.get('detail') or 'codex_unavailable')
         with self._lock:
+            binding = self._sessions().get(self._session_key(task.alias, task.repo))
+            received = getattr(task, 'received_at_ms', 0)
+            if (received and isinstance(binding, dict)
+                    and type(binding.get('selected_at_ms')) is int and received <= binding['selected_at_ms']):
+                return dict(status='refused', text='', detail='executor_retargeted')
             session_id = self.session_view(task.alias, task.repo)['active'] or None
             if session_id and session_id in self._running:
                 return dict(status='unavailable', text='', detail='codex_active_writer')
@@ -125,13 +136,21 @@ class CodexAutomaticExecutor:
                     self.check_session(task.repo, session_id)
                 except CatalogError as exc:
                     return dict(status='unavailable', text='', detail=str(exc))
+            model = getattr(task, 'model', None)
+            if model:
+                from cli_dispatcher.codex_catalog import list_models
+                try:
+                    if model not in list_models():
+                        return dict(status='refused', detail='model_unavailable')
+                except CatalogError:
+                    return dict(status='unavailable', detail='model_catalog_unavailable')
             if should_stop():
                 return dict(status='stopped', text='', detail='stopped')
             provider = CodexCliProvider(
                 Path(task.repo), sandbox='workspace-write', approve_for_me=True)
             result = provider.send(
                 task.body, session_id=session_id, workspace=Path(task.repo),
-                should_stop=should_stop)
+                should_stop=should_stop, **({'model': model} if model else {}))
             # Codex's native writer lock is authoritative if another process
             # acquires ownership in the interval between the check and resume.
             if 'already has an active writer' in (result.error or '').casefold():
@@ -144,9 +163,9 @@ class CodexAutomaticExecutor:
             with self._lock:
                 self._running.discard(session_id)
         if result.stopped or should_stop():
-            return dict(status='stopped', text=result.text or '', detail='stopped')
+            return dict(status='stopped', text=result.text or '', detail='stopped', model=result.model or '')
         if result.outcome == 'ok' and result.text.strip():
-            return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '')
+            return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '', model=result.model or '')
         return dict(
             status='error' if result.outcome in ('error', 'disconnect', 'stalled') else 'uncertain',
-            text=result.text or '', detail=result.error or result.outcome)
+            text=result.text or '', detail=result.error or result.outcome, model=result.model or '')
