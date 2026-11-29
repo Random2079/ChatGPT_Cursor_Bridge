@@ -27,6 +27,25 @@
   const enabled=button=>!button.disabled && button.getAttribute('aria-disabled')!=='true';
   const users=rows=>rows.filter(row=>row.role==='user').map(({id,text})=>({id,text}));
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const hashText=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))]
+    .map(byte=>byte.toString(16).padStart(2,'0')).join('');
+
+  async function recordMismatch(op,phase,actual){
+    if(!op.traceEnabled || typeof actual!=='string') return;
+    const expected=[...op.payload], observed=[...actual];
+    let index=0;
+    while(index<expected.length && index<observed.length && expected[index]===observed[index]) index++;
+    const fields={reason:phase,expected_length:expected.length,actual_length:observed.length,
+      first_diff_index:index,expected_code_point:expected[index]?.codePointAt(0)??null,
+      actual_code_point:observed[index]?.codePointAt(0)??null};
+    // Only a terminal refusal awaits these hashes. The path to click stays synchronous.
+    try {
+      [fields.expected_sha256,fields.actual_sha256]=await Promise.all([hashText(op.payload),hashText(actual)]);
+    } catch (_) {
+      // Refusal still gets recorded if Web Crypto becomes unavailable.
+    }
+    op.record('composer_mismatch',fields);
+  }
 
   function setComposer(el,payload,initialNodes){
     if(el.tagName==='TEXTAREA'){
@@ -98,13 +117,19 @@
       node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''))?'composer_blocker':'';
   }
 
-  function matchingTurn(shot,operation){
-    if(!shot || shot.main!==operation.main) return '';
+  function inspectTurn(shot,operation){
+    if(shot.main!==operation.main) return {reason:'main_replaced'};
     const current=users(shot.rows), baseline=operation.users;
     const last=current.at(-1), prefix=current.slice(0,-1), dropped=baseline.length-prefix.length;
-    if(!last || dropped<0 || (baseline.length && !prefix.length) ||
-       !sameRows(prefix,baseline.slice(dropped)) || baseline.some(row=>row.id===last.id)) return '';
-    return lineEndings(last.text)===operation.payload?last.id:'';
+    const candidate=current.findLast(row=>!operation.userIds.has(row.id));
+    if(!candidate) return {reason:'no_new_user_turn'};
+    const turn_id=candidate.id;
+    if(candidate!==last) return {turn_id,reason:'new_user_turn_not_latest'};
+    if(dropped<0) return {turn_id,reason:'user_prefix_expanded'};
+    if(baseline.length && !prefix.length) return {turn_id,reason:'user_prefix_missing'};
+    if(!sameRows(prefix,baseline.slice(dropped))) return {turn_id,reason:'user_prefix_changed'};
+    if(lineEndings(last.text)!==operation.payload) return {turn_id,reason:'user_turn_text_mismatch'};
+    return {turn_id,reason:'matched'};
   }
 
   function create(scope,{request,sleep=wait,now=Date.now,limits=timing,build=()=>''}={}){
@@ -149,7 +174,8 @@
       if(op.userScroll) return {reason:'user_scroll'};
       reason=idleBlocker(shot,atEdgeAfterInsert(shot,op,metrics));
       if(reason) return {reason};
-      if(read(op.composer)!==op.payload) return {reason:'composer_text_mismatch'};
+      const actual=read(op.composer);
+      if(actual!==op.payload) return {reason:'composer_text_mismatch',actual};
       if(!sameRows(shot.rows,op.rows)) return {reason:'thread_changed'};
       const buttons=sendButtons(shot.root);
       if(!buttons.length) return {reason:'send_button_missing'};
@@ -169,6 +195,17 @@
         // An unreadable or disconnected editor is left untouched.
       }
     }
+    function receiptEditorState(shot,op){
+      if(!op.composer.isConnected) return 'detached';
+      if(shot && !sameEditor(shot,op)) return 'replaced';
+      if(trustedEdit!==op.edits || composing) return 'user_edited';
+      try {
+        if(empty(op.composer)) return 'empty';
+        return read(op.composer)===op.payload?'expected_text':'other_text';
+      } catch (_) {
+        return 'unreadable';
+      }
+    }
     async function observeReceipt(op, untilMs){
       // Wait for the exact user-turn proof until the Bridge receipt budget, leaving
       // ackMarginMs to deliver return_ack before receipt_deadline. Never re-clicks.
@@ -176,9 +213,25 @@
       const fallback=now()+(Number.isFinite(limits.ackMs)?limits.ackMs:55000);
       const deadline=Math.max(now(), Number.isFinite(untilMs)?(untilMs-margin):fallback);
       do {
-        if(!current(op.revision)) break;
-        const turnId=matchingTurn(surface(scope),op);
-        if(turnId) return {outcome:'sent',turn_id:turnId};
+        if(!current(op.revision)){
+          if(op.traceEnabled) op.record('receipt_observation',{reason:'document_or_stop_changed',
+            editor_state:'unavailable'});
+          break;
+        }
+        let snapshot_reason;
+        const shot=surface(scope,reason=>{snapshot_reason=reason;});
+        const check=shot?inspectTurn(shot,op):{reason:'snapshot_unavailable',snapshot_reason};
+        if(op.traceEnabled){
+          const editor_state=receiptEditorState(shot,op);
+          op.record('receipt_observation',{...check,editor_state});
+          if(check.turn_id && check.reason!=='matched') op.record('receipt_rejection',{...check,editor_state});
+          if(check.turn_id && !op.observedUserTurn){
+            op.observedUserTurn=true;
+            op.record('receipt_user_turn',{turn_id:check.turn_id,editor_state});
+            if(check.reason!=='matched' && now()+limits.stepMs<deadline) op.flushTrace();
+          }
+        }
+        if(check.reason==='matched') return {outcome:'sent',turn_id:check.turn_id};
         await sleep(limits.stepMs);
       } while(now()<deadline);
       return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
@@ -220,8 +273,7 @@
            typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
            typeof offer.grant!=='string' || !/^[0-9a-f]{64}$/.test(offer.grant) ||
            spent.has(offer.item_id)) return trace('return_poll','offer_unusable');
-        const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(offer.payload)))]
-          .map(byte=>byte.toString(16).padStart(2,'0')).join('');
+        const hash=await hashText(offer.payload);
         if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing)
           return trace('after_poll','payload_scope_or_edit_changed');
         const candidate=surface(scope);
@@ -249,8 +301,10 @@
         if(!empty(confirm.composer)) return await fail('insert_draft_present');
         if(!sameRows(before.rows,confirm.rows)) return await fail('insert_thread_changed');
         phase='insert';
-        const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
-          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),record,
+        const baselineUsers=users(confirm.rows);
+        const op=operation={...confirm,payload:lineEndings(offer.payload),users:baselineUsers,
+          userIds:new Set(baselineUsers.map(row=>row.id)),
+          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),record,traceEnabled,flushTrace,
           initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
         traceGeometry(op,'before_insert',op.beforeInsert);
         setComposer(op.composer,op.payload);
@@ -266,7 +320,10 @@
           await sleep(limits.stepMs);
           checked=check(op);
         }
-        if(!checked.button) return await fail('preflight_'+checked.reason);
+        if(!checked.button){
+          if(checked.reason==='composer_text_mismatch') await recordMismatch(op,'preflight',checked.actual);
+          return await fail('preflight_'+checked.reason);
+        }
         phase='permit';
         const permit=await send('return_commit',insertTiming);
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
@@ -294,6 +351,7 @@
             sendPhase='receipt';
             receipt=await observeReceipt(op, permit.receipt_before_ms);
           }
+          if(final.reason==='composer_text_mismatch') await recordMismatch(op,'send',final.actual);
         } catch (_) {
           receipt={outcome:op.clicked?'uncertain':'not_attempted',turn_id:'',
             reason:'send_'+sendPhase+'_exception'};

@@ -250,6 +250,51 @@ def test_uncertain_attempt_is_terminal_after_bridge_restart(rig):
     assert len(svc._gpt_return().queue.snapshot()['items']) == 1
 
 
+@pytest.mark.parametrize('stage', ['composer', 'receipt'])
+def test_return_diagnostics_persist_without_draft_text_or_delivery_promotion(rig, stage):
+    svc = rig.start()
+    source = attach(rig.config)
+    gpt_return_auth.arm_on()
+    queue_reply(svc)
+    svc._poll_gpt_return()
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
+    commit = commit_request(source, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
+    now = time.time_ns() // 1_000_000
+    if stage == 'composer':
+        clean = dict(at_ms=now, reason='preflight', expected_length=3, actual_length=4,
+                     first_diff_index=3, expected_code_point=None, actual_code_point=10,
+                     expected_sha256='a' * 64, actual_sha256='b' * 64)
+        events = {'composer_mismatch': dict(clean, actual_text='private text', turn_id='wrong_stage')}
+        expected = {'composer_mismatch': clean}
+        result = request(rig.config, dict(commit, kind='return_fail',
+            reason='preflight_composer_text_mismatch', diagnostics={'events': events}))
+        status = 'not_attempted'
+    else:
+        assert request(rig.config, commit)['committed']
+        earlier = dict(at_ms=now, reason='no_new_user_turn', editor_state='expected_text')
+        observation = dict(at_ms=now + 100, reason='user_turn_text_mismatch',
+                           editor_state='empty', turn_id='new-user')
+        discovered = dict(at_ms=now + 100, editor_state='empty', turn_id='new-user')
+        expected = {'receipt_observation': observation, 'receipt_rejection': observation,
+                    'receipt_user_turn': discovered}
+        events = {name: dict(event, actual_text='private text', expected_sha256='a' * 64)
+                  for name, event in expected.items()}
+        result = request(rig.config, dict(commit, kind='return_ack', outcome='uncertain',
+            turn_id='', reason='send_receipt_timeout', diagnostics={'events': events}))
+        assert request(rig.config, dict(commit, kind='return_trace',
+            diagnostics={'events': {'receipt_observation': earlier}}))['recorded']
+        status = 'uncertain'
+    assert result['recorded']
+    reopened = GptReturnQueue(rig.tmp / 'state/gpt_return', extension=True).snapshot()['items'][0]
+    assert reopened['status'] == status
+    assert reopened['extension_diagnostics']['events'] == expected
+    logs = svc.copy_auto_transfer_diagnostics()['text']
+    entry = next(json.loads(line) for line in logs.splitlines() if line.startswith('{"task_id"'))
+    assert entry['document_events'] == expected
+    assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer'] is None
+
+
 @pytest.mark.parametrize('action', ['stop', 'rebind', 'project_busy'])
 def test_existing_desktop_owner_revokes_offer_before_send(rig, action):
     svc = rig.start()

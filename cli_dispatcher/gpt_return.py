@@ -273,11 +273,16 @@ class GptReturnQueue:
     def _trace_fields(item, timings=None, diagnostics=None):
         trace = item.get('extension_diagnostics') or {}
         diagnostics = diagnostics or {}
+        events = dict(trace.get('events', {}))
+        for stage, event in diagnostics.get('events', {}).items():
+            previous = events.get(stage)
+            if previous is None or event.get('at_ms', 0) >= previous.get('at_ms', 0):
+                events[stage] = event
         return dict(
             extension_timing_ms={**item.get('extension_timing_ms', {}), **(timings or {})},
             extension_diagnostics=dict(
                 build=trace.get('build') or diagnostics.get('build', ''),
-                events={**trace.get('events', {}), **diagnostics.get('events', {})},
+                events=events,
             ),
         )
 

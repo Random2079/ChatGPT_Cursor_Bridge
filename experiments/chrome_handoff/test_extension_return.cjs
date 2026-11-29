@@ -182,7 +182,7 @@ async function domTests(){
   // The site leaves the draft visible but never enables Send. After manual clearing
   // and a new controller, a previously reserved result cannot fill the draft again.
   let inserts=0;
-  f=browser({edit:({d,source})=>{
+  f=browser({diagnostics:true,edit:({d,source})=>{
     d.querySelector('[data-testid="send-button"]').disabled=true;
     source().addEventListener('input',event=>{
       if(event.data===payload){inserts++; source().value+='\n';}
@@ -193,6 +193,15 @@ async function domTests(){
   assert.equal(f.calls.at(-1).kind,'return_fail');
   assert.equal(f.calls.at(-1).reason,'preflight_composer_text_mismatch');
   assert.equal(f.source().value,payload+'\n');
+  const mismatch=f.calls.at(-1).diagnostics.events.composer_mismatch;
+  assert.equal(mismatch.reason,'preflight');
+  assert.equal(mismatch.expected_length,payload.length);
+  assert.equal(mismatch.actual_length,payload.length+1);
+  assert.equal(mismatch.first_diff_index,payload.length);
+  assert.equal(mismatch.expected_code_point,null);
+  assert.equal(mismatch.actual_code_point,10);
+  assert.equal(mismatch.expected_sha256,offer.payload_sha256);
+  assert.equal(mismatch.actual_sha256,createHash('sha256').update(payload+'\n').digest('hex'));
   f.source().value='';
   runner.stop();
   await f.runNew().run();
@@ -200,6 +209,32 @@ async function domTests(){
   assert.equal(f.clicks,0);
   assert.equal(f.source().value,'');
   assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,0);
+  f.w.close();
+
+  f=browser({diagnostics:true,answer:'\u{1f642} Caf\u00e9',edit:({source})=>{
+    source().addEventListener('input',event=>{
+      if(event.data) source().value=source().value.normalize('NFD');
+    });
+  }});
+  await f.runNew().run();
+  const unicode=f.calls.at(-1).diagnostics.events.composer_mismatch;
+  assert.deepEqual([unicode.expected_length,unicode.actual_length,unicode.first_diff_index,
+    unicode.expected_code_point,unicode.actual_code_point],[6,7,5,233,101]);
+  assert.equal(f.clicks,0);
+  f.w.close();
+
+  f=browser({diagnostics:true,request:async (msg,send)=>{
+    const reply=await send(msg);
+    if(msg.kind==='return_commit') f.source().value=f.source().value.replace('\n','\u00a0');
+    return reply;
+  }});
+  await f.runNew().run();
+  const refused=f.calls.at(-1);
+  assert.equal(refused.outcome,'not_attempted');
+  assert.equal(refused.reason,'send_composer_text_mismatch');
+  assert.equal(refused.diagnostics.events.composer_mismatch.reason,'send');
+  assert.equal(refused.diagnostics.events.composer_mismatch.actual_code_point,160);
+  assert.equal(f.clicks,0);
   f.w.close();
 
   f=browser({edit:({d})=>{d.querySelector('[data-testid="send-button"]').disabled=true;}});
@@ -312,6 +347,49 @@ async function domTests(){
     await f.runNew().run();
     assert.equal(f.clicks,1);
     assert.equal(f.calls.at(-1).outcome,'uncertain');
+    f.w.close();
+  }
+  for(const [scenario,reason,editor] of [
+    ['no_turn','no_new_user_turn','expected_text'],
+    ['markdown','user_turn_text_mismatch','empty'],
+    ['missing_prefix','user_prefix_missing','empty'],
+    ['duplicate_id','snapshot_unavailable','empty'],
+    ['exact','matched','empty'],
+  ]){
+    const answer='header\n\n**text**\nend';
+    f=browser({answer,diagnostics:true,onClick:({d,addTurn,source})=>{
+      if(scenario==='no_turn') return;
+      source().value='';
+      if(scenario==='duplicate_id'){
+        addTurn('old-user',answer);
+      } else if(scenario==='markdown'){
+        addTurn('new-user','');
+        const strong=d.createElement('strong');strong.textContent='text';
+        d.querySelector('[data-message-id="new-user"]').append('header\n\n',strong,'\nend');
+      } else {
+        if(scenario==='missing_prefix') d.querySelector('[data-message-id="old-user"]').remove();
+        addTurn('new-user',answer);
+      }
+    }});
+    runner=f.runNew();
+    await runner.run();
+    const ack=f.calls.findLast(message=>message.kind==='return_ack');
+    const events=ack.diagnostics.events;
+    assert.equal(ack.outcome,scenario==='exact'?'sent':'uncertain',scenario);
+    assert.equal(events.receipt_observation.reason,reason,scenario);
+    assert.equal(events.receipt_observation.editor_state,editor,scenario);
+    if(['markdown','missing_prefix','exact'].includes(scenario)){
+      assert.equal(events.receipt_user_turn.turn_id,'new-user',scenario);
+      assert.ok(f.calls.some(message=>message.kind==='return_trace' &&
+        message.diagnostics.events.receipt_user_turn?.turn_id==='new-user'),scenario);
+    } else assert.equal(events.receipt_user_turn,undefined,scenario);
+    if(['markdown','missing_prefix'].includes(scenario)){
+      assert.equal(events.receipt_rejection.reason,reason,scenario);
+      assert.equal(events.receipt_rejection.turn_id,'new-user',scenario);
+    }
+    if(scenario==='duplicate_id') assert.equal(events.receipt_observation.snapshot_reason,'message_id_duplicate');
+    await runner.run();
+    assert.equal(f.clicks,1,scenario);
     f.w.close();
   }
   f=browser({onClick:({source,addTurn})=>{

@@ -23,9 +23,13 @@ _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
 _REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
 _STAGES = ('prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
-           'before_cleanup', 'after_cleanup', 'trusted_edit')
+           'before_cleanup', 'after_cleanup', 'trusted_edit', 'composer_mismatch',
+           'receipt_observation', 'receipt_user_turn', 'receipt_rejection')
 _METRICS = ('scrollTop', 'scrollHeight', 'clientHeight', 'clientWidth', 'composerHeight', 'bottomGap',
             'viewportHeight', 'viewportWidth')
+_RECEIPT_STAGES = ('receipt_observation', 'receipt_user_turn', 'receipt_rejection')
+_EDITOR_STATES = ('detached', 'replaced', 'user_edited', 'empty', 'expected_text', 'other_text',
+                  'unreadable', 'unavailable')
 _OFFER_SECONDS = 30
 _SEND_SECONDS = 2
 _RECEIPT_SECONDS = 60
@@ -66,6 +70,24 @@ def _diagnostics(raw):
             if isinstance(metrics, dict):
                 row['metrics'] = {key: metrics[key] for key in _METRICS if key in metrics
                                   and type(metrics[key]) in (int, float) and abs(metrics[key]) <= 10_000_000}
+            if stage == 'composer_mismatch':
+                for key in ('expected_length', 'actual_length', 'first_diff_index'):
+                    value = event.get(key)
+                    if type(value) is int and 0 <= value <= 10_000_000:
+                        row[key] = value
+                for key in ('expected_code_point', 'actual_code_point'):
+                    if key in event and (event[key] is None or type(event[key]) is int and 0 <= event[key] <= 0x10ffff):
+                        row[key] = event[key]
+                for key in ('expected_sha256', 'actual_sha256'):
+                    if _matches(_TOKEN, event.get(key)):
+                        row[key] = event[key]
+            if stage in _RECEIPT_STAGES:
+                if _matches(_ID, event.get('turn_id')):
+                    row['turn_id'] = event['turn_id']
+                if event.get('editor_state') in _EDITOR_STATES:
+                    row['editor_state'] = event['editor_state']
+                if _matches(_REASON, event.get('snapshot_reason')):
+                    row['snapshot_reason'] = event['snapshot_reason']
             events[stage] = row
     return dict(build=build if _matches(_TOKEN, build) else '', events=events)
 
