@@ -38,6 +38,8 @@ class ParsedCommand:
     target: str | None = None
     model: str | None = None
     from_block: bool = False
+    mode: str | None = None
+    session: str | None = None
 
 
 def peel_target(body: str) -> tuple[str | None, str]:
@@ -219,6 +221,7 @@ class QueuedTask:
     enqueued_at: float = field(default_factory=time.time)
     manual_permit: object | None = None
     cursor_mode: str = 'ask'
+    acp_session: str | None = None
     gpt_binding: str | None = None
     model: str | None = None
     received_at_ms: int = 0
@@ -306,6 +309,19 @@ class AgentResultStore:
                 rows.append(data)
         rows.sort(key=lambda item: float(item.get('stored_at') or 0), reverse=True)
         return rows[: max(1, min(100, int(limit)))]
+
+    def knows_acp_session(self, *, project_id, chat_id, session_id):
+        if not session_id:
+            return False
+        directory = self._path(project_id, 'lookup').parent
+        with self._lock:
+            for path in directory.glob('*.json'):
+                item = self.get(project_id, path.stem)
+                if (item and item.get('project_id') == project_id
+                        and item.get('alias') == CURSOR_CLI_ALIAS and item.get('chat_id') == chat_id
+                        and item.get('session_id') == session_id):
+                    return True
+        return False
 
 
 class AgentContextStore:
@@ -723,9 +739,14 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
-        if cursor_mode != 'ask' and (cursor_mode not in ('agent', 'agent_new')
-                                     or manual_permit is None or agent.executor != 'cursor_cli'):
-            return dict(ok=False, result='cursor_development_requires_manual')
+        cursor_mode = parsed.mode or cursor_mode
+        if (parsed.mode is not None or parsed.session is not None or cursor_mode != 'ask') and (
+                agent.executor != 'cursor_cli'
+                or cursor_mode not in ('ask', 'agent', 'agent_new')
+                or (cursor_mode == 'agent_new' and manual_permit is None)
+                or (cursor_mode == 'agent' and manual_permit is None and not gpt_binding)
+                or (parsed.session is not None and cursor_mode != 'agent')):
+            return dict(ok=False, result='refused', reason='cursor_cli_mode_or_binding_invalid')
         if parsed.model and agent.executor not in ('codex', 'cursor_cli'):
             return dict(ok=False, result='model_not_supported', reason='model_not_supported')
         if manual_permit is None and agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
@@ -745,6 +766,7 @@ class MultiAgentHub:
             repo=agent.repo,
             manual_permit=manual_permit,
             cursor_mode=cursor_mode,
+            acp_session=parsed.session,
             gpt_binding=gpt_binding,
             model=parsed.model,
             received_at_ms=received_at_ms,
@@ -773,7 +795,7 @@ class MultiAgentHub:
                       manual_only=False) -> list[dict]:
         """Start at most one turn per ready lane.
 
-        wait=True keeps the historical synchronous API used by offline tests.
+        wait=True keeps the historical synchronous API for tasks without owner prompts.
         wait=False starts bounded per-lane workers so a stalled Cursor/CLI turn
         cannot head-of-line-block another executor or the polling loop.
         """
@@ -794,7 +816,7 @@ class MultiAgentHub:
             if task is None:
                 continue
             started += 1
-            if wait:
+            if wait and task.cursor_mode == 'ask':
                 finished.append(self._run_task(lane, task))
             else:
                 workers.append(self._spawn_lane_worker(lane, task))

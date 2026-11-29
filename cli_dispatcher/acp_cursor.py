@@ -248,6 +248,34 @@ class AcpCursorClient:
             raise AcpError('ACP не подтвердил доступность Agent mode')
         self.request('session/set_mode', {'sessionId': self.session_id, 'modeId': 'agent'})
 
+    def select_model(self, session, requested):
+        models = session.get('models') or {}
+        options = session.get('configOptions') or []
+        config = next((item for item in options if item.get('category') == 'model'), {})
+        current = config.get('currentValue') or models.get('currentModelId') or ''
+        if not requested:
+            return 'auto' if current == 'default[]' else current
+        choices = {item.get('modelId') for item in models.get('availableModels', [])
+                   if isinstance(item, dict) and isinstance(item.get('modelId'), str)}
+        choices.update(item['value'] for item in config.get('options', [])
+                       if isinstance(item, dict) and isinstance(item.get('value'), str))
+        if current:
+            choices.add(current)
+        wanted = 'default[]' if requested == 'auto' and 'default[]' in choices else requested
+        matches = {wanted} if wanted in choices else {item for item in choices if item.partition('[')[0] == wanted}
+        if len(matches) != 1:
+            raise AcpError('Модель ACP не найдена или неоднозначна: ' + requested)
+        chosen = matches.pop()
+        if current != chosen:
+            if not config.get('id'):
+                raise AcpError('ACP не поддерживает выбор модели в этой сессии')
+            result = self.request('session/set_config_option', {
+                'sessionId': self.session_id, 'configId': config['id'], 'value': chosen})
+            if not any(item.get('id') == config['id'] and item.get('currentValue') == chosen
+                       for item in result.get('configOptions', [])):
+                raise AcpError('ACP не подтвердил выбранную модель ' + requested)
+        return 'auto' if chosen == 'default[]' else chosen
+
     def prompt(self, text: str, *, timeout: float = 30, should_stop=None) -> dict:
         if not self.session_id:
             raise AcpError("Нет сессии ACP")

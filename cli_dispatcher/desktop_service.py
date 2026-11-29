@@ -1513,9 +1513,13 @@ class DesktopService:
         if not probe['available']:
             return dict(status='unavailable', detail=probe['detail'])
         workspace = Path(task.repo)
-        if getattr(task, 'cursor_mode', 'ask') != 'ask':
-            return self._develop_with_cursor_acp(task, workspace, revision, should_stop)
         model = getattr(task, 'model', None)
+        if getattr(task, 'cursor_mode', 'ask') != 'ask':
+            session_id = getattr(task, 'acp_session', None)
+            if session_id and not hub.results.knows_acp_session(
+                    project_id=task.project_id, chat_id=task.chat_id, session_id=session_id):
+                return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop)
         if model:
             try:
                 if model not in cursor_model_catalog(self.data_dir / 'cursor_models_cache.txt'):
@@ -1545,9 +1549,19 @@ class DesktopService:
         from bridge import host_send_gate
         from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
+        origin = getattr(task, 'gpt_binding', None)
+        selected = getattr(task, 'acp_session', None)
         if not isinstance(task.manual_permit, ManualPermit):
-            return dict(status='refused', detail='cursor_development_requires_manual')
+            if task.cursor_mode != 'agent' or not origin or not selected or task.manual_permit is not None:
+                return dict(status='refused', detail='cursor_development_requires_exact_binding')
+            from cli_dispatcher.extension_gpt_bind import read_config
+            check_stop = should_stop
+
+            def should_stop():
+                return check_stop() or read_config(self._extension_config()).get('binding_id') != origin
+
         done = threading.Event()
+        session_id = selected or task.chat_id
 
         @contextmanager
         def action_guard():
@@ -1555,7 +1569,9 @@ class DesktopService:
                 yield allowed and not done.is_set() and not should_stop()
 
         try:
-            client = AcpCursorClient(hidden_agent_acp_command(), workspace, action_guard=action_guard,
+            command = hidden_agent_acp_command()
+            model = getattr(task, 'model', None)
+            client = AcpCursorClient(command, workspace, action_guard=action_guard,
                 stop_check=lambda: done.is_set() or should_stop(),
                 permission_handler=lambda tool: self._cursor_permissions.wait(
                     task.task_id, workspace, tool, lambda: done.is_set() or should_stop()))
@@ -1564,15 +1580,16 @@ class DesktopService:
         prompted = False
         try:
             with host_send_gate.bound_automatic_cursor_cli(
-                    task.body, workspace, task.chat_id, manual_permit=task.manual_permit):
-                launch = host_send_gate.cursor_process_launch(task.body, workspace, task.chat_id)
+                    task.body, workspace, session_id, manual_permit=task.manual_permit):
+                launch = host_send_gate.cursor_process_launch(task.body, workspace, session_id)
                 client.start(launch=launch, timeout=20)
             if task.cursor_mode == 'agent_new':
                 client.new_session()
                 session = client.session_setup
             else:
-                session = client.load_session(task.chat_id, development=True)
+                session = client.load_session(session_id, development=True)
             client.enter_agent_mode(session)
+            actual_model = client.select_model(session, model)
             if should_stop():
                 return dict(status='stopped')
             prompted = True
@@ -1582,8 +1599,7 @@ class DesktopService:
             gap = protocol_gap(result, read_only=False)
             if gap:
                 return dict(status='uncertain', detail=gap)
-            model = (session.get('models') or {}).get('currentModelId') or ''
-            return dict(status='sent', text=result['text'], session_id=client.session_id, model=model)
+            return dict(status='sent', text=result['text'], session_id=client.session_id, model=actual_model)
         except host_send_gate.HostSendDenied:
             return dict(status='stopped' if should_stop() else 'disarmed')
         except (AcpError, OSError) as exc:

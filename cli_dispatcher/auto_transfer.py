@@ -55,25 +55,41 @@ def _extract_task_block(text: str) -> str | None:
 
 
 def parse_addressed_command(text: str):
-    """Parse one command, with optional target and model inside CURSOR_TASK.
+    """Parse one command and its leading metadata inside CURSOR_TASK.
 
     Returns a ParsedCommand or None when the answer is ordinary
     prose. ``addressed_command`` stays body-only for callers that ignore routing.
     """
-    from cli_dispatcher.multi_agent import MODEL_ID, ParsedCommand, peel_target
+    from cli_dispatcher.multi_agent import CHAT, MODEL_ID, ParsedCommand, peel_target
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
     block = _extract_task_block(text)
     if block is not None:
         target, body = peel_target(block)
-        first, _, rest = body.partition('\n')
-        model = None
-        if first.strip().lower().startswith('model:'):
-            model = first.strip()[6:].strip()
-            body = rest.strip()
-            if not MODEL_ID.fullmatch(model) or not body or body.splitlines()[0].strip().lower().startswith('model:'):
-                raise ValueError('Нужна одна корректная строка model: и непустое задание')
-        return ParsedCommand(body=body, target=target, model=model, from_block=True)
+        metadata = {}
+        while body:
+            first, _, rest = body.partition('\n')
+            key, sep, value = first.strip().partition(':')
+            key, value = key.lower(), value.strip()
+            if not sep or key not in ('model', 'mode', 'session'):
+                break
+            if key in metadata or not value:
+                raise ValueError(f'Нужна одна корректная строка {key}:')
+            metadata[key] = value
+            body = rest.lstrip()
+        model, mode, session = (metadata.get(key) for key in ('model', 'mode', 'session'))
+        if model and not MODEL_ID.fullmatch(model):
+            raise ValueError('Нужна корректная строка model:')
+        mode = mode.lower() if mode else None
+        if (mode is not None or session is not None) and (not target or mode not in ('ask', 'agent')):
+            raise ValueError('Для mode: или session: укажите target: и режим Ask или Agent')
+        if session and (mode != 'agent' or not CHAT.fullmatch(session) or session.lower() == 'new'):
+            raise ValueError('session: принимает ID существующей сессии ACP в режиме Agent')
+        if mode == 'agent' and not session:
+            raise ValueError('В режиме Agent укажите session: <ID существующей ACP-сессии>')
+        if not body:
+            raise ValueError('После заголовков нужно непустое задание')
+        return ParsedCommand(body=body, target=target, model=model, from_block=True, mode=mode, session=session)
     if not text.startswith('@'):
         return None
     match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)
@@ -91,7 +107,7 @@ def addressed_command(text: str) -> str | None:
     Routing metadata ``target:`` is stripped from the body returned here."""
     parsed = parse_addressed_command(text)
     from cli_dispatcher.gpt_agent_commands import is_control
-    if parsed and parsed.from_block and (parsed.model is not None or is_control(parsed.body)):
+    if parsed and parsed.from_block and (parsed.model or parsed.mode or parsed.session or is_control(parsed.body)):
         raise ValueError('Управление агентами доступно через расширение Bridge')
     return None if parsed is None else parsed.body
 

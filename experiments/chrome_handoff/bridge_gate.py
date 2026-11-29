@@ -166,7 +166,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                         pass
     finally:
         with store.connect() as db:
-            db.execute('UPDATE events SET state=?,result=? WHERE id=?',
+            db.execute("UPDATE events SET state=?,result=? WHERE id=? AND state='pending'",
                        (result, json.dumps(dict(result=result, bridge_received_at_ms=received_at,
                             delivery_returned_at_ms=int(time.time() * 1000),
                             reason=reason, target=target,
