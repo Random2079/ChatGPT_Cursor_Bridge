@@ -66,7 +66,7 @@ test('history copies technical identifiers, both statuses and the entire deliver
   fireEvent.click(screen.getByRole('button',{name:'Копировать технические детали'}));
   await waitFor(()=>expect(writeText).toHaveBeenCalledTimes(1));
   const copied=String((writeText.mock.calls as unknown[][])[0][0]);
-  for(const field of ['task-1','CursorCLI example','model-1','session-1','answered','uncertain',reason]){
+  for(const field of ['task-1','CursorCLI example','model-1','session-1','completed','uncertain',reason]){
    expect(copied).toContain(field);
   }
  }finally{
@@ -88,6 +88,7 @@ test('manual CursorCLI permission is shown and each decision addresses its own r
  });
  render(<TransferMini call={call}/>);
  const panel=await screen.findByRole('region',{name:'Разрешение CursorCLI'});
+ expect(screen.getByText('Ожидает разрешения')).toBeTruthy();
  expect(within(panel).getByText('write approved.txt')).toBeTruthy();
  expect(call.mock.calls.some(([method])=>method==='answer_cursor_permission')).toBe(false);
  fireEvent.click(within(panel).getByRole('button',{name:'Разрешить один раз'}));
@@ -95,6 +96,18 @@ test('manual CursorCLI permission is shown and each decision addresses its own r
  fireEvent.click(within(panel).getByRole('button',{name:'Отклонить'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('answer_cursor_permission','shell',false));
  expect(call).toHaveBeenCalledWith('answer_cursor_permission','write',true);
+});
+
+test('a completed legacy manual task cannot claim delivery to GPT',async()=>{
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{items:[{
+  task_id:'manual',status:'sent',delivery:'sent',text:'Local answer',title:'Manual task',
+ }]}:state());
+ render(<TransferMini call={call}/>);
+ await screen.findByText('Возврат в GPT не ставился в очередь');
+ expect(screen.queryByText(/Ответ доставлен/)).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'История'}));
+ const row=await screen.findByRole('button',{name:/Manual task/});
+ expect(row.textContent).toContain('Выполнено · Возврат в GPT не ставился в очередь');
 });
 
 function openDirectory(label:string){
@@ -485,12 +498,12 @@ test('history requires confirmation to close the exact uncertain incoming event'
  await waitFor(()=>expect(screen.queryByText('Execution budget exceeded')).toBeNull());
 });
 
-test('automation applies the next Codex budget to a specific executor',async()=>{
+test('automation saves the Codex budget for a specific executor',async()=>{
  let seconds=600;
  const call=vi.fn(async(method:string,...args:any[])=>{
-  if(method==='set_next_codex_budget')seconds=args[1];
+  if(method==='set_codex_budget')seconds=args[1];
   if(method==='get_transfer_window_state')return {...state(),multi_agents:{agents:[
-   {alias:'Codex',executor:'codex',next_budget_s:seconds}, {alias:'CursorCLI',executor:'cursor_cli'},
+   {alias:'Codex',executor:'codex',budget_s:seconds}, {alias:'CursorCLI',executor:'cursor_cli'},
   ]}};
   return {};
  });
@@ -501,7 +514,7 @@ test('automation applies the next Codex budget to a specific executor',async()=>
  expect(choices.getByRole('button',{name:'10 мин'}).getAttribute('aria-pressed')).toBe('true');
  expect(screen.queryByRole('group',{name:'Бюджет CursorCLI'})).toBeNull();
  fireEvent.click(choices.getByRole('button',{name:'30 мин'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('set_next_codex_budget','Codex',1800));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_codex_budget','Codex',1800));
  await waitFor(()=>expect(choices.getByRole('button',{name:'30 мин'}).getAttribute('aria-pressed')).toBe('true'));
 });
 

@@ -2618,8 +2618,8 @@ class DesktopService:
     def multi_agent_handoff(self, project_id):
         return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
 
-    def set_next_codex_budget(self, alias, seconds):
-        self._multi_agent().set_next_codex_budget(alias, seconds)
+    def set_codex_budget(self, alias, seconds):
+        self._multi_agent().set_codex_budget(alias, seconds)
         return {}
 
     def close_uncertain_inbox_event(self, event_id, response_id):
@@ -2671,10 +2671,17 @@ class DesktopService:
             detail = 'gpt_binding_changed' if status != row['status'] else row.get('detail', '')
             returns[row['task_id']] = (status, detail)
         for item in history['items']:
+            completed = item.get('status') in ('answered', 'done') or (
+                item.get('status') == 'sent' and bool(item.get('text')))
+            item['execution_status'] = 'completed' if completed else item.get('status', '')
             if item.get('task_id') in closed:
                 item['inbox_resolution'] = 'abandoned'
             if item.get('task_id') in returns:
                 item['gpt_return_status'], item['gpt_return_detail'] = returns[item['task_id']]
+            elif completed:
+                local = item.get('return_scope') == 'local'
+                item['gpt_return_status'] = 'local' if local else 'not_queued'
+                item['gpt_return_detail'] = 'manual_task_no_gpt_origin' if local else 'no_return_queue_entry'
         return history
 
     def _cursor_cli_store(self):
@@ -4128,8 +4135,8 @@ class DesktopApi:
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)
 
-    def set_next_codex_budget(self, alias, seconds):
-        return self._call('set_next_codex_budget', alias, seconds)
+    def set_codex_budget(self, alias, seconds):
+        return self._call('set_codex_budget', alias, seconds)
 
     def close_uncertain_inbox_event(self, event_id, response_id):
         return self._call('close_uncertain_inbox_event', event_id, response_id)

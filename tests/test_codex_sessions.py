@@ -14,7 +14,7 @@ SESSION_ID = '01a20000-0000-7000-8000-000000000001'
 OTHER_ID = '01a20000-0000-7000-8000-000000000002'
 
 
-def test_next_codex_budget_is_bound_to_one_accepted_task_and_reset_on_stop(tmp_path, monkeypatch):
+def test_codex_budget_is_persistent_and_each_task_keeps_its_selected_value(tmp_path, monkeypatch):
     from cli_dispatcher.multi_agent import MultiAgentHub, ParsedCommand
 
     hub = MultiAgentHub(tmp_path/'hub')
@@ -22,16 +22,16 @@ def test_next_codex_budget_is_bound_to_one_accepted_task_and_reset_on_stop(tmp_p
     hub.register(alias='Codex2', repo=str(tmp_path), executor='codex')
     first = ParsedCommand(target='Codex', body='first')
     second = ParsedCommand(target='Codex2', body='second')
-    hub.set_next_codex_budget('Codex', 1800)
+    hub.set_codex_budget('Codex', 1800)
     hub.route(second, source_id='two')
     hub.route(first, source_id='one')
     assert hub._lanes['Codex2'].take().budget_s == 600
     task = hub._lanes['Codex'].take()
     assert task.budget_s == 1800
-    hub.set_next_codex_budget('Codex', 1200)
+    hub.set_codex_budget('Codex', 1200)
     assert hub.route(first, source_id='one')['result'] == 'duplicate'
     assert task.budget_s == 1800
-    assert hub.activity_snapshot()['agents'][0]['next_budget_s'] == 1200
+    assert hub.activity_snapshot()['agents'][0]['budget_s'] == 1200
     executor = CodexAutomaticExecutor(tmp_path/'sessions.json')
     monkeypatch.setattr(executor, 'probe', lambda _: {'available': True})
     budgets = []
@@ -46,8 +46,16 @@ def test_next_codex_budget_is_bound_to_one_accepted_task_and_reset_on_stop(tmp_p
     monkeypatch.setattr(codex_executor, 'CodexCliProvider', provider)
     assert executor.run(task, should_stop=lambda: False)['text'] == 'partial'
     assert budgets == [1800] and hub.activity_snapshot()['agents'][0]['budget_warning']
+    lane = hub._lanes['Codex']
+    lane.finish(False, 'budget')
+    assert hub.route(first, source_id='three')['ok']
+    assert lane.take().budget_s == 1200
     hub.stop_all()
-    assert hub.activity_snapshot()['agents'][0]['next_budget_s'] == 600
+    assert hub.activity_snapshot()['agents'][0]['budget_s'] == 1200
+    restarted = MultiAgentHub(tmp_path/'hub')
+    assert restarted.registry.get('Codex2').budget_s == 600
+    assert restarted.route(first, source_id='after restart')['ok']
+    assert restarted._lanes['Codex'].take().budget_s == 1200
 
 
 def test_existing_session_is_preserved_when_creating_and_switching(tmp_path, monkeypatch):

@@ -72,12 +72,15 @@ class AgentRecord:
     project_id: str
     executor: str = 'cursor'
     bound_at_ms: int = 0
+    budget_s: int = DEFAULT_BUDGET_S
 
     def public(self):
         result = dict(alias=self.alias, title=self.title, repo=self.repo,
                       chat_id=self.chat_id, project_id=self.project_id, executor=self.executor)
         if self.executor == 'cursor_cli':
             result['bound_at_ms'] = self.bound_at_ms
+        if self.executor == 'codex':
+            result['budget_s'] = self.budget_s
         return result
 
 
@@ -115,6 +118,7 @@ class AgentRegistry:
                     project_id=raw.get('project_id') or alias,
                     executor=raw.get('executor') or 'cursor',
                     bound_at_ms=raw.get('bound_at_ms', 0),
+                    budget_s=raw.get('budget_s', DEFAULT_BUDGET_S),
                 )
             except ValueError:
                 continue
@@ -129,7 +133,8 @@ class AgentRegistry:
         write_state(self.path, payload)
 
     @staticmethod
-    def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0):
+    def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0,
+                  budget_s=DEFAULT_BUDGET_S):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
         if executor != 'cursor' and executor not in LOCAL_EXECUTORS:
@@ -154,8 +159,10 @@ class AgentRegistry:
         project_id = str(project_id or alias).strip() or alias
         if len(project_id) > 128 or not re.fullmatch(r'[A-Za-z0-9_.-]+', project_id):
             raise ValueError('Некорректный project_id')
+        if type(budget_s) is not int or budget_s not in NEXT_BUDGETS_S:
+            budget_s = DEFAULT_BUDGET_S
         return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id,
-                           project_id=project_id, executor=executor, bound_at_ms=bound_at_ms)
+                           project_id=project_id, executor=executor, bound_at_ms=bound_at_ms, budget_s=budget_s)
 
     def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0):
         with self._lock:
@@ -165,6 +172,8 @@ class AgentRegistry:
             prior = self.agents.get(alias)
             if prior and (prior.executor == 'cursor_cli') != (executor == 'cursor_cli'):
                 raise ValueError('Alias уже используется другим исполнителем')
+            if prior and prior.executor == executor == 'codex':
+                record.budget_s = prior.budget_s
             for other in self.agents.values():
                 if (record.executor == 'cursor' and other.executor == 'cursor'
                         and other.alias != record.alias and other.chat_id == record.chat_id):
@@ -177,6 +186,22 @@ class AgentRegistry:
         with self._lock:
             self.agents.pop(alias, None)
             self._save()
+
+    def set_codex_budget(self, alias, seconds):
+        if type(seconds) is not int or seconds not in NEXT_BUDGETS_S:
+            raise ValueError('Выберите бюджет Codex из списка')
+        with self._lock:
+            agent = self.agents.get(alias)
+            if agent is None or agent.executor != 'codex':
+                raise ValueError('Исполнитель Codex не найден')
+            prior = agent.budget_s
+            if seconds != prior:
+                agent.budget_s = seconds
+                try:
+                    self._save()
+                except OSError:
+                    agent.budget_s = prior
+                    raise
 
     def get(self, alias: str) -> AgentRecord:
         with self._lock:
@@ -245,7 +270,8 @@ class AgentResultStore:
         return directory / (safe_task + '.json')
 
     def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
-              request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None):
+              request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None,
+              return_scope=''):
         with self._lock:
             existing = {}
             path = self._path(project_id, task_id)
@@ -267,6 +293,8 @@ class AgentResultStore:
                 payload['request_text'] = existing['request_text']
             if delivery:
                 payload['delivery'] = delivery
+            if return_scope:
+                payload['return_scope'] = return_scope
             if model:
                 payload['model'] = model
             if session_id:
@@ -492,7 +520,6 @@ class MultiAgentHub:
         self.probe_executor = probe_executor
         self._lanes: dict[str, AgentLane] = {}
         self._lock = threading.RLock()
-        self._next_codex_budget: dict[str, int] = {}
         self.global_stop = threading.Event()
         # Per-executor probe/cache: Cursor CDP failure must not wipe Codex (and vice versa).
         self._probe_cache: dict[str, dict] = {}
@@ -577,7 +604,6 @@ class MultiAgentHub:
 
     def unregister(self, alias: str):
         with self._lock:
-            self._next_codex_budget.pop(alias, None)
             lane = self._lanes.pop(alias, None)
             if lane:
                 lane.request_stop()
@@ -586,13 +612,11 @@ class MultiAgentHub:
     def stop_all(self):
         self.global_stop.set()
         with self._lock:
-            self._next_codex_budget.clear()
             for lane in self._lanes.values():
                 lane.request_stop()
 
     def stop_agent(self, alias: str):
         with self._lock:
-            self._next_codex_budget.pop(alias, None)
             lane = self._lanes.get(alias)
             if lane is None:
                 raise KeyError(alias)
@@ -664,7 +688,6 @@ class MultiAgentHub:
         """Fast in-memory activity read; never probes Cursor or starts an agent."""
         with self._lock:
             lanes = list(self._lanes.values())
-            budgets = self._next_codex_budget.copy()
         rows = []
         for lane in lanes:
             with lane.lock:
@@ -673,24 +696,15 @@ class MultiAgentHub:
                     **lane.agent.public(), busy=bool(lane.busy),
                     queue_length=len(lane.queue), stopped=lane.stop.is_set(),
                     current_title=(task.body[:180] if task else ''),
-                    **(dict(next_budget_s=budgets.get(lane.agent.alias, DEFAULT_BUDGET_S),
-                            budget_warning=bool(task and task.budget_warning))
+                    **(dict(budget_warning=bool(task and task.budget_warning))
                        if lane.agent.executor == 'codex' else {}),
                 ))
         return dict(agents=rows, global_stop=self.global_stop.is_set(),
                     default_alias=self.registry.default_alias)
 
-    def set_next_codex_budget(self, alias, seconds):
-        if type(seconds) is not int or seconds not in NEXT_BUDGETS_S:
-            raise ValueError('Выберите бюджет Codex из списка')
+    def set_codex_budget(self, alias, seconds):
         with self._lock:
-            try:
-                agent = self.registry.get(alias)
-            except KeyError as exc:
-                raise ValueError('Исполнитель Codex не найден') from exc
-            if agent.executor != 'codex':
-                raise ValueError('Бюджет доступен только для Codex')
-            self._next_codex_budget[alias] = seconds
+            self.registry.set_codex_budget(alias, seconds)
 
     def history(self, alias: str | None = None, limit: int = 30):
         if alias:
@@ -770,16 +784,13 @@ class MultiAgentHub:
             gpt_binding=gpt_binding,
             model=parsed.model,
             received_at_ms=received_at_ms,
-            budget_s=(self._next_codex_budget.get(agent.alias, DEFAULT_BUDGET_S)
-                      if agent.executor == 'codex' else DEFAULT_BUDGET_S),
+            budget_s=agent.budget_s if agent.executor == 'codex' else DEFAULT_BUDGET_S,
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
             return dict(ok=False, result='duplicate', reason='duplicate', alias=agent.alias, task_id=task.task_id)
         if outcome == 'stopped':
             return dict(ok=False, result='stopped', reason='agent_stopped', alias=agent.alias)
-        if agent.executor == 'codex':
-            self._next_codex_budget.pop(agent.alias, None)
         self.contexts.note_task(agent.project_id, task.task_id, parsed.body[:240])
         return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
                     project_id=agent.project_id, chat_id=agent.chat_id)
@@ -944,7 +955,8 @@ class MultiAgentHub:
             alias=task.alias, status=status, detail=result_detail if not ok else '',
             request_text=task.body, delivery='sent' if ok else status, text=answer,
             model=str(details.get('model') or ''), session_id=details.get('session_id') or '',
-            unconfirmed_pid=details.get('unconfirmed_pid'))
+            unconfirmed_pid=details.get('unconfirmed_pid'),
+            return_scope='local' if task.manual_permit is not None else 'gpt' if task.gpt_binding else '')
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:
             payload['manual'] = True

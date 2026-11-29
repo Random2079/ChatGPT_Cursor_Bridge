@@ -96,6 +96,29 @@ def rig(tmp_path, monkeypatch):
     gpt_return_auth.reset_process_state()
 
 
+def test_manual_cli_history_has_no_gpt_receipt(rig, monkeypatch):
+    service = rig.start()
+    hub = service._multi_agent()
+    hub.register(alias='CursorCLI', repo=str(rig.tmp), executor='cursor_cli',
+                 chat_id=SESSION, bound_at_ms=1)
+    hub.probe_executor = lambda task: {'available': True}
+    monkeypatch.setattr(service, '_deliver_cursor_cli_task',
+                        lambda task: {'status': 'sent', 'text': 'Offline local answer'})
+    item = service.send_manual_agent_task('CursorCLI', 'Manual task')
+    deadline = time.monotonic() + 3
+    history = []
+    while time.monotonic() < deadline and not history:
+        history = service.list_multi_agent_history()['items']
+        if not history:
+            time.sleep(0.02)
+    row, = history
+    assert row['task_id'] == item['task_id']
+    assert row['execution_status'] == 'completed'
+    assert row['gpt_return_status'] == 'local'
+    assert row['gpt_return_detail'] == 'manual_task_no_gpt_origin'
+    assert service._gpt_return().queue.snapshot()['items'] == []
+
+
 @pytest.mark.parametrize('alias', ['CursorCLI', 'Codex'])
 def test_completed_cli_task_survives_missing_extension_and_both_restarts(rig, alias, monkeypatch):
     svc = rig.start()

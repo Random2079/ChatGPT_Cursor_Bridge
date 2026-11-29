@@ -60,11 +60,8 @@ const STATUS_LABEL:Record<string,string>={
  available:'доступен',busy:'занят',queued:'очередь',unavailable:'недоступен',error:'ошибка',
 };
 const EXEC_LABEL:Record<string,string>={
- sent:'Отправлено',answered:'Ответ получен',done:'Выполнено',error:'Ошибка',stopped:'Стоп',
+ sent:'Передано исполнителю',completed:'Выполнено',answered:'Ответ получен',done:'Выполнено',error:'Ошибка',stopped:'Стоп',
  refused:'Отказ',unavailable:'Недоступен',uncertain:'Неясно',queued:'В очереди',
-};
-const DELIVERY_LABEL:Record<string,string>={
- sent:'доставлено',queued:'в очереди',cancelled:'отменено',held:'удержано',error:'ошибка доставки',
 };
 const GPT_RETURN_LABEL:Record<string,string>={
  pending:'Ожидает возврата в GPT',sending:'Возврат в GPT',sent:'Ответ доставлен',
@@ -72,6 +69,7 @@ const GPT_RETURN_LABEL:Record<string,string>={
  held_draft:'Ожидает пустого поля GPT',held_streaming:'Ожидает конца генерации GPT',
  uncertain:'Доставка в GPT не подтверждена',cancelled:'Возврат отменён',
  not_attempted:'Возврат не отправлен',
+ local:'Результат сохранён в Bridge',not_queued:'Возврат в GPT не ставился в очередь',
 };
 
 function statusClass(status:string){
@@ -101,19 +99,25 @@ function historyTitle(item:any){
  return first.replace(/<<<[^>]+>>>/g,'').trim().slice(0,90)||'Задача';
 }
 
+function executionKey(item:any){
+ if(item?.execution_status)return String(item.execution_status);
+ if(item?.status==='answered'||item?.status==='done'||(item?.status==='sent'&&item.text))return 'completed';
+ return String(item?.status||'');
+}
+
 function execStatus(item:any){
  if(item?.inbox_resolution==='abandoned')return 'Закрыто без повтора';
- const key=String(item?.status||'');
+ if(item?.status==='answered')return EXEC_LABEL.answered;
+ const key=executionKey(item);
  return EXEC_LABEL[key]||key||'—';
 }
 
+function gptDeliveryKey(item:any){
+ return item?.gpt_return_status||(executionKey(item)==='completed'?'not_queued':'');
+}
+
 function deliveryStatus(item:any){
- const returned=GPT_RETURN_LABEL[item?.gpt_return_status];
- if(returned)return returned;
- const key=String(item?.delivery||'');
- if(key==='uncertain'&&item?.inbox_resolution==='abandoned')return '';
- if(!key)return '';
- return DELIVERY_LABEL[key]||key;
+ return GPT_RETURN_LABEL[gptDeliveryKey(item)]||'';
 }
 
 function technicalHistory(item:any){
@@ -123,8 +127,8 @@ function technicalHistory(item:any){
   ['executor_alias',item.alias],
   ['model',item.model],
   ['session_id',item.session_id||item.chat_id],
-  ['execution_status',item.status],
-  ['delivery_status',item.gpt_return_status||item.delivery],
+  ['execution_status',executionKey(item)],
+  ['delivery_status',gptDeliveryKey(item)],
   ['execution_reason',item.detail==='gpt_return_queued'?'':item.detail],
   ['delivery_reason',item.gpt_return_detail],
  ].map(([key,value])=>key+': '+String(value||'—')).join('\n');
@@ -132,11 +136,7 @@ function technicalHistory(item:any){
 
 function deliveryLabel(item:any){
  if(!item)return 'Нет записей';
- if(GPT_RETURN_LABEL[item.gpt_return_status])return GPT_RETURN_LABEL[item.gpt_return_status];
- const del=deliveryStatus(item);
- if(del==='доставлено'||item.status==='answered'||item.status==='done')return 'Ответ доставлен';
- if(item.status==='sent')return 'Передано исполнителю';
- return execStatus(item)+(del?' · '+del:'');
+ return deliveryStatus(item)||execStatus(item);
 }
 
 function workHeadline(data:any,active:boolean){
@@ -333,9 +333,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const gripOnLeft=data?.mini_side==='right';
  const lastItem=(history?.items&&history.items[0])||null;
  const lastTitle=lastItem?historyTitle(lastItem):'—';
- const lastDelivered=lastItem?.gpt_return_status
-  ?lastItem.gpt_return_status==='sent'
-  :lastItem&&(lastItem.status==='answered'||lastItem.status==='done'||lastItem.delivery==='sent');
+ const lastDelivered=gptDeliveryKey(lastItem)==='sent';
  const activityWho=(agentBusy?.alias||data?.automatic_cursor?.title||'CURSOR').toString().toUpperCase();
  const activityWhere='BRIDGE';
 
@@ -557,7 +555,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <p><code>task_id</code> {id||'—'}</p>
         <p><code>chat_id</code> {String(item.chat_id||'—')}</p>
         <p><code>project_id</code> {String(item.project_id||'—')}</p>
-        <p><code>status</code> {String(item.status||'—')}</p>
+        <p><code>execution_status</code> {executionKey(item)||'—'}</p>
         {item.detail&&item.detail!=='gpt_return_queued'&&<p><code>detail</code> {String(item.detail)}</p>}
         {item.gpt_return_status&&<p><code>gpt_return_status</code> {String(item.gpt_return_status)}</p>}
         {item.gpt_return_detail&&<p><code>gpt_return_detail</code> {String(item.gpt_return_detail)}</p>}
@@ -756,12 +754,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     onChange={e=>void act('set_cursor_permission_sound',e.currentTarget.checked)}/> Звук запросов разрешения CursorCLI</label>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
    {agents.filter((agent:any)=>agent.executor==='codex').map((agent:any)=><section key={agent.alias}>
-    <strong>Бюджет следующей задачи · {agent.alias}</strong>
+    <strong>Бюджет выполнения · {agent.alias}</strong>
     <div className="mini-actions" role="group" aria-label={`Бюджет ${agent.alias}`}>
      {[600,1200,1800,3600].map(seconds=><button key={seconds} type="button"
-      className={seconds===(agent.next_budget_s||600)?'primary':''} disabled={pending}
-      aria-pressed={seconds===(agent.next_budget_s||600)}
-      onClick={()=>void act('set_next_codex_budget',agent.alias,seconds)}>{seconds/60} мин</button>)}
+      className={seconds===(agent.budget_s||600)?'primary':''} disabled={pending}
+      aria-pressed={seconds===(agent.budget_s||600)}
+      onClick={()=>void act('set_codex_budget',agent.alias,seconds)}>{seconds/60} мин</button>)}
     </div>
    </section>)}
    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
