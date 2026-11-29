@@ -135,6 +135,58 @@ async function domTests(){
   assert.equal(f.clicks,1);
   f.w.close();
 
+  for(const [count,mode] of [[1,'layout'],[6,'layout'],[1,'br'],[1,'text_lf'],[1,'changed_href'],
+    [1,'trusted_edit'],[1,'final_br']]){
+    const text=Array.from({length:count},(_,i)=>`См. [ссылка ${i}](https://example.test/${i})`).join(' · ');
+    const answer=`<<<BRIDGE_RESULT>>>\n${text}\n<<<END_BRIDGE_RESULT>>>`;
+    const layoutText=answer.replaceAll('](https://','](\nhttps://');
+    f=browser({answer,diagnostics:true,request:async (message,send)=>{
+      const reply=await send(message);
+      if(mode==='final_br' && message.kind==='return_commit'){
+        f.source().querySelector('a').before(f.d.createElement('br'));
+      }
+      return reply;
+    },edit:fixture=>{
+      const {d}=fixture;
+      const editor=d.createElement('div');
+      editor.id='prompt-textarea';
+      editor.setAttribute('contenteditable','true');
+      fixture.source().replaceWith(editor);
+      Object.defineProperty(editor,'innerText',{get:()=>editor.textContent?layoutText:''});
+      editor.addEventListener('input',event=>{
+        if(!event.data) return;
+        editor.replaceChildren();
+        const pieces=event.data.split(/(https:\/\/example\.test\/\d+)/);
+        for(const [i,piece] of pieces.entries()){
+          if(!(i%2)){editor.append(piece);continue;}
+          if(mode==='br')editor.append(d.createElement('br'));
+          if(mode==='text_lf')editor.append('\n');
+          const link=d.createElement('a');
+          link.href=mode==='changed_href'?'https://other.test/':piece;
+          link.textContent=piece;
+          editor.append(link);
+        }
+        if(mode==='trusted_edit')fixture.userEvent('beforeinput',editor);
+      });
+    },onClick:fixture=>{
+      assert.equal(fixture.source().textContent,answer);
+      fixture.addTurn('url-result',answer);
+      fixture.source().replaceChildren();
+    }});
+    await f.runNew().run();
+    if(mode==='layout'){
+      assert.equal(f.clicks,1);
+      assert.equal(f.calls.at(-1).outcome,'sent');
+    } else {
+      assert.equal(f.clicks,0,mode);
+      assert.equal(f.calls.at(-1).reason,mode==='trusted_edit'?'preflight_user_edit_or_composition':
+        mode==='final_br'?'send_composer_text_mismatch':'preflight_composer_text_mismatch');
+    }
+    await f.runNew().run();
+    assert.equal(f.calls.filter(message=>message.kind==='return_prepare').length,1);
+    f.w.close();
+  }
+
   for(const cause of ['client_height','scroll_height','user_position','user_wheel','unexplained','window_resize']){
     let growth=0, viewportLoss=0, scrollTop=400;
     f=browser({

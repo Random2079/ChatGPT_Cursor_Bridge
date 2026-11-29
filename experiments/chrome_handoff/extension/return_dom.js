@@ -14,6 +14,45 @@
     return true;
   }
   const read=el=>lineEndings(el.tagName==='TEXTAREA'?el.value:el.innerText);
+  function composerMatches(el,payload,displayText=read(el)){
+    if(displayText===payload) return true;
+    if(el.tagName==='TEXTAREA' || !payload.includes('](http')) return false;
+
+    // A rendered URL decoration can introduce a line break in innerText. Prove
+    // the unbroken source independently, preserving every text-node LF and BR.
+    let plain='', rendered='', decorated=false;
+    const append=(text,layoutBreak='')=>{plain+=text;rendered+=layoutBreak+text;};
+    function readNodes(nodes){
+      for(const node of nodes){
+        if(node.nodeType===3){append(lineEndings(node.data));continue;}
+        if(node.nodeType!==1 || !visible(node) || node.hasAttribute('contenteditable')) return false;
+        if(node.tagName==='BR'){append('\n');continue;}
+        if(node.tagName==='SPAN'){
+          if(!readNodes(node.childNodes)) return false;
+          continue;
+        }
+        if(node.tagName!=='A' || node.childNodes.length!==1 || node.firstChild.nodeType!==3) return false;
+        const url=node.firstChild.data;
+        if(!/^https?:\/\/[^\s]+$/.test(url) || !plain.endsWith('](')) return false;
+        try {
+          if(new URL(url).href!==node.href) return false;
+        } catch (_) {return false;}
+        decorated=true;
+        append(url,'\n');
+      }
+      return true;
+    }
+    const children=[...el.childNodes];
+    if(children.every(node=>node.nodeType===1 && node.matches('p,div'))){
+      for(const [index,block] of children.entries()){
+        if(!visible(block) || block.hasAttribute('contenteditable')) return false;
+        if(index) append('\n');
+        if(block.childNodes.length===1 && block.firstChild.nodeName==='BR') continue;
+        if(!readNodes(block.childNodes)) return false;
+      }
+    } else if(!readNodes(children)) return false;
+    return decorated && plain===payload && rendered===displayText;
+  }
   const empty=el=>el.tagName==='TEXTAREA'?el.value==='':
     !el.textContent && [...el.querySelectorAll('*')].every(node=>node.matches('br,p,div')) &&
     el.querySelectorAll('br').length<=1;
@@ -175,7 +214,7 @@
       reason=idleBlocker(shot,atEdgeAfterInsert(shot,op,metrics));
       if(reason) return {reason};
       const actual=read(op.composer);
-      if(actual!==op.payload) return {reason:'composer_text_mismatch',actual};
+      if(!composerMatches(op.composer,op.payload,actual)) return {reason:'composer_text_mismatch',actual};
       if(!sameRows(shot.rows,op.rows)) return {reason:'thread_changed'};
       const buttons=sendButtons(shot.root);
       if(!buttons.length) return {reason:'send_button_missing'};
@@ -316,7 +355,7 @@
         await sleep(limits.stepMs);
         const readyUntil=now()+limits.readyMs;
         let checked=check(op);
-        while(!checked.button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
+        while(!checked.button && current(token) && trustedEdit===edits && composerMatches(op.composer,op.payload) && now()<readyUntil){
           await sleep(limits.stepMs);
           checked=check(op);
         }
