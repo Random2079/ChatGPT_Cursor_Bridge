@@ -116,6 +116,20 @@ function deliveryStatus(item:any){
  return DELIVERY_LABEL[key]||key;
 }
 
+function technicalHistory(item:any){
+ return [
+  ['task_id',item.task_id],
+  ['executor',item.executor||item.alias],
+  ['executor_alias',item.alias],
+  ['model',item.model],
+  ['session_id',item.session_id||item.chat_id],
+  ['execution_status',item.status],
+  ['delivery_status',item.gpt_return_status||item.delivery],
+  ['execution_reason',item.detail==='gpt_return_queued'?'':item.detail],
+  ['delivery_reason',item.gpt_return_detail],
+ ].map(([key,value])=>key+': '+String(value||'—')).join('\n');
+}
+
 function deliveryLabel(item:any){
  if(!item)return 'Нет записей';
  if(GPT_RETURN_LABEL[item.gpt_return_status])return GPT_RETURN_LABEL[item.gpt_return_status];
@@ -180,6 +194,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [regExecutor,setRegExecutor]=useState<'cursor'|'codex'>('cursor');
  const [adding,setAdding]=useState(false);
  const [manualAlias,setManualAlias]=useState(''),[manualTask,setManualTask]=useState('');
+ const [cursorMode,setCursorMode]=useState('ask');
  const [gptChats,setGptChats]=useState<any>(null);
  const [gptBusy,setGptBusy]=useState(false);
  const [menuFor,setMenuFor]=useState('');
@@ -266,6 +281,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const defaultAlias=String(data?.multi_agents?.default_alias||'');
  const defaultAgent=agents.find((a:any)=>a.alias===defaultAlias);
  const manualAgent=agents.find((a:any)=>a.alias===manualAlias);
+ const cursorPermission=data?.cursor_permissions?.[0];
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
@@ -409,6 +425,17 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    {page==='agents'&&<button type="button" className="mini-icon" aria-label="Добавить агента" disabled={pending}
     onPointerDown={stopProp} onClick={e=>{stopProp(e);setAdding(true);setRebindAlias('');}}>＋</button>}
   </header>
+  {cursorPermission&&<section className="mini-cursor-permission" aria-label="Разрешение CursorCLI" onPointerDown={stopProp}>
+   <strong>CursorCLI ждёт разрешения</strong>
+   <small>{cursorPermission.workspace}</small>
+   <pre>{cursorPermission.details}</pre>
+   <div className="mini-actions">
+    <button type="button" className="primary" disabled={pending}
+     onClick={()=>void act('answer_cursor_permission',cursorPermission.id,true)}>Разрешить один раз</button>
+    <button type="button" disabled={pending}
+     onClick={()=>void act('answer_cursor_permission',cursorPermission.id,false)}>Отклонить</button>
+   </div>
+  </section>}
 
   {(hardError||feedback)&&<div className="mini-notices" onPointerDown={stopProp}>
    {hardError&&<p role="alert">{hardError}</p>}
@@ -525,6 +552,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         ['# '+historyTitle(item),formatTime(item.stored_at),item.alias||'',item.model||'',execStatus(item),del,'','## Задание',request||'—','','## Ответ',answer||'—'].join('\n'))}>Копировать всё</button>
        <details className="mini-tech">
         <summary>Технические детали</summary>
+        <button type="button" onClick={()=>void copyText('Технические детали скопированы',technicalHistory(item))}>Копировать технические детали</button>
         <p><code>task_id</code> {id||'—'}</p>
         <p><code>chat_id</code> {String(item.chat_id||'—')}</p>
         <p><code>project_id</code> {String(item.project_id||'—')}</p>
@@ -560,17 +588,25 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <section className="mini-add-form mini-manual-form" aria-label="Ручная отправка">
     <label>Исполнитель
      <select value={manualAgent?manualAlias:''} disabled={pending}
-      onChange={e=>setManualAlias(e.target.value)}>
+      onChange={e=>{setManualAlias(e.target.value);setCursorMode('ask');}}>
       <option value="">Выберите исполнителя</option>
       {agents.map((a:any)=><option key={a.alias} value={a.alias}>{a.alias}</option>)}
      </select>
     </label>
+    {manualAgent?.executor==='cursor_cli'&&<label>Режим CursorCLI
+     <select value={cursorMode} disabled={pending} onChange={e=>setCursorMode(e.target.value)}>
+      <option value="ask">Ask · чтение</option>
+      <option value="agent">Agent · выбранная сессия</option>
+      <option value="agent_new">Agent · создать отдельную ACP-сессию</option>
+     </select>
+    </label>}
     <label>Задание
      <textarea rows={3} value={manualTask} disabled={pending} onChange={e=>setManualTask(e.target.value)}/>
     </label>
     <button type="button" className="primary" disabled={pending||!manualAgent||!manualTask.trim()}
-     onClick={()=>void act('send_manual_agent_task',manualAlias,manualTask).then(ok=>{
-      if(ok){setManualTask('');setFeedback('Задание поставлено в очередь');}
+     onClick={()=>void act('send_manual_agent_task',manualAlias,manualTask,
+      ...(manualAgent?.executor==='cursor_cli'&&cursorMode!=='ask'?[cursorMode]:[])).then(ok=>{
+      if(ok){setManualTask('');setCursorMode('ask');setFeedback('Задание поставлено в очередь');}
      })}>Отправить</button>
    </section>
    <p className="mini-section-label">Исполнители</p>

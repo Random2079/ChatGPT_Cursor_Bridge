@@ -141,3 +141,10 @@ def cursor_cli_launch(manual_permit=None):
     with _LOCK:
         ticket = manual_permit if manual_permit is not None else claim()
         yield ticket is not None and redeem(ticket)
+
+
+@contextmanager
+def cursor_cli_action(revision):
+    """Order an already-authorized ACP prompt or tool decision against STOP."""
+    with _LOCK:
+        yield not _stopped and revision == (_stop_epoch, _disarm_epoch)

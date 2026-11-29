@@ -54,6 +54,8 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-icon:active:not(:disabled),.transfer-mini.mini-astra .mini-back:active:not(:disabled),
 .transfer-mini.mini-astra button:active:not(:disabled){transform:scale(.98)}
 .transfer-mini.mini-astra .mini-notices{flex:none;min-width:0;width:100%}
+.transfer-mini.mini-astra .mini-cursor-permission{flex:none;min-width:0;padding:8px;border:1px solid var(--a-stop);border-radius:10px;background:var(--a-card);overflow-wrap:anywhere}
+.transfer-mini.mini-astra .mini-cursor-permission pre{max-height:24vh;overflow:auto;white-space:pre-wrap;user-select:text}
 .transfer-mini.mini-astra .mini-notices [role=alert],
 .transfer-mini.mini-astra .mini-notices [role=status]{display:block;overflow-wrap:anywhere;margin:0 0 6px;padding:6px 8px;background:var(--a-card);font-size:12px;border-radius:10px}
 .transfer-mini.mini-astra .mini-notices [role=alert]{border-left:3px solid var(--a-stop)}

@@ -48,6 +48,55 @@ test('Logs exports technical return diagnostics to the clipboard',async()=>{
  }
 });
 
+test('history copies technical identifiers, both statuses and the entire delivery reason',async()=>{
+ const previous=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+ const writeText=vi.fn(async()=>{});
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ const reason='send_receipt_timeout\n'+'diagnostic '.repeat(30)+'end';
+ try{
+  const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{items:[{
+   task_id:'task-1',alias:'CursorCLI example',executor:'cursor_cli',model:'model-1',session_id:'session-1',
+   status:'answered',gpt_return_status:'uncertain',gpt_return_detail:reason,title:'Example result',
+  }]}:state());
+  render(<TransferMini call={call}/>);
+  fireEvent.click(screen.getByRole('button',{name:'История'}));
+  fireEvent.click(await screen.findByRole('button',{name:/Example result/}));
+  const summary=screen.getByText('Технические детали',{selector:'summary'});
+  (summary.parentElement as HTMLDetailsElement).open=true;
+  fireEvent.click(screen.getByRole('button',{name:'Копировать технические детали'}));
+  await waitFor(()=>expect(writeText).toHaveBeenCalledTimes(1));
+  const copied=String((writeText.mock.calls as unknown[][])[0][0]);
+  for(const field of ['task-1','CursorCLI example','model-1','session-1','answered','uncertain',reason]){
+   expect(copied).toContain(field);
+  }
+ }finally{
+  if(previous)Object.defineProperty(navigator,'clipboard',previous);
+  else Reflect.deleteProperty(navigator,'clipboard');
+ }
+});
+
+test('manual CursorCLI permission is shown and each decision addresses its own request',async()=>{
+ let request={id:'write',task_id:'task-1',workspace:'scratch',details:'write approved.txt'};
+ const call=vi.fn(async(method:string,...args:unknown[])=>{
+  if(method==='list_multi_agent_history')return {items:[]};
+  if(method==='answer_cursor_permission'){
+   expect(args[0]).toBe(request.id);
+   request={...request,id:'shell',details:'echo ACP_SHELL_OK'};
+   return {};
+  }
+  return {...state(),cursor_permissions:[request]};
+ });
+ render(<TransferMini call={call}/>);
+ const panel=await screen.findByRole('region',{name:'Разрешение CursorCLI'});
+ expect(within(panel).getByText('write approved.txt')).toBeTruthy();
+ expect(call.mock.calls.some(([method])=>method==='answer_cursor_permission')).toBe(false);
+ fireEvent.click(within(panel).getByRole('button',{name:'Разрешить один раз'}));
+ await within(panel).findByText('echo ACP_SHELL_OK');
+ fireEvent.click(within(panel).getByRole('button',{name:'Отклонить'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('answer_cursor_permission','shell',false));
+ expect(call).toHaveBeenCalledWith('answer_cursor_permission','write',true);
+});
+
 function openDirectory(label:string){
  const summary=screen.getByText(label,{selector:'summary'});
  (summary.parentElement as HTMLDetailsElement).open=true;

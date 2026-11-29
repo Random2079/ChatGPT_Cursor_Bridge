@@ -218,6 +218,7 @@ class QueuedTask:
     repo: str = ''
     enqueued_at: float = field(default_factory=time.time)
     manual_permit: object | None = None
+    cursor_mode: str = 'ask'
     gpt_binding: str | None = None
     model: str | None = None
     received_at_ms: int = 0
@@ -707,12 +708,12 @@ class MultiAgentHub:
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
     def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
-              manual_permit=None, gpt_binding=None) -> dict:
+              manual_permit=None, gpt_binding=None, cursor_mode='ask') -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         with self._lock:
-            return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding)
+            return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode)
 
-    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding):
+    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode='ask'):
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
         if parsed.target is None:
@@ -722,6 +723,9 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
+        if cursor_mode != 'ask' and (cursor_mode not in ('agent', 'agent_new')
+                                     or manual_permit is None or agent.executor != 'cursor_cli'):
+            return dict(ok=False, result='cursor_development_requires_manual')
         if parsed.model and agent.executor not in ('codex', 'cursor_cli'):
             return dict(ok=False, result='model_not_supported', reason='model_not_supported')
         if manual_permit is None and agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
@@ -740,6 +744,7 @@ class MultiAgentHub:
             executor=agent.executor,
             repo=agent.repo,
             manual_permit=manual_permit,
+            cursor_mode=cursor_mode,
             gpt_binding=gpt_binding,
             model=parsed.model,
             received_at_ms=received_at_ms,
@@ -906,7 +911,7 @@ class MultiAgentHub:
             lane.finish(False, str(exc)[:160])
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
-                alias=task.alias, status='error', detail=str(exc)[:160],
+                alias=task.alias, status='error', detail=str(exc),
                 request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'error')
             return dict(ok=False, result='error', task=payload)

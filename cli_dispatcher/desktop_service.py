@@ -208,6 +208,8 @@ class DesktopService:
                         'Выберите тестовый проект и опишите цель.')
         self.closed = False
         self.connection = None
+        from cli_dispatcher.acp_cursor import AcpPermissionRequests
+        self._cursor_permissions = AcpPermissionRequests()
         from cli_dispatcher.codex_rate_limits import CodexRateLimits
         self.codex_rate_limits = None if self.is_fixture else CodexRateLimits()
 
@@ -1511,6 +1513,8 @@ class DesktopService:
         if not probe['available']:
             return dict(status='unavailable', detail=probe['detail'])
         workspace = Path(task.repo)
+        if getattr(task, 'cursor_mode', 'ask') != 'ask':
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop)
         model = getattr(task, 'model', None)
         if model:
             try:
@@ -1535,6 +1539,61 @@ class DesktopService:
             return dict(status='sent', text=result.text, model=selected_model)
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
                     detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model)
+
+    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop):
+        from contextlib import contextmanager
+        from bridge import host_send_gate
+        from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, protocol_gap
+        from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
+        if not isinstance(task.manual_permit, ManualPermit):
+            return dict(status='refused', detail='cursor_development_requires_manual')
+        done = threading.Event()
+
+        @contextmanager
+        def action_guard():
+            with self.lock, cursor_cli_action(revision) as allowed:
+                yield allowed and not done.is_set() and not should_stop()
+
+        try:
+            client = AcpCursorClient(hidden_agent_acp_command(), workspace, action_guard=action_guard,
+                stop_check=lambda: done.is_set() or should_stop(),
+                permission_handler=lambda tool: self._cursor_permissions.wait(
+                    task.task_id, workspace, tool, lambda: done.is_set() or should_stop()))
+        except AcpError as exc:
+            return dict(status='unavailable', detail=str(exc))
+        prompted = False
+        try:
+            with host_send_gate.bound_automatic_cursor_cli(
+                    task.body, workspace, task.chat_id, manual_permit=task.manual_permit):
+                launch = host_send_gate.cursor_process_launch(task.body, workspace, task.chat_id)
+                client.start(launch=launch, timeout=20)
+            if task.cursor_mode == 'agent_new':
+                client.new_session()
+                session = client.session_setup
+            else:
+                session = client.load_session(task.chat_id, development=True)
+            client.enter_agent_mode(session)
+            if should_stop():
+                return dict(status='stopped')
+            prompted = True
+            result = client.prompt(task.body, timeout=300, should_stop=should_stop)
+            if should_stop():
+                return dict(status='stopped')
+            gap = protocol_gap(result, read_only=False)
+            if gap:
+                return dict(status='uncertain', detail=gap)
+            model = (session.get('models') or {}).get('currentModelId') or ''
+            return dict(status='sent', text=result['text'], session_id=client.session_id, model=model)
+        except host_send_gate.HostSendDenied:
+            return dict(status='stopped' if should_stop() else 'disarmed')
+        except (AcpError, OSError) as exc:
+            if should_stop():
+                return dict(status='stopped')
+            return dict(status='uncertain' if prompted else 'unavailable', detail=str(exc),
+                        session_id=client.session_id or '')
+        finally:
+            done.set()
+            client.close()
 
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
@@ -2461,7 +2520,7 @@ class DesktopService:
         self._multi_agent().unregister(alias)
         return self.automatic_cursor_view(refresh=False)
 
-    def send_manual_agent_task(self, alias, text):
+    def send_manual_agent_task(self, alias, text, cursor_mode='ask'):
         from cli_dispatcher.automatic_send_auth import authorize_manual
         from cli_dispatcher.multi_agent import ParsedCommand
 
@@ -2472,20 +2531,29 @@ class DesktopService:
                 raise ValueError('Отправка недоступна, пока Bridge занят или закрыт')
             hub = self._multi_agent()
             try:
-                hub.registry.get(alias)
+                agent = hub.registry.get(alias)
             except KeyError as exc:
                 raise ValueError('Исполнитель не найден') from exc
+            if (cursor_mode not in ('ask', 'agent', 'agent_new')
+                    or (cursor_mode != 'ask' and agent.executor != 'cursor_cli')):
+                raise ValueError('Agent mode доступен для ручной задачи CursorCLI')
             if hub.global_stop.is_set():
                 if any(row['busy'] for row in hub.activity_snapshot()['agents']):
                     raise ValueError('Дождитесь остановки текущей задачи')
                 hub.clear_global_stop()
             result = hub.route(ParsedCommand(target=alias, body=text.strip()),
                                source_id='manual-' + uuid.uuid4().hex,
-                               manual_permit=authorize_manual())
+                               manual_permit=authorize_manual(), cursor_mode=cursor_mode)
             if not result['ok']:
                 raise ValueError('Задание не поставлено в очередь')
         hub.process_ready(wait=False, manual_only=True)
         return result
+
+    def answer_cursor_permission(self, request_id, allow):
+        if not isinstance(request_id, str) or type(allow) is not bool:
+            raise ValueError('Некорректное решение по разрешению CursorCLI')
+        self._cursor_permissions.answer(request_id, allow)
+        return {}
 
     def stop_multi_agent(self, alias=''):
         from cli_dispatcher.automatic_send_auth import stop
@@ -3862,6 +3930,8 @@ class DesktopApi:
             limits = getattr(self._service, 'codex_rate_limits', None)
             if isinstance(self._service, DesktopService) and limits is not None:
                 result['data']['codex_rate_limits'] = limits.view()
+            if isinstance(self._service, DesktopService):
+                result['data']['cursor_permissions'] = self._service._cursor_permissions.view()
         return result
 
     def refresh_codex_rate_limits(self):
@@ -4009,8 +4079,11 @@ class DesktopApi:
     def stop_multi_agent(self, alias=''):
         return self._call('stop_multi_agent', alias)
 
-    def send_manual_agent_task(self, alias, text):
-        return self._call('send_manual_agent_task', alias, text)
+    def send_manual_agent_task(self, alias, text, cursor_mode='ask'):
+        return self._call('send_manual_agent_task', alias, text, cursor_mode)
+
+    def answer_cursor_permission(self, request_id, allow):
+        return self._call('answer_cursor_permission', request_id, allow)
 
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)

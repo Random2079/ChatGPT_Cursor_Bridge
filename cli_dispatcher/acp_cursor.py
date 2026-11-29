@@ -2,7 +2,7 @@
 
 session/load success here only means this process accepted the reply.
 It is not proof that the real Cursor CLI restored a chat after restart.
-Tool and file permissions are always rejected.
+Tools are rejected by default. Explicit development turns can ask the owner.
 """
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ import json
 import os
 import subprocess
 import threading
+import time
+import uuid
 from concurrent.futures import Future
+from contextlib import nullcontext
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
@@ -31,7 +34,7 @@ _ALLOWED_DECISIONS = {"reject-once", "cancelled"}
 _ACTION_UPDATES = {"tool_call", "tool_call_update"}
 
 
-def protocol_gap(result: dict) -> str:
+def protocol_gap(result: dict, *, read_only=True) -> str:
     """Why this prompt result is not a confirmed turn. Empty means protocol-bound.
 
     The model echoing an operation ID is not accepted as proof. A missing
@@ -48,12 +51,12 @@ def protocol_gap(result: dict) -> str:
     if result.get("stopReason") != "end_turn":
         return "ACP не завершил ход end_turn"
     decisions = result.get("permissions") or []
-    if not isinstance(decisions, list) or any(
+    if read_only and (not isinstance(decisions, list) or any(
         not isinstance(item, dict) or item.get("decision") not in _ALLOWED_DECISIONS for item in decisions
-    ):
+    )):
         return "Запрос действия не был отклонён"
     actions = result.get("actions") or []
-    if actions:
+    if read_only and actions:
         return "В протоколе есть выполненное или начатое действие"
     text = str(result.get("text") or "")
     if not text.strip():
@@ -76,16 +79,85 @@ def hidden_agent_acp_command() -> list[str]:
     return [*base, "acp"]
 
 
+class AcpPermissionRequests:
+    """Process-local, one response per owner-visible request."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._waiting = {}
+
+    def wait(self, task_id, workspace, tool, should_stop):
+        request_id = uuid.uuid4().hex
+        display = json.dumps(tool, ensure_ascii=True, indent=2)
+        # Refuse an oversize or opaque tool request rather than approving a truncated one.
+        if len(display) > 12000 or not any(tool.get(k) for k in ('rawInput', 'content', 'locations')):
+            return False
+        if not self._within_workspace(workspace, tool):
+            return False
+        event, choice = threading.Event(), []
+        with self._lock:
+            self._waiting[request_id] = (dict(id=request_id, task_id=task_id,
+                workspace=str(workspace), details=display), event, choice, should_stop)
+        try:
+            while not should_stop():
+                if event.wait(0.1):
+                    return choice[0]
+            return None
+        finally:
+            with self._lock:
+                self._waiting.pop(request_id, None)
+
+    @staticmethod
+    def _within_workspace(workspace, tool):
+        locations = tool.get('locations') or []
+        if not isinstance(locations, list) or any(not isinstance(row, dict) for row in locations):
+            return False
+        paths = [entry.get('path') for entry in locations]
+        raw = tool.get('rawInput')
+        if isinstance(raw, dict):
+            paths.extend(raw[key] for key in ('path', 'file_path', 'target_file', 'cwd', 'workdir')
+                         if key in raw)
+        try:
+            root = Path(workspace).resolve()
+            return all(isinstance(path, str) and path and (root / path).resolve().is_relative_to(root)
+                       for path in paths)
+        except (OSError, ValueError):
+            return False
+
+    def view(self):
+        # Check STOP after releasing this lock. Resolution can run under the host lock.
+        with self._lock:
+            pending = list(self._waiting.values())
+        return [data for data, event, _, stopped in pending if not event.is_set() and not stopped()]
+
+    def answer(self, request_id, allow):
+        with self._lock:
+            pending = self._waiting.get(request_id)
+            if pending is None or pending[1].is_set():
+                raise ValueError('Запрос разрешения уже закрыт')
+            _, event, choice, _ = pending
+            choice.append(allow)
+            event.set()
+
+
 class AcpCursorClient:
     resume_verified = False
 
-    def __init__(self, command: list[str], cwd: Path, *, session_path: Path | None = None):
+    def __init__(self, command: list[str], cwd: Path, *, session_path: Path | None = None,
+                 permission_handler=None, stop_check=None, action_guard=None):
         names = {Path(part).name.lower() for part in list(command)[:2]}
         if names & _TERMINALS:
             raise AcpError("ACP не запускается через окно терминала")
         self.command = list(command)
         self.cwd = Path(cwd)
         self.session_path = Path(session_path) if session_path else None
+        self.permission_handler = permission_handler
+        self.stop_check = stop_check
+        self.action_guard = action_guard
+        self._tool_details = {}
+        self._permission_ids = set()
+        self.session_setup = {}
+        self.load_supported = False
         self.creationflags = CREATE_NO_WINDOW if os.name == "nt" else 0
         self.proc: subprocess.Popen[str] | None = None
         self.session_id: str | None = None
@@ -103,34 +175,35 @@ class AcpCursorClient:
         self._reader: threading.Thread | None = None
         self._stderr: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, *, launch=None, timeout=10) -> None:
         if self.proc and self.proc.poll() is None:
             return
         self.cwd.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["NO_OPEN_BROWSER"] = "1"
-        self.proc = subprocess.Popen(
-            self.command,
-            cwd=str(self.cwd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            creationflags=self.creationflags,
-        )
+        if self.permission_handler:
+            env = {key: value for key, value in env.items()
+                   if key.upper() not in ('CURSOR_API_KEY', 'CURSOR_AUTH_TOKEN')}
+        with launch or nullcontext():
+            if self.stop_check and self.stop_check():
+                raise AcpError('CursorCLI остановлен до запуска')
+            self.proc = subprocess.Popen(
+                self.command, cwd=str(self.cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                env=env, creationflags=self.creationflags,
+            )
+        self.proc.stdin.reconfigure(newline='\n')
         self._reader = threading.Thread(target=self._read, name="acp-read", daemon=True)
         self._stderr = threading.Thread(target=self._drain_stderr, name="acp-err", daemon=True)
         self._reader.start()
         self._stderr.start()
-        self.request("initialize", {
+        hello = self.request("initialize", {
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
             "clientInfo": {"name": "bridge-acp", "version": "0"},
-        })
-        self.request("authenticate", {"methodId": "cursor_login"})
+        }, timeout=timeout)
+        self.load_supported = (hello.get('agentCapabilities') or {}).get('loadSession') is True
+        self.request("authenticate", {"methodId": "cursor_login"}, timeout=timeout)
 
     def new_session(self) -> str:
         result = self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []})
@@ -139,25 +212,41 @@ class AcpCursorClient:
             raise AcpError("ACP не подтвердил новую сессию")
         self.session_id = session_id
         self.loaded_session_id = None
+        self.session_setup = result
         self._store()
         return session_id
 
-    def load_session(self, session_id: str) -> dict:
+    def load_session(self, session_id: str, *, development=False) -> dict:
         """Ask the server to resume. A mock acceptance is not real CLI proof."""
         if not isinstance(session_id, str) or not session_id:
             raise AcpSessionNotRestored("Нет сохранённого ID сессии ACP")
         try:
-            result = self.request("session/load", {"sessionId": session_id, "cwd": str(self.cwd)})
+            params = {"sessionId": session_id, "cwd": str(self.cwd)}
+            if development:
+                if not self.load_supported:
+                    raise AcpError('CLI не поддерживает session/load')
+                params["mcpServers"] = []
+            result = self.request("session/load", params)
         except AcpError as exc:
             self.session_id = None
             self.loaded_session_id = None
-            raise AcpSessionNotRestored("Сессия ACP не восстановлена. Новая сессия сама не создаётся.") from exc
-        if result.get("sessionId") != session_id:
+            raise AcpSessionNotRestored(f"Сессия ACP не восстановлена: {exc}") from exc
+        standard_reply = development and "sessionId" not in result and isinstance(result.get('modes'), dict)
+        if result.get("sessionId") != session_id and not standard_reply:
             self.session_id = None
             raise AcpSessionNotRestored("Ответ session/load не подтвердил прежний ID")
         self.session_id = session_id
         self.loaded_session_id = session_id
         return result
+
+    def enter_agent_mode(self, session):
+        modes = session.get('modes') or {}
+        if modes.get('currentModeId') == 'agent':
+            return
+        if not any(isinstance(mode, dict) and mode.get('id') == 'agent'
+                   for mode in (modes.get('availableModes') or [])):
+            raise AcpError('ACP не подтвердил доступность Agent mode')
+        self.request('session/set_mode', {'sessionId': self.session_id, 'modeId': 'agent'})
 
     def prompt(self, text: str, *, timeout: float = 30, should_stop=None) -> dict:
         if not self.session_id:
@@ -165,6 +254,7 @@ class AcpCursorClient:
         self.chunks = []
         self.permission_decisions = []
         self._actions = []
+        self._tool_details.clear()
         self._foreign = False
         self._missing_session = False
         self._collect_session = self.session_id
@@ -188,7 +278,7 @@ class AcpCursorClient:
             if should_stop and should_stop():
                 self._collecting = False
                 self.cancel_session()
-                worker.join(timeout)
+                worker.join(5)
                 raise AcpError("Остановлено до завершения ответа ACP")
             worker.join(0.05)
         self._collecting = False
@@ -227,20 +317,43 @@ class AcpCursorClient:
         return result
 
     def _exchange(self, method: str, params: dict, timeout: float = 10) -> tuple[int, dict]:
-        with self._io:
+        guard = self.action_guard() if self.action_guard and method == 'session/prompt' else nullcontext(True)
+        with guard as allowed, self._io:
+            if not allowed:
+                raise AcpError('CursorCLI остановлен до передачи задания')
             self._id += 1
             message_id = self._id
             future: Future = Future()
             self._pending[message_id] = future
             self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
         try:
-            message = future.result(timeout=timeout)
+            if self.stop_check and method != 'session/cancel':
+                deadline = time.monotonic() + timeout
+                while not self.stop_check():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    try:
+                        message = future.result(timeout=min(remaining, 0.1))
+                        break
+                    except TimeoutError:
+                        if future.done():
+                            raise
+                else:
+                    self._pending.pop(message_id, None)
+                    raise AcpError('CursorCLI остановлен')
+            else:
+                message = future.result(timeout=timeout)
         except TimeoutError as exc:
             self._pending.pop(message_id, None)
             raise AcpError(f"ACP не ответил: {method}") from exc
         if message.get("error"):
             detail = message["error"]
             text = detail.get("message") if isinstance(detail, dict) else str(detail)
+            if method == 'session/load' and isinstance(detail, dict):
+                data = detail.get('data')
+                if isinstance(data, dict) and isinstance(data.get('message'), str):
+                    text = f"{text or 'ACP'}: {data['message']}"
             raise AcpError(text or "Ошибка ACP")
         result = message.get("result")
         return message_id, result if isinstance(result, dict) else {}
@@ -333,6 +446,9 @@ class AcpCursorClient:
                 self._missing_session = True
             if kind in _ACTION_UPDATES:
                 self._actions.append(str(kind))
+                tool_id = update.get('toolCallId')
+                if self.permission_handler and isinstance(tool_id, str):
+                    self._tool_details[tool_id] = {**self._tool_details.get(tool_id, {}), **update}
                 return
             if kind == "agent_message_chunk":
                 text = (update.get("content") or {}).get("text") or ""
@@ -345,6 +461,24 @@ class AcpCursorClient:
         if self._collecting and session_id and session_id != self._collect_session:
             self._foreign = True
         if method == "session/request_permission":
+            if self.permission_handler:
+                if not isinstance(message["id"], (int, str)) or message["id"] in self._permission_ids:
+                    return
+                self._permission_ids.add(message["id"])
+                if not self._collecting or session_id != self._collect_session:
+                    self._respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+                    return
+                params = message.get('params') or {}
+                call = params.get('toolCall') or {}
+                if not isinstance(call, dict):
+                    self._respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+                    return
+                tool_id = call.get('toolCallId')
+                earlier = self._tool_details.get(tool_id, {}) if isinstance(tool_id, str) else {}
+                threading.Thread(target=self._request_owner_permission,
+                                 args=(message["id"], params.get('options'), {**earlier, **call}),
+                                 name='acp-permission', daemon=True).start()
+                return
             decision = "reject-once"
             self.permission_decisions.append({"method": method, "decision": decision})
             self._respond(message["id"], {"outcome": {"outcome": "selected", "optionId": decision}})
@@ -355,6 +489,31 @@ class AcpCursorClient:
             return
         self.permission_decisions.append({"method": method, "decision": "cancelled"})
         self._respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+
+    def _request_owner_permission(self, message_id, options, call):
+        one_shot = {}
+        for option in options if isinstance(options, list) else ():
+            if not isinstance(option, dict) or not isinstance(option.get('optionId'), str):
+                continue
+            kind = option.get('kind')
+            if kind in ('allow_once', 'reject_once'):
+                one_shot[kind] = option['optionId']
+        tool = {key: call[key] for key in ('kind', 'title', 'locations', 'content', 'rawInput') if key in call}
+        try:
+            decision = self.permission_handler(tool) if 'allow_once' in one_shot else False
+        except Exception:  # Fail closed if the owner channel disappears.
+            decision = None
+        guard = self.action_guard() if self.action_guard else nullcontext(True)
+        try:
+            with guard as allowed:
+                option = (one_shot.get('allow_once' if decision else 'reject_once')
+                          if allowed and self._collecting and not self._foreign and decision is not None else None)
+                outcome = dict(outcome='selected', optionId=option) if option else dict(outcome='cancelled')
+                self.permission_decisions.append(dict(method='session/request_permission',
+                    decision='allow-once' if option and decision else 'reject-once' if option else 'cancelled'))
+                self._respond(message_id, {'outcome': outcome})
+        except (AcpError, OSError, ValueError):
+            pass
 
     def _fail_pending(self, text: str) -> None:
         for future in list(self._pending.values()):
