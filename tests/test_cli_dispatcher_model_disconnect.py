@@ -383,6 +383,32 @@ def test_codex_process_that_never_exits_after_terminal_event_is_uncertain(tmp_pa
     stop_proc.assert_called_once()
 
 
+def test_codex_budget_warns_once_and_preserves_partial_when_exit_is_unconfirmed(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, timeout=0.2, idle_timeout=0.04)
+    closed = threading.Event()
+    warnings = []
+
+    def output():
+        yield '{"type":"turn.started"}\n'
+        yield '{"type":"item.updated","item":{"id":"partial","type":"agent_message","text":"partial"}}\n'
+        closed.wait(timeout=2)
+
+    proc = MagicMock(pid=12345, stdout=output(), stderr=io.StringIO())
+    proc.poll.return_value = None
+    proc.wait.side_effect = subprocess.TimeoutExpired('codex', 0.05)
+    with (
+        patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('codex.exe')),
+        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc) as launch,
+        patch.object(provider, 'stop', side_effect=closed.set) as stop,
+    ):
+        result = provider.send('test', session_id='existing', on_budget_warning=lambda: warnings.append(1))
+    assert warnings == [1]
+    assert (result.text, result.outcome, result.unconfirmed_pid) == ('partial', 'uncertain', 12345)
+    assert 'execution budget' in result.error and 'Process exit unconfirmed' in result.error
+    launch.assert_called_once()
+    stop.assert_called_once()
+
+
 def test_codex_reports_config_model(tmp_path: Path) -> None:
     cfg = tmp_path / "config.toml"
     cfg.write_text('model = "from-config-test"\n', encoding="utf-8")

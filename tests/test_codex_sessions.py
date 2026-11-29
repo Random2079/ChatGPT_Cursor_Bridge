@@ -14,6 +14,42 @@ SESSION_ID = '01a20000-0000-7000-8000-000000000001'
 OTHER_ID = '01a20000-0000-7000-8000-000000000002'
 
 
+def test_next_codex_budget_is_bound_to_one_accepted_task_and_reset_on_stop(tmp_path, monkeypatch):
+    from cli_dispatcher.multi_agent import MultiAgentHub, ParsedCommand
+
+    hub = MultiAgentHub(tmp_path/'hub')
+    hub.register(alias='Codex', repo=str(tmp_path), executor='codex')
+    hub.register(alias='Codex2', repo=str(tmp_path), executor='codex')
+    first = ParsedCommand(target='Codex', body='first')
+    second = ParsedCommand(target='Codex2', body='second')
+    hub.set_next_codex_budget('Codex', 1800)
+    hub.route(second, source_id='two')
+    hub.route(first, source_id='one')
+    assert hub._lanes['Codex2'].take().budget_s == 600
+    task = hub._lanes['Codex'].take()
+    assert task.budget_s == 1800
+    hub.set_next_codex_budget('Codex', 1200)
+    assert hub.route(first, source_id='one')['result'] == 'duplicate'
+    assert task.budget_s == 1800
+    assert hub.activity_snapshot()['agents'][0]['next_budget_s'] == 1200
+    executor = CodexAutomaticExecutor(tmp_path/'sessions.json')
+    monkeypatch.setattr(executor, 'probe', lambda _: {'available': True})
+    budgets = []
+
+    def provider(*args, timeout, **kwargs):
+        budgets.append(timeout)
+        def send(*args, on_budget_warning, **kwargs):
+            on_budget_warning()
+            return TurnResult(text='partial', outcome='uncertain', error='budget')
+        return SimpleNamespace(send=send)
+
+    monkeypatch.setattr(codex_executor, 'CodexCliProvider', provider)
+    assert executor.run(task, should_stop=lambda: False)['text'] == 'partial'
+    assert budgets == [1800] and hub.activity_snapshot()['agents'][0]['budget_warning']
+    hub.stop_all()
+    assert hub.activity_snapshot()['agents'][0]['next_budget_s'] == 600
+
+
 def test_existing_session_is_preserved_when_creating_and_switching(tmp_path, monkeypatch):
     path = tmp_path / 'sessions.json'
     executor = CodexAutomaticExecutor(path)

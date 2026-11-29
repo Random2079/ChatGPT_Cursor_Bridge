@@ -159,10 +159,21 @@ def test_final_scroll_refusal_shows_answer_without_pending_or_uncertain_return(r
     gpt_return_auth.arm_on()
     queue_reply(svc)
     svc._poll_gpt_return()
-    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
+    poll = request(rig.config, dict(source, kind='return_poll', insert_guard=True))
+    assert poll['diagnostics_v1']
+    offer = poll['offer']
     commit = commit_request(source, offer)
-    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
+    build = 'a' * 64
+    now = time.time_ns() // 1_000_000
+    assert request(rig.config, dict(commit, kind='return_prepare', diagnostics={'build': build}))['prepared']
+    trace = dict(commit, kind='return_trace', diagnostics={'events': {
+        'after_insert': dict(at_ms=now, metrics=dict(scrollTop=12, secret=42)),
+        'unknown_stage': dict(at_ms=now, reason='private'),
+    }})
+    assert not request(rig.config, dict(trace, grant='b' * 64))['ok']
+    assert request(rig.config, trace)['recorded']
     assert request(rig.config, commit)['committed']
+    assert svc._poll_gpt_return()['gpt_return']['sending'] == 1
     ack = dict(commit, kind='return_ack', outcome='not_attempted', turn_id='', reason='send_not_at_latest')
     assert request(rig.config, ack)['recorded']
     view = svc._poll_gpt_return()['gpt_return']
@@ -170,6 +181,20 @@ def test_final_scroll_refusal_shows_answer_without_pending_or_uncertain_return(r
     assert svc._extension_poll()['extension']['uncertain'] == 0
     history = next(row for row in svc.list_multi_agent_history()['items'] if row['task_id'] == 'task-1')
     assert (history['status'], history['gpt_return_status']) == ('answered', 'not_attempted')
+    assert history['gpt_return_detail'] == 'send_not_at_latest'
+    assert request(rig.config, dict(trace, diagnostics={'events': {
+        'after_cleanup': dict(at_ms=now, hidden=True),
+    }}))['recorded']
+    reopened = GptReturnQueue(rig.tmp / 'state/gpt_return', extension=True).snapshot()['items'][0]
+    assert set(reopened['extension_timing_ms']) >= {'first_poll', 'return_prepare', 'return_commit', 'return_ack'}
+    assert reopened['extension_diagnostics'] == {'build': build, 'events': {
+        'after_insert': dict(at_ms=now, metrics=dict(scrollTop=12)),
+        'after_cleanup': dict(at_ms=now, hidden=True),
+    }}
+    log = svc.copy_auto_transfer_diagnostics('test-mini')['text']
+    entry = next(json.loads(line) for line in log.splitlines() if line.startswith('{"task_id"'))
+    assert (entry['status'], entry['reason'], entry['extension_build']) == ('not_attempted', 'send_not_at_latest', build)
+    assert 0 <= entry['wait_ms'] <= entry['elapsed_ms']
     queue_reply(svc)
     assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer'] is None
     assert not request(rig.config, commit)['ok']
@@ -405,3 +430,44 @@ def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch
     assert svc._dispatch_extension_inbox() == 'sent'
     assert calls == [(rig.tmp, 'requested')]
     assert svc.list_multi_agent_history('CursorCLI')['items'][0]['model'] == 'reported'
+
+
+def test_owner_closes_only_the_exact_uncertain_inbox_event_without_retry(rig, monkeypatch):
+    svc = rig.start()
+    hub = svc._multi_agent()
+    hub.register(alias='Codex', repo=str(rig.tmp), executor='codex')
+    hub.probe_executor = lambda _: {'available': True}
+    process = {'alive': True}
+    monkeypatch.setattr('bridge.send_journal.store._pid_alive', lambda pid: process['alive'] and pid == 43210)
+    monkeypatch.setattr('cli_dispatcher.codex_catalog.writer_status', lambda home, session: 'free')
+    calls = []
+
+    def timeout(task):
+        calls.append(task)
+        return dict(status='uncertain', text='partial', detail='execution timeout',
+                    session_id=SESSION, unconfirmed_pid=43210)
+
+    monkeypatch.setattr(svc, '_deliver_codex_task', timeout)
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    event = capture(rig.config, source, 'Codex', 'interrupted')['event_id']
+    assert svc._dispatch_extension_inbox() == 'uncertain'
+    assert capture(rig.config, source, 'Codex', 'blocked')['error'] == 'pending_or_uncertain'
+    history = svc.list_multi_agent_history()
+    assert history['inbox_uncertain'][0]['id'] == event
+    assert history['items'][0]['text'] == 'partial'
+    with pytest.raises(ValueError, match='изменилась'):
+        svc.close_uncertain_inbox_event(event, 'different-event')
+    with pytest.raises(ValueError, match='Выход процесса'):
+        svc.close_uncertain_inbox_event(event, 'interrupted')
+    process['alive'] = False
+    svc.close_uncertain_inbox_event(event, 'interrupted')
+    with pytest.raises(ValueError, match='уже закрыта'):
+        svc.close_uncertain_inbox_event(event, 'interrupted')
+    assert svc._dispatch_extension_inbox() == 'idle' and len(calls) == 1
+    assert capture(rig.config, source, 'Codex', 'interrupted')['error'] == 'duplicate_response_id'
+    history = svc.list_multi_agent_history()
+    assert not history['inbox_uncertain']
+    assert history['items'][0]['text'] == 'partial'
+    assert history['items'][0]['inbox_resolution'] == 'abandoned'
+    assert capture(rig.config, source, 'Codex', 'new-command')['ok']

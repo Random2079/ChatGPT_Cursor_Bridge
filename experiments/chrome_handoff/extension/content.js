@@ -1,11 +1,11 @@
-(() => {
-  if(globalThis.bridgeHandoffStop) globalThis.bridgeHandoffStop();
+(function bridgeContent(){
+  if(globalThis.bridgeHandoffStop) globalThis.bridgeHandoffStop('controller_reinjected');
   const {pinOf,Tracker,snapshot}=globalThis.BridgeHandoff;
   const pin=pinOf(location.href); if(!pin) return;
   let observer,timer,doubt,seeded=false,closed=false,lastNoteKey='';
   let returner,returnScope;
   const tracker=new Tracker(pin);
-  const stop=()=>{closed=true;observer?.disconnect();clearTimeout(timer);clearTimeout(doubt);returner?.stop();};
+  const stop=reason=>{closed=true;observer?.disconnect();clearTimeout(timer);clearTimeout(doubt);returner?.stop(reason);};
   globalThis.bridgeHandoffStop=stop;
   const block=(reason,detail)=>{
     stop();
@@ -15,7 +15,7 @@
     if(sender.id!==chrome.runtime.id) return;
     // Answer even after a hard stop, so a dead document is the only reason to inject again.
     if(message.kind==='ping') reply({ok:true});
-    if(message.kind==='stop') stop();
+    if(message.kind==='stop') stop('controller_stopped');
     const canReturn=!closed && returner && globalThis.BridgeHandoffReturn.sameScope(message.scope,returnScope);
     if(message.kind==='return_tick' && (!canReturn || !seeded)){
       console.debug('Bridge return document','return_tick',closed?'observer_closed':
@@ -29,7 +29,7 @@
   const scan=()=>{
     if(closed) return;
     // Check URL before looking at any DOM, including SPA navigation to another chat.
-    if(pinOf(location.href)!==pin) { stop(); return; }
+    if(pinOf(location.href)!==pin) { stop('document_changed'); return; }
     const shot=snapshot(document,location.href);
     if(!shot.ok) {
       if(!globalThis.BridgeHandoff.snapshotRetryable(shot.reason)) { block(shot.reason,shot.detail); return; }
@@ -75,9 +75,18 @@
       const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin});
       if(!hello?.ok) throw Error(hello?.error || 'not_selected');
       if(hello.scope?.pin===pin && hello.scope.binding_id && hello.scope.document_id && globalThis.BridgeHandoffReturn){
+        let build='';
+        // Hash the functions in this document's isolated world, not files on disk.
+        void Promise.resolve().then(()=>{
+          const parts=[globalThis.BridgeHandoff.buildSource(),globalThis.BridgeHandoffReturn.buildSource(),
+            bridgeContent.toString()];
+          return crypto.subtle.digest('SHA-256',new TextEncoder().encode(parts.join('\0')));
+        }).then(digest=>{
+          build=[...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+        }).catch(()=>{});
         returnScope=hello.scope;
         returner=globalThis.BridgeHandoffReturn.create(returnScope,{
-          request:message=>chrome.runtime.sendMessage(message)
+          request:message=>chrome.runtime.sendMessage(message),build:()=>build
         });
       }
       console.debug('Bridge source verified', {helloMs:Math.round(Date.now()-helloStarted)});

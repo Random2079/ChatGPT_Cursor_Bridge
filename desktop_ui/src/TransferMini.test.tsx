@@ -15,6 +15,39 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[338,560]});
 
+test('home shows queued return and technical history uses the final return reason',async()=>{
+ const rows={items:[{task_id:'reply',status:'answered',detail:'gpt_return_queued',
+  gpt_return_status:'not_attempted',gpt_return_detail:'insert_trusted_edit_changed',title:'CLI answer'}]};
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'
+  ?rows:{...state(),gpt_return:{pending:2,sending:0}});
+ render(<TransferMini call={call}/>);
+ await screen.findByText('Ожидает доставки в GPT');
+ expect(screen.getByText('В очереди: 2')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'История'}));
+ fireEvent.click(await screen.findByRole('button',{name:/CLI answer/}));
+ expect(screen.getByText('gpt_return_status')).toBeTruthy();
+ expect(screen.getByText('insert_trusted_edit_changed')).toBeTruthy();
+ expect(screen.queryByText('gpt_return_queued')).toBeNull();
+});
+
+test('Logs exports technical return diagnostics to the clipboard',async()=>{
+ const previous=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+ const writeText=vi.fn(async()=>{});
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ try{
+  const call=vi.fn(async(method:string)=>method==='copy_auto_transfer_diagnostics'
+   ?{text:'return_ack wait_ms=50'}:method==='list_multi_agent_history'?{items:[]}:state());
+  render(<TransferMini call={call}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Логи'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Скопировать технические логи'}));
+  await waitFor(()=>expect(writeText).toHaveBeenCalledWith('return_ack wait_ms=50'));
+  expect(await screen.findByText('Логи скопированы')).toBeTruthy();
+ }finally{
+  if(previous)Object.defineProperty(navigator,'clipboard',previous);
+  else Reflect.deleteProperty(navigator,'clipboard');
+ }
+});
+
 function openDirectory(label:string){
  const summary=screen.getByText(label,{selector:'summary'});
  (summary.parentElement as HTMLDetailsElement).open=true;
@@ -386,6 +419,43 @@ test('Codex executor registers through ChatGPT CLI without Cursor chat',async()=
  await waitFor(()=>expect(call).toHaveBeenCalledWith('register_codex_agent','Codex','C:\\Dev\\DS\\ChatGPT_Cursor_Bridge','Codex','Codex'));
 });
 
+test('history requires confirmation to close the exact uncertain incoming event',async()=>{
+ let closed=false;
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_transfer_window_state')return state();
+  if(method==='list_multi_agent_history')return {items:[],inbox_uncertain:closed?[]:[{id:82,response_id:'r82',reason:'Execution budget exceeded'}]};
+  if(method==='close_uncertain_inbox_event')closed=true;
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'История'}));
+ fireEvent.click(await screen.findByRole('button',{name:'Закрыть без повтора'}));
+ expect(call.mock.calls.some(([method])=>method==='close_uncertain_inbox_event')).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Подтвердить закрытие'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('close_uncertain_inbox_event',82,'r82'));
+ await waitFor(()=>expect(screen.queryByText('Execution budget exceeded')).toBeNull());
+});
+
+test('automation applies the next Codex budget to a specific executor',async()=>{
+ let seconds=600;
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='set_next_codex_budget')seconds=args[1];
+  if(method==='get_transfer_window_state')return {...state(),multi_agents:{agents:[
+   {alias:'Codex',executor:'codex',next_budget_s:seconds}, {alias:'CursorCLI',executor:'cursor_cli'},
+  ]}};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(screen.getByRole('button',{name:/Автоматизация/}));
+ const choices=within(await screen.findByRole('group',{name:'Бюджет Codex'}));
+ expect(choices.getByRole('button',{name:'10 мин'}).getAttribute('aria-pressed')).toBe('true');
+ expect(screen.queryByRole('group',{name:'Бюджет CursorCLI'})).toBeNull();
+ fireEvent.click(choices.getByRole('button',{name:'30 мин'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_next_codex_budget','Codex',1800));
+ await waitFor(()=>expect(choices.getByRole('button',{name:'30 мин'}).getAttribute('aria-pressed')).toBe('true'));
+});
+
 test('history is a separate page and expanding a row does not hide it',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='get_transfer_window_state')return state();
@@ -498,7 +568,7 @@ test('logs page shows timeline and keeps sticky STOP',async()=>{
  expect(await screen.findByLabelText('Лента событий')).toBeTruthy();
  expect(screen.getByText(/Проверка логов/)).toBeTruthy();
  expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
- fireEvent.click(screen.getByRole('button',{name:'Скопировать диагностику'}));
+ fireEvent.click(screen.getByRole('button',{name:'Скопировать технические логи'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('copy_auto_transfer_diagnostics',expect.anything()));
 });
 

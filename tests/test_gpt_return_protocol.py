@@ -86,7 +86,7 @@ def test_native_host_process_relays_offer_and_durable_commit_once(rig):
     assert not native(rig.config, commit)['ok']
     rig.clock.now = 101.0
     assert prepare(rig, commit)['record_insert_time']
-    assert state(rig)['extension_timing_ms'] == dict(poll=100000, return_prepare=101000)
+    assert state(rig)['extension_timing_ms'] == dict(first_poll=100000, poll=100000, return_prepare=101000)
     rig.clock.now = 103.0
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda _: native(rig.config, dict(commit, insert_at_ms=102000)), range(2)))
@@ -99,8 +99,8 @@ def test_native_host_process_relays_offer_and_durable_commit_once(rig):
     assert native(rig.config, ack)['recorded']
     assert not native(rig.config, dict(ack, turn_id='different-turn'))['ok']
     assert state(rig)['status'] == 'sent'
-    assert state(rig)['extension_timing_ms'] == dict(poll=100000, return_prepare=101000,
-                                                     insert=102000, return_commit=103000)
+    assert state(rig)['extension_timing_ms'] == dict(first_poll=100000, poll=100000, return_prepare=101000,
+                                                     insert=102000, return_commit=103000, return_ack=103000)
     assert poll(rig)['offer'] is None
 
 
@@ -231,7 +231,8 @@ def test_reserved_insert_failure_is_retained_and_never_reoffered(rig):
     rig.queue.cancel_all()
     assert state(rig)['status'] == 'not_attempted'
     assert state(rig)['detail'] == failure['reason']
-    assert state(rig)['extension_timing_ms'] == dict(poll=100000, return_prepare=100000, insert=100001)
+    assert state(rig)['extension_timing_ms'] == dict(first_poll=100000, poll=100000, return_prepare=100000,
+                                                     insert=100001, return_fail=100000)
     assert state(rig)['payload'] == rig.item['payload']
     assert GptReturnQueue(rig.queue.root).ready_items() == []
 

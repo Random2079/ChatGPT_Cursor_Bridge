@@ -100,6 +100,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     result = 'uncertain'
     reason = ''
     roster = ''
+    execution = {}
     try:
         if control is not None:
             permit = claim() if automatic_revision() == revision else None
@@ -141,6 +142,8 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                 result = mine.get('result') if mine.get('result') in (
                     'sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate') else 'uncertain'
                 reason = str((mine.get('task') or {}).get('detail') or mine.get('reason') or '')
+                execution = {key: mine['task'][key] for key in ('session_id', 'unconfirmed_pid')
+                             if (mine.get('task') or {}).get(key)}
         else:
             permit = claim()
             if permit is None or stopped():
@@ -168,6 +171,6 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                             delivery_returned_at_ms=int(time.time() * 1000),
                             reason=reason, target=target,
                             route_task_id=(routed or {}).get('task_id'),
-                            roster_chars=len(roster) if roster else 0),
+                            roster_chars=len(roster) if roster else 0, **execution),
                         ensure_ascii=False), event_id))
     return result

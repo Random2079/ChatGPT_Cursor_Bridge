@@ -1,4 +1,4 @@
-(() => {
+(function bridgeReturn(){
   const {pinOf,snapshot}=globalThis.BridgeHandoff;
   const lineEndings=text=>text.replace(/\r\n?/g,'\n');
   const timing={readyMs:1500,ackMs:55000,ackMarginMs:5000,stepMs:100};
@@ -68,6 +68,7 @@
       bottomGap:scrollHeight-clientHeight-scrollTop,viewportHeight:innerHeight,viewportWidth:innerWidth};
   }
   function traceGeometry(op,stage,metrics,reason){
+    op.record(stage,{metrics,reason});
     console.debug('Bridge return geometry', {itemId:op.itemId,stage,reason,atMs:Date.now(),hidden:document.hidden,metrics});
   }
   function atEdgeAfterInsert(shot,op,after){
@@ -106,14 +107,16 @@
     return lineEndings(last.text)===operation.payload?last.id:'';
   }
 
-  function create(scope,{request,sleep=wait,now=Date.now,limits=timing}={}){
+  function create(scope,{request,sleep=wait,now=Date.now,limits=timing,build=()=>''}={}){
     let active=true, revision=0, running=false, operation=null, trustedEdit=0, composing=false;
+    let invalidation='',lastEdit;
     const spent=new Set();
     const onInput=event=>{
       if(!event.isTrusted) return;
       const el=event.target;
       if (!el?.closest || !scopeOf(el)) return;
       trustedEdit++;
+      lastEdit={at_ms:now(),reason:event.type};
       if(event.type==='compositionstart') composing=true;
       if(event.type==='compositionend') composing=false;
     };
@@ -185,10 +188,19 @@
       running=true;
       const token=revision, edits=trustedEdit;
       let identity, insertTiming={}, prepared=false, phase='prepare';
+      let traceEnabled=false;
+      const events={};
+      const record=(stage,fields={})=>{events[stage]={at_ms:now(),hidden:document.hidden,...fields};};
+      const send=(kind,fields={})=>call(kind,{...identity,...fields,
+        ...(traceEnabled?{diagnostics:{build:build(),events:{...events}}}:{})});
+      const flushTrace=()=>{
+        if(traceEnabled && prepared && pinOf(location.href)===scope.pin)
+          void Promise.resolve().then(()=>send('return_trace')).catch(()=>{});
+      };
       const fail=async reason=>{
         trace('held',reason);
         try {
-          if(prepared && pinOf(location.href)===scope.pin) await call('return_fail',{...identity,...insertTiming,reason});
+          if(prepared && pinOf(location.href)===scope.pin) await send('return_fail',{...insertTiming,reason});
         } catch (_) {
           // The durable reservation still prevents another insertion.
         }
@@ -202,6 +214,7 @@
         const reply=await call('return_poll',{insert_guard:true});
         const offer=reply?.offer;
         if(!reply?.ok || !offer) return trace('return_poll',reply?.error||'no_offer');
+        traceEnabled=reply.diagnostics_v1===true;
         if(!sameScope(reply.scope,scope) || offer.binding_id!==scope.binding_id ||
            typeof offer.payload!=='string' || !offer.payload ||
            typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
@@ -215,13 +228,18 @@
         if(!sameEditor(candidate,before) || idleBlocker(candidate) || !empty(candidate.composer) ||
            !sameRows(before.rows,candidate.rows)) return trace('before_prepare','composer_or_thread_changed');
         identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
-        const reservation=await call('return_prepare',identity);
+        const reservation=await send('return_prepare');
         if(!reservation?.ok || reservation.prepared!==true || reservation.item_id!==offer.item_id ||
            !sameScope(reservation.scope,scope)) return trace('prepare',reservation?.error||'reply_unusable');
         prepared=true;
         spent.add(offer.item_id);
         if(spent.size>128) spent.delete(spent.values().next().value);
-        if(!current(token) || trustedEdit!==edits || composing) return await fail('insert_document_or_user_edit_changed');
+        record('prepare_reply');
+        if(trustedEdit!==edits && lastEdit)events.trusted_edit=lastEdit;
+        if(pinOf(location.href)!==scope.pin) return await fail('insert_document_changed');
+        if(!active || revision!==token) return await fail('insert_'+invalidation);
+        if(composing) return await fail('insert_composition_active');
+        if(trustedEdit!==edits) return await fail('insert_trusted_edit_changed');
         let surfaceReason;
         const confirm=surface(scope,reason=>{surfaceReason=reason;});
         if(!confirm) return await fail('insert_'+surfaceReason);
@@ -232,12 +250,13 @@
         if(!sameRows(before.rows,confirm.rows)) return await fail('insert_thread_changed');
         phase='insert';
         const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
-          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),
+          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),record,
           initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
         traceGeometry(op,'before_insert',op.beforeInsert);
         setComposer(op.composer,op.payload);
         traceGeometry(op,'after_insert',geometry(surface(scope)));
         if(reservation.record_insert_time===true) insertTiming={insert_at_ms:now()};
+        flushTrace();
         phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
         await sleep(limits.stepMs);
@@ -249,7 +268,7 @@
         }
         if(!checked.button) return await fail('preflight_'+checked.reason);
         phase='permit';
-        const permit=await call('return_commit',{...identity,...insertTiming});
+        const permit=await send('return_commit',insertTiming);
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
         if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
            !sameScope(permit.scope,scope)) return await fail('permit_'+(permit?.error||'reply_unusable'));
@@ -269,7 +288,9 @@
           } else {
             sendPhase='click';
             op.clicked=true;
+            record('click');
             final.button.click();
+            flushTrace();
             sendPhase='receipt';
             receipt=await observeReceipt(op, permit.receipt_before_ms);
           }
@@ -277,25 +298,27 @@
           receipt={outcome:op.clicked?'uncertain':'not_attempted',turn_id:'',
             reason:'send_'+sendPhase+'_exception'};
         }
+        record('receipt',{reason:receipt.reason||receipt.outcome});
         if(pinOf(location.href)===scope.pin){
           phase='send_ack';
-          const ack=await call('return_ack',{...identity,...receipt});
+          const ack=await send('return_ack',receipt);
           if(!ack?.recorded) await fail('send_ack_'+(ack?.error||'reply_unusable'));
         }
       } catch (_) {
         await fail(phase+'_exception');
       } finally {
         cleanup(operation);
+        if(events.before_cleanup)flushTrace();
         operation=null;running=false;
       }
     }
-    const cancel=()=>{revision++;cleanup(operation);};
-    return {run,cancel,stop:()=>{
-      active=false;cancel();
+    const cancel=(reason='controller_cancelled')=>{invalidation=reason;revision++;cleanup(operation);};
+    return {run,cancel,stop:(reason='controller_stopped')=>{
+      active=false;cancel(reason);
       watched.forEach(type=>document.removeEventListener(type,onInput,true));
       scrollEvents.forEach(type=>document.removeEventListener(type,onScroll,true));
     }};
   }
 
-  globalThis.BridgeHandoffReturn={create,sameScope};
+  globalThis.BridgeHandoffReturn={create,sameScope,buildSource:()=>bridgeReturn.toString()};
 })();

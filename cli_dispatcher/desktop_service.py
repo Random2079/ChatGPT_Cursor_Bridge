@@ -1634,11 +1634,13 @@ class DesktopService:
                     continue
                 outcome = item.get('result') if item.get('result') in (
                     'sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate') else 'uncertain'
+                execution = {key: item['task'][key] for key in ('session_id', 'unconfirmed_pid')
+                             if item['task'].get(key)}
                 db.execute(
                     'UPDATE events SET state=?, result=? WHERE id=?',
                     (outcome, json.dumps(dict(meta, result=outcome,
                          delivery_returned_at_ms=int(time.time() * 1000),
-                         reason=str((item.get('task') or {}).get('detail') or item.get('reason') or '')),
+                         reason=str((item.get('task') or {}).get('detail') or item.get('reason') or ''), **execution),
                      ensure_ascii=False), row['id']))
 
     def _dispatch_extension_inbox(self):
@@ -1956,6 +1958,8 @@ class DesktopService:
         ext = state.get('extension') or {}
         recording = bool(ext.get('recording') and ext.get('pin_match'))
         answer = self._answer_copy().view().get('answer_auto_copy') or {}
+        gpt_return = self._gpt_return()
+        return_state = gpt_return.view()['gpt_return']
         lines_out = [
             'Автопередача: расширение Chrome',
             'Запись: ' + ('да' if recording else 'нет'),
@@ -1965,10 +1969,28 @@ class DesktopService:
             'Команды читает обычный Chrome. Служебный Chrome для автопередачи не используется.',
             'Автоотправка включается переключателем и после перезапуска снова выключена.',
             'Автокопирование ответа: ' + ('ВКЛ' if answer.get('enabled', True) else 'ВЫКЛ'),
-            'Автовозврат в GPT: ' + (
-                'ВКЛ' if (self._gpt_return().view().get('gpt_return') or {}).get('armed') else 'ВЫКЛ'),
-            'Сборка: ' + str(ui_build or ''),
+            'Автовозврат в GPT: ' + ('ВКЛ' if return_state['armed'] else 'ВЫКЛ'),
+            'Возвраты GPT: ' + ', '.join(f'{key}={return_state[key]}'
+                                        for key in ('pending', 'sending', 'sent', 'uncertain')),
+            'Сборка пульта: ' + str(ui_build or ''),
+            '',
+            'Последние возвраты GPT (время UTC в миллисекундах):',
         ]
+        now_ms = int(time.time() * 1000)
+        for item in reversed(gpt_return.queue.snapshot()['items'][-20:]):
+            timings = item.get('extension_timing_ms') or {}
+            diagnostics = item.get('extension_diagnostics') or {}
+            created_ms = int(item['created_at'] * 1000)
+            updated_ms = int(item['updated_at'] * 1000)
+            poll = timings.get('first_poll') or timings.get('poll')
+            waiting = item['status'] in ('pending', 'held_busy', 'held_draft', 'held_pin', 'held_streaming')
+            lines_out.append(json.dumps(dict(
+                task_id=item['task_id'], item_id=item['item_id'], status=item['status'], reason=item.get('detail', ''),
+                wait_ms=max(0, (poll or (now_ms if waiting else updated_ms)) - created_ms),
+                elapsed_ms=max(0, (now_ms if waiting or item['status'] == 'sending' else updated_ms) - created_ms),
+                queued_at_ms=created_ms, updated_at_ms=updated_ms, stages_ms=timings,
+                extension_build=diagnostics.get('build') or None, document_events=diagnostics.get('events') or {},
+            ), ensure_ascii=False))
         try:
             lines_out.append('')
             lines_out.append(self._multi_agent().roster_text())
@@ -2492,8 +2514,49 @@ class DesktopService:
     def multi_agent_handoff(self, project_id):
         return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
 
+    def set_next_codex_budget(self, alias, seconds):
+        self._multi_agent().set_next_codex_budget(alias, seconds)
+        return {}
+
+    def close_uncertain_inbox_event(self, event_id, response_id):
+        import os
+        from bridge.send_journal.store import _pid_alive
+        from cli_dispatcher.codex_catalog import writer_status
+        from cli_dispatcher.inbox_recovery import close_uncertain
+        from cli_dispatcher.cursor_cli_sessions import SESSION_RE
+
+        hub = self._multi_agent()
+
+        def verify_inactive(result):
+            pid = result.get('unconfirmed_pid')
+            if pid is not None and (type(pid) is not int or _pid_alive(pid)):
+                raise ValueError('Выход процесса исполнителя пока не подтверждён')
+            target = result.get('target')
+            agent = next((item for item in hub.registry.list() if item['alias'] == target), None)
+            reason = str(result.get('reason') or '')
+            if not reason.startswith('Codex ') and (agent is None or agent['executor'] != 'codex'):
+                return
+            session = result.get('session_id')
+            if not session:
+                # Older entries kept the session ID in the timeout detail.
+                match = re.search(r'Session kept \(([0-9a-f-]{36})\)', reason)
+                session = match[1] if match else ''
+            if session and (not SESSION_RE.fullmatch(session) or writer_status(
+                    os.environ.get('CODEX_HOME') or str(Path.home()/'.codex'), session) != 'free'):
+                raise ValueError('Сессия Codex занята или её блокировка не подтверждена')
+
+        with self.lock, hub._lock:
+            if self.closed or self.busy or any(row['busy'] for row in hub.activity_snapshot()['agents']):
+                raise ValueError('Дождитесь завершения текущих задач')
+            close_uncertain(self._extension_config(), self.data_dir/'delivery_seen.json',
+                            event_id, response_id, verify_inactive=verify_inactive)
+        return {}
+
     def list_multi_agent_history(self, alias='', limit=30):
+        from cli_dispatcher.inbox_recovery import recovery_history
+
         history = self._multi_agent().history(alias or None, limit=limit)
+        history['inbox_uncertain'], closed = recovery_history(self._extension_config())
         from cli_dispatcher.extension_gpt_bind import read_config
         binding = read_config(self._extension_config()).get('binding_id')
         returns = {}
@@ -2501,10 +2564,13 @@ class DesktopService:
             status = row['status']
             if status in ('pending', 'held_busy', 'held_draft', 'held_streaming') and row.get('gpt_binding') != binding:
                 status = 'held_pin'
-            returns[row['task_id']] = status
+            detail = 'gpt_binding_changed' if status != row['status'] else row.get('detail', '')
+            returns[row['task_id']] = (status, detail)
         for item in history['items']:
+            if item.get('task_id') in closed:
+                item['inbox_resolution'] = 'abandoned'
             if item.get('task_id') in returns:
-                item['gpt_return_status'] = returns[item['task_id']]
+                item['gpt_return_status'], item['gpt_return_detail'] = returns[item['task_id']]
         return history
 
     def _cursor_cli_store(self):
@@ -3948,6 +4014,12 @@ class DesktopApi:
 
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)
+
+    def set_next_codex_budget(self, alias, seconds):
+        return self._call('set_next_codex_budget', alias, seconds)
+
+    def close_uncertain_inbox_event(self, event_id, response_id):
+        return self._call('close_uncertain_inbox_event', event_id, response_id)
 
     def list_multi_agent_history(self, alias='', limit=30):
         return self._call('list_multi_agent_history', alias, limit)

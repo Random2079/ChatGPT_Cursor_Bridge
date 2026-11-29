@@ -22,6 +22,10 @@ _OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
 _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
 _REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
+_STAGES = ('prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
+           'before_cleanup', 'after_cleanup', 'trusted_edit')
+_METRICS = ('scrollTop', 'scrollHeight', 'clientHeight', 'clientWidth', 'composerHeight', 'bottomGap',
+            'viewportHeight', 'viewportWidth')
 _OFFER_SECONDS = 30
 _SEND_SECONDS = 2
 _RECEIPT_SECONDS = 60
@@ -37,6 +41,33 @@ def _matches(pattern, value):
 
 def _digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+def _diagnostics(raw):
+    if not isinstance(raw, dict):
+        return {}
+    build = raw.get('build')
+    events = {}
+    source = raw.get('events')
+    if isinstance(source, dict):
+        for stage in _STAGES:
+            event = source.get(stage)
+            if not isinstance(event, dict):
+                continue
+            at = event.get('at_ms')
+            if type(at) is not int or not 0 < at <= 9_007_199_254_740_991:
+                continue
+            row = dict(at_ms=at)
+            if _matches(_REASON, event.get('reason')):
+                row['reason'] = event['reason']
+            if type(event.get('hidden')) is bool:
+                row['hidden'] = event['hidden']
+            metrics = event.get('metrics')
+            if isinstance(metrics, dict):
+                row['metrics'] = {key: metrics[key] for key in _METRICS if key in metrics
+                                  and type(metrics[key]) in (int, float) and abs(metrics[key]) <= 10_000_000}
+            events[stage] = row
+    return dict(build=build if _matches(_TOKEN, build) else '', events=events)
 
 
 class GptReturnProtocol:
@@ -72,8 +103,13 @@ class GptReturnProtocol:
             fields = fields | _OFFER_FIELDS | {'outcome', 'turn_id'}
             if 'reason' in message:
                 fields = fields | {'reason'}
+        elif kind == 'return_trace':
+            fields = fields | _OFFER_FIELDS
         else:
             return _denied('invalid_return_request')
+        if kind != 'return_poll' and 'diagnostics' in message:
+            fields = fields | {'diagnostics'}
+        diagnostics = _diagnostics(message.get('diagnostics'))
         if 'reason' in fields and not _matches(_REASON, message.get('reason')):
             return _denied('invalid_return_reason')
         if (set(message) != fields or not _matches(_ID, message.get('chat_id'))
@@ -99,14 +135,22 @@ class GptReturnProtocol:
                 insert_at_ms = message.get('insert_at_ms')
                 timings = ({'insert': insert_at_ms} if type(insert_at_ms) is int
                            and 0 < insert_at_ms <= 9_007_199_254_740_991 else {})
-                self.queue.expire_extension_attempts(self.owner, now)
+                if kind != 'return_trace':
+                    self.queue.expire_extension_attempts(self.owner, now)
                 source = dict(pin=message['chat_id'], binding_id=binding,
                               document_id=message['document_id'], lease_sha256=_digest(message['lease']))
                 if kind == 'return_ack':
-                    return self._ack(message, source)
-                if kind == 'return_fail':
+                    return self._ack(message, source, now, diagnostics)
+                if kind in ('return_fail', 'return_trace'):
                     identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
-                    if self.queue.note_extension_failure(message['item_id'], identity, message['reason'], timings):
+                    if kind == 'return_trace':
+                        recorded = self.queue.record_extension_trace(
+                            message['item_id'], identity=identity, diagnostics=diagnostics)
+                    else:
+                        timings['return_fail'] = int(now * 1000)
+                        recorded = self.queue.note_extension_failure(message['item_id'], identity, message['reason'],
+                                                                     timings, diagnostics)
+                    if recorded:
                         return dict(ok=True, recorded=True)
                     return _denied('return_insert_conflict')
                 # The auth lock covers the durable commit, so STOP can revoke all
@@ -128,10 +172,10 @@ class GptReturnProtocol:
                         return _denied('return_grant_expired')
                     if kind == 'return_prepare':
                         timings = dict(poll=offer['poll_at_ms'], return_prepare=int(now * 1000))
-                        if not self.queue.reserve_extension_insert(message['item_id'], identity, timings):
+                        if not self.queue.reserve_extension_insert(message['item_id'], identity, timings, diagnostics):
                             return _denied('return_insert_already_reserved_or_unavailable')
                         return dict(ok=True, prepared=True, item_id=message['item_id'], record_insert_time=True)
-                    result = self._commit(message, identity, now, timings)
+                    result = self._commit(message, identity, now, timings, diagnostics)
                     if result.get('committed') and release_commit is not None:
                         # Order the wire reply itself against STOP and rebind.
                         release_commit(result)
@@ -180,25 +224,33 @@ class GptReturnProtocol:
                       grant=self.offer['grant']))
         if len(json.dumps(result).encode('utf-8')) > MAX_FRAME:
             return _denied('return_payload_too_large')
+        if len(json.dumps(dict(result, diagnostics_v1=True)).encode('utf-8')) <= MAX_FRAME:
+            result['diagnostics_v1'] = True
         self.offer['poll_at_ms'] = int(now * 1000)
+        if 'first_poll' not in item.get('extension_timing_ms', {}):
+            try:
+                self.queue.record_extension_trace(item['item_id'], timings={'first_poll': self.offer['poll_at_ms']})
+            except OSError:
+                pass  # Diagnostic disk failure does not change an offer.
         return result
 
-    def _commit(self, message, identity, now, timings):
+    def _commit(self, message, identity, now, timings, diagnostics):
         deadline = now + _SEND_SECONDS
         receipt_deadline = now + _RECEIPT_SECONDS
         attempt = dict(identity, owner=self.owner, receipt_deadline=receipt_deadline)
         timings = dict(timings, return_commit=int(now * 1000))
-        if not self.queue.begin_extension_attempt(message['item_id'], attempt, timings):
+        if not self.queue.begin_extension_attempt(message['item_id'], attempt, timings, diagnostics):
             return _denied('return_attempt_already_committed_or_unavailable')
         self.offer = None
         return dict(ok=True, committed=True, item_id=message['item_id'],
                     send_before_ms=int(deadline * 1000),
                     receipt_before_ms=int(receipt_deadline * 1000))
 
-    def _ack(self, message, source):
+    def _ack(self, message, source, now, diagnostics):
         identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
         if not self.queue.finish_extension_attempt(message['item_id'], identity,
-                                                   message['outcome'], message['turn_id'], message.get('reason', '')):
+                                                   message['outcome'], message['turn_id'], message.get('reason', ''),
+                                                   {'return_ack': int(now * 1000)}, diagnostics):
             return _denied('return_receipt_conflict')
         return dict(ok=True, recorded=True)
 

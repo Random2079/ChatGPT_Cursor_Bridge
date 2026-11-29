@@ -14,7 +14,7 @@ from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
 from cli_dispatcher.codex_catalog import CatalogError, read_session
-from cli_dispatcher.providers.codex_cli import CodexCliProvider, find_codex_exe
+from cli_dispatcher.providers.codex_cli import DEFAULT_BUDGET_S, CodexCliProvider, find_codex_exe
 
 
 class CodexAutomaticExecutor:
@@ -24,6 +24,7 @@ class CodexAutomaticExecutor:
         self._probe_at = 0.0
         self._probe = {}
         self._running = set()
+        self._unconfirmed_pids = {}
 
     def _sessions(self) -> dict:
         try:
@@ -116,10 +117,17 @@ class CodexAutomaticExecutor:
         return probe
 
     def run(self, task, *, should_stop) -> dict:
+        from bridge.send_journal.store import _pid_alive
+
         probe = self.probe(task)
         if probe.get('available') is not True:
             return dict(status='unavailable', text='', detail=probe.get('detail') or 'codex_unavailable')
         with self._lock:
+            prior_pid = self._unconfirmed_pids.get(task.alias)
+            if prior_pid is not None:
+                if _pid_alive(prior_pid):
+                    return dict(status='unavailable', detail='codex_previous_process_alive')
+                del self._unconfirmed_pids[task.alias]
             binding = self._sessions().get(self._session_key(task.alias, task.repo))
             received = getattr(task, 'received_at_ms', 0)
             if (received and isinstance(binding, dict)
@@ -147,10 +155,18 @@ class CodexAutomaticExecutor:
             if should_stop():
                 return dict(status='stopped', text='', detail='stopped')
             provider = CodexCliProvider(
-                Path(task.repo), sandbox='workspace-write', approve_for_me=True)
+                Path(task.repo), sandbox='workspace-write', approve_for_me=True,
+                timeout=getattr(task, 'budget_s', DEFAULT_BUDGET_S))
+            def warn():
+                task.budget_warning = True
+
             result = provider.send(
                 task.body, session_id=session_id, workspace=Path(task.repo),
-                should_stop=should_stop, **({'model': model} if model else {}))
+                should_stop=should_stop, on_budget_warning=warn, **({'model': model} if model else {}))
+            pid = getattr(result, 'unconfirmed_pid', None)
+            if pid is not None:
+                with self._lock:
+                    self._unconfirmed_pids[task.alias] = pid
             # Codex's native writer lock is authoritative if another process
             # acquires ownership in the interval between the check and resume.
             if 'already has an active writer' in (result.error or '').casefold():
@@ -162,10 +178,14 @@ class CodexAutomaticExecutor:
         finally:
             with self._lock:
                 self._running.discard(session_id)
+        if pid is not None:
+            return dict(status='uncertain', text=result.text or '', detail=result.error or 'exit_unconfirmed',
+                        model=result.model or '', session_id=result.session_id or '', unconfirmed_pid=pid)
         if result.stopped or should_stop():
             return dict(status='stopped', text=result.text or '', detail='stopped', model=result.model or '')
         if result.outcome == 'ok' and result.text.strip():
             return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '', model=result.model or '')
         return dict(
             status='error' if result.outcome in ('error', 'disconnect', 'stalled') else 'uncertain',
-            text=result.text or '', detail=result.error or result.outcome, model=result.model or '')
+            text=result.text or '', detail=result.error or result.outcome, model=result.model or '',
+            session_id=result.session_id or '')

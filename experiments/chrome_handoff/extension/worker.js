@@ -6,7 +6,7 @@ const enqueue=work=>{const run=serial.then(work,work);serial=run;return run;};
 const native=message=>chrome.runtime.sendNativeMessage(HOST,message);
 const setStatus=status=>chrome.storage.session.set({status});
 const hostGranted=()=>chrome.permissions.contains({origins:[ORIGIN]});
-const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack']);
+const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack','return_trace']);
 let returnRevision=0,returnPaused=0;
 const pendingReturns=new Set();
 const validReturn=pending=>!returnPaused && !pending.invalid && pending.revision===returnRevision;
@@ -58,12 +58,13 @@ async function relayReturn(message,sender){
     if(Number.isSafeInteger(message.insert_at_ms) && ['return_commit','return_fail'].includes(message.kind))
       request.insert_at_ms=message.insert_at_ms;
     if(message.reason!==undefined && ['return_fail','return_ack'].includes(message.kind)) request.reason=message.reason;
+    if(message.kind!=='return_poll' && message.diagnostics) request.diagnostics=message.diagnostics;
     const result=await native(request).catch(error=>{
       console.debug('Bridge return native',message.kind,'native_message_failed');
       throw error;
     });
     console.debug('Bridge return native',message.kind,result?.ok?'ok':result?.error||'reply_missing');
-    if(!result?.ok || ['return_fail','return_ack'].includes(message.kind)) return result;
+    if(!result?.ok || ['return_fail','return_ack','return_trace'].includes(message.kind)) return result;
     const current=await returnSource(sender,message.scope,pending);
     if(!current || !validReturn(pending) || current.lease!==source.lease ||
        (result.offer && result.offer.binding_id!==source.bindingId))

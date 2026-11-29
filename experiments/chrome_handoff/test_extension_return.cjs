@@ -21,7 +21,7 @@ const turns='<div class="thread-scroll-container">'+
 const composer='<form data-testid="composer"><textarea id="prompt-textarea"></textarea>'+
   '<button data-testid="send-button" type="button">Send</button></form>';
 
-function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,answer=payload}={}){
+function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,answer=payload,diagnostics=false}={}){
   const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url,runScripts:'outside-only'});
   const w=dom.window,d=w.document, calls=[], geometry=[], listeners=new Map();
   const message={...offer,payload:answer,payload_sha256:createHash('sha256').update(answer).digest('hex')};
@@ -52,7 +52,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,a
     node.textContent=text;d.querySelector('.thread-scroll-container').append(node);
   };
   const send=async msg=>{
-    if(msg.kind==='return_poll') return {ok:true,scope,offer:reserved?null:message};
+    if(msg.kind==='return_poll') return {ok:true,scope,diagnostics_v1:diagnostics,offer:reserved?null:message};
     if(msg.kind==='return_prepare'){
       reserved=true;
       return {ok:true,scope,prepared:true,item_id:offer.item_id};
@@ -73,7 +73,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,a
   };
   const runNew=()=>w.BridgeHandoffReturn.create(scope,{
     request:msg=>{calls.push(msg);return request?request(msg,send):send(msg);},
-    now:()=>clock,sleep:advance,limits:{readyMs:15,ackMs:25,ackMarginMs:5,stepMs:5}
+    now:()=>clock,sleep:advance,build:()=>'a'.repeat(64),limits:{readyMs:15,ackMs:25,ackMarginMs:5,stepMs:5}
   });
   const fixture={w,d,calls,geometry,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;},
     userEvent:(type,target)=>listeners.get(type)?.({type,target,isTrusted:true})};
@@ -98,6 +98,43 @@ async function domTests(){
   f.w.close();
 
   // The background page lays out its growing composer while the commit is in flight.
+  for(const [event,reason] of [
+    ['cancel','insert_controller_cancelled'],['stop','insert_controller_stopped'],
+    ['beforeinput','insert_trusted_edit_changed'],['compositionstart','insert_composition_active'],
+  ]){
+    const waiting=deferred(),release=deferred();
+    f=browser({diagnostics:true,request:async (message,send)=>{
+      const response=await send(message);
+      if(message.kind==='return_prepare'){waiting.resolve();await release.promise;}
+      return response;
+    }});
+    runner=f.runNew();
+    const attempt=runner.run();
+    await waiting.promise;
+    if(event==='cancel'||event==='stop')runner[event]();
+    else f.userEvent(event,f.source());
+    release.resolve();await attempt;
+    const refusal=f.calls.at(-1);
+    assert.equal(refusal.kind,'return_fail');
+    assert.equal(refusal.reason,reason);
+    assert.equal(refusal.diagnostics.build,'a'.repeat(64));
+    assert.ok(refusal.diagnostics.events.prepare_reply);
+    assert.equal(refusal.diagnostics.events.trusted_edit?.reason,event==='cancel'||event==='stop'?undefined:event);
+    assert.equal(f.source().value,'');
+    assert.equal(f.clicks,0);
+    f.w.close();
+  }
+
+  f=browser({diagnostics:true});
+  await f.runNew().run();
+  const receipt=f.calls.find(message=>message.kind==='return_ack');
+  assert.ok(receipt.diagnostics.events.after_insert);
+  assert.ok(receipt.diagnostics.events.before_send);
+  assert.ok(receipt.diagnostics.events.click);
+  assert.equal(receipt.diagnostics.events.receipt.reason,'sent');
+  assert.equal(f.clicks,1);
+  f.w.close();
+
   for(const cause of ['client_height','scroll_height','user_position','user_wheel','unexplained','window_resize']){
     let growth=0, viewportLoss=0, scrollTop=400;
     f=browser({
@@ -347,7 +384,7 @@ async function connectedDocumentTest(){
   let committed=false;
   bridge.setNative(async msg=>{
     if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
-    if(msg.kind==='return_poll') return {ok:true,offer:committed?null:offer};
+    if(msg.kind==='return_poll') return {ok:true,diagnostics_v1:true,offer:committed?null:offer};
     if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id,record_insert_time:true};
     if(msg.kind==='return_commit'){
       committed=true;
@@ -371,6 +408,11 @@ async function connectedDocumentTest(){
     assert.equal(receipt.binding_id,scope.binding_id);
     assert.equal(receipt.turn_id,'new-user');
     assert.equal(receipt.outcome,'sent');
+    const expectedBuild=createHash('sha256').update([
+      page.w.BridgeHandoff.buildSource(),page.w.BridgeHandoffReturn.buildSource(),
+      script('content.js').trim().slice(1,-4),
+    ].join('\0')).digest('hex');
+    assert.equal(receipt.diagnostics.build,expectedBuild);
     assert.ok(Number.isSafeInteger(bridge.calls.find(msg=>msg.kind==='return_commit').insert_at_ms));
     assert.equal(page.clicks,1);
     assert.equal(bridge.calls.filter(m=>m.kind==='candidate').length,0);

@@ -102,6 +102,7 @@ function historyTitle(item:any){
 }
 
 function execStatus(item:any){
+ if(item?.inbox_resolution==='abandoned')return 'Закрыто без повтора';
  const key=String(item?.status||'');
  return EXEC_LABEL[key]||key||'—';
 }
@@ -110,6 +111,7 @@ function deliveryStatus(item:any){
  const returned=GPT_RETURN_LABEL[item?.gpt_return_status];
  if(returned)return returned;
  const key=String(item?.delivery||'');
+ if(key==='uncertain'&&item?.inbox_resolution==='abandoned')return '';
  if(!key)return '';
  return DELIVERY_LABEL[key]||key;
 }
@@ -131,13 +133,20 @@ function workHeadline(data:any,active:boolean){
   return 'Выполняет задачу';
  }
  if(data?.multi_agents?.global_stop)return 'Остановлено';
+ if(data?.gpt_return?.sending>0)return 'Возвращает в GPT';
+ if(data?.gpt_return?.pending>0)return 'Ожидает доставки в GPT';
  return 'Ожидание задачи';
 }
 
 function workSubline(data:any,active:boolean){
  if(active){
   const agent=(data?.multi_agents?.agents||[]).find((a:any)=>a.busy||a.status==='busy');
+  if(agent?.budget_warning)return (agent.alias||'Codex')+' · до лимита меньше минуты';
   return (agent?.title||agent?.alias||data?.automatic_cursor?.title||'Bridge')+' · '+(agent?.current_title||'текущая передача');
+ }
+ if(data?.gpt_return?.sending>0 || data?.gpt_return?.pending>0){
+  const count=Number(data?.gpt_return?.pending||0);
+  return count>0?'В очереди: '+count:'Результат передаётся';
  }
  return 'Нет активной передачи';
 }
@@ -175,6 +184,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [gptBusy,setGptBusy]=useState(false);
  const [menuFor,setMenuFor]=useState('');
  const [history,setHistory]=useState<any>(null);
+ const [confirmInbox,setConfirmInbox]=useState('');
  const [expanded,setExpanded]=useState('');
  const [rebindAlias,setRebindAlias]=useState('');
  const [elapsedMs,setElapsedMs]=useState(0);
@@ -315,7 +325,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  async function openHistory(alias=''){
   try{
    const result=await call('list_multi_agent_history',alias,30);
-   setHistory(result);setMenuFor('');setExpanded('');setPage('history');
+   setHistory(result);setMenuFor('');setExpanded('');setConfirmInbox('');setPage('history');
   }catch(e){setError(String(e));}
  }
  async function openLogs(){
@@ -464,6 +474,22 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='history'&&<div className="mini-page mini-history-page" onPointerDown={stopProp} onClick={stopProp}>
+   {(history?.inbox_uncertain||[]).map((entry:any)=><section className="mini-card" key={entry.response_id}>
+    <strong>Входящая команда №{entry.id} ждёт решения</strong>
+    <p>{entry.reason}</p>
+    {confirmInbox===entry.response_id
+     ?<div>
+       <p>Закрыть запись и сохранить частичный результат?</p>
+       <div className="mini-actions">
+        <button type="button" className="primary" disabled={pending||active} onClick={()=>void
+         act('close_uncertain_inbox_event',entry.id,entry.response_id).then(ok=>{
+          if(ok)void openHistory(history?.alias||'');
+         })}>Подтвердить закрытие</button>
+        <button type="button" disabled={pending} onClick={()=>setConfirmInbox('')}>Отмена</button>
+       </div>
+      </div>
+     :<button type="button" disabled={pending||active} onClick={()=>setConfirmInbox(entry.response_id)}>Закрыть без повтора</button>}
+   </section>)}
    <p className="mini-section-label">Сегодня</p>
    {(history?.items||[]).length===0&&<p className="mini-empty">Записей нет</p>}
    <ul className="mini-history-list" aria-label="История задач">
@@ -503,7 +529,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         <p><code>chat_id</code> {String(item.chat_id||'—')}</p>
         <p><code>project_id</code> {String(item.project_id||'—')}</p>
         <p><code>status</code> {String(item.status||'—')}</p>
-        {item.detail&&<p><code>detail</code> {String(item.detail)}</p>}
+        {item.detail&&item.detail!=='gpt_return_queued'&&<p><code>detail</code> {String(item.detail)}</p>}
+        {item.gpt_return_status&&<p><code>gpt_return_status</code> {String(item.gpt_return_status)}</p>}
+        {item.gpt_return_detail&&<p><code>gpt_return_detail</code> {String(item.gpt_return_detail)}</p>}
        </details>
       </div>}
      </li>;
@@ -513,7 +541,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='logs'&&<div className="mini-page mini-logs-page" onPointerDown={stopProp}>
    <p className="mini-section-label">События · Bridge</p>
-   <button type="button" className="primary mini-wide" disabled={pending} onClick={()=>void copyLogs()}>Скопировать диагностику</button>
+   <button type="button" className="primary mini-wide" disabled={pending} onClick={()=>void copyLogs()}>Скопировать технические логи</button>
    <ul className="mini-log-timeline" aria-label="Лента событий">
     {(history?.items||[]).length===0&&<li className="mini-empty">Пока пусто — события появятся после задач</li>}
     {(history?.items||[]).slice(0,12).map((item:any,idx:number)=>
@@ -688,6 +716,15 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
+   {agents.filter((agent:any)=>agent.executor==='codex').map((agent:any)=><section key={agent.alias}>
+    <strong>Бюджет следующей задачи · {agent.alias}</strong>
+    <div className="mini-actions" role="group" aria-label={`Бюджет ${agent.alias}`}>
+     {[600,1200,1800,3600].map(seconds=><button key={seconds} type="button"
+      className={seconds===(agent.next_budget_s||600)?'primary':''} disabled={pending}
+      aria-pressed={seconds===(agent.next_budget_s||600)}
+      onClick={()=>void act('set_next_codex_budget',agent.alias,seconds)}>{seconds/60} мин</button>)}
+    </div>
+   </section>)}
    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
     onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
     <span>Автоотправка</span><span className="mini-switch-track" aria-hidden><i/></span>

@@ -1,5 +1,5 @@
 /* Strict experiment: an explicit native streaming -> complete transition is required. */
-(function (root) {
+(function bridgeCore(root) {
   // Shared command detector — same validity rules as the backend addressed_command:
   // one closed <<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>> block (content extracted), else a
   // standalone @cursor first line. Returns the body or null. Malformed/ambiguous/empty/
@@ -238,6 +238,7 @@
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
     return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0],scrollView:view}:{})};
   }
-  root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText};
+  root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText,
+    buildSource:()=>bridgeCore.toString()};
   if(typeof module!=='undefined') module.exports=root.BridgeHandoff;
 })(globalThis);

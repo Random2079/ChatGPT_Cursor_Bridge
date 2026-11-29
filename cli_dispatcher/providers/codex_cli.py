@@ -19,6 +19,8 @@ from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, ite
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EXIT_GRACE_S = 5.0
+DEFAULT_BUDGET_S = 600
+NEXT_BUDGETS_S = (DEFAULT_BUDGET_S, 1200, 1800, 3600)
 
 
 def find_codex_exe() -> Path | None:
@@ -43,7 +45,7 @@ class CodexCliProvider:
         self,
         workspace: Path,
         *,
-        timeout: float = 600.0,
+        timeout: float = DEFAULT_BUDGET_S,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
         model: str | None = None,
         sandbox: str = "read-only",
@@ -72,12 +74,16 @@ class CodexCliProvider:
             proc = self._proc
         if proc and proc.poll() is None:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=_EXIT_GRACE_S,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass  # The turn's final wait records an unconfirmed exit.
             else:
                 proc.terminate()
 
@@ -95,6 +101,7 @@ class CodexCliProvider:
         force: bool = False,  # noqa: ARG002
         idle_timeout: float | None = None,
         model: str | None = None,
+        on_budget_warning: Callable[[], None] | None = None,
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
@@ -150,6 +157,7 @@ class CodexCliProvider:
 
         events: list[dict] = []
         parts: list[str] = []
+        partial_messages: dict[str, str] = {}
         thread_id = session_id
         stopped = False
         err: str | None = None
@@ -157,6 +165,10 @@ class CodexCliProvider:
         turn_started = False
         exit_deadline = None
         deadline = t0 + self.timeout
+        warning_sent = False
+        interrupted_process = False
+        unconfirmed_pid = None
+        exit_code = None
 
         proc = subprocess.Popen(
             cmd,
@@ -185,9 +197,23 @@ class CodexCliProvider:
         stderr_reader.start()
 
         def interrupted() -> bool:
+            nonlocal warning_sent
             now = time.monotonic()
-            return (bool(should_stop and should_stop()) or now >= deadline
-                    or (exit_deadline is not None and now >= exit_deadline))
+            if (bool(should_stop and should_stop()) or now >= deadline
+                    or (exit_deadline is not None and now >= exit_deadline)):
+                return True
+            if turn_started and exit_deadline is None and on_budget_warning and not warning_sent and deadline-now <= 60:
+                warning_sent = True
+                on_budget_warning()
+            return False
+
+        def interrupt_process():
+            nonlocal interrupted_process
+            interrupted_process = True
+            try:
+                self.stop()
+            except OSError:
+                pass
 
         def keep_waiting_on_idle() -> bool:
             if not turn_started:
@@ -238,13 +264,21 @@ class CodexCliProvider:
                     thread_id = str(ev["thread_id"])
                     if on_status:
                         on_status(f"session={thread_id}")
-                elif et == "item.completed":
+                elif et in ("item.started", "item.updated", "item.completed"):
                     item = ev.get("item") or {}
-                    if item.get("type") == "agent_message" and item.get("text"):
-                        text = str(item["text"])
-                        parts.append(text)
-                        if on_delta:
-                            on_delta(text if not parts[:-1] else "\n" + text)
+                    if item.get("type") == "agent_message":
+                        item_id = item.get("id")
+                        item_id = item_id if isinstance(item_id, str) else ''
+                        text = str(item.get("text") or '')
+                        if et == "item.completed":
+                            text = text or partial_messages.get(item_id, '')
+                            partial_messages.pop(item_id, None)
+                            if text:
+                                parts.append(text)
+                                if on_delta:
+                                    on_delta(text if len(parts) == 1 else "\n" + text)
+                        elif item_id and text:
+                            partial_messages[item_id] = text
                 elif et == "error" or et == "turn.failed":
                     err = str(ev.get("message") or ev.get("error") or ev)
                     outcome = "error"
@@ -256,6 +290,7 @@ class CodexCliProvider:
                 except subprocess.TimeoutExpired:
                     continue
                 exited = True
+                exit_code = code
                 stderr_reader.join(timeout=0.25)
                 if code not in (0, None):
                     err = err or ("".join(list(stderr_lines)).strip() or f"codex exit {code}")
@@ -264,13 +299,13 @@ class CodexCliProvider:
             if should_stop and should_stop():
                 stopped = True
                 outcome = "stopped"
-                self.stop()
+                interrupt_process()
             elif not exited:
                 outcome = "uncertain"
                 reason = (f"Codex exceeded the {self.timeout:g}s execution budget; completion unconfirmed."
                           if deadline <= exit_deadline else "Codex did not exit after the turn ended or stdout closed.")
                 err = f"{reason} Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
-                self.stop()
+                interrupt_process()
         except StreamStall as stall:
             outcome = "stalled"
             err = (
@@ -279,7 +314,7 @@ class CodexCliProvider:
             )
             if on_event:
                 on_event(CliEvent("error", "stalled / disconnect", err, provider=self.name))
-            self.stop()
+            interrupt_process()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             outcome = "disconnect"
             err = (
@@ -288,18 +323,25 @@ class CodexCliProvider:
             )
             if on_event:
                 on_event(CliEvent("error", "disconnect", err, provider=self.name))
-            self.stop()
+            interrupt_process()
         except Exception as exc:  # noqa: BLE001
             outcome = "uncertain"
             err = str(exc)
-            self.stop()
+            interrupt_process()
         finally:
+            if interrupted_process:
+                try:
+                    exit_code = proc.wait(timeout=_EXIT_GRACE_S)
+                except (OSError, subprocess.TimeoutExpired):
+                    unconfirmed_pid = proc.pid
+                    outcome = "uncertain"
+                    err = f"{err or 'Codex interrupted.'} Process exit unconfirmed."
             with self._lock:
                 self._proc = None
 
-        text = "\n".join(parts).strip()
+        text = "\n".join(parts + (list(partial_messages.values()) if outcome != 'ok' else [])).strip()
         elapsed = time.monotonic() - t0
-        if stopped:
+        if stopped and unconfirmed_pid is None:
             outcome = "stopped"
         elif outcome == "ok" and err and not text:
             outcome = "error"
@@ -324,4 +366,6 @@ class CodexCliProvider:
             error=err if keep_err else None,
             model=reported or UNKNOWN,
             outcome=outcome,
+            exit_code=exit_code,
+            unconfirmed_pid=unconfirmed_pid,
         )

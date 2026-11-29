@@ -144,6 +144,7 @@ class GptReturnQueue:
                 expects=list(self._data['expects']),
                 items=list(self._data['items']),
                 pending=sum(1 for item in self._data['items'] if item.get('status') in _READY_TO_RETURN),
+                sending=sum(1 for item in self._data['items'] if item.get('status') == 'sending'),
                 sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
                 uncertain=sum(1 for item in self._data['items'] if item.get('status') == 'uncertain'),
             )
@@ -268,7 +269,36 @@ class GptReturnQueue:
             self._data = previous
             raise
 
-    def reserve_extension_insert(self, item_id, identity, timings) -> bool:
+    @staticmethod
+    def _trace_fields(item, timings=None, diagnostics=None):
+        trace = item.get('extension_diagnostics') or {}
+        diagnostics = diagnostics or {}
+        return dict(
+            extension_timing_ms={**item.get('extension_timing_ms', {}), **(timings or {})},
+            extension_diagnostics=dict(
+                build=trace.get('build') or diagnostics.get('build', ''),
+                events={**trace.get('events', {}), **diagnostics.get('events', {})},
+            ),
+        )
+
+    def record_extension_trace(self, item_id, *, identity=None, timings=None, diagnostics=None) -> bool:
+        with self._lock:
+            items = list(self._data['items'])
+            for index, item in enumerate(items):
+                if item.get('item_id') != item_id:
+                    continue
+                if identity is not None:
+                    insert = item.get('extension_insert') or {}
+                    if not all(insert.get(key) == value for key, value in identity.items()):
+                        return False
+                elif 'first_poll' in item.get('extension_timing_ms', {}):
+                    return True
+                items[index] = dict(item, **self._trace_fields(item, timings, diagnostics))
+                self._save_extension_changes(dict(items=items))
+                return True
+            return False
+
+    def reserve_extension_insert(self, item_id, identity, timings, diagnostics=None) -> bool:
         """Remove the result from polling before the document can touch its composer."""
         with self._lock:
             items = list(self._data['items'])
@@ -277,12 +307,13 @@ class GptReturnQueue:
                         and item.get('status') in _READY_TO_RETURN and not item.get('extension_attempt')
                         and item.get('digest') not in self._data['sent_digests']):
                     items[index] = dict(item, status='not_attempted', detail='insert_outcome_unreported',
-                                        extension_insert=identity, extension_timing_ms=timings, updated_at=time.time())
+                                        extension_insert=identity, updated_at=time.time(),
+                                        **self._trace_fields(item, timings, diagnostics))
                     self._save_extension_changes(dict(items=items))
                     return True
             return False
 
-    def note_extension_failure(self, item_id, identity, reason, timings) -> bool:
+    def note_extension_failure(self, item_id, identity, reason, timings, diagnostics=None) -> bool:
         with self._lock:
             items = list(self._data['items'])
             for index, item in enumerate(items):
@@ -292,12 +323,12 @@ class GptReturnQueue:
                 if item.get('status') in ('not_attempted', 'sending', 'uncertain') and not (
                         item.get('extension_attempt') or {}).get('receipt'):
                     items[index] = dict(item, detail=reason, updated_at=time.time(),
-                                        extension_timing_ms={**item.get('extension_timing_ms', {}), **timings})
+                                        **self._trace_fields(item, timings, diagnostics))
                     self._save_extension_changes(dict(items=items))
                     return True
             return False
 
-    def begin_extension_attempt(self, item_id, attempt, timings) -> bool:
+    def begin_extension_attempt(self, item_id, attempt, timings, diagnostics=None) -> bool:
         """Persist the sole possible submit for this result before granting Send."""
         with self._lock:
             items = list(self._data['items'])
@@ -311,12 +342,13 @@ class GptReturnQueue:
                         and item.get('digest') not in self._data['sent_digests']):
                     items[index] = dict(item, status='sending', detail='extension_attempt_committed',
                                         extension_attempt=attempt, updated_at=time.time(),
-                                        extension_timing_ms={**item.get('extension_timing_ms', {}), **timings})
+                                        **self._trace_fields(item, timings, diagnostics))
                     self._save_extension_changes(dict(items=items))
                     return True
             return False
 
-    def finish_extension_attempt(self, item_id, identity, outcome, turn_id='', reason='') -> bool:
+    def finish_extension_attempt(self, item_id, identity, outcome, turn_id='', reason='',
+                                 timings=None, diagnostics=None) -> bool:
         with self._lock:
             items = list(self._data['items'])
             for index, item in enumerate(items):
@@ -329,7 +361,8 @@ class GptReturnQueue:
                 if item.get('status') not in ('sending', 'uncertain'):
                     return False
                 items[index] = dict(item, status=outcome, detail=reason or 'extension_receipt', updated_at=time.time(),
-                                    extension_attempt=dict(attempt, receipt=[outcome, turn_id]))
+                                    extension_attempt=dict(attempt, receipt=[outcome, turn_id]),
+                                    **self._trace_fields(item, timings, diagnostics))
                 digests = self._data['sent_digests']
                 if outcome == 'sent' and item.get('digest') and item['digest'] not in digests:
                     digests = ([item['digest']] + digests)[:500]
@@ -421,6 +454,7 @@ class GptReturnService:
                 mode=auth.get('mode') or 'disarmed',
                 detail=auth.get('detail') or self.detail,
                 pending=snap['pending'],
+                sending=snap['sending'],
                 expects=len(snap['expects']),
                 sent=snap['sent'],
                 uncertain=snap['uncertain'],

@@ -24,6 +24,7 @@ class TurnResult:
     # ok | stopped | error | stalled | disconnect | uncertain
     outcome: str = "ok"
     exit_code: int | None = None
+    unconfirmed_pid: int | None = None
 
 
 class ChatProvider(Protocol):
