@@ -153,6 +153,28 @@ def queue_reply(svc, task_id='task-1', binding='original'):
     }], gpt_binding='wrong-fallback')
 
 
+def test_final_scroll_refusal_shows_answer_without_pending_or_uncertain_return(rig):
+    svc = rig.start()
+    source = attach(rig.config)
+    gpt_return_auth.arm_on()
+    queue_reply(svc)
+    svc._poll_gpt_return()
+    offer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
+    commit = commit_request(source, offer)
+    assert request(rig.config, dict(commit, kind='return_prepare'))['prepared']
+    assert request(rig.config, commit)['committed']
+    ack = dict(commit, kind='return_ack', outcome='not_attempted', turn_id='', reason='send_not_at_latest')
+    assert request(rig.config, ack)['recorded']
+    view = svc._poll_gpt_return()['gpt_return']
+    assert (view['pending'], view['uncertain'], view['sent']) == (0, 0, 0)
+    assert svc._extension_poll()['extension']['uncertain'] == 0
+    history = next(row for row in svc.list_multi_agent_history()['items'] if row['task_id'] == 'task-1')
+    assert (history['status'], history['gpt_return_status']) == ('answered', 'not_attempted')
+    queue_reply(svc)
+    assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer'] is None
+    assert not request(rig.config, commit)['ok']
+
+
 def test_uncertain_attempt_is_terminal_after_bridge_restart(rig):
     svc = rig.start()
     source = attach(rig.config)

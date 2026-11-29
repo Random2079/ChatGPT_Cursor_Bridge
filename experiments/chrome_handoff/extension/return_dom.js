@@ -59,9 +59,33 @@
     }
     return {...shot,root};
   }
-  function idleBlocker(shot){
+  function geometry(shot){
+    const view=shot?.scrollView;
+    if(!view) return null;
+    const composerHeight=shot.root.getBoundingClientRect().height;
+    const {scrollTop,scrollHeight,clientHeight,clientWidth}=view;
+    return {scrollTop,scrollHeight,clientHeight,clientWidth,composerHeight,
+      bottomGap:scrollHeight-clientHeight-scrollTop,viewportHeight:innerHeight,viewportWidth:innerWidth};
+  }
+  function traceGeometry(op,stage,metrics,reason){
+    console.debug('Bridge return geometry', {itemId:op.itemId,stage,reason,atMs:Date.now(),hidden:document.hidden,metrics});
+  }
+  function atEdgeAfterInsert(shot,op,after){
+    if(shot.atLatest) return true;
+    const before=op.beforeInsert;
+    if(!before || !after || shot.scrollView!==op.scrollView || op.scrollMoved) return false;
+    const growth=after.composerHeight-before.composerHeight;
+    // A larger composer can increase scrollHeight or reduce the visible chat
+    // height without moving the scroll position or changing the conversation.
+    return growth>2 && after.scrollTop===before.scrollTop &&
+      after.clientHeight>0 && after.clientHeight<=before.clientHeight && after.scrollHeight>=before.scrollHeight &&
+      after.clientWidth===before.clientWidth && after.viewportWidth===before.viewportWidth &&
+      after.viewportHeight===before.viewportHeight &&
+      Math.abs(after.bottomGap-before.bottomGap-growth)<=2;
+  }
+  function idleBlocker(shot,atLatest=shot.atLatest){
     if(shot.busy) return 'streaming';
-    if(!shot.atLatest) return 'not_at_latest';
+    if(!atLatest) return 'not_at_latest';
     if(shot.rows.at(-1)?.role!=='assistant' || shot.rows.at(-1).state!=='complete') return 'latest_assistant_not_complete';
     // Composer controls may live outside the <main> inspected by the watcher.
     const blockers='[data-testid="stop-button"],[data-is-streaming="true"],'+
@@ -95,17 +119,32 @@
     };
     const watched=['beforeinput','input','compositionstart','compositionend','paste','drop'];
     watched.forEach(type=>document.addEventListener(type,onInput,true));
+    const scrollEvents=['wheel','touchmove','pointerdown','keydown','scroll'];
+    const scrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
+    const onScroll=event=>{
+      if(!event.isTrusted || !operation?.scrollView) return;
+      const view=operation.scrollView;
+      if(event.type==='scroll'){
+        if(event.target===view && view.scrollTop!==operation.beforeInsert?.scrollTop) operation.scrollMoved=true;
+      } else if(event.type==='keydown'?scrollKeys.has(event.key):view.contains(event.target)){
+        operation.userScroll=true;
+      }
+    };
+    scrollEvents.forEach(type=>document.addEventListener(type,onScroll,{capture:true,passive:true}));
     const current=token=>active && revision===token && pinOf(location.href)===scope.pin;
     const call=(kind,fields={})=>request({kind,scope,...fields});
     const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
-    function check(op){
+    function check(op,observe=()=>{}){
       if(!current(op.revision)) return {reason:'document_or_stop_changed'};
       if(trustedEdit!==op.edits || composing) return {reason:'user_edit_or_composition'};
       let reason;
       const shot=surface(scope,value=>{reason=value;});
       if(!shot) return {reason};
       if(!sameEditor(shot,op)) return {reason:'composer_replaced'};
-      reason=idleBlocker(shot);
+      const metrics=geometry(shot);
+      observe(metrics);
+      if(op.userScroll) return {reason:'user_scroll'};
+      reason=idleBlocker(shot,atEdgeAfterInsert(shot,op,metrics));
       if(reason) return {reason};
       if(read(op.composer)!==op.payload) return {reason:'composer_text_mismatch'};
       if(!sameRows(shot.rows,op.rows)) return {reason:'thread_changed'};
@@ -117,9 +156,12 @@
     function cleanup(op){
       // Only restore our own unchanged draft in the original composer.
       try {
-        if(!op?.inserted || op.clicked || trustedEdit!==op.edits || !sameEditor(surface(scope),op) ||
+        const shot=op?.inserted&&!op.clicked?surface(scope):null;
+        if(!shot || trustedEdit!==op.edits || !sameEditor(shot,op) ||
            read(op.composer)!==op.payload) return;
+        traceGeometry(op,'before_cleanup',geometry(shot));
         setComposer(op.composer,'',op.initialNodes);
+        traceGeometry(op,'after_cleanup',geometry(surface(scope)));
       } catch (_) {
         // An unreadable or disconnected editor is left untouched.
       }
@@ -190,8 +232,11 @@
         if(!sameRows(before.rows,confirm.rows)) return await fail('insert_thread_changed');
         phase='insert';
         const op=operation={...confirm,payload:lineEndings(offer.payload),users:users(confirm.rows),
-          revision:token,edits,initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
+          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),
+          initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
+        traceGeometry(op,'before_insert',op.beforeInsert);
         setComposer(op.composer,op.payload);
+        traceGeometry(op,'after_insert',geometry(surface(scope)));
         if(reservation.record_insert_time===true) insertTiming={insert_at_ms:now()};
         phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
@@ -213,8 +258,11 @@
         let sendPhase='preflight';
         try {
           // No await between the last checks and click.
-          const final=check(op);
-          if(!Number.isFinite(permit.send_before_ms) || now()>=permit.send_before_ms){
+          let metrics=null;
+          const final=check(op,value=>{metrics=value;});
+          const expired=!Number.isFinite(permit.send_before_ms) || now()>=permit.send_before_ms;
+          traceGeometry(op,'before_send',metrics,expired?'send_permit_expired':final.reason);
+          if(expired || now()>=permit.send_before_ms){
             receipt.reason='send_permit_expired';
           } else if(final.button!==checked.button){
             receipt.reason='send_'+(final.reason||'button_replaced');
@@ -242,7 +290,11 @@
       }
     }
     const cancel=()=>{revision++;cleanup(operation);};
-    return {run,cancel,stop:()=>{active=false;cancel();watched.forEach(type=>document.removeEventListener(type,onInput,true));}};
+    return {run,cancel,stop:()=>{
+      active=false;cancel();
+      watched.forEach(type=>document.removeEventListener(type,onInput,true));
+      scrollEvents.forEach(type=>document.removeEventListener(type,onScroll,true));
+    }};
   }
 
   globalThis.BridgeHandoffReturn={create,sameScope};

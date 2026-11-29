@@ -44,15 +44,18 @@ test('Codex quota displays measured windows and manually refreshes to unknown',a
  expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits');
 });
 
-test('a pending GPT return is not shown as delivered',async()=>{
+test.each([
+ ['pending','Ожидает возврата в GPT'],
+ ['not_attempted','Возврат не отправлен'],
+])('a %s GPT return is not shown as delivered',async(returnStatus,label)=>{
  const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'
-  ?{items:[{task_id:'reply',status:'answered',delivery:'sent',gpt_return_status:'pending',title:'CLI answer'}]}
+  ?{items:[{task_id:'reply',status:'answered',delivery:'sent',gpt_return_status:returnStatus,title:'CLI answer'}]}
   :state());
  render(<TransferMini call={call}/>);
- await screen.findByText('Ожидает возврата в GPT');
+ await screen.findByText(label);
  expect(screen.queryByText(/Ответ доставлен/)).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'История'}));
- await screen.findByText(/Ответ получен · Ожидает возврата в GPT/);
+ await screen.findByText('Ответ получен · '+label);
 });
 
 test('manual send uses the selected agent and clears only an accepted draft',async()=>{

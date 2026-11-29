@@ -21,9 +21,10 @@ const turns='<div class="thread-scroll-container">'+
 const composer='<form data-testid="composer"><textarea id="prompt-textarea"></textarea>'+
   '<button data-testid="send-button" type="button">Send</button></form>';
 
-function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}={}){
+function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,answer=payload}={}){
   const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url,runScripts:'outside-only'});
-  const w=dom.window,d=w.document, calls=[];
+  const w=dom.window,d=w.document, calls=[], geometry=[], listeners=new Map();
+  const message={...offer,payload:answer,payload_sha256:createHash('sha256').update(answer).digest('hex')};
   w.HTMLElement.prototype.getClientRects=()=>[{}];
   Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
   Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
@@ -32,6 +33,16 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}=
   Object.defineProperty(w,'crypto',{value:webcrypto});
   w.TextEncoder=TextEncoder;
   w.HTMLElement.prototype.focus=()=>{throw Error('focus is forbidden');};
+  w.HTMLElement.prototype.scrollIntoView=w.HTMLElement.prototype.scrollTo=w.scrollTo=
+    ()=>{throw Error('forced scroll is forbidden');};
+  const debug=w.console.debug;
+  w.console.debug=(event,details,...rest)=>event==='Bridge return geometry'
+    ?geometry.push(details):debug(event,details,...rest);
+  const addListener=d.addEventListener.bind(d);
+  d.addEventListener=(type,listener,options)=>{
+    listeners.set(type,listener);
+    addListener(type,listener,options);
+  };
   w.eval(script('core.js'));w.eval(script('return_dom.js'));
   let clock=1000, clicks=0, reserved=false, committed=false, appeared=false;
   const source=()=>d.querySelector('#prompt-textarea');
@@ -41,7 +52,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}=
     node.textContent=text;d.querySelector('.thread-scroll-container').append(node);
   };
   const send=async msg=>{
-    if(msg.kind==='return_poll') return {ok:true,scope,offer:reserved?null:offer};
+    if(msg.kind==='return_poll') return {ok:true,scope,offer:reserved?null:message};
     if(msg.kind==='return_prepare'){
       reserved=true;
       return {ok:true,scope,prepared:true,item_id:offer.item_id};
@@ -57,19 +68,20 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null}=
   const advance=async ms=>{
     const start=clock; clock+=ms;
     if(appearAt!=null && !appeared && start<appearAt && clock>=appearAt){
-      appeared=true; addTurn('late-user',payload); source().value='';
+      appeared=true; addTurn('late-user',answer); source().value='';
     }
   };
   const runNew=()=>w.BridgeHandoffReturn.create(scope,{
     request:msg=>{calls.push(msg);return request?request(msg,send):send(msg);},
     now:()=>clock,sleep:advance,limits:{readyMs:15,ackMs:25,ackMarginMs:5,stepMs:5}
   });
-  const fixture={w,d,calls,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;}};
+  const fixture={w,d,calls,geometry,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;},
+    userEvent:(type,target)=>listeners.get(type)?.({type,target,isTrusted:true})};
   edit(fixture);
   d.querySelector('[data-testid="send-button"]').addEventListener('click',()=>{
     clicks++;
     if(onClick) onClick(fixture);
-    else if(appearAt==null){addTurn('new-user',payload);source().value='';}
+    else if(appearAt==null){addTurn('new-user',answer);source().value='';}
     else source().value='';
   });
   return fixture;
@@ -84,6 +96,51 @@ async function domTests(){
   assert.equal(f.calls.at(-1).outcome,'sent');
   assert.equal(f.calls.at(-1).turn_id,'new-user');
   f.w.close();
+
+  // The background page lays out its growing composer while the commit is in flight.
+  for(const cause of ['client_height','scroll_height','user_position','user_wheel','unexplained','window_resize']){
+    let growth=0, viewportLoss=0, scrollTop=400;
+    f=browser({
+      answer:'long result\n'.repeat(78).trim(),
+      edit:({d})=>{
+        const view=d.querySelector('.thread-scroll-container');
+        Object.defineProperties(view,{
+          clientHeight:{get:()=>400-viewportLoss},scrollHeight:{get:()=>800+(cause==='scroll_height'?growth:0)},
+          scrollTop:{get:()=>scrollTop,set:()=>assert.fail('forced scrollTop write')},
+        });
+        d.querySelector('form').getBoundingClientRect=()=>({height:40+growth});
+      },
+      request:async (msg,send)=>{
+        const reply=await send(msg);
+        if(msg.kind==='return_commit'){
+          growth=120;
+          viewportLoss=cause==='scroll_height'?0:cause==='unexplained'?200:120;
+          if(cause==='user_position')scrollTop-=30;
+          if(cause==='user_wheel')f.userEvent('wheel',f.d.querySelector('.thread-scroll-container'));
+          if(cause==='window_resize')f.w.innerHeight-=120;
+        }
+        return reply;
+      },
+    });
+    const shouldSend=['client_height','scroll_height'].includes(cause);
+    await f.runNew().run();
+    assert.equal(f.calls.at(-1).outcome,shouldSend?'sent':'not_attempted',cause+': '+f.calls.at(-1).reason);
+    assert.equal(f.clicks,shouldSend?1:0,cause);
+    assert.deepEqual(f.geometry.map(row=>row.stage),['before_insert','after_insert','before_send',
+      ...(shouldSend?[]:['before_cleanup','after_cleanup'])]);
+    assert.equal(f.geometry[2].metrics.composerHeight-f.geometry[0].metrics.composerHeight,120);
+    assert.equal(f.geometry[2].hidden,true);
+    assert.equal(f.source().value,'');
+    // One reservation per result, including after refusal and controller recreation.
+    if(!shouldSend){
+      growth=0;viewportLoss=0;scrollTop=400;f.w.innerHeight=768;
+      await f.runNew().run();
+      assert.equal(f.calls.at(-1).kind,'return_poll');
+      assert.equal(f.calls.filter(row=>row.kind==='return_prepare').length,1);
+    }
+    assert.equal(f.calls.filter(row=>row.kind==='return_commit').length,1);
+    f.w.close();
+  }
 
   // The site leaves the draft visible but never enables Send. After manual clearing
   // and a new controller, a previously reserved result cannot fill the draft again.

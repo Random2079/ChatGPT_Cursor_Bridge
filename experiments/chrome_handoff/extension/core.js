@@ -236,7 +236,7 @@
       });
     const view=lastContent.closest('.thread-scroll-container');
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
-    return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0]}:{})};
+    return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0],scrollView:view}:{})};
   }
   root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText};
   if(typeof module!=='undefined') module.exports=root.BridgeHandoff;
