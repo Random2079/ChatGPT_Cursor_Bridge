@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
@@ -41,6 +42,7 @@ def rebind(config, config_path, store, message):
         current = json.loads(path.read_text(encoding='utf-8'))
         if current != config:
             raise ValueError('binding_changed')
+        store.archive_events(db, int(time.time()*1000))
         updated = dict(config, pin=pin, binding_id=uuid4().hex)
         tmp = None
         try:

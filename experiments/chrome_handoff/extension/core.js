@@ -1,42 +1,58 @@
 /* Strict experiment: an explicit native streaming -> complete transition is required. */
 (function bridgeCore(root) {
-  // Shared command detector — same validity rules as the backend addressed_command:
-  // one closed <<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>> block (content extracted), else a
-  // standalone @cursor first line. Returns the body or null. Malformed/ambiguous/empty/
-  // nested blocks and ordinary conversation return null, so they are never emitted.
+  // Mirrors command_format.py. Markers inside prose are not delimiters.
   const CURSOR_TASK_START='<<<CURSOR_TASK>>>', CURSOR_TASK_END='<<<END_CURSOR_TASK>>>';
-  const peelTarget = body => {
-    const lines = String(body||'').split(/\r?\n/);
-    if (!lines.length) return null;
-    const m = /^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$/i.exec(lines[0].trim());
-    const content = m ? lines.slice(1).join('\n').trim() : body;
-    const [first,...rest] = content.split(/\r?\n/);
-    if (/^model:/i.test(first.trim())) {
-      const id = first.trim().slice(6).trim();
-      const task = rest.join('\n').trim();
-      if (!/^[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}$/.test(id) ||
-          !task || /^model:/i.test(task)) return null;
-      return task;
+  const missing={body:null,incomplete:false};
+  const incomplete={body:null,incomplete:true};
+  function payload(text, requiresTarget) {
+    const lines=text.split('\n');
+    const first=lines[0].trim();
+    const target=/^target:[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})[ \t]*$/i.exec(first);
+    if(!target && (requiresTarget || /^target:/i.test(first))) return missing;
+    const metadata=new Map();
+    let i=target?1:0;
+    while(i<lines.length){
+      if(!lines[i].trim()) { i++; continue; }
+      const field=/^(model|mode|session):(.*)$/i.exec(lines[i].trim());
+      if(!field) break;
+      const key=field[1].toLowerCase(), value=field[2].trim();
+      if(!value||metadata.has(key)) return missing;
+      metadata.set(key,value); i++;
     }
-    return content || null;
-  };
-  const addressedBody = text => {
-    const s = String(text==null?'':text);
-    const starts = s.split(CURSOR_TASK_START).length-1;
-    const ends = s.split(CURSOR_TASK_END).length-1;
-    if (starts || ends) {
-      if (starts!==1 || ends!==1) return null;
-      const si = s.indexOf(CURSOR_TASK_START), ei = s.indexOf(CURSOR_TASK_END);
-      if (ei < si+CURSOR_TASK_START.length) return null;
-      const body = s.slice(si+CURSOR_TASK_START.length, ei).trim();
-      return peelTarget(body);
+    const model=metadata.get('model'), mode=metadata.get('mode')?.toLowerCase(), session=metadata.get('session');
+    if(model&&!/^[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}$/.test(model)) return missing;
+    if((mode||session)&&(!target||(mode!=='ask'&&mode!=='agent'))) return missing;
+    if(session&&(mode!=='agent'||!/^[A-Za-z0-9_-]{1,128}$/.test(session)||session.toLowerCase()==='new')) return missing;
+    if(mode==='agent'&&!session) return missing;
+    const body=lines.slice(i).join('\n').trim();
+    return body?{body,incomplete:false}:missing;
+  }
+  function scanCommand(text) {
+    const s=String(text??''), lines=s.split(/\r?\n/);
+    if(lines[0].toLowerCase()==='@bridge'){
+      let end=lines.length;
+      while(end>1&&!lines[end-1].trim()) end--;
+      const markers=lines.slice(1,end).filter(line=>['@bridge','@endbridge'].includes(line.toLowerCase()));
+      if(!markers.length) return incomplete;
+      if(end<4||markers.length!==1||lines[end-1].toLowerCase()!=='@endbridge') return missing;
+      return payload(lines.slice(1,end-1).join('\n'),true);
     }
-    const m = /^@cursor\r?\n([\s\S]+)$/i.exec(s);
-    if (!m) return null;
-    const body = m[1];
-    if (!body.trim() || /^@[A-Za-z]/m.test(body)) return null;
-    return body;
-  };
+    const markers=lines.map((line,index)=>[line.trim(),index]).filter(([line])=>
+      line===CURSOR_TASK_START||line===CURSOR_TASK_END);
+    if(markers.length){
+      if(markers.length===1&&markers[0][0]===CURSOR_TASK_START) return incomplete;
+      if(markers.length!==2||markers[0][0]!==CURSOR_TASK_START||markers[1][0]!==CURSOR_TASK_END) return missing;
+      return payload(lines.slice(markers[0][1]+1,markers[1][1]).join('\n').trim(),false);
+    }
+    const compact=s.trim();
+    if(compact.startsWith(CURSOR_TASK_START)&&compact.endsWith(CURSOR_TASK_END)){
+      if(compact.split(CURSOR_TASK_START).length!==2||compact.split(CURSOR_TASK_END).length!==2) return missing;
+      return payload(compact.slice(CURSOR_TASK_START.length,-CURSOR_TASK_END.length).trim(),false);
+    }
+    const m=/^@cursor\r?\n([\s\S]+)$/i.exec(s);
+    return m&&m[1].trim()&&!/^@[A-Za-z]/m.test(m[1])?{body:m[1],incomplete:false}:missing;
+  }
+  const addressedBody=text=>scanCommand(text).body;
   const pinOf = value => {
     try {
       const u = new URL(value);
@@ -66,6 +82,7 @@
       const note=(reason,extra)=>{this.lastNote={reason,at:now,...extra};};
       if (!s || s.ok!==true || s.pin!==this.pin) { note('snapshot_unproven',{detail:s&&s.reason}); return []; }
       const events=[];
+      const latestAssistant=s.rows.findLast(r=>r.role==='assistant')?.id;
       for(const r of s.rows) {
         if(this.seen.has(r.id)) continue;
         if(r.role!=='assistant') { this.seen.add(r.id); continue; }
@@ -80,17 +97,12 @@
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }
-        const markerOk=addressedBody(r.text)!==null;
-        if(!markerOk) {
-          // ChatGPT can flip a turn to complete before the closing fence is mounted.
-          // Tombstoning that snapshot as marker_missing permanently dropped the later END.
-          const sample=String(r.text||'');
-          const opens=sample.split(CURSOR_TASK_START).length-1;
-          const closes=sample.split(CURSOR_TASK_END).length-1;
-          if(opens===1 && closes===0) {
-            note('marker_incomplete',{id:r.id,prefix:prefix(r.text)});
-            continue;
-          }
+        const command=scanCommand(r.text);
+        const markerOk=command.body!==null;
+        if(command.incomplete && r.id===latestAssistant){
+          // A footer can mount after complete. Keep waiting only for this latest turn.
+          note('marker_incomplete',{id:r.id,prefix:prefix(r.text)});
+          continue;
         }
         this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
         if(this.anchor && this.anchor!==r.id && markerOk) {
@@ -99,7 +111,7 @@
             anchor_id:this.anchor,transition:'streaming_to_complete',completed_at_ms:prior.at});
         }
         else if(this.anchor===r.id) note('is_baseline_anchor',{id:r.id});
-        else if(!markerOk) note('marker_missing',{id:r.id,prefix:prefix(r.text)});
+        else if(!markerOk && !command.incomplete) note('marker_missing',{id:r.id,prefix:prefix(r.text)});
         else note('anchor_unset',{id:r.id});
       }
       return events;

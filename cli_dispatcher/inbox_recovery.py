@@ -31,6 +31,9 @@ def recovery_history(config_path):
             db.row_factory = sqlite3.Row
             rows = db.execute("SELECT id,response_id,state,result FROM events "
                               "WHERE state IN ('uncertain','abandoned') ORDER BY id DESC").fetchall()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive'").fetchone():
+                rows += db.execute("SELECT id,response_id,state,result FROM events_archive "
+                                   "WHERE state='abandoned'").fetchall()
     except (ValueError, sqlite3.Error):
         return [], set()
     unresolved, closed = [], set()

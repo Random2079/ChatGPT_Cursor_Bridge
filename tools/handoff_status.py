@@ -87,7 +87,7 @@ def _registry() -> dict:
 
 def _inbox(config: dict | None) -> dict:
     empty = dict(opened=False, recording=False, pin=None, doc=None,
-                 counts={}, events=[], total=0, full=False)
+                 counts={}, events=[], total=0, archived=0, full=False)
     if not isinstance(config, dict):
         return empty
     inbox = config.get("inbox")
@@ -101,6 +101,9 @@ def _inbox(config: dict | None) -> dict:
         counts = {r["state"]: r["n"] for r in db.execute(
             "SELECT state, COUNT(*) AS n FROM events GROUP BY state")}
         total = db.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]
+        archived = 0
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive'").fetchone():
+            archived = db.execute("SELECT COUNT(*) FROM events_archive").fetchone()[0]
         now_ms = int(time.time() * 1000)
         events = []
         for r in db.execute("SELECT pin, response_id, state, envelope FROM events ORDER BY id"):
@@ -131,7 +134,7 @@ def _inbox(config: dict | None) -> dict:
         recording=recording,
         pin=(source["pin"] if source else None),
         doc=(source["doc"] if source else None),
-        counts=counts, total=total, full=total >= 128, events=events,
+        counts=counts, total=total, archived=archived, full=total >= 128, events=events,
     )
 
 
@@ -185,7 +188,8 @@ def _render(s: dict) -> str:
     lines.append(f"Native registered    : {reg.get('registered')}  manifest_ok={s['native_manifest_matches']}")
     lines.append(f"Inbox opened         : {inbox['opened']}")
     lines.append(f"Recording (lease)    : {inbox['recording']}  pin={inbox['pin']}  doc={inbox['doc']}")
-    lines.append(f"Inbox events total   : {inbox['total']}  counts={inbox['counts']}  full={inbox['full']}")
+    lines.append(f"Inbox events         : active={inbox['total']}  archived={inbox['archived']}  "
+                 f"counts={inbox['counts']}  full={inbox['full']}")
     for e in inbox["events"]:
         lines.append(f"  - {e['response_id']} state={e['state']} transition={e['transition']} "
                      f"age_ms={e['age_ms']} dispatch_age_ok={e['dispatch_age_ok']}")

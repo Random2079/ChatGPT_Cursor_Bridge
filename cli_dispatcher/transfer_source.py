@@ -44,12 +44,27 @@ def inbox_view(config_path) -> dict:
     if not isinstance(pin, str) or not isinstance(inbox, str) or not Path(inbox).is_file():
         return dict(empty, installed=True, pin=pin if isinstance(pin, str) else None)
     db = None
+    last_issue = None
     try:
         db = sqlite3.connect(Path(inbox).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         db.row_factory = sqlite3.Row
         source = db.execute("SELECT pin, doc, lease FROM source WHERE id=1").fetchone()
         counts = {row["state"]: row["n"] for row in db.execute(
             "SELECT state, COUNT(*) AS n FROM events GROUP BY state")}
+        sources = "SELECT id,state,result FROM events WHERE pin=?"
+        args = (pin,)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive'").fetchone():
+            sources += " UNION ALL SELECT id,state,result FROM events_archive WHERE pin=?"
+            args += (pin,)
+        latest = db.execute(sources+" ORDER BY id DESC LIMIT 1", args).fetchone()
+        if latest and latest['state'] not in ('sent', 'pending', 'abandoned'):
+            try:
+                meta = json.loads(latest['result'] or '{}')
+                reason = meta.get('dispatch_reason') or meta.get('reason') or ''
+            except (ValueError, TypeError, AttributeError):
+                reason = ''
+            if reason:
+                last_issue = dict(id=latest['id'], reason=reason, state=latest['state'])
     except sqlite3.Error:
         return dict(empty, installed=True)
     finally:
@@ -64,6 +79,7 @@ def inbox_view(config_path) -> dict:
         pending=int(counts.get("pending") or 0),
         uncertain=int(counts.get("uncertain") or 0),
         pin=pin,
+        last_issue=last_issue,
     )
 
 

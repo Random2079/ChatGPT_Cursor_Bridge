@@ -39,6 +39,7 @@ class ParsedCommand:
     target: str | None = None
     model: str | None = None
     from_block: bool = False
+    from_bridge: bool = False
     mode: str | None = None
     session: str | None = None
 
@@ -787,7 +788,16 @@ class MultiAgentHub:
         if parsed.target is None:
             return dict(ok=False, result='use_default', reason='no_target')
         try:
-            agent = self.registry.resolve(parsed.target)
+            target = parsed.target
+            if parsed.from_bridge:
+                aliases = [row['alias'] for row in self.registry.list()
+                           if row['alias'].casefold() == target.casefold()]
+                if len(aliases) > 1:
+                    return dict(ok=False, result='ambiguous_target', reason='ambiguous_target')
+                if not aliases:
+                    return dict(ok=False, result='unknown_target', reason='unknown_target')
+                target = aliases[0]
+            agent = self.registry.resolve(target)
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None

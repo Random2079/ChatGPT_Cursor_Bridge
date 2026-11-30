@@ -83,6 +83,13 @@ def test_extension_gate_ignores_a_missing_floor_and_uses_the_shared_ledger(tmp_p
         store, event_id, Cursor(), journal=chosen.journal, ledger=chosen.delivery_ledger,
         owner_live_go=True, approved_event_id=event_id,
     ) == "cursor_unverified"
+    import json
+    with store.connect() as db:
+        row = db.execute("SELECT state,result FROM events WHERE id=?", (event_id,)).fetchone()
+    assert row["state"] == "captured" and json.loads(row["result"])["dispatch_reason"] == "cursor_unverified"
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps(dict(pin=PIN, inbox=str(store.path))), encoding="utf-8")
+    assert inbox_view(cfg)["last_issue"]["reason"] == "cursor_unverified"
     assert seen(chosen.delivery_ledger, PIN, event["response_id"]) is False
     assert remember(chosen.delivery_ledger, PIN, event["response_id"]) is True
     arm_once()

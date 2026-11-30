@@ -3,6 +3,14 @@ import React from 'react';
 import {afterEach,expect,test,vi} from 'vitest';
 import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {TransferMini} from './TransferMini';
+
+test('shows why a captured command was not routed',async()=>{
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'
+  ?{...state(),extension:{...state().extension,last_issue:{id:128,reason:'recipient_not_selected',state:'captured'}}}
+  :{items:[]});
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText(/Команда №128.*выберите исполнителя/i)).toBeTruthy();
+});
 afterEach(()=>{cleanup();vi.useRealTimers();Object.defineProperty(window,'innerWidth',{configurable:true,value:1024});Object.defineProperty(window,'innerHeight',{configurable:true,value:768});});
 
 function setView(width:number,height:number){

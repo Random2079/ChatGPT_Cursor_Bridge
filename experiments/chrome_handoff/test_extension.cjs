@@ -14,6 +14,11 @@ assert.equal(snapshotRetryable('not_gpt_conversation'),false);
 assert.equal(addressedBody('@cursor\nDo X'),'Do X');
 assert.equal(addressedBody('@CURSOR\r\n  payload  '),'  payload  ');
 assert.equal(addressedBody('Обычный разговор'),null);
+assert.equal(addressedBody('Текст про <<<CURSOR_TASK>>> и <<<END_CURSOR_TASK>>>.'),null);
+assert.equal(addressedBody('@cursor\nтекст про <<<CURSOR_TASK>>>'),'текст про <<<CURSOR_TASK>>>');
+assert.equal(addressedBody('@bridge\ntarget: codex\nmodel: model-id\nreal task\n@endbridge'),'real task');
+assert.equal(addressedBody('@bridge\nreal task\n@endbridge'),null);
+assert.equal(addressedBody('@bridge\ntarget: codex\nreal task'),null);
 assert.equal(addressedBody('@cursor\nDo X\n@Sol\nDo Y'),null);
 assert.equal(addressedBody('@cursor\n'),null);
 assert.equal(addressedBody('text\n<<<CURSOR_TASK>>>\nОткрой файл\nи правь\n<<<END_CURSOR_TASK>>>\nbye'),'Открой файл\nи правь');
@@ -28,6 +33,23 @@ assert.equal(addressedBody('<<<CURSOR_TASK>>>\nmodel: --invalid\nreal task\n<<<E
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
+{
+ const tracker=new Tracker(pin);
+ const stale='<<<CURSOR_TASK>>>\nнезавершённый блок';
+ const fresh='@bridge\ntarget: codex\nreal task\n@endbridge';
+ tracker.seed(snap([old]));
+ tracker.update(snap([old,row('stale','in_progress',stale)]),1000);
+ const staleDone=row('stale','complete',stale);
+ tracker.update(snap([old,staleDone]),1100);
+ assert.deepEqual(tracker.update(snap([old,staleDone]),1450),[]);
+ assert.equal(tracker.lastNote.reason,'marker_incomplete');
+ tracker.update(snap([old,staleDone,row('new','in_progress',fresh)]),1500);
+ tracker.update(snap([old,staleDone,row('new','complete',fresh)]),1600);
+ assert.deepEqual(tracker.update(snap([old,staleDone,row('new','complete',fresh)]),1950).map(e=>e.response_id),['new']);
+ assert.deepEqual(tracker.update(snap([old,staleDone,row('new','complete',fresh)]),2300),[]);
+ assert.equal(tracker.lastNote.reason,'emitted');
+ assert.equal(tracker.seen.has('stale'),true);
+}
 assert.equal(pinOf('https://chatgpt.com.evil/c/'+pin),null);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin),pin);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com'),pin);

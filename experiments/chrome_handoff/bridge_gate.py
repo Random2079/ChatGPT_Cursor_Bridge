@@ -13,6 +13,7 @@ from cli_dispatcher.auto_transfer import parse_addressed_command
 from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
 from cli_dispatcher.delivery_dedupe import remember, seen
 from cli_dispatcher.gpt_agent_commands import parse_control
+from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, event_result
 
 
 def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
@@ -23,38 +24,59 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     if approved_event_id != event_id:
         return 'exact_event_approval_required'
     revision = automatic_revision()
+    gate_reason = None
     if stopped():
-        return 'source_conflict_or_stop'
-    if status()['mode'] not in ('once', 'on'):
-        return 'one_shot_required'
-    if journal is None:
-        return 'journal_unavailable'
-    if journal.find_blocking_operation():
-        return 'journal_pending_or_uncertain'
+        gate_reason = 'source_conflict_or_stop'
+    elif status()['mode'] not in ('once', 'on'):
+        gate_reason = 'one_shot_required'
+    elif journal is None:
+        gate_reason = 'journal_unavailable'
+    elif journal.find_blocking_operation():
+        gate_reason = 'journal_pending_or_uncertain'
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
         if not row or row['state'] != 'captured':
             return 'duplicate_or_uncertain'
+        if row['pin'] != store.pin:
+            return 'pin_content_or_age_unproven'
+        meta = event_result(row['result'])
+
+        def refuse(outcome, *, reason=None):
+            reason = reason or outcome
+            if reason == 'event_expired' and meta.get('dispatch_reason'):
+                meta.setdefault('expired_at_ms', int(time.time()*1000))
+            elif meta.get('dispatch_reason') != reason:
+                meta['dispatch_reason'] = reason
+                meta.setdefault('dispatch_refusals', []).append(
+                    dict(reason=reason, at_ms=int(time.time()*1000)))
+            serialized = json.dumps(meta, ensure_ascii=False)
+            if serialized != row['result']:
+                db.execute('UPDATE events SET result=? WHERE id=?', (serialized, event_id))
+            return outcome
+
+        if gate_reason:
+            return refuse(gate_reason)
         event = json.loads(row['envelope'])
         if seen(ledger, store.pin, event['response_id']):
-            return 'already_seen_by_other_source'
+            return refuse('already_seen_by_other_source')
         source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
         if (event['chat_id'] != store.pin
                 or not source or source['pin'] != store.pin or source['doc'] != event['document_id']
                 or hashlib.sha256(source['lease'].encode()).hexdigest() != event['lease_hash']
                 or row['digest'] != hashlib.sha256(event['text'].encode('utf-8')).hexdigest()
                 or event.get('complete') is not True
-                or event.get('transition') != 'streaming_to_complete'
-                or abs(time.time() * 1000 - event['native_received_at_ms']) > 15000):
-            return 'pin_content_or_age_unproven'
+                or event.get('transition') != 'streaming_to_complete'):
+            return refuse('pin_content_or_age_unproven', reason='source_or_content_changed')
+        if abs(time.time() * 1000 - event['native_received_at_ms']) > DISPATCH_AGE_MS:
+            return refuse('pin_content_or_age_unproven', reason='event_expired')
         try:
             parsed = parse_addressed_command(event['text'])
             control = parse_control(parsed) if parsed else None
         except ValueError:
-            return 'invalid_command'
+            return refuse('invalid_command')
         if not parsed or not parsed.body:
-            return 'invalid_command'
+            return refuse('invalid_command')
         body, target = parsed.body, parsed.target
         if control is None and target is None and multi_agent is not None and (
                 parsed.model or not multi_agent.is_agents_status_request(body)):
@@ -63,7 +85,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             if target is not None:
                 selected_at = getattr(registry, 'default_selected_at_ms', 0)
                 if selected_at and int(event.get('native_received_at_ms') or 0) < selected_at:
-                    return 'executor_retargeted'
+                    return refuse('executor_retargeted')
                 parsed = replace(parsed, target=target)
         # Targeted route: resolve before default Cursor verify. Unknown target must
         # not fall through to the currently selected chat.
@@ -71,31 +93,34 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         status_only = False
         if control is not None:
             if not callable(on_agent_control):
-                return 'control_unavailable'
+                return refuse('control_unavailable')
         elif multi_agent is not None and target is None and parsed.model is None and multi_agent.is_agents_status_request(body):
             # Local roster request: never deliver to Cursor.
             status_only = True
         elif target is not None:
             if multi_agent is None:
-                return 'unknown_target'
+                return refuse('unknown_target')
             routed = multi_agent.route(parsed, source_id=event['response_id'],
                                        received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding)
             if not routed.get('ok'):
-                return routed.get('result') or 'unknown_target'
+                return refuse(routed.get('result') or 'unknown_target', reason=routed.get('reason'))
+            target = routed.get('alias') or target
         elif parsed.model:
-            return 'model_requires_cli_target'
+            return refuse('model_requires_cli_target')
         elif not cursor.verify():
-            return 'cursor_unverified'
+            return refuse('cursor_unverified', reason=(
+                'recipient_not_selected' if getattr(cursor, 'reason', '') == 'not_selected' else 'cursor_unverified'))
         else:
             # A chat chosen after this command was captured is a different destination.
             bound_at = getattr(cursor, 'bound_at_ms', 0) or 0
             if bound_at and int(event.get('native_received_at_ms') or 0) < int(bound_at):
-                return 'cursor_retargeted'
+                return refuse('cursor_retargeted')
         if not remember(ledger, store.pin, event['response_id']):
-            return 'already_seen_by_other_source'
+            return refuse('already_seen_by_other_source')
+        meta.pop('dispatch_reason', None)
         received_at = int(time.time() * 1000)
         db.execute("UPDATE events SET state='pending',result=? WHERE id=?",
-                   (json.dumps(dict(bridge_received_at_ms=received_at, target=target,
+                   (json.dumps(dict(meta, bridge_received_at_ms=received_at, target=target,
                                     route_task_id=(routed or {}).get('task_id'))), event_id))
     result = 'uncertain'
     reason = ''
@@ -167,9 +192,9 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     finally:
         with store.connect() as db:
             db.execute("UPDATE events SET state=?,result=? WHERE id=? AND state='pending'",
-                       (result, json.dumps(dict(result=result, bridge_received_at_ms=received_at,
+                       (result, json.dumps(dict(meta, result=result, bridge_received_at_ms=received_at,
                             delivery_returned_at_ms=int(time.time() * 1000),
-                            reason=reason, target=target,
+                            reason=reason or (result if result not in ('sent', 'pending') else ''), target=target,
                             route_task_id=(routed or {}).get('task_id'),
                             roster_chars=len(roster) if roster else 0, **execution),
                         ensure_ascii=False), event_id))

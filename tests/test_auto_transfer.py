@@ -87,6 +87,8 @@ def test_cursor_task_block_extracts_only_inner_content():
 @pytest.mark.parametrize('text', [
     'Обычный разговор без блока.',
     'Просто упомянул END_CURSOR_TASK в тексте? Нет.',
+    'В документации упомянут <<<CURSOR_TASK>>>.',
+    'Описание <<<CURSOR_TASK>>> пример <<<END_CURSOR_TASK>>> в строке.',
 ])
 def test_conversation_without_block_is_not_a_command(text):
     assert addressed_command(text) is None
@@ -94,7 +96,7 @@ def test_conversation_without_block_is_not_a_command(text):
 
 @pytest.mark.parametrize('text', [
     '<<<CURSOR_TASK>>>\nНезакрытый блок',                                   # unclosed
-    'конец без начала <<<END_CURSOR_TASK>>>',                               # no start
+    'конец без начала\n<<<END_CURSOR_TASK>>>',                             # no start
     '<<<CURSOR_TASK>>>\n\n   \n<<<END_CURSOR_TASK>>>',                      # empty
     '<<<CURSOR_TASK>>>a<<<CURSOR_TASK>>>b<<<END_CURSOR_TASK>>>',            # nested/duplicate start
     '<<<CURSOR_TASK>>>a<<<END_CURSOR_TASK>>>b<<<CURSOR_TASK>>>c<<<END_CURSOR_TASK>>>',  # two blocks
@@ -117,6 +119,25 @@ def test_cursor_task_target_stripped_from_body():
     assert parsed.target == 'alpha'
     assert parsed.body == 'Сделай файл'
     assert addressed_command(text) == 'Сделай файл'
+
+
+def test_bridge_command_parity_and_legacy_mentions():
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+    from experiments.chrome_handoff.native_store import _command_text_ok
+
+    valid = '@bridge\r\ntarget: codex\r\nmodel: model-id\r\nЗадание с упоминанием <<<CURSOR_TASK>>>.\r\n@endbridge'
+    parsed = parse_addressed_command(valid)
+    assert (parsed.target, parsed.model, parsed.body) == ('codex', 'model-id', 'Задание с упоминанием <<<CURSOR_TASK>>>.')
+    assert _command_text_ok(valid)
+    with pytest.raises(ValueError):
+        addressed_command(valid)  # A body-only transport must not discard the recipient.
+    for malformed in (valid.replace('@endbridge', ''), valid.replace('target: codex', 'codex'),
+                      valid+'\nextra', valid.replace('model: model-id', 'model: model-id\n@bridge')):
+        with pytest.raises(ValueError):
+            parse_addressed_command(malformed)
+        assert not _command_text_ok(malformed)
+    legacy = '@cursor\nУпоминание <<<CURSOR_TASK>>> не отделено строкой.'
+    assert parse_addressed_command(legacy).body.startswith('Упоминание') and _command_text_ok(legacy)
 
 
 @pytest.mark.parametrize('role,complete',[('user',True),('assistant',False)])

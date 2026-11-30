@@ -237,8 +237,8 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         stabilizing_wait:'жду стабильности текста 300 мс',
         no_streaming_seen:'ответ не прошёл стриминг на глазах расширения (старый или подгруженный из истории)',
         is_baseline_anchor:'это последнее сообщение на момент старта наблюдения — не новая команда',
-        marker_missing:'нет маркера @cursor / <<<CURSOR_TASK>>>',
-        marker_incomplete:'блок <<<CURSOR_TASK>>> ещё без <<<END_CURSOR_TASK>>>',
+        marker_missing:'нет оформленной команды Bridge',
+        marker_incomplete:'команда ещё без завершающей строки',
         anchor_unset:'базовая точка наблюдения не задана',
         snapshot_unproven:'снимок DOM не подтверждён',
         emitted:'команда распознана и передана в Bridge'
@@ -270,7 +270,13 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     await chrome.storage.session.set({[key]:sha});
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
       ...event,sha256:sha,detected_at_ms:Date.now()});
-    await setStatus(result.ok?'Получено Bridge · офлайн-архив, Send выключен':'Отказ: '+result.error);
+    const reasons={
+      experimental_inbox_full:'входящая очередь заполнена свежими командами',
+      pending_or_uncertain:'предыдущая команда ещё выполняется или требует проверки',
+      duplicate_response_id:'эта команда уже записана'
+    };
+    await setStatus(result.ok?'Команда записана · статус отправки в пульте Bridge':
+      'Отказ · '+(reasons[result.error]||result.error));
     return result;
   };
   enqueue(work).finally(()=>{if(switching) returnPaused--;}).then(reply,error=>{

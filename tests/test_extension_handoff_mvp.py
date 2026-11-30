@@ -61,6 +61,88 @@ def test_capture_deduplicates_across_restart_and_invalidates_old_document(tmp_pa
         restarted.receive(dict(event,response_id='new'))
 
 
+def test_full_inbox_archives_terminal_and_expired_on_rebind_preserving_identity(tmp_path):
+    from experiments.chrome_handoff.native_host import rebind
+
+    store, event = inbox(tmp_path)
+    first = store.receive(event)['event_id']
+    old = dict(event, native_received_at_ms=int(time.time()*1000)-16000)
+    old.pop('lease')
+    with store.connect() as db:
+        db.execute("UPDATE events SET state='sent' WHERE id=?", (first,))
+        for index in range(2, 129):
+            db.execute("INSERT INTO events VALUES (?, ?, ?, 'digest', ?, ?, '')",
+                       (index,PIN,f'historical-{index}',json.dumps(old),
+                        'captured' if index in (2,128) else 'sent'))
+        fresh = dict(old, native_received_at_ms=int(time.time()*1000))
+        db.execute("UPDATE events SET envelope=? WHERE id=128",(json.dumps(fresh),))
+    config = dict(pin=PIN, inbox=str(store.path), extension_id=EXTENSION)
+    cfg = tmp_path/'config.json'
+    cfg.write_text(json.dumps(config), encoding='utf-8')
+    new_pin = '6234ed68-afb0-4633-9ae5-9ca0f7dc6370'
+    rebind(config,cfg,store,dict(kind='rebind',chat_id=new_pin))
+    new = NativeStore(store.path,new_pin)
+    doc = dict(chat_id=new_pin, document_id='new-doc')
+    lease = new.receive(dict(doc,kind='hello'))['lease']
+    fresh_event = dict(event, **doc)
+    assert new.receive(dict(fresh_event, lease=lease))['event_id'] == 129
+    original_lease = store.receive(dict(kind='hello',chat_id=PIN,document_id='doc-a'))['lease']
+    with pytest.raises(ValueError,match='duplicate_response_id'):
+        store.receive(dict(event,lease=original_lease))
+    with new.connect() as db:
+        assert [r['id'] for r in db.execute('SELECT id FROM events ORDER BY id')] == [128,129]
+        assert db.execute('SELECT count(*) FROM events_archive').fetchone()[0]==127
+        assert db.execute('SELECT state FROM events_archive WHERE id=2').fetchone()[0]=='expired'
+
+
+def test_archive_keeps_fresh_and_unresolved_rows(tmp_path):
+    store,event = inbox(tmp_path)
+    first = store.receive(event)['event_id']
+    with store.connect() as db:
+        db.execute("UPDATE events SET state='pending' WHERE id=?", (first,))
+        store.archive_events(db, int(time.time()*1000)+100000)
+        assert db.execute('SELECT state FROM events WHERE id=?',(first,)).fetchone()[0]=='pending'
+
+
+def test_archives_automatically_on_capture_and_never_evicts_fresh_commands(tmp_path):
+    store,event = inbox(tmp_path)
+    first=store.receive(event)['event_id']
+    with store.connect() as db:
+        saved=db.execute('SELECT envelope FROM events WHERE id=?',(first,)).fetchone()[0]
+        db.executemany("INSERT INTO events VALUES (?, ?, ?, 'digest', ?, 'captured', '')",
+                       [(index,PIN,f'fresh-{index}',saved) for index in range(2,129)])
+    with pytest.raises(ValueError,match='experimental_inbox_full'):
+        store.receive(dict(event,response_id='new-event'))
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM events_archive').fetchone()[0]==0
+        db.execute("UPDATE events SET state='sent' WHERE id=?",(first,))
+    assert store.receive(dict(event,response_id='new-event'))['event_id']==129
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM events').fetchone()[0]==128
+        assert db.execute('SELECT state FROM events_archive WHERE id=?',(first,)).fetchone()[0]=='sent'
+
+
+@pytest.mark.parametrize('collision,expected', [(False,'sent'),(True,'ambiguous_target')])
+def test_bridge_routes_only_to_a_unique_explicit_target(tmp_path, collision, expected):
+    from cli_dispatcher.multi_agent import MultiAgentHub
+
+    delivered=[]
+    hub=MultiAgentHub(tmp_path/'agents',probe_executor=lambda _: {'available':True},
+                      deliver=lambda task: delivered.append(task.alias) or {'status':'sent'})
+    for alias in (['Codex','Other','CODEX'] if collision else ['Codex','Other']):
+        hub.register(alias=alias,repo=str(tmp_path),executor='codex')
+    hub.registry.set_default('Other')
+    store,event=inbox(tmp_path)
+    text='@bridge\ntarget: codex\nOnly offline test\n@endbridge'
+    event.update(text=text,sha256=hashlib.sha256(text.encode()).hexdigest())
+    event_id=store.receive(event)['event_id']
+    arm_once()
+    p=pair()
+    assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
+                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)==expected
+    assert delivered==([] if collision else ['Codex'])
+
+
 @pytest.mark.parametrize('explicit,expected', [('', 'Codex'), ('Other', 'Other')])
 def test_selected_default_and_explicit_target_route_without_cursor(tmp_path, explicit, expected):
     from cli_dispatcher.multi_agent import MultiAgentHub

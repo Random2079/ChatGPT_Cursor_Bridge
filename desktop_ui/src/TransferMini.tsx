@@ -72,6 +72,35 @@ const GPT_RETURN_LABEL:Record<string,string>={
  not_attempted:'Возврат не отправлен',
  local:'Результат сохранён в Bridge',not_queued:'Возврат в GPT не ставился в очередь',
 };
+const INBOX_ISSUE_LABEL:Record<string,string>={
+ recipient_not_selected:'выберите исполнителя или укажите target в новой команде',
+ cursor_unverified:'выбранный чат Cursor не подтверждён',
+ unknown_target:'исполнитель не зарегистрирован',
+ ambiguous_target:'имя подходит нескольким исполнителям',
+ agent_stopped:'выбранный исполнитель остановлен',
+ global_stop:'действует STOP',
+ stopped:'передача остановлена',
+ disarmed:'разрешение на отправку снято',
+ control_unavailable:'управляющая команда недоступна',
+ registry_chat_mismatch:'рабочий чат исполнителя изменился',
+ model_not_supported:'этот исполнитель не принимает выбор модели',
+ model_unavailable:'модель недоступна в каталоге исполнителя',
+ model_catalog_unavailable:'каталог моделей исполнителя недоступен',
+ unavailable:'выбранный исполнитель недоступен',
+ error:'ошибка при обработке команды',
+ refused:'команда отклонена',
+ event_expired:'истёк срок отправки',
+ source_or_content_changed:'чат, документ или точный текст команды не подтверждены',
+ one_shot_required:'автоотправка выключена',
+ source_conflict_or_stop:'действует STOP',
+ journal_pending_or_uncertain:'предыдущая передача требует проверки',
+ journal_unavailable:'журнал передачи недоступен',
+ invalid_command:'проверьте формат команды',
+ executor_retargeted:'исполнитель изменился после захвата',
+ cursor_retargeted:'чат Cursor изменился после захвата',
+ already_seen_by_other_source:'эта команда уже учтена',
+ model_requires_cli_target:'для выбора модели укажите CLI-исполнителя',
+};
 
 function statusClass(status:string){
  if(status==='available')return 'ok';
@@ -329,6 +358,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  );
  // Desktop CDP / IDE catalog — connections + diagnostics only.
  const cursorOk=data?.automatic_cursor?.reason==='same_chat'||data?.automatic_cursor?.available===true;
+ const inboxIssue=data?.extension?.last_issue;
  const desktopCdpRaw=String(data?.automatic_cursor?.status||data?.automatic_cursor?.detail||data?.cursor_recovery?.message||'не проверен');
  const desktopCdpState=cursorOk?'доступен':desktopCdpRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
  const desktopCdpDetail=String(data?.cursor_recovery?.message||data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||desktopCdpRaw);
@@ -439,7 +469,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </div>
   </section>}
 
-  {(hardError||feedback)&&<div className="mini-notices" onPointerDown={stopProp}>
+  {(hardError||feedback||(page==='home'&&inboxIssue))&&<div className="mini-notices" onPointerDown={stopProp}>
+   {page==='home'&&inboxIssue&&<p role="status">Команда №{inboxIssue.id} · {INBOX_ISSUE_LABEL[inboxIssue.reason]||`не выполнена (${inboxIssue.reason})`}</p>}
    {hardError&&<p role="alert">{hardError}</p>}
    {feedback&&<p role="status">{feedback}</p>}
    <PendingAction action={pendingAction}/>

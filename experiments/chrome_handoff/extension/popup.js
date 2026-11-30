@@ -13,7 +13,7 @@ document.getElementById('stop').onclick=async()=>{
 const labels={streaming:'генерация (стриминг виден)',state_pending:'ответ ещё не complete',
   stabilizing:'текст меняется',stabilizing_wait:'жду стабильности 300мс',
   no_streaming_seen:'без стриминга (старый/из истории)',is_baseline_anchor:'базовое сообщение, не команда',
-  marker_missing:'нет маркера @cursor в 1-й строке',marker_incomplete:'блок CURSOR_TASK ещё без END',anchor_unset:'базовая точка не задана',
+  marker_missing:'нет оформленной команды Bridge',marker_incomplete:'команда ещё без завершающей строки',anchor_unset:'базовая точка не задана',
   snapshot_unproven:'DOM не подтверждён',emitted:'распознано → передано в Bridge',
   conversation_surface_ambiguous:'несколько лент выбранного чата',
   conversation_surface_missing:'лента выбранного чата не на экране'};
