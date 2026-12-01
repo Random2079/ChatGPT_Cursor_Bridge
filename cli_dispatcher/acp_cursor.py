@@ -2,12 +2,13 @@
 
 session/load success here only means this process accepted the reply.
 It is not proof that the real Cursor CLI restored a chat after restart.
-Tools are rejected by default. Explicit development turns can ask the owner.
+Tools are rejected by default. Development turns can approve literal reads or ask the owner.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +25,21 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
 ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
 DEFAULT_ACP_BUDGET_S = 1800
+
+# Accept a small literal PowerShell grammar. Unknown syntax uses the existing
+# owner approval flow. In particular, output redirection and script blocks
+# must never be treated as arguments of an otherwise safe command.
+_PS_WORD = re.compile(r"""(?:'[\w. ,/\\:-]*'|"[\w. ,/\\:-]*"|[\w.,/\\:-]+)""")
+_PS_PROPERTIES = re.compile(r"\w+(?:,\w+)*")
+_PS_READ_OPTIONS = {
+    'get-childitem': {'path': 'path', 'literalpath': 'path',
+                      'file': None, 'directory': None, 'name': None, 'force': None},
+    'get-item': {'path': 'path', 'literalpath': 'path', 'force': None},
+    'select-object': {'property': 'properties', 'first': 'count', 'last': 'count',
+                      'skip': 'count', 'unique': None},
+    'format-table': {'property': 'properties', 'autosize': None, 'wrap': None, 'hidetableheaders': None},
+    'write-output': {'inputobject': 'text', 'noenumerate': None},
+}
 
 
 class AcpError(RuntimeError):
@@ -152,6 +168,54 @@ class AcpActiveClock:
                     self._paused += self._now() - self._started
 
 
+def _literal_read(segment, root, base):
+    # Token matches have to cover the full segment with whitespace boundaries.
+    # Adjacent quoted/unquoted pieces are PowerShell expressions, not literals here.
+    words = [match.group() for match in _PS_WORD.finditer(segment)]
+    if not words or not re.fullmatch(r'\s+'.join(map(re.escape, words)), segment.strip()):
+        return False
+    name = words.pop(0).lower()
+    options = _PS_READ_OPTIONS.get(name)
+    if options is None:
+        return False
+    position = ('path' if name in ('get-childitem', 'get-item') else
+                'text' if name == 'write-output' else 'properties')
+    expected = None
+    used = set()
+    for word in words:
+        if word.startswith('-'):
+            option = word[1:].lower()
+            if expected or option not in options or word.lower() in used:
+                return False
+            used.add(word.lower())
+            expected = options[option]
+            continue
+        kind = expected or position
+        value = word[1:-1] if word[0] in ('"', "'") else word
+        if kind in used and kind in ('path', 'properties'):
+            return False
+        if kind == 'path':
+            # Exclude non-filesystem providers, UNC/device paths and ADS.
+            path = Path(value)
+            if (not value or value.startswith(('\\', '/')) or path.is_reserved()
+                    or (':' in value and not (path.is_absolute() and
+                                             re.fullmatch(r'[A-Za-z]:', path.drive) and
+                                             value.count(':') == 1))):
+                return False
+            if any(part.endswith(' ') or (part.endswith('.') and part != '..')
+                   for part in path.parts[1 if path.anchor else 0:]):
+                return False
+            if not (base / path).resolve().is_relative_to(root):
+                return False
+        elif kind == 'properties' and not _PS_PROPERTIES.fullmatch(value):
+            return False
+        elif kind == 'count' and not re.fullmatch(r'[0-9]+', value):
+            return False
+        used.add(kind)
+        expected = None
+    return expected is None
+
+
 class AcpPermissionRequests:
     """Process-local, one response per owner-visible request."""
 
@@ -161,6 +225,8 @@ class AcpPermissionRequests:
         self._notify = notify
 
     def wait(self, task_id, workspace, tool, should_stop, *, clock=None):
+        if should_stop():
+            return None
         request_id = uuid.uuid4().hex
         display = json.dumps(tool, ensure_ascii=True, indent=2)
         # Refuse an oversize or opaque tool request rather than approving a truncated one.
@@ -168,6 +234,8 @@ class AcpPermissionRequests:
             return False
         if not self._within_workspace(workspace, tool):
             return False
+        if self._automatic_read(workspace, tool):
+            return True
         event, choice = threading.Event(), []
         if should_stop():
             return None
@@ -190,6 +258,33 @@ class AcpPermissionRequests:
                     self._waiting.pop(request_id, None)
 
     @staticmethod
+    def _automatic_read(workspace, tool):
+        raw = tool.get('rawInput')
+        if tool.get('kind') != 'execute' or not isinstance(raw, dict):
+            return False
+        # A command string is authoritative only without alternate execution
+        # fields, such as a script, shell override or environment.
+        if raw.keys() - {'command', 'cwd', 'workdir', 'working_directory',
+                         'description', 'timeout', 'timeout_ms', 'timeoutMs', 'block_until_ms'}:
+            return False
+        command = raw.get('command')
+        if not isinstance(command, str) or not command.strip():
+            return False
+        if not AcpPermissionRequests._within_workspace(workspace, tool):
+            return False
+        try:
+            root = Path(workspace).resolve()
+            directories = [raw[key] for key in ('cwd', 'workdir', 'working_directory') if key in raw]
+            bases = {(root / directory).resolve() for directory in directories} or {root}
+            if len(bases) != 1:
+                return False
+            base = bases.pop()
+            return all(_literal_read(segment, root, base)
+                       for segment in re.split(r'&&|\|\||[|;\n]', command.strip().replace('\r\n', '\n')))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    @staticmethod
     def _within_workspace(workspace, tool):
         locations = tool.get('locations') or []
         if not isinstance(locations, list) or any(not isinstance(row, dict) for row in locations):
@@ -197,13 +292,13 @@ class AcpPermissionRequests:
         paths = [entry.get('path') for entry in locations]
         raw = tool.get('rawInput')
         if isinstance(raw, dict):
-            paths.extend(raw[key] for key in ('path', 'file_path', 'target_file', 'cwd', 'workdir')
+            paths.extend(raw[key] for key in ('path', 'file_path', 'target_file', 'cwd', 'workdir', 'working_directory')
                          if key in raw)
         try:
             root = Path(workspace).resolve()
             return all(isinstance(path, str) and path and (root / path).resolve().is_relative_to(root)
                        for path in paths)
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             return False
 
     def view(self):

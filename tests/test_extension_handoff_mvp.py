@@ -61,6 +61,44 @@ def test_capture_deduplicates_across_restart_and_invalidates_old_document(tmp_pa
         restarted.receive(dict(event,response_id='new'))
 
 
+def test_stopped_cursor_acp_event_cannot_restart(tmp_path):
+    from cli_dispatcher.multi_agent import MultiAgentHub
+
+    delivered = []
+
+    def cancelled(task):
+        delivered.append(task.task_id)
+        stop()
+        return {'status': 'stopped'}
+
+    agent_root = tmp_path / 'agents'
+    hub = MultiAgentHub(agent_root, deliver=cancelled, probe_executor=lambda _: {'available': True})
+    session = '96504aa4-82e7-4df1-9385-b10acd01917d'
+    hub.register(alias='CursorCLI', chat_id=session, repo=str(tmp_path), executor='cursor_cli', bound_at_ms=1)
+    store, event = inbox(tmp_path)
+    text = ('<<<CURSOR_TASK>>>\ntarget: CursorCLI\nmode: Agent\n'
+            f'session: {session}\nOffline cancellation test\n<<<END_CURSOR_TASK>>>')
+    event.update(text=text, sha256=hashlib.sha256(text.encode()).hexdigest())
+    event_id = store.receive(event)['event_id']
+    options = dict(journal=pair().journal, ledger=tmp_path / 'seen.json', owner_live_go=True,
+                   approved_event_id=event_id, gpt_binding='test-binding')
+    arm_once()
+    assert dispatch_once(store, event_id, object(), multi_agent=hub, **options) == 'pending'
+    deadline = time.monotonic() + 5
+    reports = hub.drain_completions()
+    while not reports and time.monotonic() < deadline:
+        time.sleep(0.01)
+        reports = hub.drain_completions()
+    assert [report['result'] for report in reports] == ['stopped']
+    assert len(delivered) == 1
+    reset_process_state()
+    arm_once()
+    restarted = MultiAgentHub(agent_root, deliver=lambda _: pytest.fail('cancelled task relaunched'))
+    assert dispatch_once(NativeStore(store.path, PIN), event_id, object(), multi_agent=restarted,
+                         **options) == 'duplicate_or_uncertain'
+    assert restarted.process_ready() == []
+
+
 def test_full_inbox_archives_terminal_and_expired_on_rebind_preserving_identity(tmp_path):
     from experiments.chrome_handoff.native_host import rebind
 

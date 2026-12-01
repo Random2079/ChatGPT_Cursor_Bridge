@@ -111,7 +111,9 @@ def test_acp_budget_is_snapshotted_and_survives_stop_and_restart(tmp_path):
     with pytest.raises(ValueError):
         hub.set_cursor_acp_budget(15)
     hub.stop_all()
-    assert MultiAgentHub(tmp_path).registry.cursor_acp_budget_s == 600
+    restarted = MultiAgentHub(tmp_path, deliver=lambda _: pytest.fail('cancelled task relaunched'))
+    assert restarted.registry.cursor_acp_budget_s == 600
+    assert restarted.process_ready() == []
 
 
 def test_acp_model_memory_uses_only_a_confirmed_turn_in_this_session(tmp_path):

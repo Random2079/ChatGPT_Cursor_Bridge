@@ -88,6 +88,15 @@ def permission(number, tool):
     assert reply['id'] == number
     return reply['result']['outcome']['optionId']
 
+if mode == 'read':
+    assert permission(210, {'kind': 'execute', 'rawInput': {
+        'command': "Get-ChildItem -Path '.' | Select-Object Name,Length | Format-Table -AutoSize; Get-Item .; Write-Output 'done'",
+        'cwd': str(Path.cwd())}}) == 'allow'
+    send(method='session/update', params={'sessionId': session, 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'read approved'}}})
+    respond({'stopReason': 'end_turn'})
+    sys.exit(0)
+
 assert permission(201, {'kind': 'edit', 'rawInput': {'path': 'allowed.txt'}}) == 'allow'
 Path('allowed.txt').write_text('approved')
 cmd = ['cmd.exe', '/d', '/c', 'echo ACP_SHELL_OK'] if os.name == 'nt' else ['sh', '-c', 'echo ACP_SHELL_OK']
@@ -182,6 +191,73 @@ def test_stop_closes_pending_permission_without_writing(run_acp, tmp_path):
         finally:
             auth.stop()
     assert not (tmp_path / 'allowed.txt').exists()
+
+
+def test_safe_composite_read_is_allowed_without_owner(run_acp):
+    broker, run = run_acp
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(run, 'read')
+        try:
+            while not result.done():
+                assert broker.view() == []
+                time.sleep(0.01)
+            outcome = result.result()
+            assert (outcome['status'], outcome['text']) == ('sent', 'read approved')
+            assert outcome['acp_diagnostics']['prompt']['permission_count'] == 1
+        finally:
+            auth.stop()
+
+
+@pytest.mark.parametrize(('command', 'allowed'), [
+    ('Get-ChildItem . | Select-Object -First 5 -Property Name,Length | Format-Table', True),
+    ("Get-Item -LiteralPath 'file with spaces.txt'; Write-Output 'done'", True),
+    ('Get-Item .\nGet-ChildItem -File', True),
+    ('Get-Item . && Write-Output done', True),
+    ('Get-Item .; Remove-Item file.txt', False),
+    ('Get-Item . | ForEach-Object { Remove-Item file.txt }', False),
+    ('Write-Output "$(Remove-Item file.txt)"', False),
+    ('Write-Output "ok" > file.txt', False),
+    ('Get-Item ../outside.txt', False),
+    ("Get-Item '.. /outside.txt'", False),
+    ('Get-Item Env:PATH', False),
+    ('Get-Item \\\\server\\share', False),
+    ('Get-Item file.txt:alternate', False),
+    ('Get-Item -Path . -Stream *', False),
+    ('Get-ChildItem -FollowSymlink', False),
+    ('Get-Item . | Select-Object -Property @{n="x";e={Get-Process}}', False),
+    ('Get-Item . | Format-Table -GroupBy { Get-Process }', False),
+    ('Get-Item .; & ([ScriptBlock]::Create("Get-Process"))', False),
+    ('Write-Output ok`\nRemove-Item file.txt', False),
+    ('powershell -Command "Get-Item ."', False),
+])
+def test_power_shell_read_policy_is_conservative(tmp_path, command, allowed):
+    tool = {'kind': 'execute', 'rawInput': {'command': command, 'cwd': str(tmp_path)}}
+    assert acp_cursor.AcpPermissionRequests._automatic_read(tmp_path, tool) is allowed
+
+
+def test_stopped_read_is_not_authorized(tmp_path):
+    broker = acp_cursor.AcpPermissionRequests()
+    tool = {'kind': 'execute', 'rawInput': {'command': 'Get-Item .', 'cwd': str(tmp_path)}}
+    assert broker.wait('test', tmp_path, tool, lambda: True) is None
+    assert broker.view() == []
+
+
+@pytest.mark.parametrize('extra', [
+    {'working_directory': '..'},
+    {'cwd': '.', 'workdir': 'other'},
+    {'script': 'Remove-Item data.txt'},
+    {'shell': 'cmd.exe'},
+])
+def test_read_requests_with_unverified_execution_context_stay_manual(tmp_path, extra):
+    tool = {'kind': 'execute', 'rawInput': {'command': 'Get-Item .', **extra}}
+    assert not acp_cursor.AcpPermissionRequests._automatic_read(tmp_path, tool)
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Drive-qualified Windows paths')
+def test_absolute_read_path_must_stay_inside_project(tmp_path):
+    for path, allowed in ((tmp_path / 'file.txt', True), (tmp_path.parent / 'file.txt', False)):
+        tool = {'kind': 'execute', 'rawInput': {'command': f"Get-Item -LiteralPath '{path}'"}}
+        assert acp_cursor.AcpPermissionRequests._automatic_read(tmp_path, tool) is allowed
 
 
 def test_resume_failure_does_not_create_replacement(run_acp, tmp_path):
