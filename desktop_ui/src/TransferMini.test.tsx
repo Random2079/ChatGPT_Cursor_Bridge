@@ -186,6 +186,54 @@ test('manual send uses the selected agent and clears only an accepted draft',asy
  expect(call.mock.calls.some(([method])=>method.startsWith('arm_'))).toBe(false);
 });
 
+test('manual CursorCLI leaves the saved mode to the backend and supports explicit Ask',async()=>{
+ const call=vi.fn(async()=>({...state(),multi_agents:{agents:[{alias:'CursorCLI',executor:'cursor_cli',
+  cursor_mode:'agent',cursor_model:'auto'}]}}));
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ const form=within(screen.getByRole('region',{name:'Ручная отправка'}));
+ fireEvent.change(form.getByLabelText('Исполнитель'),{target:{value:'CursorCLI'}});
+ const mode=form.getByLabelText('Режим CursorCLI') as HTMLSelectElement;
+ expect(mode.value).toBe('agent');
+ fireEvent.change(form.getByLabelText('Задание'),{target:{value:'Default run'}});
+ fireEvent.click(form.getByRole('button',{name:'Отправить'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('send_manual_agent_task','CursorCLI','Default run'));
+ await waitFor(()=>expect((form.getByLabelText('Задание') as HTMLTextAreaElement).value).toBe(''));
+ fireEvent.change(mode,{target:{value:'ask'}});
+ fireEvent.change(form.getByLabelText('Задание'),{target:{value:'Read only'}});
+ fireEvent.click(form.getByRole('button',{name:'Отправить'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('send_manual_agent_task','CursorCLI','Read only','ask'));
+});
+
+test('CursorCLI card saves the mode and model for automatic tasks',async()=>{
+ const cursor={alias:'CursorCLI',executor:'cursor_cli',cursor_mode:'ask',cursor_model:''};
+ const view=()=>({...state(),multi_agents:{agents:[{...cursor}]}});
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='cursor_cli_preference_models')return {ask:['auto'],agent:['fixture[fast]','other[]'],
+   names:{'fixture[fast]':'Быстрая модель'}};
+  if(method==='set_cursor_cli_preferences'){
+   cursor.cursor_mode=args[1];cursor.cursor_model=args[2];
+  }
+  return view();
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ fireEvent.click(screen.getByRole('button',{name:'Меню CursorCLI'}));
+ fireEvent.click(screen.getByRole('menuitem',{name:'Настройки автозаданий'}));
+ const form=within(screen.getByRole('region',{name:'Настройки автозаданий CursorCLI'}));
+ fireEvent.change(form.getByLabelText('Режим по умолчанию'),{target:{value:'agent'}});
+ expect((form.getByLabelText('Модель по умолчанию') as HTMLInputElement).value).toBe('auto');
+ fireEvent.focus(form.getByLabelText('Модель по умолчанию'));
+ fireEvent.change(form.getByLabelText('Модель по умолчанию'),{target:{value:'быстрая'}});
+ const match=await form.findByRole('button',{name:/Быстрая модель/});
+ expect(form.queryByRole('button',{name:'other[]'})).toBeNull();
+ fireEvent.click(match);
+ fireEvent.click(form.getByRole('button',{name:'Сохранить'}));
+ expect(await screen.findByText('Agent · fixture[fast]')).toBeTruthy();
+ expect(call).toHaveBeenCalledWith('set_cursor_cli_preferences','CursorCLI','agent','fixture[fast]');
+ expect(call.mock.calls.some(([method])=>method.startsWith('send_')||method.startsWith('arm_'))).toBe(false);
+});
+
 test('shows live Codex separately and selects the default without hiding Cursor failure',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
@@ -368,25 +416,17 @@ test('default cursor chat controls live in settings connections',async()=>{
  await waitFor(()=>expect(call).toHaveBeenCalledWith('list_automatic_cursor_chats'));
 });
 
-test('settings can list and select a GPT chat rebind without auto-connecting',async()=>{
- const pin='6ad9065a-8d94-83ed-82dd-f713b472d8df';
- const call=vi.fn(async(method:string,...args:any[])=>{
-  if(method==='list_multi_agent_history')return {alias:null,items:[]};
-  if(method==='get_transfer_window_state')return {...state(),extension:{recording:false,pin_match:false,pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8'}};
-  if(method==='propose_gpt_chat_rebind')return {current_pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',chats:[{pin,target_id:'T1',title:'Dispatcher setup readiness',key:'gpt:'+pin+':T1',availability:'open',selectable:true,source:'open',status:'Открыт'}],instruction:'Наблюдать'};
-  if(method==='confirm_gpt_chat_rebind')return {pin,target_id:'T1',detail:'Pin обновлён — нажмите «Наблюдать»'};
+test('settings directs GPT chat selection to the extension',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_transfer_window_state')return {...state(),extension:{recording:true,pin_match:true,pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8'}};
   return {};
  });
  render(<TransferMini call={call}/>);
- expect(screen.queryByLabelText('Открытые GPT-чаты')).toBeNull();
  fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
  fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
- await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Показать GPT-чаты'}));});
- await waitFor(()=>expect(call).toHaveBeenCalledWith('propose_gpt_chat_rebind'));
- const pick=await screen.findByRole('button',{name:/Dispatcher setup readiness/});
- await act(async()=>{fireEvent.click(pick);});
- await waitFor(()=>expect(call.mock.calls.some(c=>c[0]==='confirm_gpt_chat_rebind'&&c[1]===pin&&c[2]==='T1')).toBe(true));
- expect(call.mock.calls.some(c=>String(c[0]).startsWith('start_')||c[0]==='auto_connect_auto_transfer_chats')).toBe(false);
+ expect(screen.getByText(/Подключить этот чат/)).toBeTruthy();
+ expect(screen.queryByRole('button',{name:'Показать GPT-чаты'})).toBeNull();
+ expect(screen.getByText(/6afdc505/)).toBeTruthy();
 });
 
 test('missing default chat refresh stays in settings',async()=>{
@@ -487,6 +527,52 @@ test('Codex executor registers through ChatGPT CLI without Cursor chat',async()=
  expect(screen.queryByLabelText('Cursor-чат для агента')).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'Сохранить'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('register_codex_agent','Codex','C:\\Dev\\DS\\ChatGPT_Cursor_Bridge','Codex','Codex'));
+});
+
+test('Cursor IDE add-form explains empty chat list from Desktop CDP diagnosis',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  return method==='get_transfer_window_state'?{
+   ...state(),
+   automatic_cursor_chats:[],
+   automatic_cursor:{status:'Desktop CDP не поддержан',available:false,reason:'desktop_cdp_unsupported',detail:'CDP down'},
+   cursor_recovery:{
+    state:'desktop_cdp_unsupported',
+    action:null,
+    message:'Процесс запущен без рабочего Desktop CDP (:9226). Рабочая альтернатива — CursorCLI/ACP.',
+   },
+  }:{};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ fireEvent.click(screen.getByRole('button',{name:'+ Добавить исполнителя'}));
+ fireEvent.click(screen.getByRole('button',{name:'Cursor IDE'}));
+ const note=await screen.findByRole('note');
+ expect(note.textContent||'').toMatch(/Desktop CDP/);
+ expect(note.textContent||'').toMatch(/CursorCLI/);
+ expect(screen.getByLabelText('Cursor-чат для агента').querySelectorAll('option')).toHaveLength(1);
+ expect(screen.queryByRole('button',{name:'Восстановить подключения'})).toBeNull();
+});
+
+test('CursorCLI adds a named ACP agent from a folder without any IDE chat',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='get_transfer_window_state')return state();
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='cursor_cli_preference_models')return {agent:['auto','fast[]']};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
+ fireEvent.click(screen.getByRole('button',{name:'+ Добавить исполнителя'}));
+ fireEvent.click(screen.getByRole('button',{name:'CursorCLI'}));
+ fireEvent.change(screen.getByLabelText('Alias агента'),{target:{value:'Portfolio'}});
+ fireEvent.change(screen.getByLabelText('Путь репозитория агента'),{target:{value:'C:/Dev/Portfolio'}});
+ fireEvent.change(screen.getByLabelText('Режим CursorCLI'),{target:{value:'agent'}});
+ fireEvent.change(screen.getByLabelText('Модель CursorCLI'),{target:{value:'fast[]'}});
+ expect(screen.queryByLabelText('Cursor-чат для агента')).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Сохранить'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith(
+  'register_cursor_cli_agent','Portfolio','C:/Dev/Portfolio','fast[]','agent'));
 });
 
 test('history requires confirmation to close the exact uncertain incoming event',async()=>{
@@ -721,73 +807,4 @@ test.each([280,338,400])('home at %spx keeps controls without horizontal overflo
  expect(screen.getByRole('button',{name:'Настройки'})).toBeTruthy();
  expect(container.querySelector('.mini-matrix')).toBeTruthy();
  expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
-});
-
-test('manual CursorCLI leaves the saved mode to the backend and supports explicit Ask',async()=>{
- const call=vi.fn(async()=>({...state(),multi_agents:{agents:[{alias:'CursorCLI',executor:'cursor_cli',
-  cursor_mode:'agent',cursor_model:'auto'}]}}));
- render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
- const form=within(screen.getByRole('region',{name:'Ручная отправка'}));
- fireEvent.change(form.getByLabelText('Исполнитель'),{target:{value:'CursorCLI'}});
- const mode=form.getByLabelText('Режим CursorCLI') as HTMLSelectElement;
- expect(mode.value).toBe('agent');
- fireEvent.change(form.getByLabelText('Задание'),{target:{value:'Default run'}});
- fireEvent.click(form.getByRole('button',{name:'Отправить'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('send_manual_agent_task','CursorCLI','Default run'));
- await waitFor(()=>expect((form.getByLabelText('Задание') as HTMLTextAreaElement).value).toBe(''));
- fireEvent.change(mode,{target:{value:'ask'}});
- fireEvent.change(form.getByLabelText('Задание'),{target:{value:'Read only'}});
- fireEvent.click(form.getByRole('button',{name:'Отправить'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('send_manual_agent_task','CursorCLI','Read only','ask'));
-});
-
-test('CursorCLI card saves the mode and model for automatic tasks',async()=>{
- const cursor={alias:'CursorCLI',executor:'cursor_cli',cursor_mode:'ask',cursor_model:''};
- const view=()=>({...state(),multi_agents:{agents:[{...cursor}]}});
- const call=vi.fn(async(method:string,...args:any[])=>{
-  if(method==='cursor_cli_preference_models')return {ask:['auto'],agent:['fixture[fast]','other[]'],
-   names:{'fixture[fast]':'Быстрая модель'}};
-  if(method==='set_cursor_cli_preferences'){
-   cursor.cursor_mode=args[1];cursor.cursor_model=args[2];
-  }
-  return view();
- });
- render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
- fireEvent.click(screen.getByRole('button',{name:'Меню CursorCLI'}));
- fireEvent.click(screen.getByRole('menuitem',{name:'Настройки автозаданий'}));
- const form=within(screen.getByRole('region',{name:'Настройки автозаданий CursorCLI'}));
- fireEvent.change(form.getByLabelText('Режим по умолчанию'),{target:{value:'agent'}});
- expect((form.getByLabelText('Модель по умолчанию') as HTMLInputElement).value).toBe('auto');
- fireEvent.focus(form.getByLabelText('Модель по умолчанию'));
- fireEvent.change(form.getByLabelText('Модель по умолчанию'),{target:{value:'быстрая'}});
- const match=await form.findByRole('button',{name:/Быстрая модель/});
- expect(form.queryByRole('button',{name:'other[]'})).toBeNull();
- fireEvent.click(match);
- fireEvent.click(form.getByRole('button',{name:'Сохранить'}));
- expect(await screen.findByText('Agent · fixture[fast]')).toBeTruthy();
- expect(call).toHaveBeenCalledWith('set_cursor_cli_preferences','CursorCLI','agent','fixture[fast]');
- expect(call.mock.calls.some(([method])=>method.startsWith('send_')||method.startsWith('arm_'))).toBe(false);
-});
-
-test('CursorCLI adds a named ACP agent from a folder without any IDE chat',async()=>{
- const call=vi.fn(async(method:string)=>{
-  if(method==='get_transfer_window_state')return state();
-  if(method==='list_multi_agent_history')return {alias:null,items:[]};
-  if(method==='cursor_cli_preference_models')return {agent:['auto','fast[]']};
-  return {};
- });
- render(<TransferMini call={call}/>);
- fireEvent.click(await screen.findByRole('button',{name:'Агенты'}));
- fireEvent.click(screen.getByRole('button',{name:'+ Добавить исполнителя'}));
- fireEvent.click(screen.getByRole('button',{name:'CursorCLI'}));
- fireEvent.change(screen.getByLabelText('Alias агента'),{target:{value:'Portfolio'}});
- fireEvent.change(screen.getByLabelText('Путь репозитория агента'),{target:{value:'C:/Dev/Portfolio'}});
- fireEvent.change(screen.getByLabelText('Режим CursorCLI'),{target:{value:'agent'}});
- fireEvent.change(screen.getByLabelText('Модель CursorCLI'),{target:{value:'fast[]'}});
- expect(screen.queryByLabelText('Cursor-чат для агента')).toBeNull();
- fireEvent.click(screen.getByRole('button',{name:'Сохранить'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith(
-  'register_cursor_cli_agent','Portfolio','C:/Dev/Portfolio','fast[]','agent'));
 });

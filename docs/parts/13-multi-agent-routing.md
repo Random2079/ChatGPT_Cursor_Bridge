@@ -89,6 +89,58 @@ target: alpha
 Мини-пульт: список `multi_agents.agents` со статусами
 доступен / занят / очередь / недоступен / ошибка; Stop на агента и общий STOP.
 
+## Управление исполнителями из ChatGPT
+
+Локальные команды `bridge: …` обрабатывает сам Bridge (без LLM Cursor/Codex).
+Ответ уходит в автовозврат как `BRIDGE_AGENT_CONTROL` JSON. Нужны привязка GPT,
+автоотправка и автовозврат. Повтор того же `response_id` не исполняется.
+
+Допустимы оба блока (без `target:` у управляющих команд):
+
+```text
+<<<CURSOR_TASK>>>
+bridge: list_agents
+<<<END_CURSOR_TASK>>>
+```
+
+```text
+@bridge
+bridge: list_agents
+@endbridge
+```
+
+| Команда | Назначение |
+| --- | --- |
+| `bridge: list_agents` | Исполнители: id/alias, project, model, mode, session, availability, busy |
+| `bridge: list_projects` | Известные локальные проекты Codex / CursorCLI |
+| `bridge: list_models <Codex\|CursorCLI\|ACP>` | Каталог моделей |
+| `bridge: list_sessions <Codex\|CursorCLI> <project-id> [page]` | Сессии проекта |
+| `bridge: create_agent CursorCLI <alias> <project> [model=auto] [mode=agent\|ask] [session=new\|<id>]` | Новый CursorCLI; по умолчанию Agent+Auto+новая ACP-сессия |
+| `bridge: create_agent Codex <alias> <project> [session=new\|<id>]` | Новый Codex |
+| `bridge: update_agent <alias> [model=…] [mode=…] [session=…]` | Параметры idle-исполнителя |
+| `bridge: select_agent <alias>` | Основной исполнитель для заданий без `target:` |
+
+Примеры:
+
+```text
+bridge: list_projects
+bridge: create_agent CursorCLI SubRipper SubRipper model=auto mode=agent session=new
+bridge: select_agent SubRipper
+```
+
+Задание после создания:
+
+```text
+<<<CURSOR_TASK>>>
+target: SubRipper
+Ответь одной строкой: BRIDGE_OK
+<<<END_CURSOR_TASK>>>
+```
+
+Cursor IDE через Desktop CDP (`:9226`) в `create_agent` не создаётся: на актуальных
+сборках Cursor Desktop CDP обычно недоступен; рабочий путь — CursorCLI/ACP.
+Legacy `bridge: catalog|sessions|models|create|select` сохранены.
+
 ## Не в этом слое
 
 Задержки расширения, автоочистка черновика Cursor, Live Send в реальные проекты.
@@ -97,3 +149,4 @@ target: alpha
 
 `tests/test_multi_agent.py` — три адресата, unknown target, busy isolation,
 duplicate, unavailable, open-then-send, раздельные results, handoff, chat mismatch.
+`tests/test_gpt_agent_commands.py` — parse/execute list/create/update/select без LLM.

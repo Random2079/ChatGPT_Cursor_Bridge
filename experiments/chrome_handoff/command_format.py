@@ -18,25 +18,63 @@ class CommandSyntax(NamedTuple):
     session: str | None = None
 
 
-def _legacy_block(text, lines):
-    markers = [(i, line.strip()) for i, line in enumerate(lines)
-               if line.strip() in (CURSOR_TASK_START, CURSOR_TASK_END)]
+_BLOCKS = {'@bridge': ('@endbridge', 'bridge'),
+           CURSOR_TASK_START: (CURSOR_TASK_END, 'cursor_task')}
+_FOOTERS = {footer for footer, _ in _BLOCKS.values()}
+_FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+_CODE_OR_QUOTE = re.compile(r'^(?: {4}| {0,3}[\t>])')
+
+
+def _markers(lines):
+    fence = None
+    for index, line in enumerate(lines):
+        match = _FENCE.match(line)
+        if fence:
+            if match and match[1][0] == fence[0] and len(match[1]) >= len(fence) and not match[2].strip():
+                fence = None
+            continue
+        if match:
+            fence = match[1]
+            continue
+        if _CODE_OR_QUOTE.match(line):
+            continue
+        marker = line.strip()
+        if marker.startswith('@'):
+            marker = marker.lower()
+        if marker in _BLOCKS or marker in _FOOTERS:
+            yield index, marker
+
+
+def _block_payload(text, lines, cursor_header):
+    markers = list(_markers(lines))
+    openers = sum(marker in _BLOCKS for _, marker in markers)
+    if openers + int(cursor_header) > 1:
+        raise ValueError('Несколько командных блоков в одном ответе')
     if markers:
-        if [marker for _, marker in markers] != [CURSOR_TASK_START, CURSOR_TASK_END]:
-            raise ValueError('Ровно один закрытый блок CURSOR_TASK на ответ')
-        return '\n'.join(lines[markers[0][0]+1:markers[1][0]]).strip()
+        first, marker = markers[0]
+        if cursor_header or marker not in _BLOCKS:
+            raise ValueError('Неверный порядок командных маркеров')
+        footer, protocol = _BLOCKS[marker]
+        if len(markers) == 1:
+            raise ValueError(f'Нужна завершающая строка {footer}')
+        if len(markers) != 2 or markers[1][1] != footer:
+            raise ValueError('Несовпадение командных маркеров')
+        return protocol, '\n'.join(lines[first+1:markers[1][0]]).strip()
+    first = next((line for line in lines if line.strip()), '')
     compact = text.strip()
-    if compact.startswith(CURSOR_TASK_END) and compact.endswith(CURSOR_TASK_START):
-        raise ValueError('END_CURSOR_TASK стоит раньше начала блока')
-    if compact.startswith(CURSOR_TASK_START) and compact.endswith(CURSOR_TASK_END):
+    if (not _CODE_OR_QUOTE.match(first) and compact.startswith(CURSOR_TASK_START)
+            and compact.endswith(CURSOR_TASK_END)):
         if compact.count(CURSOR_TASK_START) != 1 or compact.count(CURSOR_TASK_END) != 1:
             raise ValueError('Ровно один закрытый блок CURSOR_TASK на ответ')
-        return compact[len(CURSOR_TASK_START):-len(CURSOR_TASK_END)].strip()
+        return 'cursor_task', compact[len(CURSOR_TASK_START):-len(CURSOR_TASK_END)].strip()
     return None
 
 
 def _payload(protocol, body):
     first, _, rest = body.partition('\n')
+    # Local Bridge management commands need no executor target and never start an LLM.
+    if re.match(r'(?ai)^bridge:\s*\S+', first.strip()) and not rest.strip():
+        return CommandSyntax(protocol, body.strip(), None, None, None, None)
     match = TARGET_LINE.fullmatch(first.strip())
     if match is None and (protocol == 'bridge' or first.strip().lower().startswith('target:')):
         raise ValueError('Нужна строка target: с точным именем исполнителя')
@@ -73,17 +111,9 @@ def parse_command(text):
     if not isinstance(text, str) or len(text.encode('utf-8')) > 20000:
         raise ValueError('Сообщение слишком большое или неверного типа')
     lines = re.split(r'\r?\n', text)
-    if lines[0].lower() == '@bridge':
-        end = len(lines)
-        while end > 1 and not lines[end-1].strip():
-            end -= 1
-        markers = [i for i in range(1, end) if lines[i].lower() in ('@bridge', '@endbridge')]
-        if end < 4 or markers != [end-1] or lines[end-1].lower() != '@endbridge':
-            raise ValueError('Нужна одна команда @bridge, завершающаяся строкой @endbridge')
-        return _payload('bridge', '\n'.join(lines[1:end-1]))
-    block = _legacy_block(text, lines)
+    block = _block_payload(text, lines, lines[0].lower() == '@cursor')
     if block is not None:
-        return _payload('cursor_task', block)
+        return _payload(*block)
     if not text.startswith('@'):
         return None
     match = re.fullmatch(r'(?ai:@Cursor)\r?\n([\s\S]+)', text)

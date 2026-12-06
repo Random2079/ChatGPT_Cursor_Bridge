@@ -89,3 +89,196 @@ def test_codex_validates_model_and_records_actual_cli_model(tmp_path, monkeypatc
     task.received_at_ms = 1
     assert executor.run(task, should_stop=lambda: False)['detail'] == 'executor_retargeted'
     assert calls == ['requested']
+
+
+def test_management_command_names_parse_without_llm_headers():
+    from cli_dispatcher.gpt_agent_commands import parse_control, CONTROL_HELP
+
+    catalog = parse_control(parse_addressed_command(block('bridge: list_projects')))
+    assert catalog.action == 'list_projects'
+    agents = parse_control(parse_addressed_command(block('bridge: list_agents')))
+    assert agents.action == 'list_agents'
+    models = parse_control(parse_addressed_command(block('bridge: list_models CursorCLI')))
+    assert (models.action, models.provider) == ('list_models', 'CursorCLI')
+    created = parse_control(parse_addressed_command(
+        block('bridge: create_agent CursorCLI SubRipper SubRipper model=auto mode=agent session=new')))
+    assert (created.action, created.provider, created.alias, created.project) == (
+        'create_agent', 'CursorCLI', 'SubRipper', 'SubRipper')
+    assert created.model == 'auto' and created.mode == 'agent' and created.session == 'new'
+    updated = parse_control(parse_addressed_command(
+        block('bridge: update_agent SubRipper model=auto mode=ask')))
+    assert (updated.action, updated.alias, updated.model, updated.mode) == (
+        'update_agent', 'SubRipper', 'auto', 'ask')
+    selected = parse_control(parse_addressed_command(block('bridge: select_agent SubRipper')))
+    assert (selected.action, selected.alias) == ('select_agent', 'SubRipper')
+    legacy = parse_control(parse_addressed_command(block('bridge: catalog')))
+    assert legacy.action == 'catalog'
+    assert any('list_agents' in row for row in CONTROL_HELP)
+
+
+def test_management_commands_list_create_select_without_executor_llm(tmp_path, monkeypatch):
+    from cli_dispatcher import gpt_agent_commands
+    from cli_dispatcher.multi_agent import MultiAgentHub
+
+    project = tmp_path / 'SubRipper'
+    project.mkdir()
+    hub = MultiAgentHub(tmp_path / 'multi')
+    calls = []
+
+    class FakeService:
+        def __init__(self):
+            self.data_dir = tmp_path
+
+        def _multi_agent(self):
+            return hub
+
+        def _cursor_cli_projects(self):
+            return {'SubRipper': project}
+
+        def _cursor_cli_store(self):
+            return SimpleNamespace(session_id='', cwd='', catalog=lambda rows, **k: rows)
+
+        def cursor_acp_model_catalog(self):
+            return {'models': [{'id': 'auto'}, {'id': 'fast[]'}]}
+
+        def register_cursor_cli_agent(self, alias, repo, model='auto', mode='agent'):
+            calls.append(('register', alias, repo, model, mode))
+            return {'registered': hub.register(
+                alias=alias, repo=repo, chat_id='a0000000-0000-4000-8000-000000000001',
+                executor='cursor_cli', bound_at_ms=1, cursor_acp=True,
+                cursor_model=model, cursor_mode=mode)}
+
+        def create_cursor_cli_acp_session(self, alias, *, _guard=None):
+            calls.append(('acp_new', alias))
+            hub.bind_cursor_acp_session(alias, hub.registry.get(alias).chat_id,
+                                       'a0000000-0000-4000-8000-000000000099')
+            return 'a0000000-0000-4000-8000-000000000099'
+
+        def select_default_agent(self, alias=''):
+            calls.append(('default', alias))
+            hub.registry.set_default(alias)
+            return {}
+
+        def set_cursor_cli_preferences(self, alias, mode, model):
+            calls.append(('prefs', alias, mode, model))
+            hub.set_cursor_cli_preferences(alias, mode, model)
+            return {}
+
+    service = FakeService()
+    guard = lambda: None
+    listed = gpt_agent_commands.execute(
+        service, gpt_agent_commands.parse_control(parse_addressed_command(block('bridge: list_projects'))), guard)
+    assert any(row['id'] == 'SubRipper' for row in listed['projects']['CursorCLI'])
+    created = gpt_agent_commands.execute(
+        service,
+        gpt_agent_commands.parse_control(parse_addressed_command(
+            block('bridge: create_agent CursorCLI SubRipper SubRipper model=auto mode=agent session=new'))),
+        guard)
+    assert created['alias'] == 'SubRipper'
+    assert created['session_id'] == 'a0000000-0000-4000-8000-000000000099'
+    assert created['executor'] == 'cursor_cli'
+    assert ('register', 'SubRipper', str(project.resolve()), 'auto', 'agent') in calls
+    assert ('acp_new', 'SubRipper') in calls
+    agents = gpt_agent_commands.execute(
+        service, gpt_agent_commands.parse_control(parse_addressed_command(block('bridge: list_agents'))), guard)
+    row = next(item for item in agents['agents'] if item['alias'] == 'SubRipper')
+    assert row['model'] == 'auto' and row['mode'] == 'agent'
+    assert row['session_id'] == 'a0000000-0000-4000-8000-000000000099'
+    gpt_agent_commands.execute(
+        service, gpt_agent_commands.parse_control(parse_addressed_command(block('bridge: select_agent SubRipper'))), guard)
+    assert hub.registry.default_alias == 'SubRipper'
+    gpt_agent_commands.execute(
+        service,
+        gpt_agent_commands.parse_control(parse_addressed_command(
+            block('bridge: update_agent SubRipper mode=ask model=fast[]'))),
+        guard)
+    assert hub.registry.get('SubRipper').cursor_mode == 'ask'
+    assert hub.registry.get('SubRipper').cursor_model == 'fast[]'
+
+
+def test_create_cursor_cli_acp_session_binds_without_prompt(tmp_path, monkeypatch):
+    from cli_dispatcher.desktop_service import DesktopService
+    from cli_dispatcher.multi_agent import MultiAgentHub
+    import threading
+
+    hub = MultiAgentHub(tmp_path / 'multi')
+    hub.register(alias='SubRipper', repo=str(tmp_path), chat_id='a0000000-0000-4000-8000-000000000001',
+                 executor='cursor_cli', bound_at_ms=1, cursor_acp=True, cursor_model='auto', cursor_mode='agent')
+    service = DesktopService.__new__(DesktopService)
+    service.lock = threading.RLock()
+    service.closed = service.is_fixture = service.busy = False
+    service._multi_agent = lambda: hub
+    service.cursor_acp_model_catalog = lambda: {'models': [{'id': 'auto'}]}
+    prompts = []
+
+    class FakeClient:
+        session_id = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def resolve_model(self, model, catalog):
+            return 'default[]'
+
+        def start(self, **k):
+            return None
+
+        def new_session(self):
+            self.session_id = 'a0000000-0000-4000-8000-000000000077'
+            return self.session_id
+
+        def prompt(self, *a, **k):
+            prompts.append(a)
+            raise AssertionError('create session must not prompt LLM')
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr('cli_dispatcher.acp_cursor.AcpCursorClient', FakeClient)
+    monkeypatch.setattr('cli_dispatcher.acp_cursor.hidden_agent_acp_command', lambda: ['cursor-agent'])
+    monkeypatch.setattr('cli_dispatcher.acp_cursor.isolated_acp_model',
+                        lambda seed: __import__('contextlib').nullcontext(tmp_path / 'cfg'))
+    monkeypatch.setattr('bridge.host_send_gate.bound_automatic_cursor_cli',
+                        lambda *a, **k: __import__('contextlib').nullcontext())
+    monkeypatch.setattr('bridge.host_send_gate.cursor_process_launch', lambda *a, **k: {})
+    session = service.create_cursor_cli_acp_session('SubRipper')
+    assert session == 'a0000000-0000-4000-8000-000000000077'
+    assert hub.registry.get('SubRipper').acp_session_id == session
+    assert prompts == []
+
+
+def test_bridge_protocol_accepts_control_without_target():
+    from experiments.chrome_handoff.command_format import parse_command
+    parsed = parse_command('@bridge\nbridge: list_agents\n@endbridge')
+    assert parsed.protocol == 'bridge' and parsed.body == 'bridge: list_agents' and parsed.target is None
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+    from cli_dispatcher.gpt_agent_commands import parse_control
+    control = parse_control(parse_addressed_command('@bridge\nbridge: list_agents\n@endbridge'))
+    assert control.action == 'list_agents'
+
+
+def test_update_agent_refuses_busy_lane(tmp_path):
+    from cli_dispatcher import gpt_agent_commands
+    from cli_dispatcher.multi_agent import MultiAgentHub
+
+    hub = MultiAgentHub(tmp_path / 'multi')
+    hub.register(alias='Busy', repo=str(tmp_path), chat_id='a0000000-0000-4000-8000-000000000001',
+                 executor='cursor_cli', bound_at_ms=1, cursor_acp=True)
+    lane = hub._lanes['Busy']
+    lane.busy = True
+
+    class FakeService:
+        data_dir = tmp_path
+
+        def _multi_agent(self):
+            return hub
+
+        def set_cursor_cli_preferences(self, *a, **k):
+            raise AssertionError('must not update busy agent')
+
+    with pytest.raises(ValueError, match='занят'):
+        gpt_agent_commands.execute(
+            FakeService(),
+            gpt_agent_commands.parse_control(parse_addressed_command(
+                block('bridge: update_agent Busy mode=ask'))),
+            lambda: None)

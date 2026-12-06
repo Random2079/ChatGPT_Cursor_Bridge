@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -209,7 +210,9 @@ class DesktopService:
         self.closed = False
         self.connection = None
         from cli_dispatcher.acp_cursor import AcpPermissionRequests
-        self._cursor_permissions = AcpPermissionRequests(self._notify_cursor_permission)
+        self._cursor_permissions = AcpPermissionRequests(
+            self._notify_cursor_permission, diagnose=self._record_cursor_policy,
+        )
         from cli_dispatcher.codex_rate_limits import CodexRateLimits
         self.codex_rate_limits = None if self.is_fixture else CodexRateLimits()
 
@@ -1260,65 +1263,6 @@ class DesktopService:
         # Legacy RPC shares the same pre-navigation pending/uncertain/busy guards.
         return self.auto_connect_auto_transfer_chats(gpt_key,cursor_key)
 
-    def _gpt_catalog_refresh(self):
-        gate = getattr(self, '_gpt_catalog_gate', None)
-        if gate is None:
-            from cli_dispatcher.extension_gpt_bind import GptCatalogRefresh
-            gate = GptCatalogRefresh()
-            self._gpt_catalog_gate = gate
-        return gate
-
-    def propose_gpt_chat_rebind(self):
-        """Merged GPT catalog (open tabs + sidebar + saved pin). Does not change the pin."""
-        from cli_dispatcher.extension_gpt_bind import propose
-        gate = self._gpt_catalog_refresh()
-        found = gate.refresh(lambda: propose(config_path=self._extension_config(), port=9222))
-        view = self.automatic_cursor_view(refresh=False)
-        view.update(found)
-        view['extension'] = (self._extension_poll() or {}).get('extension') or {}
-        return view
-
-    def confirm_gpt_chat_rebind(self, pin, target_id=''):
-        """Switch the extension native-host pin. Keeps agents/history; does not replay old commands."""
-        from cli_dispatcher.extension_gpt_bind import confirm
-        if self.busy:
-            raise ValueError('Смена чата запрещена, пока Bridge занят')
-        if self._rebind_still_busy():
-            raise ValueError('Смена чата запрещена, пока идёт операция')
-        # Pause outbound sends so a race cannot dispatch against the old pin mid-switch.
-        from cli_dispatcher.automatic_send_auth import disarm as disarm_send, status as send_status
-        was_armed = send_status().get('mode') in ('once', 'on')
-        disarm_send()
-        result = confirm(
-            config_path=self._extension_config(),
-            pin=str(pin or ''),
-            target_id=str(target_id or ''),
-            port=9222,
-        )
-        binding = dict(self.auto_transfer_binding or {})
-        binding.update(
-            selected_gpt_key=result.get('key') or '',
-            selected_gpt_pin=result['pin'],
-            confirmed_gpt_pin=result['pin'],
-            opened_gpt_target_id=result.get('target_id') or '',
-            connection_state='gpt_rebound_observe_required',
-            connection_error='',
-        )
-        self.auto_transfer_binding = binding
-        # Drop stale GPT catalog so the next propose rebuilds with the new pin.
-        try:
-            self._gpt_catalog_refresh()._latest = None
-        except Exception:
-            pass
-        view = self.automatic_cursor_view(refresh=False)
-        view.update(result)
-        view['extension'] = (self._extension_poll() or {}).get('extension') or {}
-        view['observe_required'] = True
-        view['send_was_armed'] = was_armed
-        view['detail'] = result.get('detail') or ''
-        # Do not auto-rearm: owner confirms the new tab with «Наблюдать», then arms again.
-        return view
-
     def _refuse_unresolved_rebind(self):
         path=self.data_dir/'auto_transfer_cdp'/'state.json'
         if path.is_file():
@@ -1358,17 +1302,6 @@ class DesktopService:
                 except Exception:
                     pass
 
-    def _rebind_still_busy(self):
-        if self.busy:
-            return True
-        pair=self.acp_pair
-        if pair and ((pair.worker and pair.worker.is_alive()) or (pair.engine and pair.engine.grant)
-                     or (pair.auth and not pair.auth.revoked)):
-            return True
-        lane=self.auto_transfer_live
-        return bool(lane and ((lane.worker and lane.worker.is_alive()) or (lane.engine and lane.engine.grant)
-                              or (lane.auth and not lane.auth.revoked)))
-
     def _close_transfer_after_rebind(self):
         if self.acp_pair:
             try:
@@ -1402,7 +1335,35 @@ class DesktopService:
 
     def _extension_poll(self):
         from cli_dispatcher.transfer_source import extension_poll, inbox_view
+        self._recover_extension_pending_if_due()
         return extension_poll(inbox_view(self._extension_config()))
+
+    def _recover_extension_pending_if_due(self):
+        if self.is_fixture or self.closed or time.monotonic() < getattr(self, '_next_inbox_recovery', 0):
+            return
+        self._next_inbox_recovery = time.monotonic() + 2
+        try:
+            self._recover_extension_pending()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.events.append('', 'inbox_recovery', type(exc).__name__)
+
+    def _extension_inbox_store(self):
+        from cli_dispatcher.extension_gpt_bind import read_config
+        from experiments.chrome_handoff.native_store import NativeStore
+
+        config = read_config(self._extension_config())
+        pin, inbox = config.get('pin'), config.get('inbox')
+        if isinstance(pin, str) and isinstance(inbox, str) and Path(inbox).is_file():
+            return NativeStore(inbox, pin)
+        return None
+
+    def _recover_extension_pending(self):
+        from cli_dispatcher.inbox_recovery import recover_pending
+
+        store = self._extension_inbox_store()
+        if store is not None:
+            for event_id in recover_pending(store, self._multi_agent(), self.data_dir / 'delivery_seen.json'):
+                self.events.append('', 'inbox_recovery', 'reconciled', event_id=event_id)
 
     def select_transfer_source(self, source):
         """The only source is the extension. The argument is ignored."""
@@ -1429,6 +1390,10 @@ class DesktopService:
             return self._automatic().refresh_list()
 
         def deliver(task):
+            if task.gpt_binding:
+                from cli_dispatcher.extension_gpt_bind import read_config
+                if read_config(self._extension_config()).get('binding_id') != task.gpt_binding:
+                    return dict(status='refused', detail='gpt_binding_changed')
             executor = getattr(task, 'executor', 'cursor')
             if executor == 'cursor_cli':
                 return self._deliver_cursor_cli_task(task)
@@ -1458,7 +1423,6 @@ class DesktopService:
                 reports = [report for report in reports if not (report.get('task') or {}).get('manual')]
                 if not reports:
                     return
-                self._note_gpt_return_expects(reports)
                 config_path = self._extension_config()
                 if config_path.is_file():
                     import json as _json
@@ -1468,6 +1432,7 @@ class DesktopService:
                     if isinstance(inbox, str) and isinstance(pin, str) and Path(inbox).is_file():
                         from experiments.chrome_handoff.native_store import NativeStore
                         self._reconcile_multi_agent_pending(NativeStore(inbox, pin), reports)
+                self._note_gpt_return_expects(reports)
             except Exception:
                 pass
             finally:
@@ -1578,7 +1543,7 @@ class DesktopService:
         from bridge import host_send_gate
         from cli_dispatcher.acp_cursor import (
             DEFAULT_ACP_BUDGET_S, AcpActiveClock, AcpBudgetExhausted, AcpCursorClient,
-            AcpError, hidden_agent_acp_command, isolated_acp_model, protocol_gap,
+            AcpError, cursor_agent_prompt, hidden_agent_acp_command, isolated_acp_model, protocol_gap,
         )
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
         origin = getattr(task, 'gpt_binding', None)
@@ -1667,7 +1632,8 @@ class DesktopService:
                         return report('stopped')
                     self._multi_agent().bind_cursor_acp_session(task.alias, task.chat_id, client.session_id)
             prompted = True
-            result = client.prompt(task.body, timeout=budget_s, should_stop=should_stop)
+            prompt = task.body if read_only else cursor_agent_prompt(task.body)
+            result = client.prompt(prompt, timeout=budget_s, should_stop=should_stop)
             if should_stop():
                 return report('stopped')
             gap = protocol_gap(result, read_only=False)
@@ -1742,8 +1708,24 @@ class DesktopService:
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
+        checkpoints = {}
+        if task.gpt_binding and task.manual_permit is None:
+            from cli_dispatcher.inbox_recovery import record_pending_execution
+
+            store = self._extension_inbox_store()
+            if store is None:
+                return dict(status='refused', detail='no_inbox')
+            def checkpoint(**fields):
+                record_pending_execution(store, task.task_id, **fields)
+
+            def save_partial(text):
+                hub.results.store(project_id=task.project_id, chat_id=task.chat_id,
+                                  task_id=task.task_id, alias=task.alias, status='running',
+                                  text=text, request_text=task.body)
+
+            checkpoints.update(checkpoint=checkpoint, save_partial=save_partial)
         try:
-            return executor.run(task, should_stop=should_stop)
+            return executor.run(task, should_stop=should_stop, **checkpoints)
         finally:
             self.refresh_codex_rate_limits()
 
@@ -1836,6 +1818,8 @@ class DesktopService:
     def _dispatch_extension_inbox(self):
         """Deliver each still-fresh captured command while auto-send is armed."""
         from cli_dispatcher.automatic_send_auth import status
+        from cli_dispatcher.extension_gpt_bind import read_config
+        self._recover_extension_pending_if_due()
         if self.closed or status().get('mode') not in ('once', 'on'):
             return 'disarmed'
         config_path = self._extension_config()
@@ -1852,7 +1836,7 @@ class DesktopService:
         store = NativeStore(inbox, pin)
         with store.connect() as db:
             ids = [row['id'] for row in db.execute(
-                "SELECT id FROM events WHERE state='captured' ORDER BY id")]
+                "SELECT id FROM events WHERE pin=? AND state='captured' ORDER BY id", (pin,))]
         cursor = self._automatic()
         journal = SendJournal(get_journal_path())
         ledger = self.data_dir / 'delivery_seen.json'
@@ -1868,6 +1852,7 @@ class DesktopService:
                 store, event_id, cursor, journal=journal, ledger=ledger,
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
                 on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''),
+                binding_current=lambda: read_config(config_path) == config,
                 on_agent_control=lambda command, response_id, revision: self._run_gpt_agent_command(
                     command, response_id, revision, pin, config.get('binding_id', '')))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
@@ -1875,8 +1860,8 @@ class DesktopService:
             reports = hub.process_ready(wait=False)
             # Also collect turns that finished since the previous poll.
             reports = list(reports) + hub.drain_completions()
-            self._note_gpt_return_expects(reports)
             self._reconcile_multi_agent_pending(store, reports)
+            self._note_gpt_return_expects(reports)
             if reports and result == 'idle':
                 result = reports[-1].get('result') or result
         return result
@@ -2009,6 +1994,8 @@ class DesktopService:
                     on_answered=on_answered,
                     extension_config=None if self.is_fixture else self._extension_config(),
                     allow_extension_return=lambda: not self.closed and not self.busy,
+                    on_relay_event=lambda event, **info: self.events.append(
+                        'gpt-return-relay', 'relay_lifecycle', event, **info),
                 )
                 self._gpt_return_service = service
             return service
@@ -2180,6 +2167,7 @@ class DesktopService:
                 elapsed_ms=max(0, (now_ms if waiting or item['status'] == 'sending' else updated_ms) - created_ms),
                 queued_at_ms=created_ms, updated_at_ms=updated_ms, stages_ms=timings,
                 extension_build=diagnostics.get('build') or None, document_events=diagnostics.get('events') or {},
+                return_probes=diagnostics.get('probes') or [],
             ), ensure_ascii=False))
         try:
             lines_out.append('')
@@ -2677,6 +2665,67 @@ class DesktopService:
         view['registered'] = agent
         return view
 
+    def create_cursor_cli_acp_session(self, alias, *, _guard=None):
+        """Create and bind an ACP session for a CursorCLI agent without prompting an LLM."""
+        from contextlib import ExitStack
+        from bridge import host_send_gate
+        from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, isolated_acp_model
+        from cli_dispatcher.automatic_send_auth import authorize_manual
+
+        hub = self._multi_agent()
+        with self.lock, hub._lock:
+            if _guard is not None:
+                _guard()
+            agent = hub.registry.get(alias)
+            if agent.executor != 'cursor_cli' or not agent.cursor_acp:
+                raise ValueError('ACP-сессия доступна только для CursorCLI')
+            self._require_idle_cli_lane(hub, alias)
+            if agent.acp_session_id:
+                raise ValueError('У исполнителя уже есть ACP-сессия')
+            workspace = Path(agent.repo)
+            chat_id = agent.chat_id
+            model = agent.cursor_model or 'auto'
+        client = None
+        resources = ExitStack()
+        try:
+            try:
+                client = AcpCursorClient(hidden_agent_acp_command(), workspace,
+                                         permission_handler=lambda _tool: False)
+            except AcpError as exc:
+                raise ValueError(str(exc)) from exc
+            seed = 'default[]' if model == 'auto' else model
+            try:
+                seed = client.resolve_model(model, self.cursor_acp_model_catalog()['models'])
+            except (ValueError, AcpError):
+                pass
+            config_dir = resources.enter_context(isolated_acp_model(seed))
+            permit = authorize_manual()
+            with host_send_gate.bound_automatic_cursor_cli('bridge: create_agent', workspace, chat_id,
+                                                          manual_permit=permit):
+                launch = host_send_gate.cursor_process_launch('bridge: create_agent', workspace, chat_id)
+                client.start(launch=launch, timeout=20, config_dir=config_dir)
+            client.new_session()
+            session_id = client.session_id
+            if not session_id:
+                raise ValueError('ACP не подтвердил новую сессию')
+            with self.lock, hub._lock:
+                if _guard is not None:
+                    _guard()
+                current = hub.registry.get(alias)
+                if current.chat_id != chat_id or current.acp_session_id:
+                    raise ValueError('Привязка исполнителя изменилась')
+                hub.bind_cursor_acp_session(alias, chat_id, session_id)
+            return session_id
+        except AcpError as exc:
+            raise ValueError(str(exc)) from exc
+        finally:
+            resources.close()
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
     def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
         """Register a local Worker lane. mode=direct|ai. Never touches real Cursor DOM."""
         executor = 'worker_ai' if str(mode or 'direct').lower() in ('ai', 'worker_ai', 'ollama') else 'worker'
@@ -2747,6 +2796,10 @@ class DesktopService:
         with self.lock:
             write_state(self.data_dir / 'cursor_permission_sound.json', json.dumps(enabled))
         return {'cursor_permission_sound': enabled}
+
+    def _record_cursor_policy(self, details):
+        self.events.append(details['task_id'], 'cursor_cli_permission_policy',
+                           'Проверка разрешения CursorCLI', **details)
 
     def _notify_cursor_permission(self, still_waiting):
         if not self.closed and not self.is_fixture:
@@ -4218,12 +4271,6 @@ class DesktopApi:
     def auto_connect_auto_transfer_chats(self, gpt_key='', cursor_key=''):
         return self._call('auto_connect_auto_transfer_chats',gpt_key,cursor_key)
 
-    def propose_gpt_chat_rebind(self):
-        return self._call('propose_gpt_chat_rebind')
-
-    def confirm_gpt_chat_rebind(self, pin, target_id=''):
-        return self._call('confirm_gpt_chat_rebind', pin, target_id)
-
     def discover_auto_transfer(self):
         return self._call('discover_auto_transfer')
 
@@ -4287,11 +4334,11 @@ class DesktopApi:
     def register_codex_agent(self, alias, repo, title='', project_id=''):
         return self._call('register_codex_agent', alias, repo, title, project_id)
 
-    def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
-        return self._call('register_worker_agent', alias, repo, title, project_id, mode)
-
     def register_cursor_cli_agent(self, alias, repo, model='auto', mode='agent'):
         return self._call('register_cursor_cli_agent', alias, repo, model, mode)
+
+    def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
+        return self._call('register_worker_agent', alias, repo, title, project_id, mode)
 
     def unregister_multi_agent(self, alias):
         return self._call('unregister_multi_agent', alias)

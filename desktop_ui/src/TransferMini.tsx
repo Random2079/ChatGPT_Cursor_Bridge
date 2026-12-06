@@ -83,21 +83,24 @@ const INBOX_ISSUE_LABEL:Record<string,string>={
  disarmed:'разрешение на отправку снято',
  control_unavailable:'управляющая команда недоступна',
  registry_chat_mismatch:'рабочий чат исполнителя изменился',
- cursor_acp_session_required:'для Agent нужна ACP-сессия проекта. Создайте её в ручной отправке или укажите mode: ask',
  model_not_supported:'этот исполнитель не принимает выбор модели',
  model_unavailable:'модель недоступна в каталоге исполнителя',
+ cursor_cli_model_required:'выберите модель в настройках автозаданий CursorCLI или укажите model:',
+ cursor_acp_session_required:'для Agent нужна ACP-сессия проекта. Создайте её в ручной отправке или укажите mode: ask',
  model_catalog_unavailable:'каталог моделей исполнителя недоступен',
  unavailable:'выбранный исполнитель недоступен',
  error:'ошибка при обработке команды',
  refused:'команда отклонена',
  event_expired:'истёк срок отправки',
  source_or_content_changed:'чат, документ или точный текст команды не подтверждены',
+ gpt_binding_changed:'команда относится к предыдущему GPT-чату',
  one_shot_required:'автоотправка выключена',
  source_conflict_or_stop:'действует STOP',
  journal_pending_or_uncertain:'предыдущая передача требует проверки',
  journal_unavailable:'журнал передачи недоступен',
  invalid_command:'проверьте формат команды',
  executor_retargeted:'исполнитель изменился после захвата',
+ executor_busy:'исполнитель ещё занят предыдущей задачей',
  cursor_retargeted:'чат Cursor изменился после захвата',
  already_seen_by_other_source:'эта команда уже учтена',
  model_requires_cli_target:'для выбора модели укажите CLI-исполнителя',
@@ -198,7 +201,6 @@ function workSubline(data:any,active:boolean){
  return 'Нет активной передачи';
 }
 
-const INTERACTIVE='button,select,input,textarea,a,pre,label,.mini-resize,.mini-menu,.mini-page,.mini-card,.mini-nav,.mini-toggle-row,.mini-history-card,.mini-settings-row,.mini-activity,.mini-stop-bar,.mini-switch-row';
 
 function DotMatrix({active}:{active:boolean}){
  return <svg className={'mini-matrix'+(active?' is-active':'')} viewBox="0 0 72 40" aria-hidden focusable="false">
@@ -236,8 +238,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  }|null>(null);
  const [modelQuery,setModelQuery]=useState<string|null>(null);
  const [acpModels,setAcpModels]=useState<any>(null);
- const [gptChats,setGptChats]=useState<any>(null);
- const [gptBusy,setGptBusy]=useState(false);
  const [menuFor,setMenuFor]=useState('');
  const [history,setHistory]=useState<any>(null);
  const [confirmInbox,setConfirmInbox]=useState('');
@@ -329,7 +329,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
  // Home chips: CursorCLI = selected CLI session readiness, not Desktop CDP (:9226).
- const cursorCliAgent=agents.find((a:any)=>a.executor==='cursor_cli'||String(a.alias||'')==='CursorCLI');
+ const cursorCliAgents=agents.filter((a:any)=>a.executor==='cursor_cli'||String(a.alias||'')==='CursorCLI');
+ const cursorCliAgent=cursorCliAgents.find((a:any)=>a.availability==='available'||a.status==='available'||a.busy)
+  ||cursorCliAgents[0];
  const cliSessions=data?.cursor_cli_sessions;
  const [cursorCliProject,setCursorCliProject]=useState('');
  const cursorCliProjects=cliSessions?.projects||[];
@@ -450,11 +452,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   :'Bridge';
 
  return <main className={'transfer-mini mini-astra page-'+page+(active?' is-busy':'')+(hiddenDoc?' is-hidden':'')}
-  aria-label="Мини-окно автопередачи"
-  onPointerUp={e=>{const node=e.target as HTMLElement;if(node?.closest?.(INTERACTIVE))return;void call('activate_transfer_input').catch(()=>{});}}
-  onPointerDown={e=>{if(e.button===0&&!(e.target as HTMLElement).closest(INTERACTIVE))void call('begin_transfer_drag').catch(err=>setError(String(err)));}}>
+  aria-label="Мини-окно автопередачи">
 
-  <header className="mini-top">
+  <header className="mini-top" onPointerDown={e=>{
+   if(e.button===0 && !(e.target as Element).closest('button'))
+    void call('begin_transfer_drag').catch(err=>setError(String(err)));
+  }}>
    {page==='home'
     ?<div className="mini-brand" title="Перетащите пульт — закрепится к краю"><BridgeMark/><span>Bridge</span></div>
     :<div className="mini-brand mini-page-title">
@@ -758,7 +761,18 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     <div className="mini-agent-head"><strong>{rebindAlias?'Привязка: '+rebindAlias:'+ Исполнитель'}</strong>
      <button type="button" className="mini-icon" onClick={()=>{setAdding(false);setRebindAlias('');}}>×</button></div>
      <p className="muted">{regExecutor==='cursor_cli'?'Для Agent сначала создайте ACP-сессию в ручной отправке.':
-      regExecutor==='cursor'?'Cursor IDE использует существующий чат.':'Codex запускается через вход ChatGPT.'}</p>
+      regExecutor==='cursor'?'Cursor IDE использует существующий чат через Desktop CDP (:9226).':'Codex запускается через вход ChatGPT.'}</p>
+     {regExecutor==='cursor'&&cursorOptions.rows.filter(r=>r.selectable||r.available||r.saved).length===0&&(
+      <p className="muted" role="note">
+       {String(data?.cursor_recovery?.message||desktopCdpDetail||'Список чатов Cursor IDE пуст: Desktop CDP недоступен.')}
+       {' '}Рабочий путь без CDP — вкладка CursorCLI.
+       {data?.cursor_recovery?.action==='offer_start'?' Можно нажать «Восстановить подключения», если Cursor полностью закрыт.':''}
+       {data?.cursor_recovery?.action==='offer_restart'?' Закройте Cursor сами (Bridge его не убивает), затем «Восстановить подключения».':''}
+      </p>
+     )}
+     {regExecutor==='cursor'&&data?.cursor_recovery?.action&&(
+      <button type="button" disabled={pending} onClick={()=>void act('recover_connections')}>Восстановить подключения</button>
+     )}
     <div className="mini-actions">
       <button type="button" aria-pressed={regExecutor==='cursor'} onClick={()=>setRegExecutor('cursor')}>Cursor IDE</button>
       {!rebindAlias&&<button type="button" aria-pressed={regExecutor==='cursor_cli'} onClick={()=>{
@@ -798,7 +812,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     ['settings-connections','Подключения','GPT, Codex, Cursor'],
     ['settings-automation','Автоматизация','Сохранение режимов, поведение при запуске'],
     ['settings-appearance','Внешний вид','Размер, автоскрытие'],
-    ['settings-context','Контекст','Сохранение и перенос между GPT-чатами'],
+    ['settings-context','Контекст','Адресаты Bridge'],
     ['settings-diagnostics','Диагностика','Технические статусы и pin'],
    ] as [Page,string,string][]).map(([id,title,desc])=>
     <button key={id} type="button" className="mini-settings-row" onClick={()=>setPage(id)}>
@@ -808,35 +822,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-connections'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <div className="mini-agent-head"><strong>GPT-чат</strong>
-    <button type="button" disabled={pending||gptBusy} onClick={()=>void (async()=>{
-     setGptBusy(true);setError('');
-     try{const r=await call('propose_gpt_chat_rebind');setGptChats(r);setFeedback(r?.instruction||'Список обновлён');}
-     catch(e){setError(String(e));}
-     finally{setGptBusy(false);}
-    })()}>{gptChats?'Обновить GPT-чаты':'Показать GPT-чаты'}</button></div>
-   <p className="muted">Сейчас: {(data?.extension?.pin||gptChats?.current_pin||'—').toString().slice(0,8)}… · {gptOk?'наблюдение ок':'нужно «Наблюдать»'}</p>
-   {gptChats&&<ul className="mini-history-list" aria-label="Открытые GPT-чаты">
-    {(gptChats.chats||[]).length===0&&<li className="mini-empty">Нет GPT-чатов в каталоге (вкладки / sidebar / сохранённый pin)</li>}
-    {(gptChats.chats||[]).map((chat:any)=>{
-     const current=chat.pin===(data?.extension?.pin||gptChats.current_pin);
-     const selectable=chat.selectable!==false&&chat.availability==='open';
-     const mark=chat.availability==='open'?'открыт':chat.availability==='sidebar-only'?'sidebar':chat.availability==='ambiguous'?'спорный':'сохранён';
-     return <li key={chat.key||chat.pin}>
-      <button type="button" disabled={pending||gptBusy||current||!selectable}
-       onPointerDown={stopProp}
-       onClick={e=>{stopProp(e);void (async()=>{
-        setGptBusy(true);setError('');
-        try{
-         const r=await call('confirm_gpt_chat_rebind',chat.pin,chat.target_id||'');
-         setGptChats((prev:any)=>({...(prev||{}),current_pin:r.pin,chats:prev?.chats||[]}));
-         setFeedback(r?.detail||'Pin обновлён — нажмите «Наблюдать» на вкладке чата');
-         const fresh=await call('get_transfer_window_state');setData(fresh);
-        }catch(err){setError(String(err));}
-        finally{setGptBusy(false);}
-       })();}}>{chat.title||chat.pin}{current?' · текущий':''} · {mark}{chat.status?` · ${chat.status}`:''}</button>
-     </li>;})}
-   </ul>}
+   <div className="mini-agent-head"><strong>GPT-чат</strong></div>
+   <p className="muted">Сейчас: {(data?.extension?.pin||'—').toString().slice(0,8)}… · {gptOk?'наблюдение ок':'наблюдение неактивно'}</p>
+   <p className="muted">Для смены чата откройте его в Chrome и нажмите «Подключить этот чат» в расширении Bridge.</p>
    <div className="mini-agent-head"><strong>Codex</strong><span>{codexOk?'Доступен':'Недоступен'}</span></div>
    {codexAgent&&<p className="muted">CLI · {codexAgent.detail==='chatgpt_login'?'вход через ChatGPT подтверждён':String(codexAgent.detail||'статус уточняется')}</p>}
    <CodexSessionPicker agents={agents.filter((agent:any)=>agent.executor==='codex')} projects={cursorCliProjects} call={call}
@@ -920,7 +908,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-context'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <p className="muted">Handoff между GPT-чатами хранится на диске per project. Смена GPT-чата — в «Подключения».</p>
    <button type="button" disabled={pending} onClick={()=>void (async()=>{try{const r=await call('copy_multi_agent_roster');await copyToClipboard(r.text||'');setFeedback('Адресаты скопированы');}catch(e){setFeedback(String(e));}})()}>Скопировать адресатов</button>
   </div>}
 
