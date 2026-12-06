@@ -6,7 +6,7 @@ existing CDP insert/click gates. Unmounted / DOM-evicted panels stay fail-closed
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import re
@@ -75,12 +75,18 @@ class AgentRecord:
     executor: str = 'cursor'
     bound_at_ms: int = 0
     budget_s: int = DEFAULT_BUDGET_S
+    cursor_mode: str = 'agent'
+    cursor_model: str = 'auto'
+    cursor_acp: bool = False
+    acp_session_id: str = ''
 
     def public(self):
         result = dict(alias=self.alias, title=self.title, repo=self.repo,
                       chat_id=self.chat_id, project_id=self.project_id, executor=self.executor)
         if self.executor == 'cursor_cli':
-            result['bound_at_ms'] = self.bound_at_ms
+            result.update(bound_at_ms=self.bound_at_ms, cursor_mode=self.cursor_mode, cursor_model=self.cursor_model)
+            if self.cursor_acp:
+                result.update(cursor_acp=True, acp_session_id=self.acp_session_id)
         if self.executor == 'codex':
             result['budget_s'] = self.budget_s
         return result
@@ -125,6 +131,10 @@ class AgentRegistry:
                     executor=raw.get('executor') or 'cursor',
                     bound_at_ms=raw.get('bound_at_ms', 0),
                     budget_s=raw.get('budget_s', DEFAULT_BUDGET_S),
+                    cursor_mode=raw.get('cursor_mode', 'agent'),
+                    cursor_model=raw.get('cursor_model') or 'auto',
+                    cursor_acp=raw.get('cursor_acp', False),
+                    acp_session_id=raw.get('acp_session_id', ''),
                 )
             except ValueError:
                 continue
@@ -141,7 +151,8 @@ class AgentRegistry:
 
     @staticmethod
     def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0,
-                  budget_s=DEFAULT_BUDGET_S):
+                  budget_s=DEFAULT_BUDGET_S, cursor_mode='agent', cursor_model='auto', cursor_acp=False,
+                  acp_session_id=''):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
         if executor != 'cursor' and executor not in LOCAL_EXECUTORS:
@@ -153,9 +164,16 @@ class AgentRegistry:
                 raise ValueError('Черновик нового чата нельзя привязать')
         elif executor == 'cursor_cli':
             from cli_dispatcher.cursor_cli_sessions import SESSION_RE
-            if (alias != CURSOR_CLI_ALIAS or not SESSION_RE.fullmatch(chat_id or '')
+            if ((not cursor_acp and alias != CURSOR_CLI_ALIAS) or (cursor_acp and alias.casefold() == CURSOR_CLI_ALIAS.casefold())
+                    or not SESSION_RE.fullmatch(chat_id or '')
                     or type(bound_at_ms) is not int or bound_at_ms <= 0):
                 raise ValueError('Неверная привязка Cursor CLI')
+            if type(cursor_acp) is not bool or (cursor_acp and (
+                    cursor_mode not in ('agent', 'ask') or not isinstance(cursor_model, str)
+                    or not MODEL_ID.fullmatch(cursor_model)
+                    or not isinstance(acp_session_id, str)
+                    or (acp_session_id and not SESSION_RE.fullmatch(acp_session_id)))):
+                raise ValueError('Неверные настройки ACP')
         elif chat_id not in ('', None):
             raise ValueError('Локальный исполнитель не использует Cursor chat ID')
         chat_id = str(chat_id or '')
@@ -169,25 +187,61 @@ class AgentRegistry:
         if type(budget_s) is not int or budget_s not in NEXT_BUDGETS_S:
             budget_s = DEFAULT_BUDGET_S
         return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id,
-                           project_id=project_id, executor=executor, bound_at_ms=bound_at_ms, budget_s=budget_s)
+                           project_id=project_id, executor=executor, bound_at_ms=bound_at_ms, budget_s=budget_s,
+                           cursor_mode=cursor_mode if cursor_mode in ('ask', 'agent') else 'agent',
+                           cursor_model=cursor_model if isinstance(cursor_model, str) and MODEL_ID.fullmatch(cursor_model) else 'auto',
+                           cursor_acp=cursor_acp, acp_session_id=acp_session_id)
 
-    def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0):
+    def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0,
+               cursor_acp=False, cursor_mode='agent', cursor_model='auto'):
         with self._lock:
             record = self._validate(
                 alias=alias, title=title or alias, repo=repo,
-                chat_id=chat_id, project_id=project_id or alias, executor=executor, bound_at_ms=bound_at_ms)
+                chat_id=chat_id, project_id=project_id or alias, executor=executor, bound_at_ms=bound_at_ms,
+                cursor_acp=cursor_acp, cursor_mode=cursor_mode, cursor_model=cursor_model)
             prior = self.agents.get(alias)
+            if any(name.casefold() == alias.casefold() and (cursor_acp or other.cursor_acp)
+                   for name, other in self.agents.items()):
+                raise ValueError('Название исполнителя уже занято')
             if prior and (prior.executor == 'cursor_cli') != (executor == 'cursor_cli'):
                 raise ValueError('Alias уже используется другим исполнителем')
             if prior and prior.executor == executor == 'codex':
                 record.budget_s = prior.budget_s
+            if prior and executor == 'cursor_cli':
+                record = replace(record, cursor_mode=prior.cursor_mode, cursor_model=prior.cursor_model)
             for other in self.agents.values():
                 if (record.executor == 'cursor' and other.executor == 'cursor'
                         and other.alias != record.alias and other.chat_id == record.chat_id):
                     raise ValueError('Этот Cursor-чат уже привязан к другому агенту')
             self.agents[record.alias] = record
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                if prior is None:
+                    del self.agents[record.alias]
+                else:
+                    self.agents[record.alias] = prior
+                raise
             return record
+
+    def bind_acp_session(self, alias, chat_id, session_id):
+        from cli_dispatcher.cursor_cli_sessions import SESSION_RE
+
+        with self._lock:
+            agent = self.agents.get(alias)
+            if (not agent or not agent.cursor_acp or agent.chat_id != chat_id
+                    or not SESSION_RE.fullmatch(session_id or '')
+                    or (agent.acp_session_id and agent.acp_session_id != session_id)
+                    or any(row.alias != alias and row.acp_session_id == session_id for row in self.agents.values())):
+                raise ValueError('Неверная привязка сессии ACP')
+            updated = replace(agent, acp_session_id=session_id)
+            self.agents[alias] = updated
+            try:
+                self._save()
+            except OSError:
+                self.agents[alias] = agent
+                raise
+            return updated
 
     def remove(self, alias: str):
         with self._lock:
@@ -209,6 +263,22 @@ class AgentRegistry:
                 except OSError:
                     agent.budget_s = prior
                     raise
+
+    def set_cursor_cli_preferences(self, alias, mode, model):
+        if mode not in ('ask', 'agent') or not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+            raise ValueError('Укажите режим Ask или Agent и корректный ID модели')
+        with self._lock:
+            prior = self.agents.get(alias)
+            if prior is None or prior.executor != 'cursor_cli':
+                raise ValueError('Исполнитель CursorCLI не найден')
+            agent = replace(prior, cursor_mode=mode, cursor_model=model)
+            self.agents[alias] = agent
+            try:
+                self._save()
+            except OSError:
+                self.agents[alias] = prior
+                raise
+            return agent
 
     def set_cursor_acp_budget(self, seconds):
         if type(seconds) is not int or seconds not in ACP_BUDGET_OPTIONS_S:
@@ -273,6 +343,7 @@ class QueuedTask:
     received_at_ms: int = 0
     budget_s: int = DEFAULT_BUDGET_S
     budget_warning: bool = False
+    cursor_acp: bool = False
 
 
 class AgentResultStore:
@@ -362,7 +433,12 @@ class AgentResultStore:
         return rows[: max(1, min(100, int(limit)))]
 
     def knows_acp_session(self, *, project_id, chat_id, session_id):
-        return bool(self._acp_session_results(project_id, chat_id, session_id))
+        return bool(session_id and self._acp_session_results(project_id, chat_id, session_id))
+
+    def last_completed_acp_session(self, *, project_id, chat_id):
+        rows = self._acp_session_results(project_id, chat_id)
+        completed = [row for row in rows if row.get('acp_diagnostics') and row.get('status') in ('sent', 'answered')]
+        return max(completed, key=lambda row: row.get('stored_at') or 0, default={}).get('session_id')
 
     def last_acp_model(self, *, project_id, chat_id, session_id):
         rows = self._acp_session_results(project_id, chat_id, session_id)
@@ -372,9 +448,7 @@ class AgentResultStore:
         latest = max(confirmed, key=lambda row: row.get('stored_at') or 0, default={})
         return latest.get('model') or ''
 
-    def _acp_session_results(self, project_id, chat_id, session_id):
-        if not session_id:
-            return []
+    def _acp_session_results(self, project_id, chat_id, session_id=None):
         directory = self._path(project_id, 'lookup').parent
         matches = []
         with self._lock:
@@ -382,7 +456,8 @@ class AgentResultStore:
                 item = self.get(project_id, path.stem)
                 if (item and item.get('project_id') == project_id
                         and item.get('alias') == CURSOR_CLI_ALIAS and item.get('chat_id') == chat_id
-                        and item.get('session_id') == session_id):
+                        and item.get('session_id')
+                        and (session_id is None or item['session_id'] == session_id)):
                     matches.append(item)
         return matches
 
@@ -628,14 +703,23 @@ class MultiAgentHub:
                 lane.agent = agent
             return lane
 
-    def register(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0):
+    def register(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0,
+                 cursor_acp=False, cursor_mode='agent', cursor_model='auto'):
         with self._lock:
             agent = self.registry.upsert(alias=alias, chat_id=chat_id, repo=repo,
                                          title=title, project_id=project_id, executor=executor,
-                                         bound_at_ms=bound_at_ms)
+                                         bound_at_ms=bound_at_ms, cursor_acp=cursor_acp,
+                                         cursor_mode=cursor_mode, cursor_model=cursor_model)
             self._lane(agent)
         self.contexts.link_state_file(agent.project_id, str(self.root / 'agents.json'))
         return agent.public()
+
+    def bind_cursor_acp_session(self, alias, chat_id, session_id):
+        with self._lock:
+            agent = self.registry.bind_acp_session(alias, chat_id, session_id)
+            lane = self._lanes.get(alias)
+            if lane is not None:
+                lane.agent = agent
 
     def unregister(self, alias: str):
         with self._lock:
@@ -741,6 +825,13 @@ class MultiAgentHub:
         with self._lock:
             self.registry.set_codex_budget(alias, seconds)
 
+    def set_cursor_cli_preferences(self, alias, mode, model):
+        with self._lock:
+            agent = self.registry.set_cursor_cli_preferences(alias, mode, model)
+            lane = self._lanes.get(alias)
+            if lane is not None:
+                lane.agent = agent
+
     def set_cursor_acp_budget(self, seconds):
         with self._lock:
             self.registry.set_cursor_acp_budget(seconds)
@@ -777,12 +868,12 @@ class MultiAgentHub:
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
     def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
-              manual_permit=None, gpt_binding=None, cursor_mode='ask') -> dict:
+              manual_permit=None, gpt_binding=None, cursor_mode=None) -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         with self._lock:
             return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode)
 
-    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode='ask'):
+    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode=None):
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
         if parsed.target is None:
@@ -801,18 +892,34 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
-        cursor_mode = parsed.mode or cursor_mode
+        cursor_mode = parsed.mode or cursor_mode or (agent.cursor_mode if agent.executor == 'cursor_cli' else 'ask')
         if (parsed.mode is not None or parsed.session is not None or cursor_mode != 'ask') and (
                 agent.executor != 'cursor_cli'
                 or cursor_mode not in ('ask', 'agent', 'agent_new')
                 or (cursor_mode == 'agent_new' and manual_permit is None)
                 or (cursor_mode == 'agent' and manual_permit is None and not gpt_binding)
-                or (parsed.session is not None and cursor_mode != 'agent')):
+                or (parsed.session is not None and cursor_mode != 'agent')
+                or (agent.cursor_acp and agent.acp_session_id and cursor_mode == 'agent_new')):
             return dict(ok=False, result='refused', reason='cursor_cli_mode_or_binding_invalid')
         if parsed.model and agent.executor not in ('codex', 'cursor_cli'):
             return dict(ok=False, result='model_not_supported', reason='model_not_supported')
         if manual_permit is None and agent.executor == 'cursor_cli' and received_at_ms <= agent.bound_at_ms:
             return dict(ok=False, result='executor_retargeted', reason='executor_retargeted')
+        model = parsed.model
+        if agent.executor == 'cursor_cli' and model is None:
+            # The saved model belongs to the saved mode's catalogue. An explicit
+            # override to a different catalogue can still use Auto.
+            model = agent.cursor_model if cursor_mode == agent.cursor_mode or agent.cursor_acp else 'auto'
+        session = parsed.session
+        if agent.cursor_acp and session and session != agent.acp_session_id:
+            return dict(ok=False, result='refused', reason='cursor_acp_session_not_known_for_binding')
+        if cursor_mode == 'agent':
+            if agent.cursor_acp:
+                session = agent.acp_session_id
+            elif not session:
+                session = self.results.last_completed_acp_session(project_id=agent.project_id, chat_id=agent.chat_id)
+            if not session:
+                return dict(ok=False, result='refused', reason='cursor_acp_session_required')
         lane = self._lane(agent)
         if lane.agent.chat_id != agent.chat_id:
             return dict(ok=False, result='chat_mismatch', reason='registry_chat_mismatch')
@@ -828,11 +935,12 @@ class MultiAgentHub:
             repo=agent.repo,
             manual_permit=manual_permit,
             cursor_mode=cursor_mode,
-            acp_session=parsed.session,
+            cursor_acp=agent.cursor_acp,
+            acp_session=session,
             gpt_binding=gpt_binding,
-            model=parsed.model,
+            model=model,
             received_at_ms=received_at_ms,
-            budget_s=(self.registry.cursor_acp_budget_s if cursor_mode != 'ask' else agent.budget_s),
+            budget_s=(self.registry.cursor_acp_budget_s if cursor_mode != 'ask' or agent.cursor_acp else agent.budget_s),
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -841,7 +949,7 @@ class MultiAgentHub:
             return dict(ok=False, result='stopped', reason='agent_stopped', alias=agent.alias)
         self.contexts.note_task(agent.project_id, task.task_id, parsed.body[:240])
         return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
-                    project_id=agent.project_id, chat_id=agent.chat_id)
+                    project_id=agent.project_id, chat_id=agent.chat_id, executor=agent.executor)
 
     def drain_completions(self) -> list[dict]:
         """Take finished async lane reports without starting new work."""

@@ -104,7 +104,7 @@ def test_manual_cli_history_has_no_gpt_receipt(rig, monkeypatch):
     hub.probe_executor = lambda task: {'available': True}
     monkeypatch.setattr(service, '_deliver_cursor_cli_task',
                         lambda task: {'status': 'sent', 'text': 'Offline local answer'})
-    item = service.send_manual_agent_task('CursorCLI', 'Manual task')
+    item = service.send_manual_agent_task('CursorCLI', 'Manual task', 'ask')
     deadline = time.monotonic() + 3
     history = []
     while time.monotonic() < deadline and not history:
@@ -126,7 +126,7 @@ def test_completed_cli_task_survives_missing_extension_and_both_restarts(rig, al
     executor = 'cursor_cli' if alias == 'CursorCLI' else 'codex'
     hub.register(alias=alias, repo=str(rig.tmp), executor=executor,
                  chat_id=SESSION if executor == 'cursor_cli' else '',
-                 bound_at_ms=1 if executor == 'cursor_cli' else 0)
+                 bound_at_ms=1 if executor == 'cursor_cli' else 0, cursor_mode='ask')
     hub.probe_executor = lambda task: {'available': True}
 
     attempts = []
@@ -472,6 +472,38 @@ def test_control_codex_create_enforces_busy_lane_and_keeps_project_after_restart
     assert restarted._codex_auto_executor.session_view('Codex', str(rig.tmp))['active'] == SESSION
 
 
+def test_gpt_capture_without_mode_uses_bound_acp_and_auto(rig, monkeypatch):
+    svc = rig.start()
+    hub = svc._multi_agent()
+    project = 'example'
+    session = '9cb1e05d-2273-4946-8e02-ca1d3420db6b'
+    hub.register(alias='CursorCLI', repo=str(rig.tmp), executor='cursor_cli',
+                 chat_id=SESSION, project_id=project, bound_at_ms=1)
+    hub.results.store(project_id=project, chat_id=SESSION, task_id='previous-acp',
+                      alias='CursorCLI', status='sent', session_id=session,
+                      acp_diagnostics={'selected_model': 'default[]'})
+    hub.probe_executor = lambda task: {'available': True}
+    received = []
+    import threading
+    done = threading.Event()
+
+    def deliver(task):
+        received.append(task)
+        done.set()
+        return dict(status='sent', text='Offline ACP result')
+
+    monkeypatch.setattr(svc, '_deliver_cursor_cli_task', deliver)
+    source = attach(rig.config)
+    automatic_send_auth.arm_on()
+    assert capture(rig.config, source, 'CursorCLI')['ok']
+    svc._dispatch_extension_inbox()
+    assert done.wait(5)
+    task, = received
+    assert (task.repo, task.cursor_mode, task.acp_session, task.model) == (
+        str(rig.tmp), 'agent', session, 'auto',
+    )
+
+
 def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch):
     from cli_dispatcher.providers.base import TurnResult
 
@@ -491,10 +523,10 @@ def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch
     monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.CursorCliProvider', provider)
     source = attach(rig.config)
     automatic_send_auth.arm_on()
-    assert capture(rig.config, source, 'CursorCLI', 'bad-model', body='model: unknown\nRun')['ok']
+    assert capture(rig.config, source, 'CursorCLI', 'bad-model', body='mode: ask\nmodel: unknown\nRun')['ok']
     assert svc._dispatch_extension_inbox() == 'refused'
     assert not calls
-    assert capture(rig.config, source, 'CursorCLI', 'good-model', body='model: requested\nRun')['ok']
+    assert capture(rig.config, source, 'CursorCLI', 'good-model', body='mode: ask\nmodel: requested\nRun')['ok']
     assert svc._dispatch_extension_inbox() == 'sent'
     assert calls == [(rig.tmp, 'requested')]
     assert svc.list_multi_agent_history('CursorCLI')['items'][0]['model'] == 'reported'

@@ -83,6 +83,7 @@ const INBOX_ISSUE_LABEL:Record<string,string>={
  disarmed:'разрешение на отправку снято',
  control_unavailable:'управляющая команда недоступна',
  registry_chat_mismatch:'рабочий чат исполнителя изменился',
+ cursor_acp_session_required:'для Agent нужна ACP-сессия проекта. Создайте её в ручной отправке или укажите mode: ask',
  model_not_supported:'этот исполнитель не принимает выбор модели',
  model_unavailable:'модель недоступна в каталоге исполнителя',
  model_catalog_unavailable:'каталог моделей исполнителя недоступен',
@@ -223,10 +224,17 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [regAlias,setRegAlias]=useState('Bridge');
  const [regRepo,setRegRepo]=useState(PRESETS[0].repo);
  const [regChatKey,setRegChatKey]=useState('');
- const [regExecutor,setRegExecutor]=useState<'cursor'|'codex'>('cursor');
+ const [regExecutor,setRegExecutor]=useState<'cursor'|'codex'|'cursor_cli'>('cursor');
+ const [regCursorMode,setRegCursorMode]=useState<'ask'|'agent'>('agent');
+ const [regCursorModel,setRegCursorModel]=useState('auto');
  const [adding,setAdding]=useState(false);
  const [manualAlias,setManualAlias]=useState(''),[manualTask,setManualTask]=useState('');
- const [cursorMode,setCursorMode]=useState('ask');
+ const [cursorMode,setCursorMode]=useState('');
+ const [cursorPrefs,setCursorPrefs]=useState<{alias:string;mode:'ask'|'agent';model:string}|null>(null);
+ const [cursorPrefModels,setCursorPrefModels]=useState<{
+  ask?:string[];agent?:string[];names?:Record<string,string>;notes?:Record<string,string>;
+ }|null>(null);
+ const [modelQuery,setModelQuery]=useState<string|null>(null);
  const [acpModels,setAcpModels]=useState<any>(null);
  const [gptChats,setGptChats]=useState<any>(null);
  const [gptBusy,setGptBusy]=useState(false);
@@ -390,6 +398,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   }catch(e){setFeedback(String(e));}
  }
  function registerAgent(){
+  if(regExecutor==='cursor_cli'){
+   void act('register_cursor_cli_agent',regAlias.trim(),regRepo.trim(),regCursorModel.trim(),regCursorMode).then(ok=>{
+    if(ok){setAdding(false);setRebindAlias('');setRegChatKey('');}
+   });
+   return;
+  }
   if(regExecutor==='codex'){
    void act('register_codex_agent',regAlias.trim(),regRepo.trim(),regAlias.trim(),regAlias.trim()).then(ok=>{
     if(ok){setAdding(false);setRebindAlias('');setRegChatKey('');}
@@ -622,16 +636,16 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <section className="mini-add-form mini-manual-form" aria-label="Ручная отправка">
     <label>Исполнитель
      <select value={manualAgent?manualAlias:''} disabled={pending}
-      onChange={e=>{setManualAlias(e.target.value);setCursorMode('ask');}}>
+      onChange={e=>{setManualAlias(e.target.value);setCursorMode('');}}>
       <option value="">Выберите исполнителя</option>
       {agents.map((a:any)=><option key={a.alias} value={a.alias}>{a.alias}</option>)}
      </select>
     </label>
     {manualAgent?.executor==='cursor_cli'&&<label>Режим CursorCLI
-     <select value={cursorMode} disabled={pending} onChange={e=>setCursorMode(e.target.value)}>
+     <select value={cursorMode||manualAgent.cursor_mode||'agent'} disabled={pending} onChange={e=>setCursorMode(e.target.value)}>
       <option value="ask">Ask · чтение</option>
-      <option value="agent">Agent · выбранная сессия</option>
-      <option value="agent_new">Agent · создать отдельную ACP-сессию</option>
+      <option value="agent">Agent · {manualAgent.cursor_acp?'ACP-сессия агента':'выбранная сессия'}</option>
+      {(!manualAgent.cursor_acp||!manualAgent.acp_session_id)&&<option value="agent_new">Agent · создать отдельную ACP-сессию</option>}
      </select>
     </label>}
     <label>Задание
@@ -639,8 +653,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     </label>
     <button type="button" className="primary" disabled={pending||!manualAgent||!manualTask.trim()}
      onClick={()=>void act('send_manual_agent_task',manualAlias,manualTask,
-      ...(manualAgent?.executor==='cursor_cli'&&cursorMode!=='ask'?[cursorMode]:[])).then(ok=>{
-      if(ok){setManualTask('');setCursorMode('ask');setFeedback('Задание поставлено в очередь');}
+       ...(manualAgent?.executor==='cursor_cli'&&cursorMode?[cursorMode]:[])).then(ok=>{
+       if(ok){setManualTask('');setCursorMode('');setFeedback('Задание поставлено в очередь');}
      })}>Отправить</button>
    </section>
    <p className="mini-section-label">Исполнители</p>
@@ -658,6 +672,11 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     {agents.map((agent:any)=>{
      const tasks=Number(agent.queue_length||0)+(agent.busy?1:0);
      const connected=agent.status==='available'||agent.status==='busy'||agent.status==='queued';
+     const catalogMode=agent.cursor_acp?'agent':cursorPrefs?.mode;
+     const choices=cursorPrefs&&cursorPrefs.alias===agent.alias&&catalogMode?(cursorPrefModels?.[catalogMode]||[]):[];
+     const needle=modelQuery?.trim().toLowerCase()||'';
+     const matchingModels=choices.filter(id=>!needle||id.toLowerCase().includes(needle)||
+      cursorPrefModels?.names?.[id]?.toLowerCase().includes(needle));
      return <li key={agent.alias} className={'mini-card status-'+statusClass(agent.status)}>
       <div className="mini-card-top">
        <b>{agent.title||agent.alias}</b>
@@ -670,37 +689,107 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        <b className="mini-directory-title" title={agent.repo}>{agent.repo?folderName(agent.repo):'—'}</b>
        {agent.repo&&<small className="mini-directory-path" title={agent.repo}>{agent.repo}</small>}
       </div>
-      <div className="mini-kv"><span>{agent.executor==='codex'?'CLI':'Чат'}</span><b>{agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
+      <div className="mini-kv"><span>{agent.cursor_acp?'ACP-сессия':agent.executor==='codex'?'CLI':'Чат'}</span><b>{
+       agent.cursor_acp?(agent.acp_session_id||'Будет создана при первой задаче'):
+        agent.executor==='codex'?'Codex · ChatGPT':(agent.chat_title||agent.chat_id||'—')}</b></div>
       <div className="mini-kv"><span>Очередь</span><b>{tasks}</b></div>
+      {agent.executor==='cursor_cli'&&<div className="mini-kv"><span>Автозадания</span>
+       <b>{agent.cursor_mode==='ask'?'Ask':'Agent'} · {agent.cursor_model||'Auto'}</b>
+      </div>}
       {menuFor===agent.alias&&<div className="mini-menu" role="menu">
+       {agent.executor==='cursor_cli'&&<button role="menuitem" disabled={pending} onClick={()=>{
+        setCursorPrefs({alias:agent.alias,mode:agent.cursor_mode==='ask'?'ask':'agent',model:agent.cursor_model||'auto'});
+        setModelQuery(null);setCursorPrefModels(null);setMenuFor('');
+        void call('cursor_cli_preference_models').then(setCursorPrefModels).catch(()=>setCursorPrefModels({
+         notes:{ask:'Каталог моделей недоступен',agent:'Каталог моделей недоступен'},
+        }));
+       }}>Настройки автозаданий</button>}
        {agent.executor!=='cursor_cli'&&<button role="menuitem" disabled={pending} onClick={()=>{setRebindAlias(agent.alias);setRegAlias(agent.alias);setRegRepo(agent.repo||'');setRegChatKey('');setRegExecutor(agent.executor==='codex'?'codex':'cursor');setAdding(true);setMenuFor('');}}>Изменить привязку</button>}
        <button role="menuitem" disabled={pending} onClick={()=>void openHistory(agent.alias)}>История</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('stop_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Остановить</button>
        <button role="menuitem" disabled={pending} onClick={()=>void act('unregister_multi_agent',agent.alias).then(()=>setMenuFor(''))}>Удалить</button>
       </div>}
+      {cursorPrefs&&cursorPrefs.alias===agent.alias&&<section className="mini-add-form" aria-label="Настройки автозаданий CursorCLI">
+       <label>Режим по умолчанию<select value={cursorPrefs.mode} disabled={pending} onChange={e=>{
+        const mode=e.target.value as 'ask'|'agent';
+        setModelQuery(null);
+        setCursorPrefs({...cursorPrefs,mode,model:mode===(agent.cursor_mode||'agent')?agent.cursor_model||'auto':'auto'});
+       }}>
+        <option value="ask">Ask · чтение</option>
+        <option value="agent">Agent · ACP-сессия агента</option>
+       </select></label>
+       <div onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setModelQuery(null);}}>
+       <label>Модель по умолчанию<input value={cursorPrefs.model}
+        placeholder="Поиск по названию или ID" disabled={pending}
+        onFocus={()=>setModelQuery('')} onKeyDown={e=>{if(e.key==='Escape')setModelQuery(null);}}
+        onChange={e=>{setModelQuery(e.target.value);setCursorPrefs({...cursorPrefs,model:e.target.value});}}/></label>
+       {modelQuery!==null&&<div className="mini-directory-results mini-model-results" role="group" aria-label="Модели CursorCLI">
+        {!cursorPrefModels&&<p className="mini-empty" role="status">Загружаю каталог моделей…</p>}
+        {catalogMode&&cursorPrefModels?.notes?.[catalogMode]&&<p className="mini-empty">{cursorPrefModels.notes[catalogMode]}</p>}
+        {cursorPrefModels&&choices.length>0&&matchingModels.length===0&&<p className="mini-empty">Модели не найдены</p>}
+        <div className="mini-directory-group">
+         {matchingModels.map(id=>{
+          const name=cursorPrefModels?.names?.[id]||id;
+          return <button type="button" key={id} title={id} aria-pressed={id===cursorPrefs.model} disabled={pending}
+           onClick={e=>{
+            e.currentTarget.closest('.mini-model-results')?.parentElement?.querySelector('input')?.focus();
+            setCursorPrefs({...cursorPrefs,model:id});setModelQuery(null);
+           }}>
+           <b className="mini-directory-title">{name}</b>
+           {name!==id&&<small className="mini-directory-path">{id}</small>}
+          </button>;
+         })}
+        </div>
+       </div>}
+       </div>
+       <div className="mini-actions">
+        <button type="button" className="primary" disabled={pending||!cursorPrefs.model.trim()}
+         onClick={()=>void act('set_cursor_cli_preferences',agent.alias,cursorPrefs.mode,cursorPrefs.model.trim())
+          .then(ok=>{if(ok)setCursorPrefs(null);})}>Сохранить</button>
+        <button type="button" disabled={pending} onClick={()=>setCursorPrefs(null)}>Отмена</button>
+       </div>
+      </section>}
      </li>;
     })}
    </ul>
    {!adding&&<button type="button" className="primary mini-wide" disabled={pending}
-    onClick={()=>{setAdding(true);setRebindAlias('');setRegExecutor('cursor');}}>+ Добавить исполнителя</button>}
+    onClick={()=>{setAdding(true);setRebindAlias('');setRegExecutor('cursor');setRegCursorMode('agent');setRegCursorModel('auto');}}>+ Добавить исполнителя</button>}
    {adding&&<section className="mini-add-form" aria-label={rebindAlias?'Изменить привязку':'Новый агент'}>
     <div className="mini-agent-head"><strong>{rebindAlias?'Привязка: '+rebindAlias:'+ Исполнитель'}</strong>
      <button type="button" className="mini-icon" onClick={()=>{setAdding(false);setRebindAlias('');}}>×</button></div>
-    <p className="muted">Cursor использует существующий чат. Codex запускается официальным CLI через вход ChatGPT.</p>
+     <p className="muted">{regExecutor==='cursor_cli'?'Для Agent сначала создайте ACP-сессию в ручной отправке.':
+      regExecutor==='cursor'?'Cursor IDE использует существующий чат.':'Codex запускается через вход ChatGPT.'}</p>
     <div className="mini-actions">
-     <button type="button" aria-pressed={regExecutor==='cursor'} onClick={()=>setRegExecutor('cursor')}>Cursor</button>
+      <button type="button" aria-pressed={regExecutor==='cursor'} onClick={()=>setRegExecutor('cursor')}>Cursor IDE</button>
+      {!rebindAlias&&<button type="button" aria-pressed={regExecutor==='cursor_cli'} onClick={()=>{
+       setRegExecutor('cursor_cli');
+       void call('cursor_cli_preference_models').then(setCursorPrefModels).catch(()=>{});
+      }}>CursorCLI</button>}
      <button type="button" aria-pressed={regExecutor==='codex'} onClick={()=>setRegExecutor('codex')}>Codex</button>
     </div>
     <div className="mini-actions">{PRESETS.map(p=>
      <button key={p.alias} type="button" disabled={pending} onClick={()=>{setRegAlias(p.alias);setRegRepo(p.repo);}}>{p.alias}</button>)}</div>
     <label>Название<input aria-label="Alias агента" value={regAlias} disabled={pending||!!rebindAlias} onChange={e=>setRegAlias(e.target.value)}/></label>
     <label>Путь проекта<input aria-label="Путь репозитория агента" value={regRepo} disabled={pending} onChange={e=>setRegRepo(e.target.value)}/></label>
+     {regExecutor==='cursor_cli'&&<>
+      <button type="button" disabled={pending} onClick={()=>void chooseCliFolder().then(folder=>{if(folder)setRegRepo(folder);})}>
+       Выбрать папку
+      </button>
+      <label>Режим CursorCLI<select value={regCursorMode} disabled={pending}
+       onChange={e=>setRegCursorMode(e.target.value as 'ask'|'agent')}>
+       <option value="ask">Ask</option><option value="agent">Agent</option>
+      </select></label>
+      <label>Модель CursorCLI<input value={regCursorModel} list="new-acp-models" disabled={pending}
+       onChange={e=>setRegCursorModel(e.target.value)}/></label>
+      <datalist id="new-acp-models">{cursorPrefModels?.agent?.map(id=><option key={id} value={id}/>)}</datalist>
+     </>}
     {regExecutor==='cursor'&&<label>Cursor-чат<select aria-label="Cursor-чат для агента" disabled={pending} value={regChatKey} onChange={e=>setRegChatKey(e.target.value)}>
      <option value="">Выберите из списка</option>
      {cursorOptions.rows.filter(r=>r.selectable||r.available||r.saved).map(r=>
       <option key={r.key} value={r.key}>{r.label||r.title}</option>)}
     </select></label>}
-    <button type="button" className="primary" disabled={pending||!regAlias.trim()||!regRepo.trim()||(regExecutor==='cursor'&&!regChatKey)} onClick={registerAgent}>Сохранить</button>
+     <button type="button" className="primary" disabled={pending||!regAlias.trim()||!regRepo.trim()||
+      (regExecutor==='cursor'&&!regChatKey)||(regExecutor==='cursor_cli'&&!regCursorModel.trim())} onClick={registerAgent}>Сохранить</button>
    </section>}
   </div>}
 

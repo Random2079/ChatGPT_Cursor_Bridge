@@ -126,7 +126,7 @@ def run_acp(monkeypatch, tmp_path):
         monkeypatch.setattr(acp_cursor, 'hidden_agent_acp_command',
                             lambda: [sys.executable, '-u', '-c', SERVER, SESSION, mode, NEW_SESSION])
         task = SimpleNamespace(task_id='test-task', chat_id=SESSION, body='test only',
-                               manual_permit=auth.authorize_manual(),
+                               manual_permit=auth.authorize_manual(), acp_session=None if mode == 'new' else SESSION,
                                cursor_mode='agent_new' if mode == 'new' else 'agent')
         return DesktopService._develop_with_cursor_acp(
             host, task, tmp_path, auth.automatic_revision(), auth.stopped)

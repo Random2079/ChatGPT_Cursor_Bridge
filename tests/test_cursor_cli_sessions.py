@@ -127,7 +127,7 @@ def test_new_cursor_cli_session_persists_switches_and_uses_exact_resume_project(
     service.select_cursor_cli_session(SID2)
     agent = hub.registry.get(CURSOR_CLI_ALIAS)
     assert (agent.chat_id, agent.repo) == (SID2, str(new_project))
-    assert hub.route(ParsedCommand(body='task', target=CURSOR_CLI_ALIAS), source_id='test',
+    assert hub.route(ParsedCommand(body='task', target=CURSOR_CLI_ALIAS, model='auto', mode='ask'), source_id='test',
                      received_at_ms=agent.bound_at_ms + 1)['result'] == 'queued'
     with pytest.raises(ValueError, match='занят'):
         service.select_cursor_cli_session(SID)

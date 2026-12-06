@@ -422,13 +422,16 @@ class AcpCursorClient:
         return result
 
     def enter_agent_mode(self, session):
+        self.enter_mode(session, 'agent')
+
+    def enter_mode(self, session, mode_id):
         modes = session.get('modes') or {}
-        if modes.get('currentModeId') == 'agent':
+        if modes.get('currentModeId') == mode_id:
             return
-        if not any(isinstance(mode, dict) and mode.get('id') == 'agent'
+        if not any(isinstance(mode, dict) and mode.get('id') == mode_id
                    for mode in (modes.get('availableModes') or [])):
-            raise AcpError('ACP не подтвердил доступность Agent mode')
-        self.request('session/set_mode', {'sessionId': self.session_id, 'modeId': 'agent'})
+            raise AcpError(f'ACP не подтвердил доступность режима {mode_id}')
+        self.request('session/set_mode', {'sessionId': self.session_id, 'modeId': mode_id})
 
     @staticmethod
     def model_catalog(session):

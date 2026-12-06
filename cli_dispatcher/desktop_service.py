@@ -1482,6 +1482,17 @@ class DesktopService:
         from cli_dispatcher.cursor_cli_sessions import list_cli_sessions
         from cli_dispatcher.providers.cursor_cli import find_agent_cmd
 
+        if getattr(task, 'cursor_acp', False):
+            try:
+                agent = self._multi_agent().registry.get(task.alias)
+            except KeyError:
+                return dict(available=False, detail='cursor_cli_binding_changed')
+            if not agent.cursor_acp or (agent.chat_id, agent.repo) != (task.chat_id, task.repo):
+                return dict(available=False, detail='cursor_cli_binding_changed')
+            if not Path(agent.repo).is_dir():
+                return dict(available=False, detail='cursor_cli_workspace_unavailable')
+            available = bool(find_agent_cmd())
+            return dict(available=available, detail='cursor_cli_ready' if available else 'cursor_cli_missing')
         store = self._cursor_cli_store()
         if (not store.cwd or store.session_id != task.chat_id
                 or Path(store.cwd).resolve() != Path(task.repo)):
@@ -1514,6 +1525,16 @@ class DesktopService:
             return dict(status='unavailable', detail=probe['detail'])
         workspace = Path(task.repo)
         model = getattr(task, 'model', None)
+        if getattr(task, 'cursor_acp', False):
+            try:
+                agent = hub.registry.get(task.alias)
+            except KeyError:
+                return dict(status='unavailable', detail='cursor_cli_binding_changed')
+            if (not agent.cursor_acp or (agent.chat_id, agent.repo) != (task.chat_id, task.repo)
+                    or agent.project_id != task.project_id
+                    or (task.acp_session and task.acp_session != agent.acp_session_id)):
+                return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, standalone=agent)
         if getattr(task, 'cursor_mode', 'ask') != 'ask':
             session_id = getattr(task, 'acp_session', None)
             if session_id and not hub.results.knows_acp_session(
@@ -1523,8 +1544,12 @@ class DesktopService:
             if not model and task.cursor_mode == 'agent':
                 preferred = hub.results.last_acp_model(
                     project_id=task.project_id, chat_id=task.chat_id, session_id=session_id or task.chat_id)
+            if task.manual_permit is None and not (model or preferred):
+                return dict(status='refused', detail='cursor_cli_model_required')
             return self._develop_with_cursor_acp(task, workspace, revision, should_stop, preferred_model=preferred)
-        if model:
+        if task.manual_permit is None and not model:
+            return dict(status='refused', detail='cursor_cli_model_required')
+        if model and model != 'auto':
             try:
                 if model not in cursor_model_catalog(self.data_dir / 'cursor_models_cache.txt'):
                     return dict(status='refused', detail='model_unavailable')
@@ -1548,7 +1573,7 @@ class DesktopService:
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
                     detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model)
 
-    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model=''):
+    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model='', standalone=None):
         from contextlib import ExitStack, contextmanager
         from bridge import host_send_gate
         from cli_dispatcher.acp_cursor import (
@@ -1557,9 +1582,17 @@ class DesktopService:
         )
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
         origin = getattr(task, 'gpt_binding', None)
-        selected = getattr(task, 'acp_session', None)
+        selected = standalone.acp_session_id if standalone is not None else getattr(task, 'acp_session', None)
+        read_only = standalone is not None and task.cursor_mode == 'ask'
+        if task.cursor_mode == 'agent' and not selected:
+            return dict(status='refused', detail='cursor_acp_session_required')
+        if standalone is not None and task.cursor_mode == 'agent' and selected != task.acp_session:
+            return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
+        if standalone is not None and task.cursor_mode == 'agent_new' and selected:
+            return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
         if not isinstance(task.manual_permit, ManualPermit):
-            if task.cursor_mode != 'agent' or not origin or not selected or task.manual_permit is not None:
+            if (not origin or task.manual_permit is not None or task.cursor_mode == 'agent_new'
+                    or (standalone is None and (task.cursor_mode != 'agent' or not selected))):
                 return dict(status='refused', detail='cursor_development_requires_exact_binding')
             from cli_dispatcher.extension_gpt_bind import read_config
             check_stop = should_stop
@@ -1570,6 +1603,7 @@ class DesktopService:
         done = threading.Event()
         active_clock = AcpActiveClock()
         session_id = selected or task.chat_id
+        new_session = task.cursor_mode == 'agent_new' or (read_only and not selected)
         budget_s = getattr(task, 'budget_s', DEFAULT_ACP_BUDGET_S)
         model = getattr(task, 'model', None)
         wanted_model = model or preferred_model
@@ -1587,10 +1621,15 @@ class DesktopService:
 
         try:
             command = hidden_agent_acp_command()
+            def authorize_tool(tool):
+                if read_only:
+                    return False
+                return self._cursor_permissions.wait(
+                    task.task_id, workspace, tool, lambda: done.is_set() or should_stop(), clock=active_clock)
+
             client = AcpCursorClient(command, workspace, action_guard=action_guard, active_clock=active_clock,
                 stop_check=lambda: done.is_set() or should_stop(),
-                permission_handler=lambda tool: self._cursor_permissions.wait(
-                    task.task_id, workspace, tool, lambda: done.is_set() or should_stop(), clock=active_clock))
+                 permission_handler=authorize_tool)
         except AcpError as exc:
             return dict(status='unavailable', detail=str(exc))
         prompted = False
@@ -1608,17 +1647,25 @@ class DesktopService:
                     task.body, workspace, session_id, manual_permit=task.manual_permit):
                 launch = host_send_gate.cursor_process_launch(task.body, workspace, session_id)
                 client.start(launch=launch, timeout=20, config_dir=config_dir)
-            if task.cursor_mode == 'agent_new':
+            if new_session:
                 client.new_session()
                 session = client.session_setup
             else:
                 session = client.load_session(session_id, development=True)
             actual_model, _, catalog = client.model_catalog(session)
             self._record_cursor_acp_model_catalog(actual_model, catalog)
-            client.enter_agent_mode(session)
+            if read_only:
+                client.enter_mode(session, 'ask')
+            else:
+                client.enter_agent_mode(session)
             actual_model = client.select_model(session, wanted_model)
             if should_stop():
                 return report('stopped')
+            if standalone is not None and new_session:
+                with action_guard() as allowed:
+                    if not allowed:
+                        return report('stopped')
+                    self._multi_agent().bind_cursor_acp_session(task.alias, task.chat_id, client.session_id)
             prompted = True
             result = client.prompt(task.body, timeout=budget_s, should_stop=should_stop)
             if should_stop():
@@ -1633,7 +1680,7 @@ class DesktopService:
             if should_stop():
                 return report('stopped')
             return report('budget_exhausted', detail=str(exc), text=client.partial_text())
-        except (AcpError, OSError) as exc:
+        except (AcpError, OSError, ValueError) as exc:
             if should_stop():
                 return report('stopped')
             return report('uncertain' if prompted else 'unavailable', detail=str(exc),
@@ -2520,6 +2567,37 @@ class DesktopService:
     def list_multi_agents(self):
         return self._multi_agent().snapshot()
 
+    def cursor_cli_preference_models(self):
+        from cli_dispatcher.model_prefs import cursor_model_catalog
+        from cli_dispatcher.multi_agent import MODEL_ID
+
+        path = self.data_dir / 'cursor_models_cache.txt'
+        notes = {}
+        try:
+            ask = cursor_model_catalog(path)
+        except ValueError:
+            try:
+                ask = path.read_text(encoding='utf-8').splitlines()
+            except (OSError, UnicodeError):
+                ask = []
+            notes['ask'] = ('CLI не обновил каталог. Показан сохранённый список.'
+                            if ask else 'CursorCLI не подтвердил список моделей.')
+        try:
+            models = self.cursor_acp_model_catalog()['models']
+        except (ValueError, TypeError, KeyError):
+            models = []
+        names = {row['id']: row.get('name') or row['id'] for row in models if isinstance(row, dict)
+                 and isinstance(row.get('id'), str) and MODEL_ID.fullmatch(row['id'])}
+        notes['agent'] = ('Модели последней подтверждённой ACP-сессии.'
+                          if names else 'Каталог появится после подключения ACP-сессии.')
+        return dict(ask=list(dict.fromkeys(['auto', *(item for item in ask if MODEL_ID.fullmatch(item))])),
+                    agent=list(names) if 'default[]' in names else ['auto', *names],
+                    names={'auto': 'Auto', **names}, notes=notes)
+
+    def set_cursor_cli_preferences(self, alias, mode, model):
+        self._multi_agent().set_cursor_cli_preferences(alias, mode, model)
+        return self.automatic_cursor_view(refresh=False)
+
     def select_default_agent(self, alias=''):
         hub = self._multi_agent()
         if any(lane.busy for lane in hub._lanes.values()):
@@ -2587,6 +2665,18 @@ class DesktopService:
         view['registered'] = agent
         return view
 
+    def register_cursor_cli_agent(self, alias, repo, model='auto', mode='agent'):
+        workspace = Path(repo)
+        if not workspace.is_absolute() or not workspace.is_dir():
+            raise ValueError('Укажите существующую рабочую папку CursorCLI')
+        agent = self._multi_agent().register(
+            alias=alias, repo=str(workspace.resolve()), chat_id=str(uuid.uuid4()),
+            executor='cursor_cli', bound_at_ms=time.time_ns() // 1_000_000,
+            cursor_acp=True, cursor_model=model, cursor_mode=mode)
+        view = self.automatic_cursor_view(refresh=False)
+        view['registered'] = agent
+        return view
+
     def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
         """Register a local Worker lane. mode=direct|ai. Never touches real Cursor DOM."""
         executor = 'worker_ai' if str(mode or 'direct').lower() in ('ai', 'worker_ai', 'ollama') else 'worker'
@@ -2604,7 +2694,7 @@ class DesktopService:
         self._multi_agent().unregister(alias)
         return self.automatic_cursor_view(refresh=False)
 
-    def send_manual_agent_task(self, alias, text, cursor_mode='ask'):
+    def send_manual_agent_task(self, alias, text, cursor_mode=None):
         from cli_dispatcher.automatic_send_auth import authorize_manual
         from cli_dispatcher.multi_agent import ParsedCommand
 
@@ -2618,6 +2708,8 @@ class DesktopService:
                 agent = hub.registry.get(alias)
             except KeyError as exc:
                 raise ValueError('Исполнитель не найден') from exc
+            if cursor_mode is None:
+                cursor_mode = agent.cursor_mode if agent.executor == 'cursor_cli' else 'ask'
             if (cursor_mode not in ('ask', 'agent', 'agent_new')
                     or (cursor_mode != 'ask' and agent.executor != 'cursor_cli')):
                 raise ValueError('Agent mode доступен для ручной задачи CursorCLI')
@@ -2629,6 +2721,9 @@ class DesktopService:
                                source_id='manual-' + uuid.uuid4().hex,
                                manual_permit=authorize_manual(), cursor_mode=cursor_mode)
             if not result['ok']:
+                if result.get('reason') == 'cursor_acp_session_required':
+                    raise ValueError('Для режима Agent нужна ACP-сессия этого проекта. '
+                                     'Сначала создайте её вручную или выберите Ask.')
                 raise ValueError('Задание не поставлено в очередь')
         hub.process_ready(wait=False, manual_only=True)
         return result
@@ -4168,6 +4263,12 @@ class DesktopApi:
     def list_multi_agents(self):
         return self._call('list_multi_agents')
 
+    def cursor_cli_preference_models(self):
+        return self._call('cursor_cli_preference_models')
+
+    def set_cursor_cli_preferences(self, alias, mode, model):
+        return self._call('set_cursor_cli_preferences', alias, mode, model)
+
     def select_default_agent(self, alias=''):
         return self._call('select_default_agent', alias)
 
@@ -4189,13 +4290,16 @@ class DesktopApi:
     def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
         return self._call('register_worker_agent', alias, repo, title, project_id, mode)
 
+    def register_cursor_cli_agent(self, alias, repo, model='auto', mode='agent'):
+        return self._call('register_cursor_cli_agent', alias, repo, model, mode)
+
     def unregister_multi_agent(self, alias):
         return self._call('unregister_multi_agent', alias)
 
     def stop_multi_agent(self, alias=''):
         return self._call('stop_multi_agent', alias)
 
-    def send_manual_agent_task(self, alias, text, cursor_mode='ask'):
+    def send_manual_agent_task(self, alias, text, cursor_mode=None):
         return self._call('send_manual_agent_task', alias, text, cursor_mode)
 
     def answer_cursor_permission(self, request_id, allow):
