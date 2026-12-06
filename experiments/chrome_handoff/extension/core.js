@@ -2,11 +2,18 @@
 (function bridgeCore(root) {
   // Mirrors command_format.py. Markers inside prose are not delimiters.
   const CURSOR_TASK_START='<<<CURSOR_TASK>>>', CURSOR_TASK_END='<<<END_CURSOR_TASK>>>';
+  const blocks=new Map([['@bridge','@endbridge'],[CURSOR_TASK_START,CURSOR_TASK_END]]);
+  const footers=new Set(blocks.values());
+  const fenceLine=/^ {0,3}(`{3,}|~{3,})(.*)$/;
+  const codeOrQuote=/^(?: {4}| {0,3}[\t>])/;
   const missing={body:null,incomplete:false};
-  const incomplete={body:null,incomplete:true};
+  const invalid=reason=>({body:null,incomplete:reason==='marker_incomplete',reason});
   function payload(text, requiresTarget) {
     const lines=text.split('\n');
     const first=lines[0].trim();
+    // Keep parity with command_format.py: local bridge: controls need no executor target.
+    if(/^bridge:\s*\S+/i.test(first) && lines.slice(1).every(line=>!line.trim()))
+      return {body:text.trim(),incomplete:false};
     const target=/^target:[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})[ \t]*$/i.exec(first);
     if(!target && (requiresTarget || /^target:/i.test(first))) return missing;
     const metadata=new Map();
@@ -29,23 +36,34 @@
   }
   function scanCommand(text) {
     const s=String(text??''), lines=s.split(/\r?\n/);
-    if(lines[0].toLowerCase()==='@bridge'){
-      let end=lines.length;
-      while(end>1&&!lines[end-1].trim()) end--;
-      const markers=lines.slice(1,end).filter(line=>['@bridge','@endbridge'].includes(line.toLowerCase()));
-      if(!markers.length) return incomplete;
-      if(end<4||markers.length!==1||lines[end-1].toLowerCase()!=='@endbridge') return missing;
-      return payload(lines.slice(1,end-1).join('\n'),true);
+    const cursorHeader=lines[0].toLowerCase()==='@cursor';
+    let fence;
+    const markers=[];
+    for(const [index,line] of lines.entries()){
+      const match=fenceLine.exec(line);
+      if(fence){
+        if(match && match[1][0]===fence[0] && match[1].length>=fence.length && !match[2].trim())
+          fence=null;
+        continue;
+      }
+      if(match){fence=match[1];continue;}
+      if(codeOrQuote.test(line)) continue;
+      const trimmed=line.trim();
+      const marker=trimmed.startsWith('@')?trimmed.toLowerCase():trimmed;
+      if(blocks.has(marker)||footers.has(marker)) markers.push([marker,index]);
     }
-    const markers=lines.map((line,index)=>[line.trim(),index]).filter(([line])=>
-      line===CURSOR_TASK_START||line===CURSOR_TASK_END);
+    if(markers.filter(([marker])=>blocks.has(marker)).length+Number(cursorHeader)>1)
+      return invalid('marker_ambiguous');
     if(markers.length){
-      if(markers.length===1&&markers[0][0]===CURSOR_TASK_START) return incomplete;
-      if(markers.length!==2||markers[0][0]!==CURSOR_TASK_START||markers[1][0]!==CURSOR_TASK_END) return missing;
-      return payload(lines.slice(markers[0][1]+1,markers[1][1]).join('\n').trim(),false);
+      const [marker,begin]=markers[0];
+      if(cursorHeader||!blocks.has(marker)) return invalid('marker_invalid');
+      if(markers.length===1) return invalid('marker_incomplete');
+      if(markers.length!==2||markers[1][0]!==blocks.get(marker)) return invalid('marker_invalid');
+      return payload(lines.slice(begin+1,markers[1][1]).join('\n').trim(),marker==='@bridge');
     }
     const compact=s.trim();
-    if(compact.startsWith(CURSOR_TASK_START)&&compact.endsWith(CURSOR_TASK_END)){
+    if(!codeOrQuote.test(lines.find(line=>line.trim())||'') &&
+       compact.startsWith(CURSOR_TASK_START)&&compact.endsWith(CURSOR_TASK_END)){
       if(compact.split(CURSOR_TASK_START).length!==2||compact.split(CURSOR_TASK_END).length!==2) return missing;
       return payload(compact.slice(CURSOR_TASK_START.length,-CURSOR_TASK_END.length).trim(),false);
     }
@@ -56,11 +74,10 @@
   const pinOf = value => {
     try {
       const u = new URL(value);
-      // ChatGPT keeps the conversation in the path and adds tracking query or a UI hash.
-      // Those do not change the chat. A project path, extra segment, or other host still fails.
+      // The project identifies the container. Only the canonical conversation UUID is pinned.
       if (u.origin !== 'https://chatgpt.com' || u.username || u.password) return null;
-      const match = u.pathname.match(/^\/c\/([0-9a-f-]{36})\/?$/i);
-      return match ? match[1] : null;
+      const match = u.pathname.match(/^(?:\/g\/g-p-[A-Za-z0-9_-]+)?\/c\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\/?$/);
+      return match ? match[1].toLowerCase() : null;
     } catch (_) { return null; }
   };
   class Tracker {
@@ -76,9 +93,7 @@
     update(s, now) {
       // A virtualized thread unmounts the anchor, and layout moves the scroll gap.
       // That is not a reordered conversation. Keep watching and do not emit history.
-      // lastNote is a read-only decision trace: it never changes any gate below and
-      // its truncated text stays in the browser (never transmitted).
-      const prefix=t=>String(t||'').slice(0,48).replace(/\s+/g,' ').trim();
+      // Decision traces contain IDs and structural details only.
       const note=(reason,extra)=>{this.lastNote={reason,at:now,...extra};};
       if (!s || s.ok!==true || s.pin!==this.pin) { note('snapshot_unproven',{detail:s&&s.reason}); return []; }
       const events=[];
@@ -89,11 +104,24 @@
         // A new in_progress turn is itself proof of live streaming. Do not require the
         // global Stop/busy flag: ChatGPT can show data-talvt-turn-state=in_progress while
         // the Stop control is briefly absent, and that used to skip started → no emit.
-        if(r.state==='in_progress') { this.started.add(r.id); note('streaming',{id:r.id,busy:!!s.busy}); continue; }
+        if(r.state==='in_progress') {
+          this.started.add(r.id);
+          if(r.contentReason) this.pending.delete(r.id);
+          note(r.contentReason?'snapshot_unproven':'streaming',
+            {id:r.id,busy:!!s.busy,...(r.contentReason?{detail:r.contentReason}:{})});
+          continue;
+        }
         if(r.state!=='complete') { note('state_pending',{id:r.id,state:r.state,busy:!!s.busy}); continue; }
+        if(r.contentReason) {
+          this.pending.delete(r.id);
+          // A complete row without observed streaming is history even if its text is unavailable.
+          if(!this.started.has(r.id)) this.seen.add(r.id);
+          note('snapshot_unproven',{id:r.id,detail:r.contentReason});
+          continue;
+        }
         // Per-turn complete is the source of truth. A lingering "Stop …" tip elsewhere on
         // the page must not keep busy=true and block capture after generation ends.
-        if(!this.started.has(r.id)) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id,prefix:prefix(r.text)}); continue; }
+        if(!this.started.has(r.id)) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id}); continue; }
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }
@@ -101,7 +129,8 @@
         const markerOk=command.body!==null;
         if(command.incomplete && r.id===latestAssistant){
           // A footer can mount after complete. Keep waiting only for this latest turn.
-          note('marker_incomplete',{id:r.id,prefix:prefix(r.text)});
+          const dom=s.latestAssistantDom;
+          note('marker_incomplete',{id:r.id,detail:footerDom(dom?.id===r.id?dom.content:null)});
           continue;
         }
         this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
@@ -111,13 +140,56 @@
             anchor_id:this.anchor,transition:'streaming_to_complete',completed_at_ms:prior.at});
         }
         else if(this.anchor===r.id) note('is_baseline_anchor',{id:r.id});
-        else if(!markerOk && !command.incomplete) note('marker_missing',{id:r.id,prefix:prefix(r.text)});
+        else if(!markerOk && !command.incomplete) note(command.reason||'marker_missing',{id:r.id});
         else note('anchor_unset',{id:r.id});
       }
       return events;
     }
   }
   const fail=(reason,detail)=>detail?{ok:false,reason,detail}:{ok:false,reason};
+  const diagnosticTags=new Set(['P','PRE','CODE','BLOCKQUOTE','DIV','SPAN','A','EM','STRONG','UL','OL','LI','TABLE','TR','TD']);
+  function footerDom(root){
+    if(!root) return 'unavailable';
+    // Sample only the tail of this turn. Raw text is transient and never leaves this function.
+    const walker=root.ownerDocument.createTreeWalker(root,4); // SHOW_TEXT
+    let node=root;
+    while(node.lastChild) node=node.lastChild;
+    walker.currentNode=node;
+    const pieces=[];
+    let budget=4096;
+    for(; node && budget && pieces.length<96;node=walker.previousNode()){
+      if(node.nodeType!==3 || !node.nodeValue) continue;
+      const text=node.nodeValue.slice(-budget);
+      pieces.unshift({node,text});
+      budget-=text.length;
+    }
+    const path=piece=>{
+      const tags=[];
+      for(let el=piece?.node.parentElement;el && el!==root && tags.length<6;el=el.parentElement)
+        tags.push(diagnosticTags.has(el.tagName)?el.tagName:'OTHER');
+      return tags.join('/')||'ROOT';
+    };
+    const text=pieces.map(piece=>piece.text).join('');
+    const marker=[...text.matchAll(/@endbridge|<<<END_CURSOR_TASK>>>/gi)].at(-1);
+    if(!marker) return 'tail '+path(pieces.at(-1));
+    let offset=0;
+    let first,last,before=0,after=0;
+    const end=marker.index+marker[0].length;
+    for(const piece of pieces){
+      const next=offset+piece.text.length;
+      if(marker.index>=offset && marker.index<next){
+        first=piece;
+        before=Number(/\S/.test(piece.text.slice(0,marker.index-offset).split(/\r?\n/).at(-1)));
+      }
+      if(end>offset && end<=next){
+        last=piece;
+        after=Number(/\S/.test(piece.text.slice(end-offset).split(/\r?\n/)[0]));
+        break;
+      }
+      offset=next;
+    }
+    return `footer ${path(first)}${last!==first?' '+path(last):''} before=${before} after=${after}`;
+  }
   // ChatGPT renders each markdown block as its own element. textContent concatenates
   // siblings without breaks, so "@cursor" + next <p> becomes "@cursorDo X" and the
   // legacy header regex fails; CURSOR_TASK fences lose line boundaries the same way.
@@ -126,7 +198,7 @@
   const BLOCK_TAGS=new Set(['P','DIV','LI','UL','OL','PRE','H1','H2','H3','H4','H5','H6',
     'TR','TABLE','THEAD','TBODY','BLOCKQUOTE','SECTION','ARTICLE','HEADER','FOOTER',
     'FIGURE','FIGCAPTION','HR']);
-  function extractMessageText(root) {
+  function extractMessageText(root, {protectCommands=false}={}) {
     if(!root) return '';
     const parts=[];
     const pushBreak=()=>{ if(!parts.length) return; if(!parts[parts.length-1].endsWith('\n')) parts.push('\n'); };
@@ -146,6 +218,24 @@
       if(tag==='BR') { parts.push('\n'); return; }
       if(tag==='HR') { pushBreak(); parts.push('\n'); return; }
       const nextPre=inPre || tag==='PRE' || (tag==='CODE' && el.closest && el.closest('pre'));
+      if(protectCommands && !inPre && ['PRE','CODE','BLOCKQUOTE'].includes(tag)){
+        const block=tag!=='CODE';
+        if(block) pushBreak();
+        const start=parts.length;
+        for(const child of el.childNodes) walk(child,nextPre);
+        const chunks=parts.splice(start).join('');
+        const captured=block?chunks:chunks.replace(/\r?\n/g,' ');
+        if(tag==='BLOCKQUOTE'){
+          parts.push(captured.trim().split('\n').map(line=>'> '+line).join('\n'));
+        } else {
+          let length=block?3:1;
+          for(const run of captured.match(/`+/g)||[]) length=Math.max(length,run.length+1);
+          const fence='`'.repeat(length);
+          parts.push(block?fence+'\n'+captured.replace(/\n$/,'')+'\n'+fence:fence+captured+fence);
+        }
+        if(block) pushBreak();
+        return;
+      }
       const block=!nextPre && BLOCK_TAGS.has(tag);
       if(block) pushBreak();
       for(const child of el.childNodes) walk(child, nextPre);
@@ -161,7 +251,7 @@
       && reason!=='conversation_scope_pin_mismatch'
       && reason!=='message_pin_mismatch';
   }
-  function snapshot(doc, url, {includeDom=false}={}) {
+  function snapshot(doc, url, {includeDom=false,protectCommands=false,capture=false,returnDelivery=false}={}) {
     const pin=pinOf(url),visible=e=>!!e && e.getClientRects().length && !e.closest('[aria-hidden="true"],[inert]') &&
       getComputedStyle(e).display!=='none' && getComputedStyle(e).visibility!=='hidden';
     if(!pin) return fail('not_gpt_conversation');
@@ -203,7 +293,7 @@
     const outer=roleNodes.filter(node=>!roleNodes.some(other=>other!==node && other.contains(node)));
     const idNames=['data-message-id','data-chatgpt-selection-message-id','data-dil-message-id','data-dil-source-message-id','data-chatgpt-search-message-ids'];
     const rows=[],ids=new Set();
-    let lastContent=null;
+    let lastContent=null, latestAssistantDom;
     for(const node of outer) {
       const role=roleOf(node),header=node.hasAttribute('data-conversation-role');
       let unit=node;
@@ -222,20 +312,28 @@
       ids.add(unique[0]);
       const state=(node.closest('[data-talvt-turn-state]')||unit.closest('[data-talvt-turn-state]'))?.getAttribute('data-talvt-turn-state')||null;
       if(role==='assistant' && !['in_progress','complete'].includes(state)) return fail('assistant_state_missing');
-      let content=header?null:node;
+      let content=header?null:node,contentReason;
       if(header) {
         const selectors=role==='user'?['[data-user-message-bubble]','[data-chatgpt-search-message-ids]']:
           ['[data-markdown-text-style="assistant-message"]','[data-markdown-copy-content]','[data-chatgpt-selection-message-id]'];
         for(const selector of selectors) {
           const matches=[...unit.querySelectorAll(selector)].filter(e=>e!==node);
           const top=matches.filter(e=>!matches.some(other=>other!==e && other.contains(e)));
-          if(top.length>1) return fail('message_content_ambiguous');
+          if(top.length>1) {contentReason='message_content_ambiguous';break;}
           if(top.length===1) {content=top[0];break;}
         }
-        if(!content) return fail('message_content_missing');
+        if(!content) {
+          contentReason=contentReason||'message_content_missing';
+          if(!capture && !returnDelivery) return fail(contentReason);
+        }
       }
-      rows.push({id:unique[0],role,state,text:extractMessageText(content)});
+      // Capture and delivery can use a proven message ID/state without guessing its text.
+      // A malformed text container in one turn must not hide another turn's streaming state.
+      rows.push({id:unique[0],role,state,
+        ...(contentReason?{text:null,contentReason}:
+          {text:extractMessageText(content,{protectCommands:protectCommands&&role==='assistant'})})});
       lastContent=content;
+      if(capture && includeDom && role==='assistant') latestAssistantDom={id:unique[0],content};
     }
     if(!rows.length) return fail('no_turns');
     // Real generation only. Do not treat human-message "Stop Ctrl+…" tips or other
@@ -246,9 +344,10 @@
         const a=(e.getAttribute('aria-label')||'').trim();
         return /^(stop generation|stop streaming|остановить генерацию)$/i.test(a);
       });
-    const view=lastContent.closest('.thread-scroll-container');
+    const view=(lastContent || (returnDelivery?outer.at(-1):null))?.closest('.thread-scroll-container');
     const atLatest=!!view && view.clientHeight>0 && Math.abs(view.scrollHeight-view.clientHeight-view.scrollTop)<=2;
-    return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0],scrollView:view}:{})};
+    return {ok:true,pin,rows,busy,atLatest,...(includeDom?{main,composer:composers[0],scrollView:view,
+      latestContent:lastContent,latestAssistantDom}:{})};
   }
   root.BridgeHandoff={pinOf,Tracker,snapshot,snapshotRetryable,addressedBody,extractMessageText,
     buildSource:()=>bridgeCore.toString()};

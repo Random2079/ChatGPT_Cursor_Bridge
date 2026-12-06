@@ -18,6 +18,8 @@ assert.equal(addressedBody('Текст про <<<CURSOR_TASK>>> и <<<END_CURSOR
 assert.equal(addressedBody('@cursor\nтекст про <<<CURSOR_TASK>>>'),'текст про <<<CURSOR_TASK>>>');
 assert.equal(addressedBody('@bridge\ntarget: codex\nmodel: model-id\nreal task\n@endbridge'),'real task');
 assert.equal(addressedBody('@bridge\nreal task\n@endbridge'),null);
+assert.equal(addressedBody('@bridge\nbridge: list_agents\n@endbridge'),'bridge: list_agents');
+assert.equal(addressedBody('<<<CURSOR_TASK>>>\nbridge: list_agents\n<<<END_CURSOR_TASK>>>'),'bridge: list_agents');
 assert.equal(addressedBody('@bridge\ntarget: codex\nreal task'),null);
 assert.equal(addressedBody('@cursor\nDo X\n@Sol\nDo Y'),null);
 assert.equal(addressedBody('@cursor\n'),null);
@@ -33,6 +35,18 @@ assert.equal(addressedBody('<<<CURSOR_TASK>>>\nmodel: --invalid\nreal task\n<<<E
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
+const commandCases=require('./command_cases.json');
+for(const {name,text,body,reason} of commandCases){
+ assert.equal(addressedBody(text),body??null,name);
+ const tracker=new Tracker(pin);
+ tracker.seed(snap([old]));
+ assert.deepEqual(tracker.update(snap([old,row('candidate','in_progress',text)]),100),[],name);
+ assert.deepEqual(tracker.update(snap([old,row('candidate','complete',text)]),200),[],name);
+ const events=tracker.update(snap([old,row('candidate','complete',text)]),550);
+ assert.equal(events.length,body===undefined?0:1,name);
+ if(reason) assert.equal(tracker.lastNote.reason,reason,name);
+ assert.deepEqual(tracker.update(snap([old,row('candidate','complete',text)]),900),[],name);
+}
 {
  const tracker=new Tracker(pin);
  const stale='<<<CURSOR_TASK>>>\nнезавершённый блок';
@@ -55,7 +69,12 @@ assert.equal(pinOf('https://chatgpt.com/c/'+pin),pin);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com'),pin);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin+'#pricing'),pin);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com#pricing'),pin);
-assert.equal(pinOf('https://chatgpt.com/g/g-p-abc/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/g/g-p-abc_42/c/'+pin.toUpperCase()+'?from=project#turn'),pin);
+assert.equal(pinOf('https://chatgpt.com/g/g-p-abc/c/'+pin+'/extra'),null);
+assert.equal(pinOf('https://chatgpt.com/g/g-not-project/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/g/g-p-/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/?next=/g/g-p-abc/c/'+pin),null);
+assert.equal(pinOf('https://chatgpt.com/c/'+'-'.repeat(36)),null);
 assert.equal(pinOf('https://chatgpt.com/c/'+pin+'/extra?utm_source=chatgpt.com'),null);
 assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
 {
@@ -112,6 +131,24 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(shot.ok,true,shot.reason);
  assert.equal(shot.rows[0].text,'@cursor\nBRIDGE_CAPTURE_NEWLINE_OK');
  assert.equal(addressedBody(shot.rows[0].text),'BRIDGE_CAPTURE_NEWLINE_OK');
+ // GPT-like paragraphs for bridge: list_agents without target must capture after complete.
+ glued.textContent='';
+ for(const line of ['@bridge','bridge: list_agents','@endbridge']){
+  const p=w.document.createElement('p'); p.textContent=line; glued.appendChild(p);
+ }
+ const controlText=extractMessageText(glued);
+ assert.equal(controlText,'@bridge\nbridge: list_agents\n@endbridge');
+ assert.equal(addressedBody(controlText),'bridge: list_agents');
+ const controlShot=snapshot(w.document,w.location.href);
+ assert.equal(addressedBody(controlShot.rows[0].text),'bridge: list_agents');
+ const controlTracker=new Tracker(pin);
+ controlTracker.seed(snap([old]));
+ const controlRow=row('control-list','in_progress',controlShot.rows[0].text);
+ assert.deepEqual(controlTracker.update(snap([old,controlRow]),100),[]);
+ controlRow.state='complete';
+ assert.deepEqual(controlTracker.update(snap([old,controlRow]),200),[]);
+ assert.equal(controlTracker.update(snap([old,controlRow]),550).map(e=>e.response_id).join(),'control-list');
+ assert.deepEqual(controlTracker.update(snap([old,controlRow]),900),[]);
  // CURSOR_TASK across paragraphs + fenced code keeps newlines and fence body.
  // Markers must be text nodes (innerHTML would eat '<').
  glued.textContent='';
@@ -131,6 +168,73 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(addressedBody(shot2.rows[0].text),'line1\nline2');
  assert.match(shot2.rows[0].text,/<<<CURSOR_TASK>>>/);
  assert.match(shot2.rows[0].text,/target: Bridge/);
+ // Rendered examples lose their literal delimiters and quote prefixes in textContent.
+ glued.innerHTML='<pre><code>@bridge\ntarget: Codex\nExample\n@endbridge</code></pre>'+
+  '<blockquote><p>@bridge</p><p>target: Codex</p><p>Quoted</p><p>@endbridge</p></blockquote>'+
+  '<p><code>@</code>bridge<br>target: Codex<br>Inline<br><code>@endbridge</code></p>';
+ const commandText=()=>snapshot(w.document,w.location.href,{protectCommands:true}).rows[0].text;
+ assert.equal(addressedBody(commandText()),null);
+ add('p','@bridge'); add('p','target: Codex'); add('p','Actual task'); add('p','@endbridge');
+ add('p','After the actual task.');
+ assert.equal(addressedBody(commandText()),'Actual task');
+ assert.equal(addressedBody(snapshot(w.document,w.location.href,{includeDom:true}).rows[0].text),null);
+ const diag=new Tracker(pin);
+ diag.seed(shot);
+ const turn=w.document.querySelector('[data-talvt-turn-state]');
+ glued.setAttribute('data-chatgpt-selection-message-id','new-diagnostic-turn');
+ glued.removeAttribute('data-dil-message-id');
+ glued.innerHTML='<p>@bridge</p><p>target: Codex</p><p>PRIVATE TASK</p><p><code>@endbridge</code></p>';
+ const capture=()=>snapshot(w.document,w.location.href,{protectCommands:true,capture:true,includeDom:true});
+ turn.setAttribute('data-talvt-turn-state','in_progress'); diag.update(capture(),100);
+ turn.setAttribute('data-talvt-turn-state','complete'); diag.update(capture(),200);
+ assert.deepEqual(diag.update(capture(),600),[]);
+ assert.equal(diag.lastNote.id,'new-diagnostic-turn');
+ assert.equal(diag.lastNote.detail,'footer CODE/P before=0 after=0');
+ assert.equal(JSON.stringify(diag.lastNote).includes('PRIVATE TASK'),false);
+ assert.equal('prefix' in diag.lastNote,false);
+ glued.lastElementChild.remove(); diag.update(capture(),700); diag.update(capture(),1100);
+ assert.equal(diag.lastNote.detail,'tail P');
+ delete global.getComputedStyle;dom.window.close();
+}
+{
+ // M3 logged a content ambiguity followed by a completed turn with no observed stream.
+ const {JSDOM}=require(jsdomPath);
+ const dom=new JSDOM('<main><div class="thread-scroll-container"></div></main>'+
+  '<div id="prompt-textarea" contenteditable="true"></div>',{url:'https://chatgpt.com/c/'+pin});
+ const w=dom.window;
+ w.HTMLElement.prototype.getClientRects=()=>[{}];
+ Object.defineProperty(w.document,'readyState',{value:'complete'});
+ global.getComputedStyle=w.getComputedStyle.bind(w);
+ const thread=w.document.querySelector('.thread-scroll-container');
+ const turn=(id,state,copies=1)=>'<section data-talvt-turn-state="'+state+'">'+
+  '<h4 data-conversation-role="assistant"></h4>'+
+  ('<div data-markdown-text-style="assistant-message" data-chatgpt-selection-message-id="'+id+'">'+
+   '<p>@bridge</p><p>target: Codex</p><p>Task</p><p>@endbridge</p></div>').repeat(copies)+'</section>';
+ const scan=()=>snapshot(w.document,w.location.href,{capture:true,protectCommands:true});
+ thread.innerHTML=turn('baseline','complete',2);
+ const t=new Tracker(pin);
+ t.seed(scan());
+ thread.innerHTML+=turn('history','complete',2)+turn('fresh','in_progress',2);
+ assert.deepEqual(t.update(scan(),100),[]);
+ assert.equal(t.started.has('fresh'),true);
+ assert.equal(t.seen.has('history'),true);
+ assert.equal(snapshot(w.document,w.location.href,{includeDom:true}).reason,'message_content_ambiguous');
+ thread.innerHTML=turn('baseline','complete')+turn('history','complete')+turn('fresh','complete',2)+
+  turn('next','in_progress');
+ assert.deepEqual(t.update(scan(),200),[]);
+ assert.equal(t.started.has('next'),true);
+ assert.equal(t.pending.has('fresh'),false);
+ thread.innerHTML=turn('baseline','complete')+turn('history','complete')+turn('fresh','complete',2)+
+  turn('next','complete');
+ assert.deepEqual(t.update(scan(),300),[]);
+ assert.deepEqual(t.update(scan(),600).map(e=>e.response_id),['next']);
+ thread.innerHTML=turn('baseline','complete')+turn('history','complete')+turn('fresh','complete')+
+  turn('next','complete');
+ assert.deepEqual(t.update(scan(),700),[]);
+ assert.deepEqual(t.update(scan(),1000).map(e=>e.response_id),['fresh']);
+ assert.deepEqual(t.update(scan(),1300),[]);
+ thread.insertAdjacentHTML('beforeend',turn('fresh','complete'));
+ assert.equal(scan().reason,'message_id_duplicate');
  delete global.getComputedStyle;dom.window.close();
 }
 {
@@ -339,24 +443,43 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
   storage:{
    session:{get:async key=>typeof key==='string'?{[key]:data[key]}:data,set:async patch=>Object.assign(data,patch),clear:async()=>{for(const k of Object.keys(data))delete data[k];}},
    local:{get:async key=>typeof key==='string'?{[key]:local[key]}:local,set:async patch=>Object.assign(local,patch)}},
-  scripting:{executeScript:async target=>{injected.push(target);}},tabs:{query:async()=>[{id:1,url:'https://chatgpt.com/c/'+pin,status:'complete',active:true}],
+  webNavigation:{getFrame:async({tabId,documentId})=>{
+    const activeId=tabId===1?'injected-doc':'doc-b';
+    return !documentId||documentId===activeId
+      ?{documentId:activeId,documentLifecycle:'active',url:(await chrome.tabs.get(tabId)).url}:null;
+  }},
+  scripting:{executeScript:async request=>{injected.push(request);return [{documentId:'injected-doc'}];}},tabs:{query:async()=>[{id:1,url:'https://chatgpt.com/c/'+pin,status:'complete',active:true}],
     get:async()=>({url:'https://chatgpt.com/c/'+pin}),sendMessage:async(_id,message)=>message&&message.kind==='ping'?{ok:true}:{},onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}}};
- const context=vm.createContext({chrome,crypto:require('node:crypto').webcrypto,TextEncoder,URL,console});
+ const context=vm.createContext({chrome,crypto:require('node:crypto').webcrypto,TextEncoder,URL,console,
+   AbortController,setTimeout,clearTimeout});
  context.importScripts=name=>vm.runInContext(fs.readFileSync(path.join(__dirname,'extension',name),'utf8'),context);
  vm.runInContext(fs.readFileSync(path.join(__dirname,'extension/worker.js'),'utf8'),context);
  const send=(message,sender)=>new Promise(resolve=>listeners.message(message,sender,resolve));
  const popup={id:chrome.runtime.id,url:chrome.runtime.getURL('popup.html')};
- assert.equal((await send({kind:'select'},popup)).ok,true);
+ const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:'injected-doc',documentLifecycle:'active',url:'https://chatgpt.com/c/'+pin};
+ const connect=async(kind,from,chat_id)=>{
+   const reply=send({kind},popup);
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal((await send({kind:'hello',chat_id},from)).ok,true);
+   return reply;
+ };
+ assert.equal((await connect('select',sender,pin)).ok,true);
  assert.equal(local.watch.enabled,true);
  assert.equal(local.watch.pin,pin);
- assert.equal(injected.length,1);
- const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:'doc-a',documentLifecycle:'active',url:'https://chatgpt.com/c/'+pin};
- assert.equal((await send({kind:'blocked',reason:'composer_ambiguous'},sender)).ok,true);
+ assert.equal(injected.length,2);
+ assert.equal(injected[0].world,'MAIN');
+ assert.equal(injected[0].files[0],'return_model.js');
+ assert.equal(injected[1].target.documentIds[0],'injected-doc');
+ assert.equal((await send({kind:'blocked',chat_id:pin,reason:'composer_ambiguous'},sender)).ok,true);
  assert.match(data.status,/композеров несколько/);
- for(const bad of [{...sender,tab:{id:2}},{...sender,frameId:1},{...sender,documentLifecycle:'cached'},{...sender,url:'https://chatgpt.com/c/other'}])
+ assert.equal((await send({kind:'note',chat_id:pin,note:{reason:'marker_incomplete',id:'dom-turn',
+   detail:'footer CODE/P before=0 after=0',prefix:'PRIVATE TASK'}},sender)).ok,true);
+ assert.equal(data.diag.at(-1).id,'dom-turn');
+ assert.equal(data.diag.at(-1).detail,'footer CODE/P before=0 after=0');
+ assert.equal(data.status.includes('PRIVATE TASK'),false);
+ for(const bad of [{...sender,tab:{id:2}},{...sender,frameId:1},{...sender,documentLifecycle:'cached'},{...sender,documentId:'other'}])
   assert.equal((await send({kind:'hello',chat_id:pin},bad)).ok,false);
- assert.equal(calls.length,0);
- assert.equal((await send({kind:'hello',chat_id:pin},sender)).ok,true);
+ assert.equal(calls.length,1);
  const event={chat_id:pin,response_id:'response',text:'@cursor\nOffline task',complete:true,anchor_id:'old',transition:'streaming_to_complete',completed_at_ms:Date.now()-500};
  assert.equal((await send({kind:'candidate',event},sender)).ok,true);
  assert.equal((await send({kind:'candidate',event},sender)).ok,false);
@@ -367,12 +490,14 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(local.watch.enabled,true);
  assert.equal((await send({kind:'candidate',event:{...event,response_id:'after-navigation'}},sender)).ok,false);
  chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com'}];
- assert.equal((await send({kind:'select'},popup)).ok,true);
+ assert.equal((await connect('select',sender,pin)).ok,true);
  assert.equal(data.selected.pin,pin);
  const tracked={...sender,url:'https://chatgpt.com/c/'+pin+'?utm_source=chatgpt.com#pricing'};
  assert.equal((await send({kind:'hello',chat_id:pin},tracked)).ok,true);
- chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/g/g-p-abc/c/'+pin}];
+ chrome.tabs.query=async()=>[{id:1,url:'https://chatgpt.com/g/g-p-abc'}];
+ chrome.tabs.get=async()=>({url:'https://chatgpt.com/g/g-p-abc'});
  assert.equal((await send({kind:'select'},popup)).error,'not_GPT_conversation');
+ chrome.tabs.get=async()=>({url:'https://chatgpt.com/c/'+pin});
  assert.equal((await send({kind:'stop'},popup)).ok,true);
  assert.equal(local.watch.enabled,false);
  assert.equal((await send({kind:'candidate',event},sender)).ok,false);
@@ -383,7 +508,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  const before=calls.filter(x=>x.kind==='candidate').length;
  const injectedBefore=injected.length;
  await listeners.startup();
- assert.equal(injected.length,injectedBefore+1);
+ assert.equal(injected.length,injectedBefore+2);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,before);
  granted=false;
  const held=injected.length;
@@ -394,7 +519,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(injected.length,held);
  granted=true;
  await listeners.update(1,{status:'complete'});
- assert.equal(injected.length,held+1);
+ assert.equal(injected.length,held+2);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,before);
  // Idempotent auto-resume: a live leased document for the saved chat must not re-inject
  // (and reset the baseline) when the worker wakes again.
@@ -406,7 +531,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  const deadInjected=injected.length;
  const deadCandidates=calls.filter(x=>x.kind==='candidate').length;
  await listeners.startup();
- assert.equal(injected.length,deadInjected+1);
+ assert.equal(injected.length,deadInjected+2);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,deadCandidates);
  assert.equal(calls.at(-1).kind,'stop');
  delete data.selected; delete data.session;
@@ -415,13 +540,10 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  chrome.tabs.query=async()=>[{id:2,url:newUrl}];
  chrome.tabs.get=async()=>({url:newUrl});
  assert.equal((await send({kind:'rebind'},sender)).ok,false);
- assert.equal((await send({kind:'rebind'},popup)).ok,true);
- assert.equal(calls.at(-1).kind,'rebind');
- assert.equal(calls.at(-1).chat_id,newPin);
+ assert.equal((await connect('rebind',{...sender,tab:{id:2},url:newUrl,documentId:'doc-b'},newPin)).ok,true);
+ assert.equal(calls.findLast(x=>x.kind==='rebind').chat_id,newPin);
  assert.equal(data.selected.pin,newPin);
- assert.equal(data.session,null);
  assert.equal((await send({kind:'candidate',event},sender)).error,'source_mismatch:tab_id');
- assert.equal((await send({kind:'hello',chat_id:newPin},{...sender,tab:{id:2},url:newUrl,documentId:'doc-b'})).ok,true);
  assert.equal(data.session.pin,newPin);
  console.log('Extension tracker/source isolation/dedupe: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
