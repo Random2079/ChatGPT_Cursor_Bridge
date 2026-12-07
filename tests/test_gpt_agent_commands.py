@@ -148,8 +148,8 @@ def test_management_commands_list_create_select_without_executor_llm(tmp_path, m
                 executor='cursor_cli', bound_at_ms=1, cursor_acp=True,
                 cursor_model=model, cursor_mode=mode)}
 
-        def create_cursor_cli_acp_session(self, alias, *, _guard=None):
-            calls.append(('acp_new', alias))
+        def create_cursor_cli_acp_session(self, alias, *, _guard=None, replace=False):
+            calls.append(('acp_new', alias, replace))
             hub.bind_cursor_acp_session(alias, hub.registry.get(alias).chat_id,
                                        'a0000000-0000-4000-8000-000000000099')
             return 'a0000000-0000-4000-8000-000000000099'
@@ -178,7 +178,7 @@ def test_management_commands_list_create_select_without_executor_llm(tmp_path, m
     assert created['session_id'] == 'a0000000-0000-4000-8000-000000000099'
     assert created['executor'] == 'cursor_cli'
     assert ('register', 'SubRipper', str(project.resolve()), 'auto', 'agent') in calls
-    assert ('acp_new', 'SubRipper') in calls
+    assert ('acp_new', 'SubRipper', False) in calls
     agents = gpt_agent_commands.execute(
         service, gpt_agent_commands.parse_control(parse_addressed_command(block('bridge: list_agents'))), guard)
     row = next(item for item in agents['agents'] if item['alias'] == 'SubRipper')
@@ -196,9 +196,10 @@ def test_management_commands_list_create_select_without_executor_llm(tmp_path, m
     assert hub.registry.get('SubRipper').cursor_model == 'fast[]'
 
 
-def test_create_cursor_cli_acp_session_binds_without_prompt(tmp_path, monkeypatch):
+def test_create_cursor_cli_acp_session_seeds_before_bind(tmp_path, monkeypatch):
     from cli_dispatcher.desktop_service import DesktopService
     from cli_dispatcher.multi_agent import MultiAgentHub
+    from cli_dispatcher.acp_cursor import ACP_SESSION_SEED_PROMPT
     import threading
 
     hub = MultiAgentHub(tmp_path / 'multi')
@@ -208,11 +209,13 @@ def test_create_cursor_cli_acp_session_binds_without_prompt(tmp_path, monkeypatc
     service.lock = threading.RLock()
     service.closed = service.is_fixture = service.busy = False
     service._multi_agent = lambda: hub
-    service.cursor_acp_model_catalog = lambda: {'models': [{'id': 'auto'}]}
+    service.cursor_acp_model_catalog = lambda: {'models': [{'id': 'auto'}, {'id': 'default[]'}]}
     prompts = []
 
     class FakeClient:
         session_id = None
+        session_setup = {'modes': {'currentModeId': 'ask', 'availableModes': [{'id': 'ask'}, {'id': 'agent'}]},
+                         'models': {'currentModelId': 'default[]', 'availableModels': [{'modelId': 'default[]'}]}}
 
         def __init__(self, *a, **k):
             pass
@@ -227,9 +230,15 @@ def test_create_cursor_cli_acp_session_binds_without_prompt(tmp_path, monkeypatc
             self.session_id = 'a0000000-0000-4000-8000-000000000077'
             return self.session_id
 
-        def prompt(self, *a, **k):
-            prompts.append(a)
-            raise AssertionError('create session must not prompt LLM')
+        def enter_mode(self, session, mode):
+            assert mode == 'ask'
+
+        def select_model(self, session, model):
+            return model
+
+        def prompt(self, text, **k):
+            prompts.append(text)
+            return dict(text='BRIDGE_ACP_SESSION_READY', stopReason='end_turn')
 
         def close(self):
             return None
@@ -244,7 +253,7 @@ def test_create_cursor_cli_acp_session_binds_without_prompt(tmp_path, monkeypatc
     session = service.create_cursor_cli_acp_session('SubRipper')
     assert session == 'a0000000-0000-4000-8000-000000000077'
     assert hub.registry.get('SubRipper').acp_session_id == session
-    assert prompts == []
+    assert prompts == [ACP_SESSION_SEED_PROMPT]
 
 
 def test_bridge_protocol_accepts_control_without_target():

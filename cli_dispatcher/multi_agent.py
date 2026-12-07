@@ -243,6 +243,23 @@ class AgentRegistry:
                 raise
             return updated
 
+    def clear_acp_session(self, alias):
+        """Drop a bound ACP session ID without removing the executor."""
+        with self._lock:
+            agent = self.agents.get(alias)
+            if not agent or not agent.cursor_acp:
+                raise ValueError('Исполнитель CursorCLI не найден')
+            if not agent.acp_session_id:
+                return agent
+            updated = replace(agent, acp_session_id='')
+            self.agents[alias] = updated
+            try:
+                self._save()
+            except OSError:
+                self.agents[alias] = agent
+                raise
+            return updated
+
     def remove(self, alias: str):
         with self._lock:
             self.agents.pop(alias, None)
@@ -720,6 +737,14 @@ class MultiAgentHub:
             lane = self._lanes.get(alias)
             if lane is not None:
                 lane.agent = agent
+
+    def clear_cursor_acp_session(self, alias):
+        with self._lock:
+            agent = self.registry.clear_acp_session(alias)
+            lane = self._lanes.get(alias)
+            if lane is not None:
+                lane.agent = agent
+            return agent
 
     def unregister(self, alias: str):
         with self._lock:

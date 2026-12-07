@@ -2665,11 +2665,18 @@ class DesktopService:
         view['registered'] = agent
         return view
 
-    def create_cursor_cli_acp_session(self, alias, *, _guard=None):
-        """Create and bind an ACP session for a CursorCLI agent without prompting an LLM."""
+    def create_cursor_cli_acp_session(self, alias, *, _guard=None, replace=False):
+        """Create, seed, and bind an ACP session that survives process exit.
+
+        Cursor discards empty ``session/new`` IDs after the ACP process exits.
+        Bridge therefore sends a minimal Ask seed prompt before closing.
+        """
         from contextlib import ExitStack
         from bridge import host_send_gate
-        from cli_dispatcher.acp_cursor import AcpCursorClient, AcpError, hidden_agent_acp_command, isolated_acp_model
+        from cli_dispatcher.acp_cursor import (
+            ACP_SESSION_SEED_PROMPT, AcpCursorClient, AcpError, AcpSessionNotRestored,
+            hidden_agent_acp_command, isolated_acp_model,
+        )
         from cli_dispatcher.automatic_send_auth import authorize_manual
 
         hub = self._multi_agent()
@@ -2680,8 +2687,10 @@ class DesktopService:
             if agent.executor != 'cursor_cli' or not agent.cursor_acp:
                 raise ValueError('ACP-сессия доступна только для CursorCLI')
             self._require_idle_cli_lane(hub, alias)
-            if agent.acp_session_id:
+            if agent.acp_session_id and not replace:
                 raise ValueError('У исполнителя уже есть ACP-сессия')
+            if agent.acp_session_id and replace:
+                hub.clear_cursor_acp_session(alias)
             workspace = Path(agent.repo)
             chat_id = agent.chat_id
             model = agent.cursor_model or 'auto'
@@ -2705,9 +2714,19 @@ class DesktopService:
                 launch = host_send_gate.cursor_process_launch('bridge: create_agent', workspace, chat_id)
                 client.start(launch=launch, timeout=20, config_dir=config_dir)
             client.new_session()
+            session = client.session_setup
             session_id = client.session_id
             if not session_id:
                 raise ValueError('ACP не подтвердил новую сессию')
+            # Ask seed keeps tools off and forces Cursor to persist the session ID.
+            client.enter_mode(session, 'ask')
+            try:
+                client.select_model(session, model)
+            except (AcpError, ValueError):
+                pass
+            seeded = client.prompt(ACP_SESSION_SEED_PROMPT, timeout=90)
+            if not (seeded.get('text') or '').strip():
+                raise ValueError('ACP не закрепил сессию seed-промптом')
             with self.lock, hub._lock:
                 if _guard is not None:
                     _guard()
@@ -2716,7 +2735,7 @@ class DesktopService:
                     raise ValueError('Привязка исполнителя изменилась')
                 hub.bind_cursor_acp_session(alias, chat_id, session_id)
             return session_id
-        except AcpError as exc:
+        except (AcpError, AcpSessionNotRestored) as exc:
             raise ValueError(str(exc)) from exc
         finally:
             resources.close()

@@ -26,6 +26,12 @@ _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
 ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
 DEFAULT_ACP_BUDGET_S = 1800
 
+# Empty session/new IDs are lost when the ACP process exits. A minimal Ask prompt
+# forces Cursor to persist the session before Bridge closes the process.
+ACP_SESSION_SEED_PROMPT = (
+    'Ответь ровно одной строкой: BRIDGE_ACP_SESSION_READY. Не меняй файлы и не запускай команды.'
+)
+
 # Accept a small literal PowerShell grammar. Unknown syntax uses the existing
 # owner approval flow. In particular, output redirection and script blocks
 # must never be treated as arguments of an otherwise safe command.

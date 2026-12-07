@@ -117,14 +117,19 @@ bridge: list_agents
 | `bridge: list_sessions <Codex\|CursorCLI> <project-id> [page]` | Сессии проекта |
 | `bridge: create_agent CursorCLI <alias> <project> [model=auto] [mode=agent\|ask] [session=new\|<id>]` | Новый CursorCLI; по умолчанию Agent+Auto+новая ACP-сессия |
 | `bridge: create_agent Codex <alias> <project> [session=new\|<id>]` | Новый Codex |
-| `bridge: update_agent <alias> [model=…] [mode=…] [session=…]` | Параметры idle-исполнителя |
+| `bridge: update_agent <alias> [model=…] [mode=…] [session=…]` | Параметры idle-исполнителя; `session=new` пересоздаёт seeded ACP без удаления alias |
 | `bridge: select_agent <alias>` | Основной исполнитель для заданий без `target:` |
+
+`session=new` для CursorCLI: `session/new` → минимальный Ask seed → bind ID → close.
+Пустой ID без seed после выхода ACP-процесса не загружается (`Session not found`).
+Задание не создаёт сессию автоматически. Ошибка `session/load` остаётся видимой.
 
 Примеры:
 
 ```text
 bridge: list_projects
 bridge: create_agent CursorCLI SubRipper SubRipper model=auto mode=agent session=new
+bridge: update_agent SubRipper session=new
 bridge: select_agent SubRipper
 ```
 

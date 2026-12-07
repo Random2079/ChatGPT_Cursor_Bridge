@@ -319,7 +319,8 @@ def _update_agent(service, command, guard):
         service.set_cursor_cli_preferences(command.alias, mode, model)
         if command.session:
             if command.session == 'new':
-                session_id = service.create_cursor_cli_acp_session(command.alias, _guard=guard)
+                session_id = service.create_cursor_cli_acp_session(
+                    command.alias, _guard=guard, replace=True)
             else:
                 hub.bind_cursor_acp_session(command.alias, agent.chat_id, command.session)
                 session_id = command.session

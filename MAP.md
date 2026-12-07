@@ -2,6 +2,14 @@
 
 Обновлено: **2026-12-07**.
 
+### ACP: пустая сессия не переживает выход процесса
+
+- 🐛 Симптом: `create_agent … session=new` возвращал ID, первое задание → `execution_status=unavailable`, `Session not found`. Пример SubRipper: session `6b8d260b-07c8-498f-b4ef-bf7d967eba62`, task `217ce56a-9846-4e33-9c9a-48914acb86f9`.
+- 📍 Первопричина (живая ACP): пустой `session/new` без хода **не** сохраняется в постоянном хранилище после `close`/kill процесса. Seeded Ask-промпт до close → `session/load` в новом процессе OK; stale SubRipper ID: `files=[]`, load fail.
+- ✅ Фикс: `ACP_SESSION_SEED_PROMPT` + Ask seed в `create_cursor_cli_acp_session` до bind/close; `clear_acp_session` / `clear_cursor_acp_session`; `update_agent session=new` с `replace=True` (восстановление без удаления alias). Авто-`session/new` на каждый task не добавлялся; ошибки load не скрываются.
+- 🧪 Офлайн: `test_acp_session_persist`, `test_gpt_agent_commands` (seed before bind + replace stale). Смежные `test_multi_agent` / `test_cursor_acp_development` / `test_cursor_cli_agents` — 57 PASS. Живой probe `work/_acp_seed_persist_probe.py`: seed → close → load ok → второй ход ok; stale SubRipper load fail.
+- 👤 Действия: штатный перезапуск Bridge; для SubRipper — `bridge: update_agent SubRipper session=new` (seed LLM один раз), затем первое и второе задание в той же сессии.
+
 ### Регрессия захвата `bridge: list_agents` после 5558412
 
 - 🐛 Симптом: расширение видело стриминг/текст, итог `marker_missing` / «Нет оформленной команды Bridge», захват 0.
@@ -13,8 +21,8 @@
 
 - 🐛 Пустой список Cursor-чатов в «Добавить исполнителя → Cursor IDE»: живой Cursor `3.33.23` из LocalAppData запущен **без** `--remote-debugging-port`; `:9226` закрыт. `diagnose_cursor` → `desktop_cdp_unsupported` (action=null). Список IDE-чатов идёт только через Desktop CDP (`list_automatic_cursor_chats` → `refresh_list`); без CDP строк нет. IDE DOM-чаты ≠ CLI/ACP каталог. Cursor в этом задании не перезапускался.
 - ✅ В форме Cursor IDE при пустом списке показывается причина из `cursor_recovery` и указание на CursorCLI; кнопка «Восстановить подключения» только при `offer_start` / `offer_restart`.
-- ✅ GPT-команды управления (Bridge без LLM): `list_agents`, `list_projects`, `list_models`, `list_sessions`, `create_agent`, `update_agent`, `select_agent` + legacy `catalog/sessions/models/create/select`. Ответ через автовозврат `BRIDGE_AGENT_CONTROL`. CursorCLI по умолчанию Agent+Auto; `session=new` создаёт ACP без prompt. Занятого агента не меняет. Синтаксис: [docs/parts/13-multi-agent-routing.md](docs/parts/13-multi-agent-routing.md).
-- 🧪 Офлайн: `test_gpt_agent_commands` (parse/execute/create ACP mock/busy refuse/@bridge control), UI TransferMini (пустой IDE + note), handoff control regressions. Живой create_agent / задание LLM не запускались.
+- ✅ GPT-команды управления (Bridge без LLM): `list_agents`, `list_projects`, `list_models`, `list_sessions`, `create_agent`, `update_agent`, `select_agent` + legacy `catalog/sessions/models/create/select`. Ответ через автовозврат `BRIDGE_AGENT_CONTROL`. CursorCLI по умолчанию Agent+Auto; `session=new` создаёт ACP **со seed-промптом** (иначе ID теряется после exit). Занятого агента не меняет. Синтаксис: [docs/parts/13-multi-agent-routing.md](docs/parts/13-multi-agent-routing.md).
+- 🧪 Офлайн: `test_gpt_agent_commands` (parse/execute/create ACP mock/busy refuse/@bridge control), UI TransferMini (пустой IDE + note), handoff control regressions. Живой create_agent / задание LLM не запускались до фикса ACP seed (см. блок выше).
 
 ### CursorCLI · режим и модель по умолчанию
 
@@ -58,7 +66,7 @@
 ### Независимые исполнители CursorCLI
 
 - «Агенты» → «Добавить исполнителя» → CursorCLI. Сохраните уникальный alias, рабочую папку, модель ACP и режим Ask или Agent. Cursor IDE остаётся отдельным вариантом с выбором чата. Нового исполнителя можно указать как `target: Portfolio` или выбрать в ручной отправке.
-- Установленный CursorCLI создаёт пустой ID через `session/new`, но новый процесс отвечает `Session not found` на его загрузку. Для Agent сначала выполните явное ручное создание ACP-сессии. Bridge закрепляет ID за alias перед запросом и дальше возобновляет только этот ID в исходной папке. При отказе загрузки выдаётся ошибка. Прежняя запись CursorCLI для Search_JF и её каталог по-прежнему читаются в прежнем формате.
+- Установленный CursorCLI теряет пустой `session/new` после выхода процесса. Bridge при явном создании ACP (`create_agent`/`update_agent session=new` или ручное создание) шлёт Ask seed, затем закрепляет ID и закрывает процесс. Дальше Agent возобновляет только этот ID в исходной папке. При отказе загрузки выдаётся ошибка без автозамены. Прежняя запись CursorCLI для Search_JF и её каталог по-прежнему читаются в прежнем формате.
 - Ask использует режим чтения ACP и отклоняет запросы разрешений. Agent использует действующую политику разрешений. Адресный STOP действует на очередь выбранного alias. `bridge: catalog` показывает отдельные адресаты.
 - Профильный прогон Python прошёл 90 проверок, включая раздельные папки, модели, сессии, очереди, STOP и отказ при недоступном ID без автоматического создания замены. Регистрация проверена в тесте формы. Для применения нужен штатный перезапуск Bridge. Новые задачи в рабочем CursorCLI не запускались.
 
