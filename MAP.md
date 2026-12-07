@@ -7,7 +7,7 @@
 - 🐛 Симптом: расширение видело стриминг/текст, итог `marker_missing` / «Нет оформленной команды Bridge», захват 0.
 - 📍 Причина: Python `command_format.py` после 5558412 принимает управляющую однострочную `bridge: …` без `target:` (в т.ч. `@bridge`/`CURSOR_TASK`). JS `core.js` для `@bridge` по-прежнему требовал `target:` → `addressedBody` = null.
 - ✅ Синхронизация: в `payload()` JS то же правило, что в Python. Общие кейсы в `command_cases.json`; DOM-регрессия параграфов GPT `@bridge` / `bridge: list_agents` / `@endbridge`; интеграция native return `list_agents` без LLM + защита от повтора `response_id`.
-- 🧪 `test_handoff_command_format` 23 PASS; `test_extension.cjs` PASS; `test_control_list_agents_without_target_or_llm` PASS. Живой ChatGPT после фикса: перезагрузить расширение и повторить блок — старый ответ уже в baseline/seen.
+- 🧪 `test_handoff_command_format` PASS; `test_extension.cjs` PASS; `test_control_list_agents_capture` PASS (native return без LLM + anti-replay). Коммит `c8d2289`. Живой ChatGPT: перезагрузить расширение и повторить **новый** блок — старый ответ уже в baseline/seen.
 
 ### Управление исполнителями из ChatGPT + Cursor IDE CDP
 
