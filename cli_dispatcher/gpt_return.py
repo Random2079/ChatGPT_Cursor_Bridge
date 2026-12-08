@@ -19,6 +19,23 @@ from cli_dispatcher.atomic_state import write_state
 RESULT_OPEN = '<<<BRIDGE_RESULT>>>'
 RESULT_CLOSE = '<<<END_BRIDGE_RESULT>>>'
 _READY_TO_RETURN = ('pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')
+_DEFER_BEFORE_INSERT = {
+    'insert_trusted_edit_changed': 'held_draft',
+    'insert_composition_active': 'held_draft',
+    'insert_draft_present': 'held_draft',
+    'insert_streaming': 'held_streaming',
+    'insert_latest_assistant_not_complete': 'held_streaming',
+    'insert_composer_blocker': 'held_busy',
+    'insert_thread_changed': 'held_busy',
+}
+# The document has left the user's draft intact or verified removal of its own.
+# A committed Send attempt cannot be deferred, regardless of the reported reason.
+_DEFER_BEFORE_SEND = {
+    'preflight_user_edit_or_composition': 'held_draft',
+    'preflight_streaming': 'held_streaming',
+    'preflight_latest_assistant_not_complete': 'held_streaming',
+    'preflight_composer_blocker': 'held_busy',
+}
 _CURSOR_OPEN = '<<<CURSOR_TASK>>>'
 _CURSOR_CLOSE = '<<<END_CURSOR_TASK>>>'
 
@@ -117,6 +134,7 @@ class GptReturnQueue:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / 'queue.json'
         self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
         self._data = self._load()
         self.extension = extension
         if extension:
@@ -260,14 +278,54 @@ class GptReturnQueue:
                     if item.get('status') in _READY_TO_RETURN]
 
     def _save_extension_changes(self, updates):
-        previous = self._data
-        candidate = dict(previous, **updates)
-        self._data = candidate
-        try:
-            self._save()
-        except Exception:
-            self._data = previous
-            raise
+        with self._changed:
+            previous = self._data
+            self._data = dict(previous, **updates)
+            try:
+                self._save()
+            except Exception:
+                self._data = previous
+                raise
+            self._changed.notify_all()
+
+    def wait_for_return(self, binding, after, *, closing, timeout):
+        def ready():
+            if closing.is_set():
+                return True
+            items = [item for item in self._data['items'] if item.get('gpt_binding') == binding]
+            if any(item.get('status') == 'sending' for item in items):
+                return False
+            first = next((item for item in items if item.get('status') in _READY_TO_RETURN), None)
+            if first and first['item_id'] != after:
+                return dict(item_id=first['item_id'], queued_at_ms=int(first['created_at'] * 1000))
+            return False
+
+        with self._changed:
+            result = self._changed.wait_for(ready, timeout)
+            return result if isinstance(result, dict) else None
+
+    def wake_return_watchers(self):
+        with self._changed:
+            self._changed.notify_all()
+
+    def record_return_probe(self, binding, probe):
+        with self._lock:
+            items = list(self._data['items'])
+            item_id = probe.get('item_id')
+            for index, item in enumerate(items):
+                if item.get('gpt_binding') != binding:
+                    continue
+                if item_id and item['item_id'] != item_id:
+                    continue
+                if not item_id and item.get('status') not in _READY_TO_RETURN:
+                    continue
+                if probe['at_ms'] < int(item['created_at'] * 1000):
+                    return
+                diagnostics = dict(item.get('extension_diagnostics') or {})
+                diagnostics['probes'] = [*diagnostics.get('probes', []), probe][-32:]
+                items[index] = dict(item, extension_diagnostics=diagnostics)
+                self._save_extension_changes(dict(items=items))
+                return
 
     @staticmethod
     def _trace_fields(item, timings=None, diagnostics=None):
@@ -281,6 +339,7 @@ class GptReturnQueue:
         return dict(
             extension_timing_ms={**item.get('extension_timing_ms', {}), **(timings or {})},
             extension_diagnostics=dict(
+                **{key: trace[key] for key in ('probes',) if key in trace},
                 build=trace.get('build') or diagnostics.get('build', ''),
                 events=events,
             ),
@@ -318,7 +377,7 @@ class GptReturnQueue:
                     return True
             return False
 
-    def note_extension_failure(self, item_id, identity, reason, timings, diagnostics=None) -> bool:
+    def note_extension_failure(self, item_id, identity, reason, timings, diagnostics=None) -> str:
         with self._lock:
             items = list(self._data['items'])
             for index, item in enumerate(items):
@@ -329,9 +388,18 @@ class GptReturnQueue:
                         item.get('extension_attempt') or {}).get('receipt'):
                     items[index] = dict(item, detail=reason, updated_at=time.time(),
                                         **self._trace_fields(item, timings, diagnostics))
+                    held = _DEFER_BEFORE_SEND.get(reason)
+                    if 'insert' not in timings:
+                        held = held or _DEFER_BEFORE_INSERT.get(reason)
+                    can_defer = (held and item.get('status') == 'not_attempted'
+                                 and item.get('detail') == 'insert_outcome_unreported'
+                                 and not item.get('extension_attempt'))
+                    if can_defer:
+                        items[index]['status'] = held
+                        items[index].pop('extension_insert')
                     self._save_extension_changes(dict(items=items))
-                    return True
-            return False
+                    return 'deferred' if can_defer else 'recorded'
+            return ''
 
     def begin_extension_attempt(self, item_id, attempt, timings, diagnostics=None) -> bool:
         """Persist the sole possible submit for this result before granting Send."""
@@ -404,6 +472,7 @@ class GptReturnQueue:
                     if digest and digest not in self._data['sent_digests']:
                         self._data['sent_digests'] = ([digest] + list(self._data['sent_digests']))[:500]
                 self._save()
+                self._changed.notify_all()
                 return dict(item)
             return None
 
@@ -432,6 +501,7 @@ class GptReturnService:
         on_answered=None,
         extension_config=None,
         allow_extension_return=None,
+        on_relay_event=None,
     ):
         self.root = Path(root)
         self.extension_config = Path(extension_config) if extension_config is not None else None
@@ -444,6 +514,8 @@ class GptReturnService:
         self._lock = threading.RLock()
         self._extension_protocol = None
         self._extension_endpoint = None
+        self._check_extension_endpoint = None
+        self._on_relay_event = on_relay_event
         self._closed = False
         self._allow_extension_return = allow_extension_return
         self.detail = 'Автовозврат в GPT выключен'
@@ -563,14 +635,16 @@ class GptReturnService:
                     self.queue, self.extension_config, allow_return=self._allow_extension_return)
             self._extension_protocol.reconcile()
             if self._extension_endpoint is None and self.extension_config.is_file():
-                endpoint = extension_return_endpoint(self._extension_protocol)
+                endpoint = extension_return_endpoint(self._extension_protocol, on_event=self._on_relay_event)
                 try:
-                    endpoint.__enter__()
+                    self._check_extension_endpoint = endpoint.__enter__()
                 except OSError:
                     self.last_error = 'extension_return_endpoint_unavailable'
                 else:
                     self._extension_endpoint = endpoint
                     self.last_error = ''
+            elif self._check_extension_endpoint is not None:
+                self._check_extension_endpoint()
 
     def close(self):
         with self._lock:
@@ -578,6 +652,7 @@ class GptReturnService:
             if self._extension_endpoint is not None:
                 self._extension_endpoint.__exit__(None, None, None)
                 self._extension_endpoint = None
+                self._check_extension_endpoint = None
 
     def _deliver_one(self, item: dict) -> dict:
         from cli_dispatcher import gpt_return_auth

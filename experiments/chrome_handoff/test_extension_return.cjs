@@ -14,6 +14,11 @@ function deferred(){
   const promise=new Promise(done=>{resolve=done;});
   return {promise,resolve};
 }
+async function until(predicate, timeout=1800){
+  const end=Date.now()+timeout;
+  while(!predicate() && Date.now()<end) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.ok(predicate(),'fixture did not reach expected state');
+}
 const turns='<div class="thread-scroll-container">'+
   '<div data-message-author-role="user" data-message-id="old-user">question</div>'+
   '<div data-talvt-turn-state="complete"><div data-message-author-role="assistant" data-message-id="old-agent">answer</div></div>'+
@@ -21,15 +26,31 @@ const turns='<div class="thread-scroll-container">'+
 const composer='<form data-testid="composer"><textarea id="prompt-textarea"></textarea>'+
   '<button data-testid="send-button" type="button">Send</button></form>';
 
-function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,answer=payload,diagnostics=false}={}){
-  const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url,runScripts:'outside-only'});
+function ambiguousTurn(d,id,role='assistant'){
+  const turn=d.createElement('div');
+  turn.setAttribute('data-talvt-turn-state','complete');
+  const content=role==='user'?'data-user-message-bubble':'data-markdown-copy-content';
+  turn.innerHTML=`<div data-conversation-role="${role}" data-message-id="${id}"></div>`+
+    `<div ${content}>one</div><div ${content}>two</div>`;
+  return turn;
+}
+
+function setModel(editor,text){
+  editor.classList.add('ProseMirror');
+  editor.pmViewDesc={dom:editor,node:{type:{name:'doc'},forEach:visit=>
+    text.split('\n').forEach(line=>visit({isTextblock:true,forEach:read=>read({isText:true,text:line})}))}};
+}
+
+function browser({edit=()=>{},onClick,onAdvance,request,receiptBeforeMs=80,appearAt=null,answer=payload,diagnostics=false,
+                  pageUrl=url}={}){
+  const dom=new JSDOM('<main>'+turns+'</main>'+composer,{url:pageUrl,runScripts:'outside-only'});
   const w=dom.window,d=w.document, calls=[], geometry=[], listeners=new Map();
   const message={...offer,payload:answer,payload_sha256:createHash('sha256').update(answer).digest('hex')};
   w.HTMLElement.prototype.getClientRects=()=>[{}];
   Object.defineProperty(w.HTMLElement.prototype,'clientHeight',{get:()=>400});
   Object.defineProperty(w.HTMLElement.prototype,'scrollHeight',{get:()=>400});
   Object.defineProperty(d,'readyState',{value:'complete'});
-  Object.defineProperty(d,'hidden',{value:true});
+  Object.defineProperty(d,'hidden',{value:true,configurable:true});
   Object.defineProperty(w,'crypto',{value:webcrypto});
   w.TextEncoder=TextEncoder;
   w.HTMLElement.prototype.focus=()=>{throw Error('focus is forbidden');};
@@ -43,7 +64,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,a
     listeners.set(type,listener);
     addListener(type,listener,options);
   };
-  w.eval(script('core.js'));w.eval(script('return_dom.js'));
+  w.eval(script('core.js'));w.eval(script('return_model.js'));w.eval(script('return_dom.js'));
   let clock=1000, clicks=0, reserved=false, committed=false, appeared=false;
   const source=()=>d.querySelector('#prompt-textarea');
   const addTurn=(id,text)=>{
@@ -67,6 +88,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,a
   };
   const advance=async ms=>{
     const start=clock; clock+=ms;
+    onAdvance?.(fixture);
     if(appearAt!=null && !appeared && start<appearAt && clock>=appearAt){
       appeared=true; addTurn('late-user',answer); source().value='';
     }
@@ -76,7 +98,7 @@ function browser({edit=()=>{},onClick,request,receiptBeforeMs=80,appearAt=null,a
     now:()=>clock,sleep:advance,build:()=>'a'.repeat(64),limits:{readyMs:15,ackMs:25,ackMarginMs:5,stepMs:5}
   });
   const fixture={w,d,calls,geometry,source,addTurn,runNew,get clicks(){return clicks;},clock:ms=>{clock+=ms;},
-    userEvent:(type,target)=>listeners.get(type)?.({type,target,isTrusted:true})};
+    userEvent:(type,target,key)=>listeners.get(type)?.({type,target,key,isTrusted:true})};
   edit(fixture);
   d.querySelector('[data-testid="send-button"]').addEventListener('click',()=>{
     clicks++;
@@ -95,6 +117,236 @@ async function domTests(){
   assert.deepEqual(f.calls.map(m=>m.kind),['return_poll','return_prepare','return_commit','return_ack']);
   assert.equal(f.calls.at(-1).outcome,'sent');
   assert.equal(f.calls.at(-1).turn_id,'new-user');
+  f.w.close();
+
+  f=browser({diagnostics:true,edit:({d})=>{
+    const thread=d.querySelector('.thread-scroll-container');
+    thread.prepend(ambiguousTurn(d,'old-user-ambiguous','user'));
+    thread.append(ambiguousTurn(d,'old-assistant-ambiguous'));
+  }});
+  await f.runNew().run();
+  assert.equal(f.clicks,1);
+  const poll=f.calls.find(m=>m.kind==='return_poll');
+  assert.equal(poll.diagnostics.events.turn_isolation.turn_id,'old-assistant-ambiguous');
+  assert.equal(poll.diagnostics.events.turn_isolation.reason,'message_content_ambiguous');
+  assert.equal(f.calls.find(m=>m.kind==='return_ack').outcome,'sent');
+  f.w.close();
+
+  f=browser({diagnostics:true,onClick:({d,source})=>{
+    d.querySelector('.thread-scroll-container').append(ambiguousTurn(d,'unproven-receipt','user'));
+    source().value='';
+  }});
+  await f.runNew().run();
+  const rejected=f.calls.find(m=>m.kind==='return_ack');
+  assert.equal(f.clicks,1);
+  assert.equal(rejected.outcome,'uncertain');
+  assert.equal(rejected.diagnostics.events.receipt_rejection.turn_id,'unproven-receipt');
+  assert.equal(rejected.diagnostics.events.receipt_rejection.snapshot_reason,'message_content_ambiguous');
+  f.w.close();
+
+  f=browser({diagnostics:true,edit:({d})=>{
+    const old=d.querySelector('[data-message-id="old-user"]');
+    old.replaceWith(ambiguousTurn(d,'old-user','user'));
+  }});
+  await f.runNew().run();
+  const noAnchor=f.calls.find(m=>m.kind==='return_ack');
+  assert.equal(f.clicks,1);
+  assert.equal(noAnchor.outcome,'uncertain');
+  assert.equal(noAnchor.diagnostics.events.receipt_rejection.reason,'user_prefix_content_unproven');
+  f.w.close();
+
+  const taskId='61b8707c-37bc-451d-a2bd-dfb5508bfc88';
+  const header='<<<BRIDGE_RESULT>>>\nproject_id: Bridge\nchat_id: codex-Codex\n'+
+    'task_id: '+taskId+'\nalias: Codex\n---\n';
+  const footer='\n<<<END_BRIDGE_RESULT>>>';
+  const report=header+'Read [the report](https://example.test/)'+footer;
+  for(const manual of [report,header+'Read the report'+footer]){
+    f=browser({answer:report,diagnostics:true,edit:({d,addTurn})=>{
+      addTurn('manual-user',manual);
+      d.querySelector('.thread-scroll-container').append(d.querySelector('[data-message-id="old-agent"]').parentElement);
+    }});
+    await f.runNew().run();
+    await f.runNew().run();
+    assert.equal(f.clicks,0);
+    assert.equal(f.source().value,'');
+    assert.deepEqual(f.calls.filter(m=>m.kind!=='return_trace').map(m=>m.kind),
+      ['return_poll','return_prepare','return_fail','return_poll']);
+    const held=f.calls.find(m=>m.kind==='return_fail');
+    assert.equal(held.reason,'manual_delivery_unconfirmed');
+    assert.equal(held.diagnostics.events.manual_candidate.turn_id,'manual-user');
+    f.w.close();
+  }
+  f=browser({answer:report,edit:({d,addTurn})=>{
+    addTurn('quoted-user','Example of a result\n'+report);
+    const assistant=d.querySelector('[data-message-id="old-agent"]');
+    assistant.textContent=report;
+    d.querySelector('.thread-scroll-container').append(assistant.parentElement);
+  }});
+  await f.runNew().run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.find(m=>m.kind==='return_ack').turn_id,'new-user');
+  f.w.close();
+
+  f=browser({answer:report,diagnostics:true,request:(msg,send)=>{
+    if(msg.kind==='return_commit') f.addTurn('manual-during-permit',report);
+    return send(msg);
+  }});
+  await f.runNew().run();
+  const raced=f.calls.find(m=>m.kind==='return_ack');
+  assert.equal(f.clicks,0);
+  assert.equal(f.source().value,'');
+  assert.equal(raced.outcome,'not_attempted');
+  assert.equal(raced.reason,'send_manual_delivery_unconfirmed');
+  assert.equal(raced.diagnostics.events.manual_candidate.turn_id,'manual-during-permit');
+  f.w.close();
+  for(const [posted,outcome] of [
+    [header+'Read the report'+footer,'sent'],
+    [header.replace('\n---\n','\n\n')+'Read the report'+footer,'sent'],
+    ['question about task_id: '+taskId,'uncertain'],
+    [header.replace(taskId,taskId.replace('61b8707c','61b8707d'))+'Read the report'+footer,'uncertain'],
+    [header+'Read the report','uncertain'],
+    ['Quoted example\n'+header+'Read the report'+footer,'uncertain'],
+  ]){
+    f=browser({answer:report,diagnostics:true,onClick:({addTurn,source})=>{
+      addTurn('posted-report',posted);source().value='';
+    }});
+    runner=f.runNew(); await runner.run();
+    const ack=f.calls.find(message=>message.kind==='return_ack');
+    assert.equal(ack.outcome,outcome,posted);
+    if(outcome==='sent'){
+      assert.equal(ack.turn_id,'posted-report');
+      assert.equal(ack.diagnostics.events.receipt_observation.reason,'matched_task_id');
+      assert.equal(ack.diagnostics.events.receipt_mismatch.reason,'matched_task_id');
+      assert.ok(ack.diagnostics.events.receipt_mismatch.dom_region.some(node=>node.kind==='text'));
+    } else if(posted.startsWith(header)){
+      assert.equal(ack.diagnostics.events.receipt_mismatch.reason,'user_turn_text_mismatch');
+    } else assert.equal(ack.diagnostics.events.receipt_mismatch,undefined,posted);
+    await runner.run();
+    assert.equal(f.clicks,1);
+    f.w.close();
+  }
+
+  let prepares=0;
+  f=browser({request:async (message,send)=>{
+    if(message.kind==='return_prepare' && ++prepares===1){
+      f.source().value='manual draft'; f.userEvent('input',f.source());
+      return {ok:true,scope,prepared:true,item_id:offer.item_id};
+    }
+    if(message.kind==='return_fail') return {ok:true,recorded:true,deferred:true};
+    return send(message);
+  }});
+  runner=f.runNew();
+  await runner.run();
+  assert.equal(f.clicks,0);
+  assert.equal(f.source().value,'manual draft');
+  await runner.run();
+  assert.equal(prepares,1);
+  f.source().value='';
+  await runner.run();
+  assert.equal(prepares,2);
+  assert.equal(f.clicks,1);
+  f.w.close();
+
+  for(const [condition,reason] of [['typing','preflight_user_edit_or_composition'],
+                                    ['generation','preflight_streaming']]){
+    let reservations=0;
+    f=browser({edit:({d,source,userEvent})=>{
+      source().addEventListener('input',event=>{
+        if(!event.data || reservations!==1) return;
+        if(condition==='typing'){
+          source().value='manual draft';
+          userEvent('input',source());
+        } else d.querySelector('[data-talvt-turn-state]').dataset.isStreaming='true';
+      });
+    },request:async (message,send)=>{
+      if(message.kind==='return_prepare' && ++reservations===1)
+        return {ok:true,scope,prepared:true,item_id:offer.item_id,record_insert_time:true};
+      if(message.kind==='return_fail'){
+        assert.equal(message.reason,reason);
+        assert.ok(message.insert_at_ms);
+        assert.equal(f.source().value,condition==='typing'?'manual draft':'');
+        return {ok:true,recorded:true,deferred:true};
+      }
+      return send(message);
+    }});
+    runner=f.runNew(); await runner.run();
+    assert.equal(f.calls.at(-1).kind,'return_fail');
+    assert.equal(f.calls.some(m=>m.kind==='return_commit'),false);
+    await runner.run();
+    assert.equal(reservations,1);
+    assert.equal(f.clicks,0);
+    f.source().value='';
+    delete f.d.querySelector('[data-talvt-turn-state]').dataset.isStreaming;
+    await runner.run();
+    assert.equal(f.clicks,1);
+    f.w.close();
+  }
+
+  // Foreground reflow adds both the composer height and unrelated trailing layout.
+  for(const variant of ['same-last-turn', 'last-turn-moved', 'user-scroll', 'edited']){
+    let foreground=false;
+    f=browser({diagnostics:true,edit:({d})=>{
+      const view=d.querySelector('.thread-scroll-container');
+      const last=d.querySelector('[data-message-id="old-agent"]');
+      view.getBoundingClientRect=()=>({top:0,bottom:400,width:800});
+      last.getBoundingClientRect=()=>({top:200,bottom:foreground&&variant==='last-turn-moved'?501:380,width:790});
+      d.querySelector('form').getBoundingClientRect=()=>({height:foreground?257:52});
+      Object.defineProperty(view,'scrollHeight',{get:()=>400+(foreground?411:0)});
+    },request:async (msg,send)=>{
+      if(msg.kind==='return_commit'){
+        foreground=true;
+        Object.defineProperty(f.d,'hidden',{value:false});
+        if(variant==='user-scroll') f.userEvent('wheel',f.d.querySelector('.thread-scroll-container'));
+        if(variant==='edited') {f.source().value='manual draft';f.userEvent('input',f.source());}
+      }
+      return send(msg);
+    }});
+    await f.runNew().run();
+    assert.equal(f.clicks,variant==='edited'?0:1,variant);
+    if(variant==='edited') assert.equal(f.source().value,'manual draft');
+    f.w.close();
+  }
+
+  f=browser({diagnostics:true});
+  runner=f.runNew(); f.source().value='manual draft';
+  await runner.run();
+  assert.equal(f.calls.length,0);
+  f.source().value=''; f.clock(100);
+  await runner.run();
+  assert.equal(f.calls.find(m=>m.kind==='return_poll').diagnostics.events.wait_dom.reason,'draft_or_composition');
+  assert.equal(f.clicks,1);
+  f.w.close();
+
+  for(const hidden of [false,true]){
+    f=browser();
+    Object.defineProperty(f.d,'hidden',{value:hidden});
+    f.source().value='manual draft';
+    runner=f.runNew();
+    const hint={trigger:'native',item_id:offer.item_id,queued_at_ms:900,received_at_ms:990};
+    await runner.run(hint);
+    assert.equal(f.clicks,0);
+    assert.equal(f.source().value,'manual draft');
+    assert.ok(f.calls.some(m=>m.kind==='return_probe' && m.probe.reason==='draft_or_composition'));
+    f.source().value='';
+    f.userEvent('input',f.source());
+    await until(()=>f.clicks===1);
+    assert.equal(f.clicks,1);
+    await runner.run(hint);
+    assert.equal(f.clicks,1);
+    f.w.close();
+  }
+
+  let polls=0;
+  f=browser({request:async (msg,send)=>{
+    if(msg.kind==='return_poll' && ++polls===1) return {ok:false,error:'return_bridge_busy'};
+    return send(msg);
+  }});
+  runner=f.runNew();
+  await runner.run({trigger:'native',item_id:offer.item_id});
+  assert.equal(f.clicks,0);
+  await until(()=>f.clicks===1);
+  assert.equal(polls,2);
+  assert.ok(f.calls.some(m=>m.kind==='return_probe' && m.probe.reason==='return_bridge_busy'));
   f.w.close();
 
   // The background page lays out its growing composer while the commit is in flight.
@@ -135,16 +387,15 @@ async function domTests(){
   assert.equal(f.clicks,1);
   f.w.close();
 
-  for(const [count,mode] of [[1,'layout'],[6,'layout'],[1,'br'],[1,'text_lf'],[1,'changed_href'],
-    [1,'trusted_edit'],[1,'final_br']]){
-    const text=Array.from({length:count},(_,i)=>`См. [ссылка ${i}](https://example.test/${i})`).join(' · ');
-    const answer=`<<<BRIDGE_RESULT>>>\n${text}\n<<<END_BRIDGE_RESULT>>>`;
-    const layoutText=answer.replaceAll('](https://','](\nhttps://');
-    f=browser({answer,diagnostics:true,request:async (message,send)=>{
+  const modelAnswer='<<<BRIDGE_RESULT>>>\nproject_id: Bridge\nchat_id: test\n' +
+    'task_id: 41690b59-f696-4578-897d-aa6a8e778d8c\nalias: Codex\n---\n' +
+    '  BRIDGE_MODEL\n\n[link](https://example.test/a?x=1&y=2) and https://example.test/b' +
+    '\n\n```js\n  const a = 1;\n\treturn a;  \n```\n\n<<<END_BRIDGE_RESULT>>>';
+  for(const mode of ['layout','changed_url','real_lf','missing_model','unknown_node','trusted_edit','changed_after_commit']){
+    const withLayout=modelAnswer.replaceAll('https://','\nhttps://');
+    f=browser({answer:modelAnswer,diagnostics:true,request:async (message,send)=>{
       const reply=await send(message);
-      if(mode==='final_br' && message.kind==='return_commit'){
-        f.source().querySelector('a').before(f.d.createElement('br'));
-      }
+      if(mode==='changed_after_commit' && message.kind==='return_commit') setModel(f.source(),modelAnswer+'\n');
       return reply;
     },edit:fixture=>{
       const {d}=fixture;
@@ -152,42 +403,43 @@ async function domTests(){
       editor.id='prompt-textarea';
       editor.setAttribute('contenteditable','true');
       fixture.source().replaceWith(editor);
-      Object.defineProperty(editor,'innerText',{get:()=>editor.textContent?layoutText:''});
+      if(mode!=='missing_model') setModel(editor,'');
+      Object.defineProperty(editor,'innerText',{get:()=>editor.textContent?withLayout:''});
       editor.addEventListener('input',event=>{
-        if(!event.data) return;
-        editor.replaceChildren();
-        const pieces=event.data.split(/(https:\/\/example\.test\/\d+)/);
-        for(const [i,piece] of pieces.entries()){
-          if(!(i%2)){editor.append(piece);continue;}
-          if(mode==='br')editor.append(d.createElement('br'));
-          if(mode==='text_lf')editor.append('\n');
-          const link=d.createElement('a');
-          link.href=mode==='changed_href'?'https://other.test/':piece;
-          link.textContent=piece;
-          editor.append(link);
-        }
-        if(mode==='trusted_edit')fixture.userEvent('beforeinput',editor);
+        let model=event.data;
+        if(mode==='changed_url') model=model.replace('example.test/a','other.test/a');
+        if(mode==='real_lf') model=model.replace('](https://','](\nhttps://');
+        setModel(editor,model);
+        if(mode==='unknown_node') editor.pmViewDesc.node.forEach=visit=>visit({isTextblock:false});
+        if(mode==='trusted_edit') fixture.userEvent('beforeinput',editor);
       });
     },onClick:fixture=>{
-      assert.equal(fixture.source().textContent,answer);
-      fixture.addTurn('url-result',answer);
+      fixture.addTurn('url-result',modelAnswer);
       fixture.source().replaceChildren();
+      setModel(fixture.source(),'');
     }});
     await f.runNew().run();
-    if(mode==='layout'){
+    if(mode==='missing_model'){
+      assert.deepEqual(f.calls,[]);
+      assert.equal(f.clicks,0);
+      assert.equal(f.source().textContent,'');
+    } else if(mode==='layout'){
       assert.equal(f.clicks,1);
       assert.equal(f.calls.at(-1).outcome,'sent');
+      assert.equal(f.calls.at(-1).diagnostics.events.composer_layout_difference.reason,'composer_model_matches');
     } else {
       assert.equal(f.clicks,0,mode);
       assert.equal(f.calls.at(-1).reason,mode==='trusted_edit'?'preflight_user_edit_or_composition':
-        mode==='final_br'?'send_composer_text_mismatch':'preflight_composer_text_mismatch');
+        mode==='unknown_node'?'preflight_editor_model_unavailable':
+        mode==='changed_after_commit'?'send_composer_text_mismatch':'preflight_composer_text_mismatch');
     }
     await f.runNew().run();
-    assert.equal(f.calls.filter(message=>message.kind==='return_prepare').length,1);
+    assert.equal(f.calls.filter(message=>message.kind==='return_prepare').length,mode==='missing_model'?0:1);
     f.w.close();
   }
 
-  for(const cause of ['client_height','scroll_height','user_position','user_wheel','unexplained','window_resize']){
+  for(const cause of ['client_height','scroll_height','user_position','user_wheel','unexplained','window_resize',
+                      'auto_scroll','composer_click','history_window_changed']){
     let growth=0, viewportLoss=0, scrollTop=400;
     f=browser({
       answer:'long result\n'.repeat(78).trim(),
@@ -207,26 +459,30 @@ async function domTests(){
           if(cause==='user_position')scrollTop-=30;
           if(cause==='user_wheel')f.userEvent('wheel',f.d.querySelector('.thread-scroll-container'));
           if(cause==='window_resize')f.w.innerHeight-=120;
+          if(cause==='auto_scroll'){
+            scrollTop+=119;
+            f.userEvent('scroll',f.d.querySelector('.thread-scroll-container'));
+            // Browsers can report navigation keys even when the editor was untouched.
+            f.userEvent('keydown',f.source(),'Home');
+          }
+          if(cause==='composer_click') f.userEvent('pointerdown',f.source());
+          if(cause==='history_window_changed'){
+            const old=f.d.querySelector('[data-message-id="old-user"]');
+            old.dataset.messageId='visible-user-after-scroll';
+          }
         }
         return reply;
       },
     });
-    const shouldSend=['client_height','scroll_height'].includes(cause);
     await f.runNew().run();
-    assert.equal(f.calls.at(-1).outcome,shouldSend?'sent':'not_attempted',cause+': '+f.calls.at(-1).reason);
-    assert.equal(f.clicks,shouldSend?1:0,cause);
-    assert.deepEqual(f.geometry.map(row=>row.stage),['before_insert','after_insert','before_send',
-      ...(shouldSend?[]:['before_cleanup','after_cleanup'])]);
+    assert.equal(f.calls.at(-1).outcome,'sent',cause+': '+f.calls.at(-1).reason);
+    assert.equal(f.clicks,1,cause);
+    assert.deepEqual(f.geometry.map(row=>row.stage),['before_insert','after_insert','before_send']);
     assert.equal(f.geometry[2].metrics.composerHeight-f.geometry[0].metrics.composerHeight,120);
     assert.equal(f.geometry[2].hidden,true);
     assert.equal(f.source().value,'');
-    // One reservation per result, including after refusal and controller recreation.
-    if(!shouldSend){
-      growth=0;viewportLoss=0;scrollTop=400;f.w.innerHeight=768;
-      await f.runNew().run();
-      assert.equal(f.calls.at(-1).kind,'return_poll');
-      assert.equal(f.calls.filter(row=>row.kind==='return_prepare').length,1);
-    }
+    await f.runNew().run();
+    assert.equal(f.calls.filter(row=>row.kind==='return_prepare').length,1);
     assert.equal(f.calls.filter(row=>row.kind==='return_commit').length,1);
     f.w.close();
   }
@@ -254,6 +510,8 @@ async function domTests(){
   assert.equal(mismatch.actual_code_point,10);
   assert.equal(mismatch.expected_sha256,offer.payload_sha256);
   assert.equal(mismatch.actual_sha256,createHash('sha256').update(payload+'\n').digest('hex'));
+  assert.deepEqual(Array.from(mismatch.added),[10]);
+  assert.equal(mismatch.dom_region[0].kind,'textarea');
   f.source().value='';
   runner.stop();
   await f.runNew().run();
@@ -261,6 +519,18 @@ async function domTests(){
   assert.equal(f.clicks,0);
   assert.equal(f.source().value,'');
   assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,0);
+  f.w.close();
+
+  f=browser({edit:({d})=>{
+    const view=d.querySelector('.thread-scroll-container');
+    view.scrollTop=200;
+    Object.defineProperty(d,'activeElement',{get:()=>d.querySelector('textarea')});
+    d.hasFocus=()=>true;
+  }});
+  f.userEvent('pointerdown',f.source());
+  await f.runNew().run();
+  assert.equal(f.clicks,1);
+  assert.equal(f.calls.at(-1).outcome,'sent');
   f.w.close();
 
   f=browser({diagnostics:true,answer:'\u{1f642} Caf\u00e9',edit:({source})=>{
@@ -272,6 +542,45 @@ async function domTests(){
   const unicode=f.calls.at(-1).diagnostics.events.composer_mismatch;
   assert.deepEqual([unicode.expected_length,unicode.actual_length,unicode.first_diff_index,
     unicode.expected_code_point,unicode.actual_code_point],[6,7,5,233,101]);
+  assert.deepEqual(Array.from(unicode.removed),[233]);
+  assert.deepEqual(Array.from(unicode.added),[101,769]);
+  assert.equal(f.clicks,0);
+  f.w.close();
+
+  let rebuilt=false;
+  f=browser({diagnostics:true,
+    edit:({d,source})=>{
+      Object.defineProperty(d,'activeElement',{get:()=>rebuilt?source():d.body});
+      d.hasFocus=()=>rebuilt;
+    },
+    onAdvance:({d,source})=>{
+      if(rebuilt) return;
+      rebuilt=true;
+      source().value=payload+'\n';
+      const history=d.createElement('div');
+      history.dataset.messageAuthorRole='user';
+      history.dataset.messageId='history-loaded';
+      history.textContent='PRIVATE_HISTORY_FIXTURE';
+      d.querySelector('.thread-scroll-container').prepend(history);
+    },
+  });
+  await f.runNew().run();
+  const refusal=f.calls.findLast(message=>message.kind==='return_fail');
+  const timeline=refusal.diagnostics.events;
+  assert.equal(refusal.reason,'preflight_composer_text_mismatch');
+  assert.equal(timeline.payload.text_sha256,offer.payload_sha256);
+  assert.equal(timeline.preflight_first.attempt_started_ms,timeline.payload.at_ms);
+  assert.equal(timeline.insert_view_before.composer_focused,false);
+  assert.equal(timeline.insert_view_after.text_length,payload.length);
+  assert.equal(timeline.preflight_first.document_focused,true);
+  assert.equal(timeline.preflight_first.composer_focused,true);
+  assert.equal(timeline.preflight_first.thread_mutations,1);
+  assert.equal(timeline.preflight_first.turn_count,3);
+  assert.equal(timeline.preflight_first.draft_changes,1);
+  assert.equal(timeline.preflight_first.text_length,payload.length+1);
+  assert.equal(timeline.preflight_first.text_sha256,createHash('sha256').update(payload+'\n').digest('hex'));
+  assert.equal(timeline.failure.reason,'preflight_composer_text_mismatch');
+  assert.ok(!JSON.stringify(timeline).includes('PRIVATE_HISTORY_FIXTURE'));
   assert.equal(f.clicks,0);
   f.w.close();
 
@@ -310,7 +619,6 @@ async function domTests(){
     ({d})=>{d.querySelector('form').insertAdjacentHTML('beforeend','<button data-testid="stop-button">Stop</button>');},
     ({d})=>{d.querySelector('form').insertAdjacentHTML('beforeend','<div data-testid="file-pill">attachment</div>');},
     ({d})=>{d.querySelector('[data-talvt-turn-state]').setAttribute('data-talvt-turn-state','in_progress');},
-    ({d})=>{d.querySelector('.thread-scroll-container').scrollTop=200;},
     ({d})=>{d.querySelector('form').setAttribute('data-chatgpt-selection-conversation-id','wrong-pin');}
   ]){
     f=browser({edit});
@@ -324,6 +632,9 @@ async function domTests(){
   // A genuine inline composer placeholder stays usable without focusing it.
   f=browser({edit:({d,w})=>{
     d.querySelector('textarea').outerHTML='<div id="prompt-textarea" contenteditable="true"><p><br></p></div>';
+    const editor=d.querySelector('#prompt-textarea');
+    setModel(editor,'');
+    editor.addEventListener('input',event=>setModel(editor,event.data));
     Object.defineProperty(w.HTMLElement.prototype,'innerText',{get(){
       return [...this.childNodes].map(n=>n.nodeName==='BR'?'\n':n.textContent).join('');
     }});
@@ -444,6 +755,39 @@ async function domTests(){
     assert.equal(f.clicks,1,scenario);
     f.w.close();
   }
+  for(const prefixChange of ['text','id']){
+    let firstObserved=false;
+    f=browser({diagnostics:true,onClick:({source,addTurn})=>{
+      source().value='';
+      addTurn('first-new-user','first rendering with different text');
+    },request:async (message,send)=>{
+      if(!firstObserved && message.kind==='return_trace' &&
+         message.diagnostics.events.receipt_user_turn?.turn_id==='first-new-user'){
+        firstObserved=true;
+        f.d.querySelector('[data-message-id="first-new-user"]').remove();
+        const old=f.d.querySelector('[data-message-id="old-user"]');
+        if(prefixChange==='text') old.textContent='rerendered question';
+        else old.dataset.messageId='replacement-user';
+        f.userEvent('input',f.source());
+        f.addTurn('late-new-user',payload);
+      }
+      return send(message);
+    }});
+    runner=f.runNew();
+    await runner.run();
+    const ack=f.calls.findLast(message=>message.kind==='return_ack');
+    const events=ack.diagnostics.events;
+    assert.equal(ack.outcome,'uncertain');
+    assert.equal(events.receipt_user_turn.turn_id,'first-new-user');
+    assert.equal(events.receipt_user_turn.editor_state,'empty');
+    assert.equal(events.receipt_user_turn.reason,'user_turn_text_mismatch');
+    assert.equal(events.receipt_rejection.turn_id,'late-new-user');
+    assert.equal(events.receipt_rejection.reason,'user_prefix_changed');
+    assert.equal(events.receipt_rejection.snapshot_reason,'user_prefix_'+prefixChange+'_changed');
+    await runner.run();
+    assert.equal(f.clicks,1);
+    f.w.close();
+  }
   f=browser({onClick:({source,addTurn})=>{
     source().value='';addTurn('new-user',payload);
     runner.cancel(); // STOP arrived after the irreversible click.
@@ -475,44 +819,132 @@ async function domTests(){
   f.w.close();
 }
 
-function worker(){
-  const listeners={},calls=[],sent=[];
+function worker(pageUrl=url,{watch=false}={}){
+  const listeners={},calls=[],sent=[],ports=[];
   const data={selected:{tabId:1,pin},session:{tabId:1,pin,documentId:scope.document_id,
     bindingId:scope.binding_id,lease:'lease-one'}}, local={watch:{pin,enabled:true}};
   const storage=values=>({get:async key=>typeof key==='string'?{[key]:values[key]}:{...values},
     set:async patch=>Object.assign(values,patch),clear:async()=>{for(const k of Object.keys(values)) delete values[k];}});
-  let native=async message=>({ok:true,pin:message.chat_id});
+  let native=async message=>({ok:true,pin:message.chat_id}), pageInjection=()=>{}, tabDelivery=()=>({ok:true});
   const chrome={
     runtime:{id:'extension',getURL:p=>'chrome-extension://extension/'+p,
       onMessage:{addListener:f=>listeners.message=f},onStartup:{addListener:f=>listeners.startup=f},
       sendNativeMessage:async(_host,msg)=>{calls.push(msg);return native(msg);}},
     permissions:{contains:async()=>true},storage:{session:storage(data),local:storage(local)},
-    scripting:{executeScript:async()=>{}},
-    tabs:{query:async()=>[{id:1,url,status:'complete'}],get:async()=>({url,status:'complete'}),
+    scripting:{executeScript:async request=>{if(request.files.includes('content.js')) pageInjection();}},
+    webNavigation:{getFrame:async({documentId})=>!documentId||documentId===scope.document_id
+      ?{url:pageUrl,documentId:scope.document_id,documentLifecycle:'active'}:null},
+    tabs:{query:async()=>[{id:1,url:pageUrl,status:'complete'}],get:async()=>({url:pageUrl,status:'complete'}),
       update:()=>assert.fail('Return must not activate or navigate a tab'),
-      sendMessage:async (...args)=>{sent.push(args);return {ok:true};},
+      sendMessage:async (...args)=>{sent.push(args);return tabDelivery(args[1]);},
       onUpdated:{addListener:f=>listeners.update=f},onRemoved:{addListener:f=>listeners.remove=f}},
     windows:{update:()=>assert.fail('Return must not foreground Chrome')},
     debugger:{attach:()=>assert.fail('Return must not attach a debugger')},
     alarms:{create:()=>{},onAlarm:{addListener:f=>listeners.alarm=f}}
   };
+  if(watch){
+    chrome.runtime.connectNative=()=>{
+      const callbacks={};
+      const port={
+        onMessage:{addListener:fn=>{callbacks.message=fn;}},
+        onDisconnect:{addListener:fn=>{callbacks.disconnect=fn;}},
+        postMessage:msg=>{port.request=msg;},
+        disconnect:()=>{callbacks.disconnect();},
+        emit:msg=>callbacks.message(msg)
+      };
+      ports.push(port);
+      return port;
+    };
+    chrome.alarms.get=async()=>({name:'bridge-resume'});
+    chrome.alarms.create=()=>assert.fail('an existing alarm must not be recreated');
+  }
   const start=()=>{
-    const context=vm.createContext({chrome,URL,console});
+    const context=vm.createContext({chrome,URL,console,AbortController,setTimeout,clearTimeout,
+      crypto:webcrypto,TextEncoder});
     context.importScripts=name=>vm.runInContext(script(name),context);
     vm.runInContext(script('worker.js'),context);
   };
   const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:scope.document_id,
-    documentLifecycle:'active',url};
+    documentLifecycle:'active',url:pageUrl};
   const popup={id:chrome.runtime.id,url:chrome.runtime.getURL('popup.html')};
   const send=(msg,from=sender)=>new Promise(resolve=>listeners.message(msg,from,resolve));
   start();
-  return {start,listeners,data,calls,sent,sender,popup,send,setNative:fn=>{native=fn;}};
+  return {start,listeners,data,calls,sent,ports,sender,popup,send,setNative:fn=>{native=fn;},
+    onInject:fn=>{pageInjection=fn;},onTabMessage:fn=>{tabDelivery=fn;}};
 }
 
-async function connectedDocumentTest(){
-  const bridge=worker(), page=browser(), received=deferred();
+async function eventDeliveryTest(hidden,busy,reconnect){
+  const bridge=worker(url,{watch:true}), page=browser(), received=deferred();
+  let ready=false, committed=false, onMessage, expanded=0;
+  Object.defineProperty(page.d,'hidden',{value:hidden});
+  const thread=page.d.querySelector('.thread-scroll-container');
+  thread.insertBefore(ambiguousTurn(page.d,'event-ambiguous'),thread.lastElementChild);
+  if(busy) page.source().value='user draft';
+  bridge.setNative(async msg=>{
+    if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
+    if(msg.kind==='return_poll'){
+      assert.equal(msg.diagnostics.events.turn_isolation.turn_id,'event-ambiguous');
+      return {ok:true,diagnostics_v1:true,offer:ready&&!committed?offer:null};
+    }
+    if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id};
+    if(msg.kind==='return_commit'){
+      committed=true;expanded++;
+      return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
+    }
+    if(msg.kind==='return_ack') received.resolve(msg);
+    return {ok:true,recorded:true};
+  });
+  page.w.chrome={runtime:{id:'extension',sendMessage:msg=>bridge.send(msg),
+    onMessage:{addListener:fn=>{onMessage=fn;}}}};
+  bridge.onTabMessage(msg=>{
+    let response;
+    onMessage?.(msg,{id:'extension'},value=>{response=value;});
+    return response;
+  });
+  page.w.eval(script('content.js'));
+  try {
+    await until(()=>bridge.ports.length===1 && bridge.calls.some(m=>m.kind==='return_probe' &&
+      ['no_offer','draft_or_composition'].includes(m.probe.reason)));
+    if(reconnect){
+      bridge.ports[0].disconnect();
+      await until(()=>bridge.ports.length===2);
+    }
+    const port=bridge.ports.at(-1), queued=Date.now();
+    ready=true;
+    const hint={kind:'return_ready',binding_id:scope.binding_id,item_id:offer.item_id,
+      queued_at_ms:queued,notification_at_ms:queued};
+    port.emit(hint);port.emit(hint);
+    if(busy){
+      await until(()=>bridge.calls.some(m=>m.kind==='return_probe' &&
+        m.probe.item_id===offer.item_id && m.probe.reason==='draft_or_composition'));
+      assert.equal(page.source().value,'user draft');
+      assert.equal(page.clicks,0);
+      page.source().value='';
+      page.d.querySelector('form').appendChild(page.d.createComment('Composer updated'));
+    }
+    await until(()=>page.clicks===1);
+    const receipt=await received.promise;
+    assert.equal(receipt.outcome,'sent');
+    assert.equal(expanded,1);
+    await until(()=>bridge.calls.some(m=>m.kind==='return_probe' && m.probe.reason==='offer_received'));
+    const sample=bridge.calls.find(m=>m.kind==='return_probe' &&
+      m.probe.item_id===offer.item_id && m.probe.reason==='offer_received').probe;
+    assert.equal(sample.hidden,hidden);
+    assert.equal(sample.trigger,busy?'editor_ready':'native');
+    console.log('Event fixture',JSON.stringify({hidden,busy,reconnect,
+      enqueueToOfferMs:sample.at_ms-queued,enqueueToReceiptMs:receipt.diagnostics.events.receipt.at_ms-queued}));
+  } finally {
+    page.w.bridgeHandoffStop?.();
+    await bridge.send({kind:'stop'},bridge.popup);
+    page.w.close();
+  }
+}
+
+async function connectedDocumentTest(pageUrl){
+  const bridge=worker(pageUrl), page=browser({pageUrl}), received=deferred(), captured=deferred();
   let committed=false;
   bridge.setNative(async msg=>{
+    if(msg.kind==='rebind') return {ok:true,pin:msg.chat_id};
     if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
     if(msg.kind==='return_poll') return {ok:true,diagnostics_v1:true,offer:committed?null:offer};
     if(msg.kind==='return_prepare') return {ok:true,prepared:true,item_id:offer.item_id,record_insert_time:true};
@@ -524,11 +956,13 @@ async function connectedDocumentTest(){
       received.resolve(msg);
       return {ok:true,recorded:true};
     }
+    if(msg.kind==='candidate') captured.resolve(msg);
     return {ok:true};
   });
   page.w.chrome={runtime:{id:'extension',sendMessage:msg=>bridge.send(msg),
     onMessage:{addListener:()=>{}}}};
-  page.w.eval(script('content.js'));
+  bridge.onInject(()=>page.w.eval(script('content.js')));
+  assert.equal((await bridge.send({kind:'rebind'},bridge.popup)).ok,true, pageUrl);
   let timeout;
   try {
     const receipt=await Promise.race([received.promise,new Promise((_,reject)=>{
@@ -546,6 +980,27 @@ async function connectedDocumentTest(){
     assert.ok(Number.isSafeInteger(bridge.calls.find(msg=>msg.kind==='return_commit').insert_at_ms));
     assert.equal(page.clicks,1);
     assert.equal(bridge.calls.filter(m=>m.kind==='candidate').length,0);
+    clearTimeout(timeout);
+    const turn=page.d.createElement('div');
+    turn.setAttribute('data-talvt-turn-state','in_progress');
+    turn.innerHTML='<div data-message-author-role="assistant" data-message-id="project-task"></div>';
+    turn.firstChild.textContent='@cursor\nOffline capture';
+    page.d.querySelector('.thread-scroll-container').append(turn);
+    await new Promise(resolve=>setImmediate(resolve));
+    turn.setAttribute('data-talvt-turn-state','complete');
+    await new Promise(resolve=>setTimeout(resolve,350));
+    turn.setAttribute('data-talvt-turn-state','complete');
+    const command=await Promise.race([captured.promise,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('document did not capture assistant response')),3500);
+    })]);
+    assert.equal(command.chat_id,pin);
+    assert.equal(command.lease,'lease-one');
+    assert.equal(command.response_id,'project-task');
+    const before=bridge.calls.length;
+    const other={...bridge.sender,documentId:'detached-document'};
+    assert.equal((await bridge.send({kind:'return_poll',scope,insert_guard:true},other)).ok,false);
+    assert.equal((await bridge.send({kind:'candidate',event:command},other)).ok,false);
+    assert.equal(bridge.calls.length,before);
   } finally {
     clearTimeout(timeout);
     page.w.bridgeHandoffStop?.();
@@ -554,10 +1009,37 @@ async function connectedDocumentTest(){
 }
 
 async function workerTests(){
+  const watched=worker(url,{watch:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(watched.ports.length,1);
+  const first=watched.ports[0];
+  assert.equal(first.request.kind,'return_subscribe');
+  assert.equal(first.request.document_id,scope.document_id);
+  const hint={kind:'return_ready',binding_id:scope.binding_id,
+    item_id:offer.item_id,queued_at_ms:1000,notification_at_ms:1001};
+  first.emit({...hint,binding_id:'previous-chat'});
+  first.emit(hint);first.emit(hint);
+  await new Promise(resolve=>setImmediate(resolve));
+  const ticks=()=>watched.sent.filter(([,message])=>message.kind==='return_tick');
+  assert.equal(ticks().length,1);
+  assert.equal(ticks()[0][2].documentId,scope.document_id);
+  first.disconnect();
+  await new Promise(resolve=>setTimeout(resolve,560));
+  assert.equal(watched.ports.length,2);
+  const second=watched.ports[1];
+  first.emit({...hint,item_id:'discarded-port'});
+  second.emit(hint);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(ticks().length,2);
+  assert.equal((await watched.send({kind:'stop'},watched.popup)).ok,true);
+  second.emit({...hint,item_id:'after-stop'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(ticks().length,2);
+
   let w=worker();
   const request={kind:'return_poll',scope,insert_guard:true};
   for(const sender of [{...w.sender,frameId:1},{...w.sender,documentId:'other'},
-    {...w.sender,documentLifecycle:'cached'},{...w.sender,url:'https://example.com/'}]){
+    {...w.sender,documentLifecycle:'cached'},{...w.sender,tab:{id:99}}]){
     assert.equal((await w.send(request,sender)).ok,false);
   }
   assert.equal((await w.send({...request,scope:{...scope,binding_id:'old'}})).ok,false);
@@ -585,6 +1067,7 @@ async function workerTests(){
     w=worker();
     const waiting=deferred(),release=deferred();
     w.setNative(async message=>{
+      if(message.kind==='hello') return {ok:true,lease:'rotated-lease',binding_id:'new-binding'};
       if(message.kind!=='return_commit') return {ok:true,pin};
       waiting.resolve();await release.promise;
       return {ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000};
@@ -594,6 +1077,7 @@ async function workerTests(){
     await waiting.promise;
     assert.equal(w.calls.at(-1).binding_id,scope.binding_id);
     assert.equal(w.calls.at(-1).document_id,scope.document_id);
+    if(action==='rebind') w.onInject(()=>{void w.send({kind:'hello',chat_id:pin});});
     if(action==='document') await w.listeners.update(1,{status:'loading'});
     else assert.equal((await w.send({kind:action},w.popup)).ok,true);
     release.resolve();
@@ -605,6 +1089,10 @@ async function workerTests(){
 (async()=>{
   await domTests();
   await workerTests();
-  await connectedDocumentTest();
+  await eventDeliveryTest(false,false,false);
+  await eventDeliveryTest(true,false,true);
+  await eventDeliveryTest(true,true,false);
+  for(const pageUrl of [url,'https://chatgpt.com/g/g-p-example_42/c/'+pin])
+    await connectedDocumentTest(pageUrl);
   console.log('Extension return DOM, document binding, STOP/rebind and recovery: PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});

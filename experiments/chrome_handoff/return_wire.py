@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 
 MAX_FRAME = 128_000
-RETURN_KINDS = frozenset(('return_poll', 'return_prepare', 'return_fail', 'return_commit', 'return_ack', 'return_trace'))
+RETURN_KINDS = frozenset(('return_poll', 'return_prepare', 'return_fail', 'return_commit', 'return_ack', 'return_trace',
+                          'return_probe'))
 RETURN_PATH = '/gpt-return/v1'
 AUTH_HEADER = 'X-Bridge-Return-Key'
 

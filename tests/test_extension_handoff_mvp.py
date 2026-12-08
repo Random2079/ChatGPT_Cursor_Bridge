@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import struct
 import subprocess
 import threading
@@ -128,8 +129,8 @@ def test_full_inbox_archives_terminal_and_expired_on_rebind_preserving_identity(
     with pytest.raises(ValueError,match='duplicate_response_id'):
         store.receive(dict(event,lease=original_lease))
     with new.connect() as db:
-        assert [r['id'] for r in db.execute('SELECT id FROM events ORDER BY id')] == [128,129]
-        assert db.execute('SELECT count(*) FROM events_archive').fetchone()[0]==127
+        assert [r['id'] for r in db.execute('SELECT id FROM events ORDER BY id')] == [129]
+        assert db.execute('SELECT count(*) FROM events_archive').fetchone()[0]==128
         assert db.execute('SELECT state FROM events_archive WHERE id=2').fetchone()[0]=='expired'
 
 
@@ -246,6 +247,46 @@ def test_native_protocol_origin_and_frame_bounds(tmp_path):
     target.seek(0);assert read_message(target)['delivery']=='disabled'
     for bad in [b'x',struct.pack('<I',MAX_FRAME+1),struct.pack('<I',10)+b'{}']:
         with pytest.raises(ValueError):read_message(io.BytesIO(bad))
+
+
+def test_native_busy_sqlite_replies_with_a_framed_error(tmp_path):
+    store, _ = inbox(tmp_path)
+    config = dict(pin=PIN, extension_id=EXTENSION, inbox=str(store.path))
+    for timeout_case in ('hello', 'rebind'):
+        output = io.BytesIO()
+        config_path = tmp_path / 'config.json'
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        message = dict(kind=timeout_case, chat_id=PIN)
+        if timeout_case == 'hello':
+            message['document_id'] = 'another-doc'
+        db = sqlite3.connect(store.path)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            serve(config, 'chrome-extension://'+EXTENSION+'/', io.BytesIO(frame(message)),
+                  output, config_path)
+        finally:
+            db.close()
+        assert read_message(io.BytesIO(output.getvalue())) == dict(ok=False, error='inbox_busy')
+
+
+def test_native_rejects_an_expired_or_superseded_rebind(tmp_path):
+    store, _ = inbox(tmp_path)
+    orig = dict(pin=PIN, extension_id=EXTENSION, inbox=str(store.path), binding_id='original')
+    config_path = tmp_path / 'config.json'
+    config_path.write_text(json.dumps(orig), encoding='utf-8')
+    another = '6234ed68-afb0-4633-9ae5-9ca0f7dc6370'
+    def request(pin, deadline):
+        config = json.loads(config_path.read_text(encoding='utf-8'))
+        output = io.BytesIO()
+        serve(config, 'chrome-extension://'+EXTENSION+'/', io.BytesIO(frame(
+            dict(kind='rebind', chat_id=pin, deadline_ms=deadline))), output, config_path)
+        return read_message(io.BytesIO(output.getvalue()))
+    now = time.time_ns() // 1_000_000
+    assert request(another, now-1)['error'] == 'native_timeout'
+    assert request(PIN, now+6000)['ok']
+    assert request(another, now+5900)['error'] == 'binding_changed'
+    saved = json.loads(config_path.read_text(encoding='utf-8'))
+    assert (saved['pin'], saved['binding_id']) == (PIN, 'original')
 
 
 def _host_frames(config, frames):
@@ -393,8 +434,11 @@ def test_production_cursor_gate_one_attempt_and_restart_tombstone(tmp_path,click
     assert gate(restarted,event_id,chosen,pair(),owner_live_go=True,approved_event_id=event_id)=='duplicate_or_uncertain'
     assert chosen.inserts==chosen.sends==1
     if blocks:
+        restart_source = restarted.receive(dict(kind='hello',chat_id=PIN,document_id='new-doc'))
+        assert restart_source['ok'] is True
         with pytest.raises(ValueError,match='pending_or_uncertain'):
-            restarted.receive(dict(kind='hello',chat_id=PIN,document_id='new-doc'))
+            restarted.receive(dict(event, response_id='other-answer',
+                                   lease=restart_source['lease'], document_id='new-doc'))
     else:
         # A proven not-sent (refused) never wedges the inbox: a new hello is accepted.
         if final=='refused':
@@ -436,7 +480,7 @@ def test_prepare_writes_only_reviewable_install_artifacts(tmp_path):
     assert not (output/'experimental-inbox.sqlite3').exists()
     extension=json.loads((EXT/'manifest.json').read_text())
     assert 'host_permissions' not in extension and 'content_scripts' not in extension
-    assert set(extension['permissions'])=={'activeTab','storage','scripting','alarms','nativeMessaging'}
+    assert set(extension['permissions'])=={'activeTab','storage','scripting','webNavigation','alarms','nativeMessaging'}
     assert 'HKEY_CURRENT_USER' in (output/'register-host.reg').read_text(encoding='utf-16')
 
 

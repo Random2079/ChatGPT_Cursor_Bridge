@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ID = re.compile(r'[A-Za-z0-9_-]{1,80}\Z')
-PIN = re.compile(r'[0-9a-f-]{36}\Z', re.I)
+PIN = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 MAX_ACTIVE_EVENTS = 128
 DISPATCH_AGE_MS = 15000
 _TERMINAL = ('sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate', 'disarmed', 'abandoned', 'expired')
@@ -24,6 +24,14 @@ def event_result(raw):
         pass
     return {'unparsed_result': raw}
 
+def check_deadline(deadline_ms):
+    if deadline_ms is None:
+        return
+    now = time.time_ns() // 1_000_000
+    if type(deadline_ms) is not int or deadline_ms > now + 8000:
+        raise ValueError('native_deadline_invalid')
+    if deadline_ms <= now:
+        raise ValueError('native_timeout')
 
 
 def _command_text_ok(text):
@@ -72,21 +80,25 @@ class NativeStore:
             db.close()
 
     @staticmethod
-    def archive_events(db, now_ms):
+    def archive_events(db, now_ms, *, detached_pin=None):
         """Move finished or permanently expired rows in the caller's write transaction."""
         rows = db.execute('SELECT * FROM events').fetchall()
         for row in rows:
             state, result = row['state'], row['result']
             if state == 'captured':
-                try:
-                    received = json.loads(row['envelope']).get('native_received_at_ms')
-                except (ValueError, TypeError, AttributeError):
-                    continue
-                if type(received) is not int or received <= 0 or now_ms - received <= DISPATCH_AGE_MS:
-                    continue
-                state = 'expired'
                 meta = event_result(result)
-                meta.setdefault('reason', 'event_expired')
+                if detached_pin == row['pin']:
+                    state = 'expired'
+                    meta['reason'] = 'gpt_binding_changed'
+                else:
+                    try:
+                        received = json.loads(row['envelope']).get('native_received_at_ms')
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    if type(received) is not int or received <= 0 or now_ms - received <= DISPATCH_AGE_MS:
+                        continue
+                    state = 'expired'
+                    meta.setdefault('reason', 'event_expired')
                 meta['expired_at_ms'] = now_ms
                 result = json.dumps(meta, ensure_ascii=False)
             elif state not in _TERMINAL:
@@ -96,7 +108,7 @@ class NativeStore:
                         state, result, now_ms))
             db.execute('DELETE FROM events WHERE id=?', (row['id'],))
 
-    def receive(self, message):
+    def receive(self, message, *, binding_id=None, current_binding=None, deadline_ms=None):
         if not isinstance(message,dict) or message.get('chat_id')!=self.pin:
             raise ValueError('pin_mismatch')
         doc=message.get('document_id')
@@ -104,19 +116,20 @@ class NativeStore:
             raise ValueError('document_missing')
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            if current_binding is not None and current_binding() != (self.pin, binding_id):
+                raise ValueError('binding_changed')
             if message.get('kind')=='stop':
                 source=db.execute('SELECT * FROM source WHERE id=1').fetchone()
                 if not source or source['doc']!=doc or message.get('lease')!=source['lease']:
                     raise ValueError('source_unverified')
                 db.execute('DELETE FROM source WHERE id=1')
                 return dict(ok=True,delivery='disabled')
-            if db.execute("SELECT 1 FROM events WHERE state IN ('pending','uncertain') LIMIT 1").fetchone():
-                raise ValueError('pending_or_uncertain')
             if message.get('kind')=='hello':
                 self.archive_events(db, int(time.time()*1000))
                 if db.execute('SELECT COUNT(*) FROM events').fetchone()[0]>=MAX_ACTIVE_EVENTS:
                     raise ValueError('experimental_inbox_full')
                 lease=secrets.token_hex(32)
+                check_deadline(deadline_ms)
                 db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?,?)',(self.pin,doc,lease))
                 return dict(ok=True,lease=lease,delivery='disabled')
             source=db.execute('SELECT * FROM source WHERE id=1').fetchone()
@@ -143,11 +156,18 @@ class NativeStore:
             if any(db.execute(f'SELECT 1 FROM {table} WHERE pin=? AND response_id=?',
                               (self.pin,response_id)).fetchone() for table in ('events','events_archive')):
                 raise ValueError('duplicate_response_id')
+            for blocker in db.execute("SELECT result FROM events WHERE pin=? AND state IN ('pending','uncertain')",
+                                      (self.pin,)):
+                previous = event_result(blocker['result']).get('gpt_binding')
+                if not previous or previous == binding_id:
+                    raise ValueError('pending_or_uncertain')
             self.archive_events(db, received)
             if db.execute('SELECT COUNT(*) FROM events').fetchone()[0]>=MAX_ACTIVE_EVENTS:
                 raise ValueError('experimental_inbox_full')
             envelope=dict(message,native_received_at_ms=received,
                           lease_hash=hashlib.sha256(message['lease'].encode()).hexdigest())
+            if binding_id:
+                envelope['binding_id'] = binding_id
             envelope.pop('lease',None)
             event_id = db.execute('SELECT MAX(COALESCE((SELECT MAX(id) FROM events),0),'
                                   'COALESCE((SELECT MAX(id) FROM events_archive),0))+1').fetchone()[0]

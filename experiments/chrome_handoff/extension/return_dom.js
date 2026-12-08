@@ -3,7 +3,6 @@
   const lineEndings=text=>text.replace(/\r\n?/g,'\n');
   const timing={readyMs:1500,ackMs:55000,ackMarginMs:5000,stepMs:100};
   const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
-  const sameRows=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
   const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
   function visible(node){
     if(!node.isConnected || !node.getClientRects().length || node.closest('[aria-hidden="true"],[inert]')) return false;
@@ -13,49 +12,25 @@
     }
     return true;
   }
-  const read=el=>lineEndings(el.tagName==='TEXTAREA'?el.value:el.innerText);
-  function composerMatches(el,payload,displayText=read(el)){
-    if(displayText===payload) return true;
-    if(el.tagName==='TEXTAREA' || !payload.includes('](http')) return false;
-
-    // A rendered URL decoration can introduce a line break in innerText. Prove
-    // the unbroken source independently, preserving every text-node LF and BR.
-    let plain='', rendered='', decorated=false;
-    const append=(text,layoutBreak='')=>{plain+=text;rendered+=layoutBreak+text;};
-    function readNodes(nodes){
-      for(const node of nodes){
-        if(node.nodeType===3){append(lineEndings(node.data));continue;}
-        if(node.nodeType!==1 || !visible(node) || node.hasAttribute('contenteditable')) return false;
-        if(node.tagName==='BR'){append('\n');continue;}
-        if(node.tagName==='SPAN'){
-          if(!readNodes(node.childNodes)) return false;
-          continue;
-        }
-        if(node.tagName!=='A' || node.childNodes.length!==1 || node.firstChild.nodeType!==3) return false;
-        const url=node.firstChild.data;
-        if(!/^https?:\/\/[^\s]+$/.test(url) || !plain.endsWith('](')) return false;
-        try {
-          if(new URL(url).href!==node.href) return false;
-        } catch (_) {return false;}
-        decorated=true;
-        append(url,'\n');
-      }
-      return true;
+  function read(el){
+    if(el.tagName==='TEXTAREA') return lineEndings(el.value);
+    let text=null, responses=0;
+    const accept=event=>{
+      if(event.target!==el) return;
+      responses++;
+      if(typeof event.detail==='string') text=event.detail;
+    };
+    el.addEventListener('bridge-return-model-text',accept);
+    try {
+      el.dispatchEvent(new Event('bridge-return-read-model',{bubbles:true}));
+      return responses===1 && text!==null?lineEndings(text):null;
+    } finally {
+      el.removeEventListener('bridge-return-model-text',accept);
     }
-    const children=[...el.childNodes];
-    if(children.every(node=>node.nodeType===1 && node.matches('p,div'))){
-      for(const [index,block] of children.entries()){
-        if(!visible(block) || block.hasAttribute('contenteditable')) return false;
-        if(index) append('\n');
-        if(block.childNodes.length===1 && block.firstChild.nodeName==='BR') continue;
-        if(!readNodes(block.childNodes)) return false;
-      }
-    } else if(!readNodes(children)) return false;
-    return decorated && plain===payload && rendered===displayText;
   }
-  const empty=el=>el.tagName==='TEXTAREA'?el.value==='':
+  const empty=(el,modelText=read(el))=>modelText==='' && (el.tagName==='TEXTAREA' ||
     !el.textContent && [...el.querySelectorAll('*')].every(node=>node.matches('br,p,div')) &&
-    el.querySelectorAll('br').length<=1;
+    el.querySelectorAll('br').length<=1);
   const scopeOf=el=>el.closest('[data-composer-body]') || el.closest('[class*="ComposerLayoutRoot-"]') ||
     el.closest('[data-testid="composer"],[data-testid="composer-container"]') || el.closest('form');
   const sendButtons=root=>[...root.querySelectorAll('button')].filter(button=>{
@@ -64,26 +39,84 @@
     return button.getAttribute('data-testid')==='send-button' || /^(send( message)?|отправить( сообщение)?)$/i.test(label);
   });
   const enabled=button=>!button.disabled && button.getAttribute('aria-disabled')!=='true';
-  const users=rows=>rows.filter(row=>row.role==='user').map(({id,text})=>({id,text}));
+  const users=rows=>rows.filter(row=>row.role==='user');
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const hashText=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))]
     .map(byte=>byte.toString(16).padStart(2,'0')).join('');
 
-  async function recordMismatch(op,phase,actual){
-    if(!op.traceEnabled || typeof actual!=='string') return;
-    const expected=[...op.payload], observed=[...actual];
+  const diffLimit=24;
+  const textLimit=128000;
+  const codePoints=text=>[...text].map(char=>char.codePointAt(0));
+  function textDiff(payload,actual){
+    const expected=[...payload], observed=[...actual];
     let index=0;
     while(index<expected.length && index<observed.length && expected[index]===observed[index]) index++;
-    const fields={reason:phase,expected_length:expected.length,actual_length:observed.length,
+    let tail=0;
+    while(tail<Math.min(expected.length,observed.length)-index &&
+          expected[expected.length-1-tail]===observed[observed.length-1-tail]) tail++;
+    const removed=expected.length-index-tail, added=observed.length-index-tail;
+    return {expected_length:expected.length,actual_length:observed.length,
       first_diff_index:index,expected_code_point:expected[index]?.codePointAt(0)??null,
-      actual_code_point:observed[index]?.codePointAt(0)??null};
-    // Only a terminal refusal awaits these hashes. The path to click stays synchronous.
-    try {
-      [fields.expected_sha256,fields.actual_sha256]=await Promise.all([hashText(op.payload),hashText(actual)]);
-    } catch (_) {
-      // Refusal still gets recorded if Web Crypto becomes unavailable.
+      actual_code_point:observed[index]?.codePointAt(0)??null,
+      removed_length:removed,added_length:added,
+      removed:codePoints(expected.slice(index,index+Math.min(removed,diffLimit)).join('')),
+      added:codePoints(observed.slice(index,index+Math.min(added,diffLimit)).join('')),
+      diff_truncated:Math.max(removed,added)>diffLimit};
+  }
+
+  function domRegion(root,index){
+    if(!root) return [];
+    if(root.tagName==='TEXTAREA') return [{kind:'textarea',depth:0,offset:0,length:[...root.value].length}];
+    // Approximate the rendered offset from text nodes and BRs. An element's
+    // display can add a layout break, so retain neighboring nodes as well.
+    let offset=0,visited=0;
+    const region=[];
+    function walk(node,depth){
+      if(++visited>256 || depth>10 || offset>index+24 || region.length>=16) return;
+      const start=offset;
+      const kind=node.nodeType===3?'text':node.nodeType===1?node.tagName.toLowerCase():'other';
+      if(kind==='text') offset+=[...node.data].length;
+      else if(kind==='br') offset++;
+      if(start<=index+24 && offset>=Math.max(0,index-24)){
+        region.push({kind:/^[a-z][a-z0-9]{0,15}$/.test(kind)?kind:'other',
+          depth,offset:start,length:offset-start});
+      }
+      for(let child=node.firstChild;child && visited<256 && region.length<16 && offset<=index+24;child=child.nextSibling)
+        walk(child,depth+1);
     }
-    op.record('composer_mismatch',fields);
+    walk(root,0);
+    return region;
+  }
+
+  function captureDiff(op,stage,reason,actual,root,snapshot_reason){
+    if(!op.traceEnabled || typeof actual!=='string' || actual.length>textLimit) return;
+    try {
+      const fields={reason,snapshot_reason,...textDiff(op.payload,actual)};
+      const raw=root?.tagName==='TEXTAREA'?root.value:root?.textContent;
+      fields.dom_region=domRegion(root,fields.first_diff_index);
+      if(typeof raw==='string' && raw.length<=textLimit) fields.source_length=[...raw].length;
+      const row=op.record(stage,fields);
+      if(fields.source_length!==undefined) op.hash(row,'source_sha256',raw);
+      return Promise.all([op.hash(row,'expected_sha256',op.payload),op.hash(row,'actual_sha256',actual)]);
+    } catch (_) {
+      // A detached or unreadable node only limits diagnostic evidence.
+    }
+  }
+
+  async function recordMismatch(op,phase,{actual,snapshot_reason}){
+    // Retain the existing hash wait on terminal composer refusal only.
+    await captureDiff(op,'composer_mismatch',phase,actual,op.composer,snapshot_reason);
+  }
+
+  function watchMutations(node,now,options){
+    let count=0,last;
+    const add=records=>{if(records.length){count=Math.min(10000,count+records.length);last=now();}};
+    const observer=new MutationObserver(add);
+    observer.observe(node,options);
+    return {
+      read:()=>{add(observer.takeRecords());return {count,last};},
+      stop:()=>observer.disconnect(),
+    };
   }
 
   function setComposer(el,payload,initialNodes){
@@ -104,7 +137,7 @@
 
   function surface(scope,blocked=()=>{}){
     if(pinOf(location.href)!==scope.pin) { blocked('pin_changed'); return null; }
-    const shot=snapshot(document,location.href,{includeDom:true});
+    const shot=snapshot(document,location.href,{includeDom:true,returnDelivery:true});
     if(!shot.ok || shot.pin!==scope.pin) { blocked(shot.reason||'pin_changed'); return null; }
     const composer=shot.composer, root=scopeOf(composer);
     if(!root || root===document.body || !visible(root) || composer.disabled || composer.readOnly ||
@@ -122,30 +155,20 @@
     if(!view) return null;
     const composerHeight=shot.root.getBoundingClientRect().height;
     const {scrollTop,scrollHeight,clientHeight,clientWidth}=view;
+    const latest=shot.latestContent?.getBoundingClientRect();
+    const latestBottom=latest?.width>0 && latest.bottom>latest.top
+      ?latest.bottom-view.getBoundingClientRect().top-view.clientTop:null;
     return {scrollTop,scrollHeight,clientHeight,clientWidth,composerHeight,
-      bottomGap:scrollHeight-clientHeight-scrollTop,viewportHeight:innerHeight,viewportWidth:innerWidth};
+      bottomGap:scrollHeight-clientHeight-scrollTop,viewportHeight:innerHeight,viewportWidth:innerWidth,latestBottom};
   }
   function traceGeometry(op,stage,metrics,reason){
     op.record(stage,{metrics,reason});
     console.debug('Bridge return geometry', {itemId:op.itemId,stage,reason,atMs:Date.now(),hidden:document.hidden,metrics});
   }
-  function atEdgeAfterInsert(shot,op,after){
-    if(shot.atLatest) return true;
-    const before=op.beforeInsert;
-    if(!before || !after || shot.scrollView!==op.scrollView || op.scrollMoved) return false;
-    const growth=after.composerHeight-before.composerHeight;
-    // A larger composer can increase scrollHeight or reduce the visible chat
-    // height without moving the scroll position or changing the conversation.
-    return growth>2 && after.scrollTop===before.scrollTop &&
-      after.clientHeight>0 && after.clientHeight<=before.clientHeight && after.scrollHeight>=before.scrollHeight &&
-      after.clientWidth===before.clientWidth && after.viewportWidth===before.viewportWidth &&
-      after.viewportHeight===before.viewportHeight &&
-      Math.abs(after.bottomGap-before.bottomGap-growth)<=2;
-  }
-  function idleBlocker(shot,atLatest=shot.atLatest){
+  function idleBlocker(shot){
     if(shot.busy) return 'streaming';
-    if(!atLatest) return 'not_at_latest';
-    if(shot.rows.at(-1)?.role!=='assistant' || shot.rows.at(-1).state!=='complete') return 'latest_assistant_not_complete';
+    const last=shot.rows.at(-1);
+    if(last?.role!=='assistant' || last.state!=='complete') return 'latest_assistant_not_complete';
     // Composer controls may live outside the <main> inspected by the watcher.
     const blockers='[data-testid="stop-button"],[data-is-streaming="true"],'+
       '[data-testid="attachment"],[data-testid*="attachment-preview"],[data-testid*="file-pill"],[aria-busy="true"]';
@@ -154,6 +177,27 @@
     const stopOrFile=/^(stop (generation|streaming)|остановить генерацию|remove (file|attachment)|удалить (файл|вложение))(?:$|[\s:])/i;
     return [...shot.root.querySelectorAll('button[aria-label]')].some(
       node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''))?'composer_blocker':'';
+  }
+
+  const resultHeader=payload=>payload.match(/^<<<BRIDGE_RESULT>>>\nproject_id: [^\n]+\nchat_id: [^\n]+\ntask_id: (?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|bridge-control-[0-9a-f]{32})\nalias: [^\n]*\n/)?.[0];
+  function matchesResultEnvelope(text,payload){
+    // The pinned user turn can render the report body differently from the draft.
+    // Recognize only the complete envelope and its exact, unique task identity.
+    const header=resultHeader(payload);
+    const divider='---\n';
+    const footer='\n<<<END_BRIDGE_RESULT>>>';
+    if(!header || !payload.startsWith(header+divider) || !payload.endsWith(footer) ||
+       !text.startsWith(header) || !text.endsWith(footer)) return false;
+    const body=text.slice(header.length,-footer.length);
+    // The DOM extractor renders an HR as an empty line.
+    const separator=body.startsWith(divider)?divider:'\n';
+    return body.startsWith(separator) && !!body.slice(separator.length).trim();
+  }
+
+  function existingResult(shot,payload){
+    // An existing user turn can justify withholding Send, but cannot supply a receipt.
+    return shot.rows.findLast(row=>row.role==='user' && row.text?.startsWith('<<<BRIDGE_RESULT>>>') &&
+      matchesResultEnvelope(lineEndings(row.text),payload));
   }
 
   function inspectTurn(shot,operation){
@@ -166,15 +210,61 @@
     if(candidate!==last) return {turn_id,reason:'new_user_turn_not_latest'};
     if(dropped<0) return {turn_id,reason:'user_prefix_expanded'};
     if(baseline.length && !prefix.length) return {turn_id,reason:'user_prefix_missing'};
-    if(!sameRows(prefix,baseline.slice(dropped))) return {turn_id,reason:'user_prefix_changed'};
-    if(lineEndings(last.text)!==operation.payload) return {turn_id,reason:'user_turn_text_mismatch'};
-    return {turn_id,reason:'matched'};
+    const previous=baseline.slice(dropped);
+    if(prefix.some((row,index)=>row.id!==previous[index].id))
+      return {turn_id,reason:'user_prefix_changed',snapshot_reason:'user_prefix_id_changed'};
+    let readableAnchor=false;
+    for(const [index,row] of prefix.entries()){
+      const prior=previous[index];
+      if(row.text===null || prior.text===null) continue;
+      if(row.text!==prior.text)
+        return {turn_id,reason:'user_prefix_changed',snapshot_reason:'user_prefix_text_changed'};
+      readableAnchor=true;
+    }
+    if(prefix.length && !readableAnchor)
+      return {turn_id,reason:'user_prefix_content_unproven'};
+    if(last.text===null)
+      return {turn_id,reason:'user_turn_content_unproven',snapshot_reason:last.contentReason};
+    const text=lineEndings(last.text);
+    if(text===operation.payload) return {turn_id,reason:'matched'};
+    if(matchesResultEnvelope(text,operation.payload)) return {turn_id,reason:'matched_task_id'};
+    return {turn_id,reason:'user_turn_text_mismatch'};
   }
 
   function create(scope,{request,sleep=wait,now=Date.now,limits=timing,build=()=>''}={}){
     let active=true, revision=0, running=false, operation=null, trustedEdit=0, composing=false;
     let invalidation='',lastEdit;
     const spent=new Set();
+    let waitEvents={};
+    let waitingHint, pendingHint, retryQueued=false;
+    let deliveryRetry, probeInFlight=false;
+    const probes=[];
+    async function flushProbes(){
+      if(probeInFlight || !active) return;
+      probeInFlight=true;
+      try {
+        while(probes.length && active && pinOf(location.href)===scope.pin){
+          const entry=probes[0];
+          const result=await call('return_probe',{probe:entry});
+          if(!result?.ok) break;
+          if(probes[0]===entry) probes.shift();
+        }
+      } catch (_) {
+        // Keep the measurements for the next tick if Native Messaging was lost.
+      } finally {
+        probeInFlight=false;
+      }
+    }
+    function focusState(editor){
+      try {
+        return {document_focused:document.hasFocus(),
+          ...(editor?{composer_focused:editor.contains(document.activeElement)}:{})};
+      } catch (_) {return {};}
+    }
+    const noteWait=(stage,reason,shot)=>{
+      waitEvents[stage]={at_ms:now(),hidden:document.hidden,reason,...focusState(shot?.composer)};
+      trace(stage==='wait_dom'?'before_poll':'return_poll',reason);
+    };
     const onInput=event=>{
       if(!event.isTrusted) return;
       const el=event.target;
@@ -183,39 +273,32 @@
       lastEdit={at_ms:now(),reason:event.type};
       if(event.type==='compositionstart') composing=true;
       if(event.type==='compositionend') composing=false;
+      if(event.type==='input' || event.type==='compositionend') retryIfReady();
     };
     const watched=['beforeinput','input','compositionstart','compositionend','paste','drop'];
     watched.forEach(type=>document.addEventListener(type,onInput,true));
-    const scrollEvents=['wheel','touchmove','pointerdown','keydown','scroll'];
-    const scrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
-    const onScroll=event=>{
-      if(!event.isTrusted || !operation?.scrollView) return;
-      const view=operation.scrollView;
-      if(event.type==='scroll'){
-        if(event.target===view && view.scrollTop!==operation.beforeInsert?.scrollTop) operation.scrollMoved=true;
-      } else if(event.type==='keydown'?scrollKeys.has(event.key):view.contains(event.target)){
-        operation.userScroll=true;
-      }
-    };
-    scrollEvents.forEach(type=>document.addEventListener(type,onScroll,{capture:true,passive:true}));
     const current=token=>active && revision===token && pinOf(location.href)===scope.pin;
     const call=(kind,fields={})=>request({kind,scope,...fields});
     const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
-    function check(op,observe=()=>{}){
+    function check(op,probe={}){
       if(!current(op.revision)) return {reason:'document_or_stop_changed'};
       if(trustedEdit!==op.edits || composing) return {reason:'user_edit_or_composition'};
       let reason;
       const shot=surface(scope,value=>{reason=value;});
+      probe.shot=shot;
       if(!shot) return {reason};
       if(!sameEditor(shot,op)) return {reason:'composer_replaced'};
-      const metrics=geometry(shot);
-      observe(metrics);
-      if(op.userScroll) return {reason:'user_scroll'};
-      reason=idleBlocker(shot,atEdgeAfterInsert(shot,op,metrics));
+      const manual=op.manualCandidate ||= existingResult(shot,op.payload);
+      if(manual){
+        op.record('manual_candidate',{turn_id:manual.id,reason:'manual_delivery_unconfirmed'});
+        return {reason:'manual_delivery_unconfirmed'};
+      }
+      reason=idleBlocker(shot);
       if(reason) return {reason};
       const actual=read(op.composer);
-      if(!composerMatches(op.composer,op.payload,actual)) return {reason:'composer_text_mismatch',actual};
-      if(!sameRows(shot.rows,op.rows)) return {reason:'thread_changed'};
+      probe.actual=actual;
+      if(actual===null) return {reason:'editor_model_unavailable'};
+      if(actual!==op.payload) return {reason:'composer_text_mismatch',actual};
       const buttons=sendButtons(shot.root);
       if(!buttons.length) return {reason:'send_button_missing'};
       if(buttons.length!==1) return {reason:'send_button_ambiguous'};
@@ -226,12 +309,15 @@
       try {
         const shot=op?.inserted&&!op.clicked?surface(scope):null;
         if(!shot || trustedEdit!==op.edits || !sameEditor(shot,op) ||
-           read(op.composer)!==op.payload) return;
+           read(op.composer)!==op.payload) return false;
         traceGeometry(op,'before_cleanup',geometry(shot));
         setComposer(op.composer,'',op.initialNodes);
-        traceGeometry(op,'after_cleanup',geometry(surface(scope)));
+        const after=surface(scope);
+        traceGeometry(op,'after_cleanup',geometry(after));
+        return sameEditor(after,op) && trustedEdit===op.edits && !composing && empty(op.composer);
       } catch (_) {
         // An unreadable or disconnected editor is left untouched.
+        return false;
       }
     }
     function receiptEditorState(shot,op){
@@ -245,8 +331,40 @@
         return 'unreadable';
       }
     }
+    function captureView(op,stage,shot,actual,reason){
+      if(!op.traceEnabled) return;
+      try {
+        const editor=shot?.composer;
+        const composer=op.composerWatch?.read(),thread=op.threadWatch?.read();
+        const editor_state=!editor?'unavailable':!sameEditor(shot,op)?'replaced':
+          trustedEdit!==op.edits || composing?'user_edited':
+          typeof actual==='string'?(!actual?'empty':actual===op.payload?'expected_text':'other_text'):
+          receiptEditorState(shot,op);
+        const row=op.record(stage,{reason,editor_state,
+          ...focusState(editor||op.composer),composing,
+          composer_kind:editor?.tagName==='TEXTAREA'?'textarea':editor?'contenteditable':'unavailable',
+          ...(shot?{same_editor:sameEditor(shot,op),same_main:shot.main===op.main,
+            turn_count:shot.rows.length,at_latest:shot.atLatest,
+            latest_node_changed:shot.latestContent!==op.latestContent}:{}),
+          ...(composer?{composer_mutations:composer.count,composer_mutation_at_ms:composer.last}:{}),
+          ...(thread?{thread_mutations:thread.count,thread_mutation_at_ms:thread.last}:{}),
+          draft_changes:op.draftChanges||0});
+        if(typeof actual==='string' && actual.length<=textLimit && trustedEdit===op.edits && !composing){
+          row.text_length=actual.length;
+          op.hash(row,'text_sha256',actual);
+        }
+      } catch (_) {
+        // This capture must never affect delivery.
+      }
+    }
+
+    function trackDraft(op,actual){
+      if(!op.traceEnabled || typeof actual!=='string') return;
+      if(op.lastDraft!==undefined && op.lastDraft!==actual) op.draftChanges=(op.draftChanges||0)+1;
+      op.lastDraft=actual.length<=textLimit?actual:undefined;
+    }
     async function observeReceipt(op, untilMs){
-      // Wait for the exact user-turn proof until the Bridge receipt budget, leaving
+      // Wait for user-turn proof until the Bridge receipt budget, leaving
       // ackMarginMs to deliver return_ack before receipt_deadline. Never re-clicks.
       const margin=Number.isFinite(limits.ackMarginMs)?limits.ackMarginMs:5000;
       const fallback=now()+(Number.isFinite(limits.ackMs)?limits.ackMs:55000);
@@ -260,29 +378,94 @@
         let snapshot_reason;
         const shot=surface(scope,reason=>{snapshot_reason=reason;});
         const check=shot?inspectTurn(shot,op):{reason:'snapshot_unavailable',snapshot_reason};
+        const matched=check.reason==='matched' || check.reason==='matched_task_id';
         if(op.traceEnabled){
           const editor_state=receiptEditorState(shot,op);
-          op.record('receipt_observation',{...check,editor_state});
-          if(check.turn_id && check.reason!=='matched') op.record('receipt_rejection',{...check,editor_state});
+          op.record('receipt_observation',{...check,editor_state,...focusState(shot?.composer)});
+          if(check.turn_id && !matched) op.record('receipt_rejection',{...check,editor_state,...focusState(shot?.composer)});
+          if(!op.receiptDiff && ['matched_task_id','user_turn_text_mismatch'].includes(check.reason)){
+            const latest=shot.rows.at(-1);
+            const header=resultHeader(op.payload);
+            if(header && latest.id===check.turn_id && latest.text?.startsWith(header)){
+              op.receiptDiff=true;
+              captureDiff(op,'receipt_mismatch',check.reason,lineEndings(latest.text),shot.latestContent);
+            }
+          }
           if(check.turn_id && !op.observedUserTurn){
             op.observedUserTurn=true;
-            op.record('receipt_user_turn',{turn_id:check.turn_id,editor_state});
-            if(check.reason!=='matched' && now()+limits.stepMs<deadline) op.flushTrace();
+            op.record('receipt_user_turn',{...check,editor_state,...focusState(shot?.composer)});
+            captureView(op,'receipt_view',shot);
+            if(!matched && now()+limits.stepMs<deadline) op.flushTrace();
           }
         }
-        if(check.reason==='matched') return {outcome:'sent',turn_id:check.turn_id};
+        if(matched) return {outcome:'sent',turn_id:check.turn_id};
         await sleep(limits.stepMs);
       } while(now()<deadline);
       return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
     }
-    async function run(){
-      if(running || !active || !scope.binding_id || !scope.document_id) return;
+    function editorBlocker(shot){
+      const blocker=idleBlocker(shot);
+      if(blocker) return blocker;
+      const draft=read(shot.composer);
+      if(draft===null) return 'editor_model_unavailable';
+      return !empty(shot.composer,draft) || composing?'draft_or_composition':'';
+    }
+    function retryIfReady(){
+      if(!waitingHint || !active || running || retryQueued) return;
+      retryQueued=true;
+      queueMicrotask(()=>{
+        retryQueued=false;
+        if(!waitingHint || !active || running) return;
+        const shot=surface(scope);
+        if(shot && !editorBlocker(shot)) void run({...waitingHint,trigger:'editor_ready'});
+      });
+    }
+    async function run(hint){
+      if(!active || !scope.binding_id || !scope.document_id || (hint?.item_id && spent.has(hint.item_id))) return;
+      if(running){
+        if(hint?.trigger==='native') pendingHint=hint;
+        return;
+      }
       running=true;
+      clearTimeout(deliveryRetry);deliveryRetry=null;
+      // Keep the durable item identity and original signal timestamps if the alarm also fires.
+      if(waitingHint?.item_id && !hint?.item_id) hint={...waitingHint,trigger:hint?.trigger||waitingHint.trigger};
+      waitingHint=null;
+      const started=now();
+      const reportProbe=(reason,item_id=hint?.item_id)=>{
+        if(!hint || pinOf(location.href)!==scope.pin) return;
+        const fields={trigger:hint.trigger,reason,at_ms:now(),started_at_ms:started,hidden:document.hidden,
+          notification_at_ms:hint.notification_at_ms,worker_at_ms:hint.worker_at_ms,
+          document_at_ms:hint.document_at_ms ?? hint.received_at_ms,...(item_id?{item_id}:{})};
+        probes.push(fields);
+        if(probes.length>16) probes.shift();
+        void flushProbes();
+      };
+      const blocked=(stage,reason,shot)=>{
+        if(stage==='wait_dom' && hint) waitingHint=hint;
+        noteWait(stage,reason,shot);
+        reportProbe(reason);
+      };
       const token=revision, edits=trustedEdit;
-      let identity, insertTiming={}, prepared=false, phase='prepare';
+      let identity, insertTiming={}, prepared=false, phase='poll';
       let traceEnabled=false;
+      let attemptStarted;
       const events={};
-      const record=(stage,fields={})=>{events[stage]={at_ms:now(),hidden:document.hidden,...fields};};
+      const hashes=new Set();
+      const byText=new Map();
+      const record=(stage,fields={})=>events[stage]={at_ms:now(),hidden:document.hidden,
+        ...(attemptStarted===undefined?{}:{attempt_started_ms:attemptStarted}),...focusState(operation?.composer),...fields};
+      const hash=(row,key,value)=>{
+        let digest=byText.get(value);
+        if(!digest){
+          digest=Promise.resolve().then(()=>hashText(value));
+          if(byText.size<8) byText.set(value,digest);
+        }
+        const job=digest.then(value=>{row[key]=value;}).catch(()=>{});
+        hashes.add(job);
+        void job.then(()=>hashes.delete(job));
+        return job;
+      };
       const send=(kind,fields={})=>call(kind,{...identity,...fields,
         ...(traceEnabled?{diagnostics:{build:build(),events:{...events}}}:{})});
       const flushTrace=()=>{
@@ -291,34 +474,70 @@
       };
       const fail=async reason=>{
         trace('held',reason);
+        if(traceEnabled) record('failure',{reason});
         try {
-          if(prepared && pinOf(location.href)===scope.pin) await send('return_fail',{...insertTiming,reason});
+          if(prepared && pinOf(location.href)===scope.pin){
+            const result=await send('return_fail',{...insertTiming,reason});
+            if(result?.ok && result.recorded && result.deferred===true){
+              spent.delete(identity.item_id);
+              if(hint && current(token)) waitingHint=hint;
+            }
+          }
         } catch (_) {
           // The durable reservation still prevents another insertion.
         }
       };
       try {
-        const before=surface(scope,reason=>trace('before_poll',reason));
+        const before=surface(scope,reason=>blocked('wait_dom',reason));
         if(!before) return;
-        const blocker=idleBlocker(before);
-        if(blocker) return trace('before_poll',blocker);
-        if(!empty(before.composer) || composing) return trace('before_poll','draft_or_composition');
-        const reply=await call('return_poll',{insert_guard:true});
+        const isolated=before.rows.findLast(row=>row.contentReason);
+        if(isolated) waitEvents.turn_isolation={at_ms:now(),hidden:document.hidden,
+          reason:isolated.contentReason,turn_id:isolated.id,role:isolated.role};
+        const blocker=editorBlocker(before);
+        if(blocker) return blocked('wait_dom',blocker,before);
+        reportProbe('poll_started');
+        const reply=await call('return_poll',{insert_guard:true,
+          ...(Object.keys(waitEvents).length?{diagnostics:{build:build(),events:waitEvents}}:{})});
         const offer=reply?.offer;
-        if(!reply?.ok || !offer) return trace('return_poll',reply?.error||'no_offer');
+        if(!reply?.ok || !offer){
+          const reason=reply?.error||'no_offer';
+          if(hint?.item_id && current(token) && (hint.retries||0)<3 &&
+             ['return_bridge_busy','return_connection_lost','native_timeout'].includes(reason)){
+            deliveryRetry=setTimeout(()=>void run({...hint,retries:(hint.retries||0)+1}),1000);
+          }
+          return blocked('wait_poll',reason,before);
+        }
+        reportProbe('offer_received',offer.item_id);
+        const isolation=waitEvents.turn_isolation;
+        waitEvents={};
+        phase='prepare';
         traceEnabled=reply.diagnostics_v1===true;
         if(!sameScope(reply.scope,scope) || offer.binding_id!==scope.binding_id ||
            typeof offer.payload!=='string' || !offer.payload ||
            typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
            typeof offer.grant!=='string' || !/^[0-9a-f]{64}$/.test(offer.grant) ||
-           spent.has(offer.item_id)) return trace('return_poll','offer_unusable');
-        const hash=await hashText(offer.payload);
-        if(hash!==offer.payload_sha256 || !current(token) || edits!==trustedEdit || composing)
-          return trace('after_poll','payload_scope_or_edit_changed');
+           spent.has(offer.item_id)){
+          trace('return_poll','offer_unusable');
+          return reportProbe('offer_unusable');
+        }
+        const payloadHash=await hashText(offer.payload);
+        if(payloadHash!==offer.payload_sha256 || !current(token))
+          return reportProbe('payload_scope_or_edit_changed');
+        if(edits!==trustedEdit || composing)
+          return blocked('wait_dom','payload_scope_or_edit_changed',before);
+        if(traceEnabled) byText.set(offer.payload,Promise.resolve(payloadHash));
         const candidate=surface(scope);
-        if(!sameEditor(candidate,before) || idleBlocker(candidate) || !empty(candidate.composer) ||
-           !sameRows(before.rows,candidate.rows)) return trace('before_prepare','composer_or_thread_changed');
-        identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:hash};
+        if(!sameEditor(candidate,before) || idleBlocker(candidate) || !empty(candidate.composer))
+          return blocked('wait_dom','composer_unavailable_or_busy',candidate);
+        const payload=lineEndings(offer.payload);
+        const manualBeforePrepare=existingResult(candidate,payload);
+        identity={item_id:offer.item_id,grant:offer.grant,payload_sha256:payloadHash};
+        if(traceEnabled){
+          attemptStarted=now();
+          record('payload',{text_length:offer.payload.length,text_sha256:payloadHash,
+            ...focusState(candidate.composer)});
+          if(isolation) events.turn_isolation=isolation;
+        }
         const reservation=await send('return_prepare');
         if(!reservation?.ok || reservation.prepared!==true || reservation.item_id!==offer.item_id ||
            !sameScope(reservation.scope,scope)) return trace('prepare',reservation?.error||'reply_unusable');
@@ -335,37 +554,73 @@
         const confirm=surface(scope,reason=>{surfaceReason=reason;});
         if(!confirm) return await fail('insert_'+surfaceReason);
         if(!sameEditor(confirm,before)) return await fail('insert_composer_replaced');
+        const manual=manualBeforePrepare || existingResult(confirm,payload);
+        if(manual){
+          record('manual_candidate',{turn_id:manual.id,reason:'manual_delivery_unconfirmed'});
+          return await fail('manual_delivery_unconfirmed');
+        }
         const insertBlocker=idleBlocker(confirm);
         if(insertBlocker) return await fail('insert_'+insertBlocker);
         if(!empty(confirm.composer)) return await fail('insert_draft_present');
-        if(!sameRows(before.rows,confirm.rows)) return await fail('insert_thread_changed');
         phase='insert';
-        const baselineUsers=users(confirm.rows);
-        const op=operation={...confirm,payload:lineEndings(offer.payload),users:baselineUsers,
-          userIds:new Set(baselineUsers.map(row=>row.id)),
-          revision:token,edits,itemId:offer.item_id,beforeInsert:geometry(confirm),record,traceEnabled,flushTrace,
-          initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true};
-        traceGeometry(op,'before_insert',op.beforeInsert);
+        const op=operation={composer:confirm.composer,root:confirm.root,main:confirm.main,
+          payload,revision:token,edits,itemId:offer.item_id,record,traceEnabled,flushTrace,
+          userIds:new Set(users(confirm.rows).map(row=>row.id)),
+           initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true,hash};
+        if(traceEnabled){
+          try {
+            op.composerWatch=watchMutations(op.composer,now,{childList:true,characterData:true,subtree:true});
+            op.threadWatch=watchMutations(op.main,now,{childList:true,subtree:true});
+          } catch (_) {
+            // Mutation counts are optional.
+          }
+          captureView(op,'insert_view_before',confirm,'');
+        }
+        traceGeometry(op,'before_insert',geometry(confirm));
         setComposer(op.composer,op.payload);
-        traceGeometry(op,'after_insert',geometry(surface(scope)));
+        const after=surface(scope);
+        traceGeometry(op,'after_insert',geometry(after));
+        if(traceEnabled && sameEditor(after,op) && trustedEdit===edits && !composing){
+          try {
+            const actual=read(op.composer);
+            trackDraft(op,actual);
+            captureView(op,'insert_view_after',after,actual);
+          } catch (_) {
+            captureView(op,'insert_view_after',after,undefined,'composer_unreadable');
+          }
+        } else captureView(op,'insert_view_after',after);
         if(reservation.record_insert_time===true) insertTiming={insert_at_ms:now()};
         flushTrace();
         phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
         await sleep(limits.stepMs);
         const readyUntil=now()+limits.readyMs;
-        let checked=check(op);
-        while(!checked.button && current(token) && trustedEdit===edits && composerMatches(op.composer,op.payload) && now()<readyUntil){
+        let probe={};
+        let checked=check(op,probe);
+        trackDraft(op,probe.actual);
+        captureView(op,'preflight_first',probe.shot,probe.actual,checked.reason);
+        while(!checked.button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
           await sleep(limits.stepMs);
-          checked=check(op);
+          probe={};
+          checked=check(op,probe);
+          trackDraft(op,probe.actual);
+        }
+        captureView(op,'preflight_last',probe.shot,probe.actual,checked.reason);
+        if(traceEnabled && probe.actual===op.payload && op.composer.tagName!=='TEXTAREA'){
+          const rendered=lineEndings(op.composer.innerText);
+          if(rendered!==op.payload) captureDiff(op,'composer_layout_difference','composer_model_matches',rendered,op.composer);
         }
         if(!checked.button){
-          if(checked.reason==='composer_text_mismatch') await recordMismatch(op,'preflight',checked.actual);
-          return await fail('preflight_'+checked.reason);
+          if(checked.reason==='composer_text_mismatch') await recordMismatch(op,'preflight',checked);
+          const reason='preflight_'+checked.reason;
+          if(current(token) && ['streaming','latest_assistant_not_complete','composer_blocker'].includes(checked.reason)
+             && !cleanup(op)) return await fail('preflight_draft_cleanup_unverified');
+          return await fail(reason);
         }
         phase='permit';
         const permit=await send('return_commit',insertTiming);
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
+        if(traceEnabled) record('permit_reply',{reason:permit?.committed===true?'committed':permit?.error||'reply_missing'});
         if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
            !sameScope(permit.scope,scope)) return await fail('permit_'+(permit?.error||'reply_unusable'));
         phase='send';
@@ -373,16 +628,20 @@
         let sendPhase='preflight';
         try {
           // No await between the last checks and click.
-          let metrics=null;
-          const final=check(op,value=>{metrics=value;});
+          const sendProbe={};
+          const final=check(op,sendProbe);
           const expired=!Number.isFinite(permit.send_before_ms) || now()>=permit.send_before_ms;
-          traceGeometry(op,'before_send',metrics,expired?'send_permit_expired':final.reason);
+          traceGeometry(op,'before_send',geometry(sendProbe.shot),expired?'send_permit_expired':final.reason);
+          trackDraft(op,sendProbe.actual);
+          captureView(op,'send_view',sendProbe.shot,sendProbe.actual,expired?'send_permit_expired':final.reason);
           if(expired || now()>=permit.send_before_ms){
             receipt.reason='send_permit_expired';
           } else if(final.button!==checked.button){
             receipt.reason='send_'+(final.reason||'button_replaced');
           } else {
             sendPhase='click';
+            op.users=users(sendProbe.shot.rows);
+            for(const row of op.users) op.userIds.add(row.id);
             op.clicked=true;
             record('click');
             final.button.click();
@@ -390,7 +649,7 @@
             sendPhase='receipt';
             receipt=await observeReceipt(op, permit.receipt_before_ms);
           }
-          if(final.reason==='composer_text_mismatch') await recordMismatch(op,'send',final.actual);
+          if(final.reason==='composer_text_mismatch') await recordMismatch(op,'send',final);
         } catch (_) {
           receipt={outcome:op.clicked?'uncertain':'not_attempted',turn_id:'',
             reason:'send_'+sendPhase+'_exception'};
@@ -402,18 +661,27 @@
           if(!ack?.recorded) await fail('send_ack_'+(ack?.error||'reply_unusable'));
         }
       } catch (_) {
+        if(phase==='poll') blocked('wait_poll','poll_request_failed');
         await fail(phase+'_exception');
       } finally {
         cleanup(operation);
+        operation?.composerWatch?.stop();
+        operation?.threadWatch?.stop();
         if(events.before_cleanup)flushTrace();
+        if(prepared && hashes.size) void Promise.all([...hashes]).then(flushTrace).catch(()=>{});
         operation=null;running=false;
+        const next=pendingHint;
+        pendingHint=null;
+        if(next && next.item_id!==waitingHint?.item_id) void run(next);
       }
     }
-    const cancel=(reason='controller_cancelled')=>{invalidation=reason;revision++;cleanup(operation);};
-    return {run,cancel,stop:(reason='controller_stopped')=>{
+    const cancel=(reason='controller_cancelled')=>{
+      invalidation=reason;revision++;waitingHint=null;pendingHint=null;
+      clearTimeout(deliveryRetry);deliveryRetry=null;probes.length=0;cleanup(operation);
+    };
+    return {run,retryIfReady,cancel,stop:(reason='controller_stopped')=>{
       active=false;cancel(reason);
       watched.forEach(type=>document.removeEventListener(type,onInput,true));
-      scrollEvents.forEach(type=>document.removeEventListener(type,onScroll,true));
     }};
   }
 

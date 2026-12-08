@@ -6,9 +6,27 @@ from types import SimpleNamespace
 
 import pytest
 
-from cli_dispatcher.extension_gpt_bind import confirm, list_open_chatgpt, propose, write_pin
+from cli_dispatcher.extension_gpt_bind import confirm, conversation_id, list_open_chatgpt, propose, write_pin
 from experiments.chrome_handoff.native_host import rebind
 from experiments.chrome_handoff.native_store import NativeStore
+
+
+@pytest.mark.parametrize(('stem', 'valid'), [
+    ('https://chatgpt.com/c/', True),
+    ('https://chatgpt.com/g/g-p-project_42/c/', True),
+    ('https://chatgpt.com.evil/c/', False),
+    ('https://name@chatgpt.com/g/g-p-project_42/c/', False),
+    ('https://chatgpt.com:444/c/', False),
+    ('http://chatgpt.com/c/', False),
+    ('https://chatgpt.com/g/g-not-a-project/c/', False),
+    ('https://chatgpt.com/g/g-p-/c/', False),
+    ('https://chatgpt.com/?next=/g/g-p-project_42/c/', False),
+])
+def test_chat_url_accepts_only_conversation_routes(stem, valid):
+    pin = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+    assert conversation_id(stem + pin.upper() + '?from=sidebar#turn') == (pin if valid else '')
+    assert conversation_id(stem + pin + '/extra') == ''
+    assert conversation_id(stem + '-' * 36) == ''
 
 
 def test_native_rebind_invalidates_lease_and_preserves_inbox(tmp_path):
@@ -21,22 +39,25 @@ def test_native_rebind_invalidates_lease_and_preserves_inbox(tmp_path):
     store.receive(dict(kind='hello', chat_id=old, document_id='old-doc'))
     with store.connect() as db:
         db.execute("INSERT INTO events(id,pin,response_id,state) VALUES(1,?, 'old-answer','pending')", (old,))
+        db.execute("INSERT INTO events(id,pin,response_id,state) VALUES(2,?, 'old-captured','captured')", (old,))
     command = dict(kind='rebind', chat_id=new)
-    with pytest.raises(ValueError, match='pending_or_uncertain'):
-        rebind(config, path, store, command)
-    assert json.loads(path.read_text()) == config
-    with store.connect() as db:
-        db.execute("UPDATE events SET state='captured' WHERE id=1")
     updated = rebind(config, path, store, command)
     assert json.loads(path.read_text()) == updated
     assert updated['pin'] == new and updated['binding_id']
     with store.connect() as db:
         assert db.execute('SELECT * FROM source').fetchone() is None
-        assert db.execute('SELECT state FROM events WHERE id=1').fetchone()['state'] == 'captured'
+        assert db.execute('SELECT state FROM events WHERE id=1').fetchone()['state'] == 'pending'
+        assert db.execute('SELECT state FROM events_archive WHERE id=2').fetchone()['state'] == 'expired'
     new_store = NativeStore(config['inbox'], new)
     with pytest.raises(ValueError, match='pin_mismatch'):
         new_store.receive(dict(kind='hello', chat_id=old, document_id='old-doc'))
     assert new_store.receive(dict(kind='hello', chat_id=new, document_id='new-doc'))['ok']
+    assert rebind(updated, path, new_store, command) == updated
+    with store.connect() as db:
+        assert db.execute('SELECT doc FROM source').fetchone()['doc'] == 'new-doc'
+    with pytest.raises(ValueError, match='binding_changed'):
+        store.receive(dict(kind='hello', chat_id=old, document_id='stale-doc'),
+                      current_binding=lambda: (new, updated['binding_id']))
 
 
 def _chat(pin, title='Chat', target='T1'):

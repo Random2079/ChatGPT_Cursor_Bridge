@@ -6,6 +6,7 @@ that permit the function returns before Cursor is touched.
 """
 import hashlib
 import json
+import os
 import time
 from dataclasses import replace
 
@@ -18,7 +19,7 @@ from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, event_resul
 
 def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
                   approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None,
-                  on_agent_control=None):
+                  on_agent_control=None, binding_current=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
@@ -62,6 +63,8 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             return refuse('already_seen_by_other_source')
         source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
         if (event['chat_id'] != store.pin
+                or (event.get('binding_id') and event['binding_id'] != gpt_binding)
+                or (binding_current is not None and not binding_current())
                 or not source or source['pin'] != store.pin or source['doc'] != event['document_id']
                 or hashlib.sha256(source['lease'].encode()).hexdigest() != event['lease_hash']
                 or row['digest'] != hashlib.sha256(event['text'].encode('utf-8')).hexdigest()
@@ -100,6 +103,16 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         elif target is not None:
             if multi_agent is None:
                 return refuse('unknown_target')
+            from bridge.send_journal.store import _pid_alive
+            for active in db.execute("SELECT state,result FROM events WHERE state IN ('pending','uncertain')"):
+                prior = event_result(active['result'])
+                if str(prior.get('target') or '').casefold() != target.casefold():
+                    continue
+                if active['state'] == 'pending' and prior.get('owner_pid') == os.getpid():
+                    continue  # The live lane owns serialization and reports its busy state.
+                pid = prior.get('unconfirmed_pid') or prior.get('executor_pid')
+                if type(pid) is int and pid > 0 and _pid_alive(pid):
+                    return refuse('executor_busy')
             routed = multi_agent.route(parsed, source_id=event['response_id'],
                                        received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding)
             if not routed.get('ok'):
@@ -118,6 +131,8 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         if not remember(ledger, store.pin, event['response_id']):
             return refuse('already_seen_by_other_source')
         meta.pop('dispatch_reason', None)
+        meta.update(owner_pid=os.getpid(), gpt_binding=gpt_binding, **{
+            key: routed[key] for key in ('project_id', 'chat_id', 'executor') if routed and key in routed})
         received_at = int(time.time() * 1000)
         db.execute("UPDATE events SET state='pending',result=? WHERE id=?",
                    (json.dumps(dict(meta, bridge_received_at_ms=received_at, target=target,
@@ -191,8 +206,11 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                         pass
     finally:
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT result FROM events WHERE id=?', (event_id,)).fetchone()
+            latest = event_result(row['result']) if row else {}
             db.execute("UPDATE events SET state=?,result=? WHERE id=? AND state='pending'",
-                       (result, json.dumps(dict(meta, result=result, bridge_received_at_ms=received_at,
+                       (result, json.dumps(dict(latest, result=result, bridge_received_at_ms=received_at,
                             delivery_returned_at_ms=int(time.time() * 1000),
                             reason=reason or (result if result not in ('sent', 'pending') else ''), target=target,
                             route_task_id=(routed or {}).get('task_id'),

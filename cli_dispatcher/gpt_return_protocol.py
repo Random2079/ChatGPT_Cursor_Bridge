@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -22,14 +24,22 @@ _OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
 _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
 _REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
-_STAGES = ('prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
-           'before_cleanup', 'after_cleanup', 'trusted_edit', 'composer_mismatch',
-           'receipt_observation', 'receipt_user_turn', 'receipt_rejection')
+_VIEW_STAGES = ('insert_view_before', 'insert_view_after', 'preflight_first', 'preflight_last',
+                'send_view', 'receipt_view')
+_DIFF_STAGES = ('composer_mismatch', 'receipt_mismatch', 'composer_layout_difference')
+_STAGES = ('payload', 'prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
+           'before_cleanup', 'after_cleanup', 'trusted_edit',
+           'receipt_observation', 'receipt_user_turn', 'receipt_rejection',
+           'permit_reply', 'failure', 'turn_isolation', 'manual_candidate') + _VIEW_STAGES + _DIFF_STAGES
+_WAIT_STAGES = ('wait_dom', 'wait_poll', 'turn_isolation')
 _METRICS = ('scrollTop', 'scrollHeight', 'clientHeight', 'clientWidth', 'composerHeight', 'bottomGap',
-            'viewportHeight', 'viewportWidth')
+            'viewportHeight', 'viewportWidth', 'latestBottom')
 _RECEIPT_STAGES = ('receipt_observation', 'receipt_user_turn', 'receipt_rejection')
 _EDITOR_STATES = ('detached', 'replaced', 'user_edited', 'empty', 'expected_text', 'other_text',
                   'unreadable', 'unavailable')
+_DOM_KINDS = frozenset(('text', 'textarea', 'div', 'p', 'br', 'hr', 'span', 'a', 'pre', 'code',
+                       'ol', 'ul', 'li', 'strong', 'b', 'em', 'i', 'blockquote', 'table', 'tbody',
+                       'thead', 'tr', 'th', 'td', 'section', 'other'))
 _OFFER_SECONDS = 30
 _SEND_SECONDS = 2
 _RECEIPT_SECONDS = 60
@@ -47,14 +57,27 @@ def _digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
-def _diagnostics(raw):
+def _bounded_int(value, limit=10_000_000):
+    return type(value) is int and 0 <= value <= limit
+
+
+def _dom_region(nodes):
+    return [{**{key: node[key] for key in ('depth', 'offset', 'length')},
+             'kind': node['kind'] if node['kind'] in _DOM_KINDS else 'other'}
+            for node in nodes[:16] if isinstance(node, dict)
+            and isinstance(node.get('kind'), str)
+            and _bounded_int(node.get('depth'), 10)
+            and all(_bounded_int(node.get(key)) for key in ('offset', 'length'))]
+
+
+def _diagnostics(raw, stages=_STAGES):
     if not isinstance(raw, dict):
         return {}
     build = raw.get('build')
     events = {}
     source = raw.get('events')
     if isinstance(source, dict):
-        for stage in _STAGES:
+        for stage in stages:
             event = source.get(stage)
             if not isinstance(event, dict):
                 continue
@@ -62,32 +85,67 @@ def _diagnostics(raw):
             if type(at) is not int or not 0 < at <= 9_007_199_254_740_991:
                 continue
             row = dict(at_ms=at)
+            if _bounded_int(event.get('attempt_started_ms'), at):
+                row['attempt_started_ms'] = event['attempt_started_ms']
             if _matches(_REASON, event.get('reason')):
                 row['reason'] = event['reason']
             if type(event.get('hidden')) is bool:
                 row['hidden'] = event['hidden']
+            for key in ('document_focused', 'composer_focused'):
+                if type(event.get(key)) is bool:
+                    row[key] = event[key]
+            if stage in _VIEW_STAGES:
+                for key in ('composing', 'same_editor', 'same_main', 'at_latest', 'latest_node_changed'):
+                    if type(event.get(key)) is bool:
+                        row[key] = event[key]
+                for key in ('turn_count', 'draft_changes', 'composer_mutations', 'thread_mutations'):
+                    if _bounded_int(event.get(key), 10_000):
+                        row[key] = event[key]
+                for key in ('composer_mutation_at_ms', 'thread_mutation_at_ms'):
+                    if _bounded_int(event.get(key), at):
+                        row[key] = event[key]
+                if event.get('composer_kind') in ('textarea', 'contenteditable', 'unavailable'):
+                    row['composer_kind'] = event['composer_kind']
+            if stage == 'payload' or stage in _VIEW_STAGES:
+                if _bounded_int(event.get('text_length')):
+                    row['text_length'] = event['text_length']
+                if _matches(_TOKEN, event.get('text_sha256')):
+                    row['text_sha256'] = event['text_sha256']
             metrics = event.get('metrics')
             if isinstance(metrics, dict):
                 row['metrics'] = {key: metrics[key] for key in _METRICS if key in metrics
                                   and type(metrics[key]) in (int, float) and abs(metrics[key]) <= 10_000_000}
-            if stage == 'composer_mismatch':
-                for key in ('expected_length', 'actual_length', 'first_diff_index'):
+            if stage in _DIFF_STAGES:
+                for key in ('expected_length', 'actual_length', 'first_diff_index', 'removed_length',
+                            'added_length', 'source_length'):
                     value = event.get(key)
-                    if type(value) is int and 0 <= value <= 10_000_000:
+                    if _bounded_int(value):
                         row[key] = value
+                for key in ('removed', 'added'):
+                    values = event.get(key)
+                    if isinstance(values, list) and all(_bounded_int(value, 0x10ffff) for value in values[:24]):
+                        row[key] = values[:24]
+                if type(event.get('diff_truncated')) is bool:
+                    row['diff_truncated'] = event['diff_truncated']
+                if isinstance(event.get('dom_region'), list):
+                    row['dom_region'] = _dom_region(event['dom_region'])
                 for key in ('expected_code_point', 'actual_code_point'):
                     if key in event and (event[key] is None or type(event[key]) is int and 0 <= event[key] <= 0x10ffff):
                         row[key] = event[key]
-                for key in ('expected_sha256', 'actual_sha256'):
+                for key in ('expected_sha256', 'actual_sha256', 'source_sha256'):
                     if _matches(_TOKEN, event.get(key)):
                         row[key] = event[key]
-            if stage in _RECEIPT_STAGES:
-                if _matches(_ID, event.get('turn_id')):
-                    row['turn_id'] = event['turn_id']
-                if event.get('editor_state') in _EDITOR_STATES:
-                    row['editor_state'] = event['editor_state']
+            if stage in _RECEIPT_STAGES or stage in _DIFF_STAGES:
                 if _matches(_REASON, event.get('snapshot_reason')):
                     row['snapshot_reason'] = event['snapshot_reason']
+            if stage in _RECEIPT_STAGES or stage in ('turn_isolation', 'manual_candidate'):
+                if _matches(_ID, event.get('turn_id')):
+                    row['turn_id'] = event['turn_id']
+            if stage == 'turn_isolation' and event.get('role') in ('user', 'assistant'):
+                row['role'] = event['role']
+            if stage in _RECEIPT_STAGES or stage in _VIEW_STAGES:
+                if event.get('editor_state') in _EDITOR_STATES:
+                    row['editor_state'] = event['editor_state']
             events[stage] = row
     return dict(build=build if _matches(_TOKEN, build) else '', events=events)
 
@@ -106,6 +164,30 @@ class GptReturnProtocol:
     def reconcile(self):
         self.queue.expire_extension_attempts(self.owner, self.clock())
 
+    def watch(self, message, closing=None):
+        closing = closing if closing is not None else threading.Event()
+        if (set(message) != _SOURCE_FIELDS | {'after'}
+                or not _matches(_ID, message.get('chat_id'))
+                or not _matches(_ID, message.get('document_id'))
+                or not _matches(_TOKEN, message.get('lease'))
+                or (message['after'] != '' and not _matches(_ID, message['after']))):
+            return _denied('invalid_return_request')
+        try:
+            with self._bound_source(message) as binding:
+                if not binding:
+                    return _denied('return_source_unverified')
+            # Never keep the SQLite transaction or the request/commit lock while waiting.
+            ready = self.queue.wait_for_return(binding, message['after'], closing=closing, timeout=4)
+            if closing.is_set():
+                return _denied('return_connection_lost')
+            with self._bound_source(message) as current:
+                if current != binding:
+                    return _denied('return_source_unverified')
+            return dict(ok=True, ready=ready, binding_id=binding,
+                        notification_at_ms=int(time.time() * 1000))
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            return _denied('return_state_unavailable')
+
     def handle(self, message, *, release_commit=None):
         if not isinstance(message, dict):
             return _denied('invalid_return_request')
@@ -115,6 +197,8 @@ class GptReturnProtocol:
             if message.get('insert_guard') is not True:
                 return _denied('return_extension_update_required')
             fields = fields | {'insert_guard'}
+        elif kind == 'return_probe':
+            fields = fields | {'probe'}
         elif kind in ('return_prepare', 'return_commit', 'return_fail'):
             fields = fields | _OFFER_FIELDS
             if kind == 'return_fail':
@@ -129,16 +213,16 @@ class GptReturnProtocol:
             fields = fields | _OFFER_FIELDS
         else:
             return _denied('invalid_return_request')
-        if kind != 'return_poll' and 'diagnostics' in message:
+        if 'diagnostics' in message:
             fields = fields | {'diagnostics'}
-        diagnostics = _diagnostics(message.get('diagnostics'))
+        diagnostics = _diagnostics(message.get('diagnostics'), _WAIT_STAGES if kind == 'return_poll' else _STAGES)
         if 'reason' in fields and not _matches(_REASON, message.get('reason')):
             return _denied('invalid_return_reason')
         if (set(message) != fields or not _matches(_ID, message.get('chat_id'))
                 or not _matches(_ID, message.get('document_id'))
                 or not _matches(_TOKEN, message.get('lease'))):
             return _denied('invalid_return_request')
-        if kind != 'return_poll' and (
+        if kind not in ('return_poll', 'return_probe') and (
                 not _matches(_ID, message.get('item_id'))
                 or not _matches(_ID, message.get('binding_id'))
                 or not _matches(_TOKEN, message.get('grant'))
@@ -154,6 +238,8 @@ class GptReturnProtocol:
                 if not binding:
                     return _denied('return_source_unverified')
                 now = self.clock()
+                if kind == 'return_probe':
+                    return self._probe(binding, message['probe'])
                 insert_at_ms = message.get('insert_at_ms')
                 timings = ({'insert': insert_at_ms} if type(insert_at_ms) is int
                            and 0 < insert_at_ms <= 9_007_199_254_740_991 else {})
@@ -170,8 +256,13 @@ class GptReturnProtocol:
                             message['item_id'], identity=identity, diagnostics=diagnostics)
                     else:
                         timings['return_fail'] = int(now * 1000)
-                        recorded = self.queue.note_extension_failure(message['item_id'], identity, message['reason'],
-                                                                     timings, diagnostics)
+                        outcome = self.queue.note_extension_failure(message['item_id'], identity, message['reason'],
+                                                                    timings, diagnostics)
+                        if outcome == 'deferred':
+                            if self.offer and self.offer['grant'] == identity['grant']:
+                                self.offer = None
+                            return dict(ok=True, recorded=True, deferred=True)
+                        recorded = bool(outcome)
                     if recorded:
                         return dict(ok=True, recorded=True)
                     return _denied('return_insert_conflict')
@@ -183,7 +274,7 @@ class GptReturnProtocol:
                     if self.allow_return is not None and not self.allow_return():
                         return _denied('return_bridge_busy')
                     if kind == 'return_poll':
-                        return self._poll(source, generation, now)
+                        return self._poll(source, generation, now, diagnostics)
                     offer = self.offer
                     identity = dict(source, item_id=message['item_id'], payload_sha256=message['payload_sha256'],
                                     generation=generation, grant=message['grant'])
@@ -229,8 +320,27 @@ class GptReturnProtocol:
         finally:
             conn.close()
 
-    def _poll(self, source, generation, now):
-        if any(item.get('status') == 'sending' for item in self.queue.snapshot()['items']):
+    def _probe(self, binding, raw):
+        clocks = ('at_ms', 'started_at_ms', 'notification_at_ms', 'worker_at_ms', 'document_at_ms')
+        if (not isinstance(raw, dict) or not _matches(_REASON, raw.get('reason'))
+                or raw.get('trigger') not in ('native', 'alarm', 'document_ready', 'editor_ready')
+                or type(raw.get('hidden')) is not bool
+                or not _bounded_int(raw.get('at_ms'), 9_007_199_254_740_991)
+                or ('item_id' in raw and not _matches(_ID, raw['item_id']))):
+            return _denied('invalid_return_probe')
+        probe = {key: raw[key] for key in ('reason', 'trigger', 'hidden', 'item_id') if key in raw}
+        probe.update({key: raw[key] for key in clocks
+                      if _bounded_int(raw.get(key), 9_007_199_254_740_991)})
+        probe['recorded_at_ms'] = int(time.time() * 1000)
+        try:
+            self.queue.record_return_probe(binding, probe)
+        except OSError:
+            pass
+        return dict(ok=True)
+
+    def _poll(self, source, generation, now, diagnostics):
+        if any(item.get('status') == 'sending' and item.get('gpt_binding') == source['binding_id']
+               for item in self.queue.snapshot()['items']):
             return dict(ok=True, offer=None)
         item = next((item for item in self.queue.ready_items()
                      if item.get('gpt_binding') == source['binding_id']), None)
@@ -250,8 +360,13 @@ class GptReturnProtocol:
             result['diagnostics_v1'] = True
         self.offer['poll_at_ms'] = int(now * 1000)
         if 'first_poll' not in item.get('extension_timing_ms', {}):
+            created = int(item['created_at'] * 1000)
+            events = {stage: event for stage, event in diagnostics.get('events', {}).items()
+                      if created <= event['at_ms'] <= self.offer['poll_at_ms']}
             try:
-                self.queue.record_extension_trace(item['item_id'], timings={'first_poll': self.offer['poll_at_ms']})
+                self.queue.record_extension_trace(
+                    item['item_id'], timings={'first_poll': self.offer['poll_at_ms']},
+                    diagnostics=dict(build=diagnostics.get('build', ''), events=events) if events else None)
             except OSError:
                 pass  # Diagnostic disk failure does not change an offer.
         return result
@@ -278,11 +393,24 @@ class GptReturnProtocol:
 
 
 @contextmanager
-def extension_return_endpoint(protocol):
+def extension_return_endpoint(protocol, *, on_event=None):
     """Explicit Bridge-owned lifetime. Native-host requests cannot start it."""
     key = secrets.token_hex(32)
     requests = threading.Lock()
     closing = threading.Event()
+    instance = secrets.token_hex(8)
+
+    def report(event, **details):
+        if on_event is not None:
+            try:
+                on_event(event, pid=os.getpid(), instance=instance, **details)
+            except OSError:
+                pass  # A diagnostic write failure must not change delivery.
+
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            report('request_failed', error=type(sys.exc_info()[1]).__name__)
+            super().handle_error(request, client_address)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -305,6 +433,9 @@ def extension_return_endpoint(protocol):
             except (OSError, ValueError):
                 self.send_error(400)
                 return
+            if isinstance(message, dict) and message.get('kind') == 'return_watch':
+                self._reply(protocol.watch(message, closing))
+                return
             with requests:
                 reply = (_denied('return_connection_lost') if closing.is_set()
                          else protocol.handle(message, release_commit=self._reply))
@@ -323,20 +454,66 @@ def extension_return_endpoint(protocol):
                 pass  # A committed attempt remains durable if the response was lost.
 
     discovery = endpoint_path(protocol.config_path)
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
-        write_state(discovery, json.dumps(dict(port=server.server_port, key=key)))
-        thread = threading.Thread(target=server.serve_forever, name='bridge-return-endpoint', daemon=True)
-        thread.start()
+    with Server(('127.0.0.1', 0), Handler) as server:
+        serving_exited = threading.Event()
+
+        def serve():
+            try:
+                server.serve_forever()
+            except Exception as exc:
+                report('thread_failed', error=type(exc).__name__)
+            finally:
+                expected_exit = closing.is_set()
+                serving_exited.set()
+                report('thread_stopped', expected=expected_exit)
+
+        thread = threading.Thread(target=serve, name='bridge-return-endpoint', daemon=True)
+        published = dict(port=server.server_port, key=key)
+        previous_health = 'ready'
+
+        def check_health():
+            nonlocal previous_health
+            if not thread.is_alive():
+                health = 'thread_missing'
+            else:
+                try:
+                    health = ('ready' if json.loads(discovery.read_text(encoding='utf-8')) == published
+                              else 'discovery_replaced')
+                except FileNotFoundError:
+                    health = 'discovery_missing'
+                except (OSError, ValueError):
+                    health = 'discovery_unreadable'
+            if health != previous_health:
+                report(health)
+                previous_health = health
+
         try:
-            yield
+            write_state(discovery, json.dumps(published))
+            thread.start()
+        except Exception as exc:
+            report('startup_failed', error=type(exc).__name__)
+            raise
+        else:
+            report('started', port=server.server_port)
+            yield check_health
         finally:
+            report('closing')
             closing.set()
+            protocol.queue.wake_return_watchers()
             with requests:
                 pass  # Finish the one handler that already entered the owner.
-            server.shutdown()
-            thread.join()
+            if thread.is_alive() and not serving_exited.is_set():
+                server.shutdown()
+            if thread.ident is not None:
+                thread.join()
+            discovery_state = 'not_owned'
             try:
-                if json.loads(discovery.read_text(encoding='utf-8')).get('key') == key:
+                owner = json.loads(discovery.read_text(encoding='utf-8'))
+                if isinstance(owner, dict) and owner.get('key') == key:
                     discovery.unlink()
+                    discovery_state = 'removed'
+            except FileNotFoundError:
+                discovery_state = 'missing'
             except (OSError, ValueError):
-                pass
+                discovery_state = 'cleanup_failed'
+            report('closed', discovery=discovery_state)

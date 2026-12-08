@@ -5,6 +5,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -14,6 +16,7 @@ from cli_dispatcher import gpt_return_auth
 from cli_dispatcher.gpt_return import GptReturnQueue
 from cli_dispatcher.gpt_return_protocol import GptReturnProtocol, extension_return_endpoint
 from experiments.chrome_handoff import native_host
+from experiments.chrome_handoff.return_wire import relay
 
 PIN = '12345678-1234-4321-abcd-1234567890ab'
 EXTENSION = 'a' * 32
@@ -59,6 +62,143 @@ def poll(rig):
     return native(rig.config, dict(rig.source, kind='return_poll', insert_guard=True))
 
 
+def test_relay_reports_lost_discovery_and_shutdown(rig, tmp_path):
+    config = tmp_path / 'other' / 'config.json'
+    config.parent.mkdir()
+    protocol = GptReturnProtocol(rig.queue, config)
+    observed = []
+    with extension_return_endpoint(protocol, on_event=lambda event, **info: observed.append(event)) as check:
+        check()
+        discovery = config.with_name('return-endpoint.json')
+        discovery.unlink()
+        check()
+        check()
+
+    assert observed == ['started', 'discovery_missing', 'closing', 'thread_stopped', 'closed']
+
+
+def test_relay_reports_unexpected_thread_exit(rig, tmp_path, monkeypatch):
+    from http.server import ThreadingHTTPServer
+
+    def fail(_server):
+        raise RuntimeError('simulated relay failure')
+
+    monkeypatch.setattr(ThreadingHTTPServer, 'serve_forever', fail)
+    config = tmp_path / 'other' / 'config.json'
+    config.parent.mkdir()
+    protocol = GptReturnProtocol(rig.queue, config)
+    stopped = threading.Event()
+    observed = {}
+
+    def report(event, **details):
+        observed[event] = details
+        if event == 'thread_stopped':
+            stopped.set()
+
+    with extension_return_endpoint(protocol, on_event=report):
+        assert stopped.wait(timeout=2)
+
+    assert observed['thread_failed']['error'] == 'RuntimeError'
+    assert observed['thread_stopped']['expected'] is False
+    assert observed['closed']['discovery'] == 'removed'
+    assert not config.with_name('return-endpoint.json').exists()
+
+
+def test_native_watch_wakes_on_durable_result_without_exporting_text(rig):
+    seen = rig.item['item_id']
+    # A sending item holds the queue. An empty binding can wait independently
+    # while normal polls and result persistence continue.
+    rig.queue.mark(seen, 'sent')
+    gpt_return_auth.arm_on()
+    request = dict(rig.source, kind='return_watch', after=seen)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting = pool.submit(relay, rig.config, request)
+        assert poll(rig)['offer'] is None
+        assert not waiting.done()
+        item = rig.queue.record_completed_answer(
+            project_id='test', chat_id='executor', task_id='task-2',
+            alias='Cursor', gpt_binding='original', text='new result')
+        ready = waiting.result(timeout=2)['ready']
+    assert ready == {'item_id': item['item_id'], 'queued_at_ms': int(item['created_at'] * 1000)}
+    assert rig.protocol.watch(dict(request, lease='a' * 64))['error'] == 'return_source_unverified'
+    assert poll(rig)['offer']['item_id'] == item['item_id']
+
+
+def test_probe_records_wait_without_offer_and_keeps_scope(rig):
+    stamp = int(rig.item['created_at'] * 1000) + 10
+    probe = dict(at_ms=stamp, trigger='native', reason='draft_or_composition', hidden=True)
+    req = dict(rig.source, kind='return_probe', probe=probe)
+    assert native(rig.config, req)['ok']
+    assert state(rig)['extension_diagnostics']['probes'][0]['reason'] == 'draft_or_composition'
+    assert 'first_poll' not in state(rig).get('extension_timing_ms', {})
+    assert not native(rig.config, dict(req, lease='a' * 64))['ok']
+
+
+def test_native_port_recovers_ready_item_then_delivers_next_once(rig):
+    gpt_return_auth.arm_on()
+    request = frame(dict(rig.source, kind='return_subscribe'))
+    wire = Path(native_host.__file__).resolve()
+    for finish in (False, True):
+        with subprocess.Popen([sys.executable, '-I', str(wire), str(rig.config), ORIGIN],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as port:
+            try:
+                port.stdin.write(request)
+                port.stdin.flush()
+                with ThreadPoolExecutor(max_workers=1) as reader:
+                    def receive():
+                        try:
+                            return reader.submit(native_host.read_message, port.stdout).result(timeout=6)
+                        except TimeoutError:
+                            port.kill()
+                            raise
+                    assert receive()['kind'] == 'return_watch_open'
+                    first = receive()
+                    assert first['item_id'] == rig.item['item_id']
+                    assert 'payload' not in first
+                    if finish:
+                        second = rig.queue.record_completed_answer(
+                            project_id='test', chat_id='executor', task_id='task-2',
+                            alias='Cursor', gpt_binding='original', text='second result')
+                        offer = poll(rig)['offer']
+                        commit = commit_request(rig, offer)
+                        assert prepare(rig, commit)['prepared']
+                        assert native(rig.config, commit)['committed']
+                        started = time.monotonic()
+                        assert native(rig.config, dict(commit, kind='return_ack',
+                                                       outcome='sent', turn_id='new-turn'))['recorded']
+                        assert receive()['item_id'] == second['item_id']
+                        assert time.monotonic() - started < 2
+            finally:
+                port.stdin.close()
+                try:
+                    port.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    port.kill()
+                    raise
+
+
+def test_first_offer_retains_scoped_wait_diagnostics_only(rig):
+    gpt_return_auth.arm_on()
+    created = round(rig.item['created_at'] * 1000)
+    rig.clock.now = (created + 2000) / 1000
+    diagnostics = dict(build='b' * 64, events={
+        'wait_dom': dict(at_ms=created + 100, hidden=True, reason='draft_or_composition'),
+        'wait_poll': dict(at_ms=created - 1000, hidden=True, reason='return_bridge_busy'),
+        'turn_isolation': dict(at_ms=created + 100, turn_id='old-turn', role='assistant',
+                               reason='message_content_ambiguous', text='must not persist'),
+        'click': dict(at_ms=created + 200),
+    })
+    result = native(rig.config, dict(rig.source, kind='return_poll', insert_guard=True, diagnostics=diagnostics))
+    assert result['offer']['item_id'] == rig.item['item_id']
+    saved = state(rig)
+    assert saved['status'] == 'pending'
+    expected = diagnostics['events']['turn_isolation'].copy()
+    expected.pop('text')
+    assert saved['extension_diagnostics']['events'] == {
+        'wait_dom': diagnostics['events']['wait_dom'], 'turn_isolation': expected}
+    assert saved['extension_timing_ms']['first_poll'] == created + 2000
+
+
 def commit_request(rig, offer):
     fields = ('item_id', 'binding_id', 'grant', 'payload_sha256')
     return dict(rig.source, kind='return_commit', **{key: offer[key] for key in fields})
@@ -70,6 +210,25 @@ def state(rig):
 
 def prepare(rig, commit):
     return native(rig.config, dict(commit, kind='return_prepare'))
+
+
+def test_unconfirmed_manual_return_is_held_without_marking_sent(rig):
+    gpt_return_auth.arm_on()
+    commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
+    event = dict(at_ms=100_000, turn_id='manual-user', reason='manual_delivery_unconfirmed')
+    failure = native(rig.config, dict(commit, kind='return_fail', reason=event['reason'],
+                                     diagnostics=dict(events=dict(manual_candidate=event))))
+    assert failure == {'ok': True, 'recorded': True}
+    saved = state(rig)
+    assert saved['status'] == 'not_attempted'
+    assert saved['detail'] == event['reason']
+    assert saved['extension_diagnostics']['events']['manual_candidate'] == event
+    assert 'extension_attempt' not in saved
+    assert not json.loads(rig.queue.path.read_text(encoding='utf-8'))['sent_digests']
+    assert native(rig.config, commit)['ok'] is False
+    assert poll(rig)['offer'] is None
+    assert not GptReturnQueue(rig.queue.root).ready_items()
 
 
 def test_native_host_process_relays_offer_and_durable_commit_once(rig):
@@ -145,10 +304,10 @@ def test_same_pin_rebind_and_document_replacement(rig):
     assert new_offer['grant'] != offer['grant']
     assert native(rig.config, dict(kind='rebind', chat_id=PIN))['ok']
     rebound = native(rig.config, dict(rig.hello, document_id='doc-two'))
-    assert rebound['binding_id'] != 'original'
+    assert rebound['binding_id'] == 'original'
     rig.source['lease'] = rebound['lease']
     assert not native(rig.config, commit_request(rig, new_offer))['ok']
-    assert poll(rig)['offer'] is None
+    assert poll(rig)['offer']['grant'] != new_offer['grant']
     assert state(rig)['status'] == 'pending'
 
 
@@ -196,6 +355,32 @@ def test_expired_offer_can_be_replaced_before_any_attempt(rig):
     commit = commit_request(rig, replacement)
     assert prepare(rig, commit)['prepared']
     assert native(rig.config, commit)['committed']
+
+
+@pytest.mark.parametrize('reason,held,inserted', [
+    ('insert_trusted_edit_changed', 'held_draft', False),
+    ('insert_streaming', 'held_streaming', False),
+    ('preflight_user_edit_or_composition', 'held_draft', True),
+    ('preflight_streaming', 'held_streaming', True),
+])
+def test_busy_composer_can_release_uncommitted_reservation(rig, reason, held, inserted):
+    gpt_return_auth.arm_on()
+    first = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, first)['prepared']
+    fail = dict(first, kind='return_fail', reason=reason)
+    if inserted:
+        fail['insert_at_ms'] = 100001
+    assert native(rig.config, fail)['deferred']
+    assert state(rig)['status'] == held
+    assert not prepare(rig, first)['ok']
+    second = commit_request(rig, poll(rig)['offer'])
+    assert second['grant'] != first['grant']
+    assert prepare(rig, second)['prepared']
+    assert not native(rig.config, fail)['ok']
+    assert native(rig.config, second)['committed']
+    assert not native(rig.config, dict(fail, grant=second['grant'])).get('deferred')
+    assert state(rig)['status'] == 'sending'
+    assert poll(rig)['offer'] is None
 
 
 @pytest.mark.parametrize('reserved', [False, True])

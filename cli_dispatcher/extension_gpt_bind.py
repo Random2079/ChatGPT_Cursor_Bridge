@@ -11,17 +11,27 @@ import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
-PIN_RE = re.compile(r'(?ai)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-CONV_RE = re.compile(r'(?ai)/c/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')
+_UUID = r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+PIN_RE = re.compile(_UUID)
+CONV_RE = re.compile(rf'(?:/g/g-p-[A-Za-z0-9_-]+)?/c/({_UUID})/?')
 
 # Availability for the mini settings list. Only ``open`` is selectable for rebind.
 AVAILABILITY = ('open', 'sidebar-only', 'saved-unavailable', 'ambiguous')
 
 
 def conversation_id(url: str) -> str:
-    match = CONV_RE.search(url or '')
-    return match.group(1) if match else ''
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != 'https' or parsed.hostname != 'chatgpt.com'
+                or parsed.port not in (None, 443) or parsed.username is not None
+                or parsed.password is not None):
+            return ''
+    except (ValueError, TypeError, AttributeError):
+        return ''
+    match = CONV_RE.fullmatch(parsed.path)
+    return match.group(1).lower() if match else ''
 
 
 def read_config(path: Path) -> dict:
@@ -87,11 +97,13 @@ def _sidebar_rows(*, port: int = 9222, discover=None) -> tuple[list[dict], dict]
     for item in result.get('chats') or []:
         if not isinstance(item, dict):
             continue
-        pin = str(item.get('conversation_id') or '').strip()
+        pin = str(item.get('conversation_id') or '').strip().lower()
         if not PIN_RE.fullmatch(pin):
             continue
         title = str(item.get('title') or 'ChatGPT').strip() or 'ChatGPT'
         url = str(item.get('url') or '').strip() or ('https://chatgpt.com/c/' + pin)
+        if conversation_id(url) != pin:
+            continue
         rows.append(dict(
             pin=pin,
             target_id=str(item.get('target_id') or ''),
