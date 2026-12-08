@@ -83,29 +83,6 @@ test('history copies technical identifiers, both statuses and the entire deliver
  }
 });
 
-test('manual CursorCLI permission is shown and each decision addresses its own request',async()=>{
- let request={id:'write',task_id:'task-1',workspace:'scratch',details:'write approved.txt'};
- const call=vi.fn(async(method:string,...args:unknown[])=>{
-  if(method==='list_multi_agent_history')return {items:[]};
-  if(method==='answer_cursor_permission'){
-   expect(args[0]).toBe(request.id);
-   request={...request,id:'shell',details:'echo ACP_SHELL_OK'};
-   return {};
-  }
-  return {...state(),cursor_permissions:[request]};
- });
- render(<TransferMini call={call}/>);
- const panel=await screen.findByRole('region',{name:'Разрешение CursorCLI'});
- expect(screen.getByText('Ожидает разрешения')).toBeTruthy();
- expect(within(panel).getByText('write approved.txt')).toBeTruthy();
- expect(call.mock.calls.some(([method])=>method==='answer_cursor_permission')).toBe(false);
- fireEvent.click(within(panel).getByRole('button',{name:'Разрешить один раз'}));
- await within(panel).findByText('echo ACP_SHELL_OK');
- fireEvent.click(within(panel).getByRole('button',{name:'Отклонить'}));
- await waitFor(()=>expect(call).toHaveBeenCalledWith('answer_cursor_permission','shell',false));
- expect(call).toHaveBeenCalledWith('answer_cursor_permission','write',true);
-});
-
 test('a completed legacy manual task cannot claim delivery to GPT',async()=>{
  const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{items:[{
   task_id:'manual',status:'sent',delivery:'sent',text:'Local answer',title:'Manual task',

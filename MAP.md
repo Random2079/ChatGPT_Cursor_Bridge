@@ -2,6 +2,14 @@
 
 Обновлено: **2026-12-08**.
 
+### CursorCLI: разрешения через штатный unrestricted
+
+- 🎯 Цель: автономная Agent-разработка без ручных подтверждений штатных операций; Bridge не дублирует политику исполнителя.
+- ✅ Живой ACP-probe с профилем `approvalMode: unrestricted` (как `isolated_acp_model`): `permission_count=0`, read/edit/`pytest`/commit/push в bare remote без ручных ответов Bridge. Глобальный `~/.cursor/cli-config.json` переведён на `unrestricted` (резерв: `work/_cli_config_backup_20261208`).
+- ✅ Удалены Bridge PowerShell AST policy (`cursor_cli_policy.py`, `cursor_cli_powershell_ast.ps1`), owner-брокер разрешений, UI/звук подтверждений и связанные тесты. Остаток ACP: Ask → reject; Agent → `allow_once` на редкие residual-запросы; STOP/сессия/anti-replay/маршрутизация сохранены.
+- 📖 Правило в AGENTS.md: Bridge не копирует функции исполнителей; предпочитать штатные механизмы; перед усложнением проверять удаление.
+- 🧪 Офлайн: `test_cursor_acp_development` + `test_multi_agent` + `test_gpt_agent_commands` → 37 PASS; TransferMini 44 PASS. Живой `work/_acp_autonomy_accept.py`: read/edit/pytest/commit/push, `permission_count=0`, STOP → `CursorCLI остановлен`.
+
 ### Синхронизация накопленного WIP с GitHub
 
 - 🎯 Цель: выложить локальный код рабочей ветки `cursor/autonomous-project-loop-f69a`, чтобы GPT мог читать его через GitHub. Merge в master не делался.

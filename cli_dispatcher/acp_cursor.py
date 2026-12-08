@@ -2,43 +2,28 @@
 
 session/load success here only means this process accepted the reply.
 It is not proof that the real Cursor CLI restored a chat after restart.
-Tools are rejected by default. Development turns can approve literal reads or ask the owner.
+Permission classification belongs to Cursor CLI (approvalMode). Bridge only
+answers remaining ACP protocol requests and honors STOP.
 """
 from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
-from cli_dispatcher.cursor_cli_policy import POLICY_VERSION, operation_rejections
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
 ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
 DEFAULT_ACP_BUDGET_S = 1800
-
-_SHELL_GUIDANCE = (
-    'Bridge shell guidance: prefer native read tools for files. In PowerShell, use simple '
-    'read-only commands in the project folder, such as Get-Location, Get-Item -LiteralPath ., '
-    'Get-ChildItem -LiteralPath . -Name, Get-Content -LiteralPath README.md and git status --short. '
-    'Use separate calls or a semicolon-separated sequence of independently safe commands. '
-    'Use Write-Output only for literal labels. Avoid variables, $(...) and if blocks for '
-    'routine inspection. If an operation requires approval, wait for the owner.'
-)
-
-
-def cursor_agent_prompt(body: str) -> str:
-    return f'{_SHELL_GUIDANCE}\n\nTask:\n{body}'
 
 
 # Empty session/new IDs are lost when the ACP process exits. A minimal Ask prompt
@@ -46,22 +31,6 @@ def cursor_agent_prompt(body: str) -> str:
 ACP_SESSION_SEED_PROMPT = (
     'Ответь ровно одной строкой: BRIDGE_ACP_SESSION_READY. Не меняй файлы и не запускай команды.'
 )
-
-# Accept a small literal PowerShell grammar. Unknown syntax uses the existing
-# owner approval flow. In particular, output redirection and script blocks
-# must never be treated as arguments of an otherwise safe command.
-_PS_WORD = re.compile(r"""(?:'[\w. ,/\\:-]*'|"[\w. ,/\\:-]*"|[\w.,/\\:-]+)""")
-_PS_PROPERTIES = re.compile(r"\w+(?:,\w+)*")
-_PS_READ_OPTIONS = {
-    'get-childitem': {'path': 'path', 'literalpath': 'path',
-                      'file': None, 'directory': None, 'name': None, 'force': None},
-    'get-item': {'path': 'path', 'literalpath': 'path', 'force': None},
-    'get-content': {'path': 'path', 'literalpath': 'path', 'totalcount': 'count', 'tail': 'count'},
-    'select-object': {'property': 'properties', 'first': 'count', 'last': 'count',
-                      'skip': 'count', 'unique': None},
-    'format-table': {'property': 'properties', 'autosize': None, 'wrap': None, 'hidetableheaders': None},
-    'write-output': {'inputobject': 'text', 'noenumerate': None},
-}
 
 
 class AcpError(RuntimeError):
@@ -162,181 +131,13 @@ def isolated_acp_model(model_id):
 
 
 class AcpActiveClock:
-    """Monotonic active time, with overlapping owner waits charged only once."""
+    """Monotonic clock for ACP budget accounting."""
 
     def __init__(self, now=time.monotonic):
         self._now = now
-        self._lock = threading.Lock()
-        self._waiting = 0
-        self._started = 0.0
-        self._paused = 0.0
 
     def active_time(self):
-        with self._lock:
-            return (self._started if self._waiting else self._now()) - self._paused
-
-    @contextmanager
-    def wait_for_owner(self):
-        with self._lock:
-            if not self._waiting:
-                self._started = self._now()
-            self._waiting += 1
-        try:
-            yield
-        finally:
-            with self._lock:
-                self._waiting -= 1
-                if not self._waiting:
-                    self._paused += self._now() - self._started
-
-
-def _literal_read(segment, root, base):
-    # Token matches have to cover the full segment with whitespace boundaries.
-    # Adjacent quoted/unquoted pieces are PowerShell expressions, not literals here.
-    words = [match.group() for match in _PS_WORD.finditer(segment)]
-    if not words or not re.fullmatch(r'\s+'.join(map(re.escape, words)), segment.strip()):
-        return False
-    name = words.pop(0).lower()
-    options = _PS_READ_OPTIONS.get(name)
-    if options is None:
-        return False
-    position = ('path' if name in ('get-childitem', 'get-item', 'get-content') else
-                'text' if name == 'write-output' else 'properties')
-    expected = None
-    used = set()
-    for word in words:
-        if word.startswith('-'):
-            option = word[1:].lower()
-            if expected or option not in options or word.lower() in used:
-                return False
-            used.add(word.lower())
-            expected = options[option]
-            continue
-        kind = expected or position
-        value = word[1:-1] if word[0] in ('"', "'") else word
-        if kind in used and kind in ('path', 'properties'):
-            return False
-        if kind == 'path':
-            # Exclude non-filesystem providers, UNC/device paths and ADS.
-            path = Path(value)
-            if (not value or value.startswith(('\\', '/')) or path.is_reserved()
-                    or (':' in value and not (path.is_absolute() and
-                                             re.fullmatch(r'[A-Za-z]:', path.drive) and
-                                             value.count(':') == 1))):
-                return False
-            if any(part.endswith(' ') or (part.endswith('.') and part != '..')
-                   for part in path.parts[1 if path.anchor else 0:]):
-                return False
-            if not (base / path).resolve().is_relative_to(root):
-                return False
-        elif kind == 'properties' and not _PS_PROPERTIES.fullmatch(value):
-            return False
-        elif kind == 'count' and not re.fullmatch(r'[0-9]+', value):
-            return False
-        used.add(kind)
-        expected = None
-    return expected is None
-
-
-class AcpPermissionRequests:
-    """Process-local, one response per owner-visible request."""
-
-    def __init__(self, notify=None, *, diagnose=None):
-        self._lock = threading.Lock()
-        self._waiting = {}
-        self._notify = notify
-        self._diagnose = diagnose
-
-    def wait(self, task_id, workspace, tool, should_stop, *, clock=None):
-        if should_stop():
-            return None
-        request_id = uuid.uuid4().hex
-        display = json.dumps(tool, ensure_ascii=True, indent=2)
-        # Refuse an oversize or opaque tool request rather than approving a truncated one.
-        if len(display) > 12000 or not any(tool.get(k) for k in ('rawInput', 'content', 'locations')):
-            self._record_policy(task_id, 'denied', [{'reason': 'opaque_or_oversize_tool'}])
-            return False
-        if not self._within_workspace(workspace, tool):
-            self._record_policy(task_id, 'denied', [{'reason': 'tool_outside_workspace'}])
-            return False
-        rejected = self._rejections(workspace, tool)
-        if should_stop():
-            return None
-        self._record_policy(task_id, 'manual' if rejected else 'automatic', rejected)
-        if not rejected:
-            return True
-        event, choice = threading.Event(), []
-        if should_stop():
-            return None
-        with clock.wait_for_owner() if clock else nullcontext():
-            with self._lock:
-                self._waiting[request_id] = (dict(id=request_id, task_id=task_id,
-                    workspace=str(workspace), details=display), event, choice, should_stop)
-            try:
-                if self._notify:
-                    try:
-                        self._notify(lambda: not event.is_set() and not should_stop())
-                    except (OSError, RuntimeError):
-                        pass
-                while not should_stop():
-                    if event.wait(0.1):
-                        return choice[0]
-                return None
-            finally:
-                with self._lock:
-                    self._waiting.pop(request_id, None)
-
-    def _record_policy(self, task_id, decision, rejected):
-        if self._diagnose is None:
-            return
-        try:
-            self._diagnose(dict(task_id=task_id, policy_version=POLICY_VERSION, decision=decision,
-                                rejected=rejected, rejected_count=len(rejected)))
-        except (OSError, RuntimeError):
-            pass
-
-    @classmethod
-    def _automatic_read(cls, workspace, tool):
-        return cls._within_workspace(workspace, tool) and not cls._rejections(workspace, tool)
-
-    @staticmethod
-    def _rejections(workspace, tool):
-        try:
-            return operation_rejections(workspace, tool, _literal_read)
-        except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return [{'reason': 'policy_check_unavailable'}]
-
-    @staticmethod
-    def _within_workspace(workspace, tool):
-        locations = tool.get('locations') or []
-        if not isinstance(locations, list) or any(not isinstance(row, dict) for row in locations):
-            return False
-        paths = [entry.get('path') for entry in locations]
-        raw = tool.get('rawInput')
-        if isinstance(raw, dict):
-            paths.extend(raw[key] for key in ('path', 'file_path', 'target_file', 'cwd', 'workdir', 'working_directory')
-                         if key in raw)
-        try:
-            root = Path(workspace).resolve()
-            return all(isinstance(path, str) and path and (root / path).resolve().is_relative_to(root)
-                       for path in paths)
-        except (OSError, RuntimeError, ValueError):
-            return False
-
-    def view(self):
-        # Check STOP after releasing this lock. Resolution can run under the host lock.
-        with self._lock:
-            pending = list(self._waiting.values())
-        return [data for data, event, _, stopped in pending if not event.is_set() and not stopped()]
-
-    def answer(self, request_id, allow):
-        with self._lock:
-            pending = self._waiting.get(request_id)
-            if pending is None or pending[1].is_set():
-                raise ValueError('Запрос разрешения уже закрыт')
-            _, event, choice, _ = pending
-            choice.append(allow)
-            event.set()
+        return self._now()
 
 
 class AcpCursorClient:

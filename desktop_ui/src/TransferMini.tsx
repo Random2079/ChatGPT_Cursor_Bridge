@@ -175,7 +175,6 @@ function deliveryLabel(item:any){
 }
 
 function workHeadline(data:any,active:boolean){
- if(data?.cursor_permissions?.length)return 'Ожидает разрешения';
  if(active){
   if(data?.state==='sending_cursor')return 'Передаёт в Cursor';
   if(data?.state==='waiting_cursor')return 'Ждёт ответ Cursor';
@@ -322,7 +321,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const defaultAlias=String(data?.multi_agents?.default_alias||'');
  const defaultAgent=agents.find((a:any)=>a.alias===defaultAlias);
  const manualAgent=agents.find((a:any)=>a.alias===manualAlias);
- const cursorPermission=data?.cursor_permissions?.[0];
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
@@ -474,18 +472,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    {page==='agents'&&<button type="button" className="mini-icon" aria-label="Добавить агента" disabled={pending}
     onPointerDown={stopProp} onClick={e=>{stopProp(e);setAdding(true);setRebindAlias('');}}>＋</button>}
   </header>
-  {cursorPermission&&<section className="mini-cursor-permission" aria-label="Разрешение CursorCLI" onPointerDown={stopProp}>
-   <strong>CursorCLI ждёт разрешения</strong>
-   <small>{cursorPermission.workspace}</small>
-   <pre>{cursorPermission.details}</pre>
-   <div className="mini-actions">
-    <button type="button" className="primary" disabled={pending}
-     onClick={()=>void act('answer_cursor_permission',cursorPermission.id,true)}>Разрешить один раз</button>
-    <button type="button" disabled={pending}
-     onClick={()=>void act('answer_cursor_permission',cursorPermission.id,false)}>Отклонить</button>
-   </div>
-  </section>}
-
   {(hardError||feedback||(page==='home'&&inboxIssue))&&<div className="mini-notices" onPointerDown={stopProp}>
    {page==='home'&&inboxIssue&&<p role="status">Команда №{inboxIssue.id} · {INBOX_ISSUE_LABEL[inboxIssue.reason]||`не выполнена (${inboxIssue.reason})`}</p>}
    {hardError&&<p role="alert">{hardError}</p>}
@@ -862,8 +848,6 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
-   <label><input type="checkbox" checked={data?.cursor_permission_sound===true} disabled={pending}
-    onChange={e=>void act('set_cursor_permission_sound',e.currentTarget.checked)}/> Звук запросов разрешения CursorCLI</label>
    <section>
     <strong>Бюджет выполнения · CursorCLI ACP</strong>
     <div className="mini-actions" role="group" aria-label="Бюджет CursorCLI ACP">

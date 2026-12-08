@@ -27,11 +27,7 @@ Bridge переносит завершённую команду из выбра�
 
 Управляющие команды `bridge: list_agents|list_projects|list_models|list_sessions|create_agent|update_agent|select_agent` (и legacy `catalog|sessions|models|create|select`) разбирает [gpt_agent_commands.py](cli_dispatcher/gpt_agent_commands.py) и исполняет DesktopService без запуска LLM. Результат сериализуется в `BRIDGE_AGENT_CONTROL` и ставится в очередь автовозврата с дедупликацией по `response_id`. Синтаксис и примеры — [docs/parts/13-multi-agent-routing.md](docs/parts/13-multi-agent-routing.md). Список чатов Cursor IDE в пульте зависит от Desktop CDP `:9226`; при `desktop_cdp_unsupported` форма показывает причину и направляет на CursorCLI.
 
-Запросы `session/request_permission` в режиме Agent проходят через общий ACP-брокер. Политика в `cli_dispatcher/cursor_cli_policy.py` проверяет пути относительно рабочей папки alias, разбирает каждую операцию PowerShell и выдаёт только разовое разрешение для известных безопасных операций. Остальные запросы ждут владельца. Тестовые команды получают автоматическое разрешение только для конкретной проверки под контролем Bridge. Локальные запреты самого CursorCLI продолжают действовать.
-
-PowerShell разбирает текст в отдельном процессе без профиля, а Bridge проверяет операции по синтаксическому дереву, полученному через stdin/stdout. Текст команды остаётся данными для парсера. При недоступном парсере автоматическое разрешение не выдаётся. Брокер записывает версию политики и причины отклонений в локальный журнал Bridge.
-
-Bridge добавляет краткую памятку о поддерживаемых командах чтения в `session/prompt` режима Agent. Исходный текст задания продолжает определять идентичность запуска. Политика по-прежнему проверяет каждый ACP-запрос независимо от памятки.
+Разрешения инструментов CursorCLI принадлежат самому Cursor CLI. Штатный путь — `approvalMode: unrestricted` в профиле CLI (`cli-config.json`, в т.ч. копия в `isolated_acp_model`). При этом shell/read/write/git не порождают `session/request_permission`. Если редкий запрос всё же приходит (например встроенный web search), Bridge в режиме Agent отвечает разовым `allow_once` как транспорт протокола ACP и не классифицирует операции сам. Режим Ask отклоняет все такие запросы. STOP отменяет активный ход. Локальные запреты CursorCLI не дублируются в Bridge.
 
 Расширение и Python-каталог признают полные пути `/c/UUID` и `/g/g-p-PROJECT_ID/c/UUID` на HTTPS-origin `chatgpt.com`. Привязка использует UUID беседы в нижнем регистре. Project ID не заменяет UUID, документ, lease или `binding_id`.
 
