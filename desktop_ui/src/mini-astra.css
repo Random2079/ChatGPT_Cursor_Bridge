@@ -169,6 +169,7 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra input,.transfer-mini.mini-astra select,.transfer-mini.mini-astra textarea{
  display:block;width:100%;min-width:0;max-width:100%;padding:8px 10px;background:#1a1e1a;border:1px solid #3a403a;border-radius:10px;color:var(--a-ink);font:inherit}
 .transfer-mini.mini-astra .mini-actions{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.transfer-mini.mini-astra .mini-model-results{max-height:176px;overflow:auto;overscroll-behavior:contain}
 .transfer-mini.mini-astra .mini-menu{position:absolute;right:8px;top:34px;z-index:5;display:flex;flex-direction:column;gap:2px;min-width:160px;max-width:calc(100% - 16px);padding:4px;border:0;border-radius:12px;background:#1a1e1a;box-shadow:0 10px 28px #0008}
 .transfer-mini.mini-astra .mini-menu button{justify-content:flex-start;width:100%;min-height:28px;font-size:12.5px;border:0;background:transparent;color:var(--a-ink);padding:4px 8px}
 .transfer-mini.mini-astra .mini-log-timeline{list-style:none;margin:0;padding:0 0 0 10px;display:flex;flex-direction:column;gap:0;border-left:1px solid #3a403a;min-width:0}

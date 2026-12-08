@@ -134,7 +134,7 @@ def place(window, *, position=None, tab_at=None, side=None, collapsed=False, att
           handle_point=None, size=None, expanded=False, show=True):
     def apply():
         import win32gui,win32con
-        from cli_dispatcher.mini_native import independent
+        from cli_dispatcher.mini_native import allow_mouse_activation, independent
         form=window.native;hwnd=int(form.Handle.ToInt64())
         if win32gui.IsIconic(hwnd):
             if not show:return
@@ -161,8 +161,12 @@ def place(window, *, position=None, tab_at=None, side=None, collapsed=False, att
             win32gui.SetWindowPos(hwnd,0,*rect,win32con.SWP_NOACTIVATE|win32con.SWP_NOZORDER)
             return
         order=win32con.HWND_TOPMOST if is_tab and attention else win32con.HWND_NOTOPMOST
+        if is_tab or not win32gui.IsWindowVisible(hwnd):
+            allow_mouse_activation(window, False)
         win32gui.SetWindowPos(hwnd,order,*rect,win32con.SWP_NOACTIVATE)
         win32gui.ShowWindow(hwnd,win32con.SW_SHOWNOACTIVATE)
+        if not is_tab:
+            allow_mouse_activation(window, True)
         if not is_tab and raise_window:
             win32gui.SetWindowPos(hwnd,win32con.HWND_TOP,0,0,0,0,
                 win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)

@@ -42,6 +42,18 @@ def set_topmost(window, enabled):
     else:apply()
 
 
+def allow_mouse_activation(window, enabled):
+    """Set how Windows handles the next real click without activating the window."""
+    import win32gui, win32con
+
+    hwnd = int(window.native.Handle.ToInt64())
+    style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    window.focus = enabled
+    requested = style & ~win32con.WS_EX_NOACTIVATE if enabled else style | win32con.WS_EX_NOACTIVATE
+    if style != requested:
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, requested)
+
+
 def focus_own_webview(form):
     """Keyboard goes to this window's page, so a selection copies with Ctrl+C."""
     control=getattr(getattr(form,'browser',None),'webview',None)

@@ -152,6 +152,21 @@ def test_pointer_activation_focuses_this_windows_page():
  assert focus_own_webview(SimpleNamespace()) is False
 
 
+def test_full_panel_is_click_activatable_and_edge_tab_is_passive(monkeypatch):
+ from types import SimpleNamespace
+ import win32gui,win32con
+ from cli_dispatcher.mini_native import allow_mouse_activation
+ passive=win32con.WS_EX_NOACTIVATE
+ style=[passive|win32con.WS_EX_TOOLWINDOW]
+ monkeypatch.setattr(win32gui,'GetWindowLong',lambda *_:style[0])
+ monkeypatch.setattr(win32gui,'SetWindowLong',lambda _,__,requested:style.__setitem__(0,requested))
+ window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17)),focus=False)
+ allow_mouse_activation(window,True)
+ assert window.focus and style[0]==win32con.WS_EX_TOOLWINDOW
+ allow_mouse_activation(window,False)
+ assert not window.focus and style[0]==passive|win32con.WS_EX_TOOLWINDOW
+
+
 def test_getcursorpos_access_denied_is_ui_only_and_clears_window_error(monkeypatch):
  """Access Denied on GetCursorPos must not latch mini_window_error or raise.
 
