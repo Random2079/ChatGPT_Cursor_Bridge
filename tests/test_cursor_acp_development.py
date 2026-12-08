@@ -62,6 +62,10 @@ respond({})
 request = read()
 assert request['method'] == 'session/prompt'
 assert request['params']['sessionId'] == session
+prompt = request['params']['prompt'][0]['text']
+assert 'Get-Location' in prompt and 'Get-Item -LiteralPath .' in prompt
+assert '$(...)' in prompt and 'if' in prompt
+assert prompt.endswith('\n\nTask:\ntest only')
 if mode == 'new':
     send(method='session/update', params={'sessionId': session, 'update': {
         'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'new session'}}})
@@ -89,9 +93,14 @@ def permission(number, tool):
     return reply['result']['outcome']['optionId']
 
 if mode == 'read':
+    read_command = "Write-Output 'Location: (workspace)'; Get-Location | Select-Object Path; Get-ChildItem -LiteralPath . -Name"
     assert permission(210, {'kind': 'execute', 'rawInput': {
-        'command': "Get-ChildItem -Path '.' | Select-Object Name,Length | Format-Table -AutoSize; Get-Item .; Write-Output 'done'",
+        'command': read_command,
         'cwd': str(Path.cwd())}}) == 'allow'
+    output = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive',
+                                      '-Command', f'& {{ {read_command} }} | Out-String -Width 4096'], text=True)
+    assert 'Location: (workspace)' in output
+    assert str(Path.cwd()) in output
     send(method='session/update', params={'sessionId': session, 'update': {
         'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'read approved'}}})
     respond({'stopReason': 'end_turn'})
@@ -102,7 +111,7 @@ Path('allowed.txt').write_text('approved')
 cmd = ['cmd.exe', '/d', '/c', 'echo ACP_SHELL_OK'] if os.name == 'nt' else ['sh', '-c', 'echo ACP_SHELL_OK']
 assert permission(202, {'kind': 'execute', 'rawInput': {'command': cmd, 'cwd': str(Path.cwd())}}) == 'allow'
 output = subprocess.check_output(cmd, text=True).strip()
-assert permission(203, {'kind': 'edit', 'rawInput': {'path': 'denied.txt'}}) == 'reject'
+assert permission(203, {'kind': 'delete', 'rawInput': {'path': 'denied.txt'}}) == 'reject'
 assert permission(204, {'kind': 'edit', 'rawInput': {'path': '../outside.txt'}}) == 'reject'
 send(method='session/update', params={'sessionId': session, 'update': {
     'sessionUpdate': 'agent_message_chunk', 'content': {'text': output}}})
@@ -155,18 +164,14 @@ def test_owner_gates_file_shell_rejection_and_workspace(run_acp, tmp_path):
             first = pending(broker, result)
             time.sleep(1.1)
             assert not result.done()
-            assert 'allowed.txt' in first['details']
-            assert not (tmp_path / 'allowed.txt').exists()
+            assert 'ACP_SHELL_OK' in first['details']
+            assert (tmp_path / 'allowed.txt').read_text() == 'approved'
             broker.answer(first['id'], True)
             with pytest.raises(ValueError, match='закрыт'):
                 broker.answer(first['id'], True)
             second = pending(broker, result)
-            assert 'ACP_SHELL_OK' in second['details']
-            assert (tmp_path / 'allowed.txt').read_text() == 'approved'
-            broker.answer(second['id'], True)
-            third = pending(broker, result)
-            assert 'denied.txt' in third['details']
-            broker.answer(third['id'], False)
+            assert 'denied.txt' in second['details']
+            broker.answer(second['id'], False)
             outcome = result.result(10)
             assert (outcome['status'], outcome['text'], outcome['session_id'], outcome['model']) == (
                 'sent', 'ACP_SHELL_OK', SESSION, 'test-model')
@@ -177,7 +182,7 @@ def test_owner_gates_file_shell_rejection_and_workspace(run_acp, tmp_path):
     assert broker.view() == []
 
 
-def test_stop_closes_pending_permission_without_writing(run_acp, tmp_path):
+def test_stop_closes_pending_shell_permission(run_acp, tmp_path):
     broker, run = run_acp
     with ThreadPoolExecutor(1) as pool:
         result = pool.submit(run, 'prompt')
@@ -190,7 +195,7 @@ def test_stop_closes_pending_permission_without_writing(run_acp, tmp_path):
                 broker.answer(request['id'], True)
         finally:
             auth.stop()
-    assert not (tmp_path / 'allowed.txt').exists()
+    assert not (tmp_path / 'denied.txt').exists()
 
 
 def test_safe_composite_read_is_allowed_without_owner(run_acp):

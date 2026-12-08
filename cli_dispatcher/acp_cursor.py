@@ -20,11 +20,26 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
+from cli_dispatcher.cursor_cli_policy import POLICY_VERSION, operation_rejections
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
 ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
 DEFAULT_ACP_BUDGET_S = 1800
+
+_SHELL_GUIDANCE = (
+    'Bridge shell guidance: prefer native read tools for files. In PowerShell, use simple '
+    'read-only commands in the project folder, such as Get-Location, Get-Item -LiteralPath ., '
+    'Get-ChildItem -LiteralPath . -Name, Get-Content -LiteralPath README.md and git status --short. '
+    'Use separate calls or a semicolon-separated sequence of independently safe commands. '
+    'Use Write-Output only for literal labels. Avoid variables, $(...) and if blocks for '
+    'routine inspection. If an operation requires approval, wait for the owner.'
+)
+
+
+def cursor_agent_prompt(body: str) -> str:
+    return f'{_SHELL_GUIDANCE}\n\nTask:\n{body}'
+
 
 # Empty session/new IDs are lost when the ACP process exits. A minimal Ask prompt
 # forces Cursor to persist the session before Bridge closes the process.
@@ -41,6 +56,7 @@ _PS_READ_OPTIONS = {
     'get-childitem': {'path': 'path', 'literalpath': 'path',
                       'file': None, 'directory': None, 'name': None, 'force': None},
     'get-item': {'path': 'path', 'literalpath': 'path', 'force': None},
+    'get-content': {'path': 'path', 'literalpath': 'path', 'totalcount': 'count', 'tail': 'count'},
     'select-object': {'property': 'properties', 'first': 'count', 'last': 'count',
                       'skip': 'count', 'unique': None},
     'format-table': {'property': 'properties', 'autosize': None, 'wrap': None, 'hidetableheaders': None},
@@ -184,7 +200,7 @@ def _literal_read(segment, root, base):
     options = _PS_READ_OPTIONS.get(name)
     if options is None:
         return False
-    position = ('path' if name in ('get-childitem', 'get-item') else
+    position = ('path' if name in ('get-childitem', 'get-item', 'get-content') else
                 'text' if name == 'write-output' else 'properties')
     expected = None
     used = set()
@@ -225,10 +241,11 @@ def _literal_read(segment, root, base):
 class AcpPermissionRequests:
     """Process-local, one response per owner-visible request."""
 
-    def __init__(self, notify=None):
+    def __init__(self, notify=None, *, diagnose=None):
         self._lock = threading.Lock()
         self._waiting = {}
         self._notify = notify
+        self._diagnose = diagnose
 
     def wait(self, task_id, workspace, tool, should_stop, *, clock=None):
         if should_stop():
@@ -237,10 +254,16 @@ class AcpPermissionRequests:
         display = json.dumps(tool, ensure_ascii=True, indent=2)
         # Refuse an oversize or opaque tool request rather than approving a truncated one.
         if len(display) > 12000 or not any(tool.get(k) for k in ('rawInput', 'content', 'locations')):
+            self._record_policy(task_id, 'denied', [{'reason': 'opaque_or_oversize_tool'}])
             return False
         if not self._within_workspace(workspace, tool):
+            self._record_policy(task_id, 'denied', [{'reason': 'tool_outside_workspace'}])
             return False
-        if self._automatic_read(workspace, tool):
+        rejected = self._rejections(workspace, tool)
+        if should_stop():
+            return None
+        self._record_policy(task_id, 'manual' if rejected else 'automatic', rejected)
+        if not rejected:
             return True
         event, choice = threading.Event(), []
         if should_stop():
@@ -263,32 +286,25 @@ class AcpPermissionRequests:
                 with self._lock:
                     self._waiting.pop(request_id, None)
 
-    @staticmethod
-    def _automatic_read(workspace, tool):
-        raw = tool.get('rawInput')
-        if tool.get('kind') != 'execute' or not isinstance(raw, dict):
-            return False
-        # A command string is authoritative only without alternate execution
-        # fields, such as a script, shell override or environment.
-        if raw.keys() - {'command', 'cwd', 'workdir', 'working_directory',
-                         'description', 'timeout', 'timeout_ms', 'timeoutMs', 'block_until_ms'}:
-            return False
-        command = raw.get('command')
-        if not isinstance(command, str) or not command.strip():
-            return False
-        if not AcpPermissionRequests._within_workspace(workspace, tool):
-            return False
+    def _record_policy(self, task_id, decision, rejected):
+        if self._diagnose is None:
+            return
         try:
-            root = Path(workspace).resolve()
-            directories = [raw[key] for key in ('cwd', 'workdir', 'working_directory') if key in raw]
-            bases = {(root / directory).resolve() for directory in directories} or {root}
-            if len(bases) != 1:
-                return False
-            base = bases.pop()
-            return all(_literal_read(segment, root, base)
-                       for segment in re.split(r'&&|\|\||[|;\n]', command.strip().replace('\r\n', '\n')))
-        except (OSError, RuntimeError, ValueError):
-            return False
+            self._diagnose(dict(task_id=task_id, policy_version=POLICY_VERSION, decision=decision,
+                                rejected=rejected, rejected_count=len(rejected)))
+        except (OSError, RuntimeError):
+            pass
+
+    @classmethod
+    def _automatic_read(cls, workspace, tool):
+        return cls._within_workspace(workspace, tool) and not cls._rejections(workspace, tool)
+
+    @staticmethod
+    def _rejections(workspace, tool):
+        try:
+            return operation_rejections(workspace, tool, _literal_read)
+        except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return [{'reason': 'policy_check_unavailable'}]
 
     @staticmethod
     def _within_workspace(workspace, tool):
