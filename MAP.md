@@ -1,6 +1,13 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-12-07**.
+Обновлено: **2026-12-08**.
+
+### Синхронизация накопленного WIP с GitHub
+
+- 🎯 Цель: выложить локальный код рабочей ветки `cursor/autonomous-project-loop-f69a`, чтобы GPT мог читать его через GitHub. Merge в master не делался.
+- 📁 Слои коммитов: (1) CursorCLI PowerShell AST permission policy; (2) Codex exit diagnostics + stopped-queue; (3) GPT return / rebind / ProseMirror model; (4) UI click-activation + scroll; (5) AGENTS.md / plan backlog / probe tools.
+- 🧪 Offline: policy+ACP 99 PASS; codex/multi-agent 52 PASS; return/bind/window 124 PASS; JS `test_extension_return` / `test_native_reliability` / `test_rebind_document` PASS. Секретов в diff не найдено.
+- 👤 Для применения в живом Bridge: штатный перезапуск + перезагрузка расширения. Живые LLM/Send в этой ревизии не запускались.
 
 ### ACP: пустая сессия не переживает выход процесса
 
