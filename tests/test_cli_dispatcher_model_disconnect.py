@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -358,29 +359,59 @@ def test_codex_observes_exit_even_if_stdout_is_still_open(tmp_path: Path) -> Non
 
     assert result.outcome == 'error'
     assert result.error == 'explicit process error'
+    assert result.exit_diagnostics['exit_code'] == 7
+    assert 'stdout_eof_ms' not in result.exit_diagnostics
     stop_proc.assert_not_called()
 
 
-def test_codex_process_that_never_exits_after_terminal_event_is_uncertain(tmp_path: Path) -> None:
-    provider = CodexCliProvider(tmp_path, idle_timeout=0.04)
-    proc = MagicMock(stdout=io.StringIO('{"type":"turn.completed"}\n'), stderr=io.StringIO())
+@pytest.mark.parametrize(('exit_at', 'outcome'), [
+    (0.02, 'ok'), (4.75, 'ok'), (6.0, 'uncertain'), (None, 'uncertain'),
+], ids=['quick-exit', 'delayed-exit', 'after-grace-period', 'hung'])
+def test_codex_exit_after_terminal_event(tmp_path: Path, exit_at, outcome) -> None:
+    provider = CodexCliProvider(tmp_path)
+    elapsed = 0.0
+    proc = MagicMock(pid=12345, stdout=io.StringIO(
+        '{"type":"item.completed","item":{"type":"agent_message","text":"saved answer"}}\n'
+        '{"type":"turn.completed"}\n'), stderr=io.StringIO())
     proc.poll.return_value = None
+
     def wait_for_exit(timeout):
-        time.sleep(min(timeout, 0.01))
+        nonlocal elapsed
+        if exit_at is not None and exit_at <= elapsed + timeout:
+            elapsed = exit_at
+            return 0
+        elapsed += timeout
         raise subprocess.TimeoutExpired('codex', timeout)
 
     proc.wait.side_effect = wait_for_exit
     with (
         patch('cli_dispatcher.providers.codex_cli.find_codex_exe', return_value=Path('codex.exe')),
-        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc),
-        patch('cli_dispatcher.providers.codex_cli._EXIT_GRACE_S', 0.05),
+        patch('cli_dispatcher.providers.codex_cli.subprocess.Popen', return_value=proc) as launch,
+        patch('cli_dispatcher.providers.codex_cli.time', SimpleNamespace(monotonic=lambda: elapsed)),
         patch.object(provider, 'stop') as stop_proc,
     ):
         result = provider.send('test', session_id='existing')
 
-    assert result.outcome == 'uncertain'
-    assert 'did not exit' in result.error
-    stop_proc.assert_called_once()
+    assert (result.outcome, result.text, result.session_id) == (outcome, 'saved answer', 'existing')
+    trace = result.exit_diagnostics
+    assert trace['terminal_event'] == 'turn.completed'
+    assert trace['terminal_ms'] == trace['stdout_eof_ms'] == 0
+    assert trace.get('exit_observed_ms') == (round(exit_at * 1000) if exit_at is not None else None)
+    assert trace.get('exit_code') == (0 if exit_at is not None else None)
+    assert trace.get('cleanup_started_ms') == (5000 if outcome == 'uncertain' else None)
+    launch.assert_called_once()
+    if outcome == 'ok':
+        assert result.exit_code == 0
+        assert elapsed == exit_at
+        stop_proc.assert_not_called()
+    else:
+        assert 'did not exit' in result.error and 'no auto-retry' in result.error
+        stop_proc.assert_called_once()
+        if exit_at is None:
+            assert result.unconfirmed_pid == proc.pid
+        else:
+            assert result.exit_code == 0
+            assert result.unconfirmed_pid is None
 
 
 def test_codex_budget_warns_once_and_preserves_partial_when_exit_is_unconfirmed(tmp_path: Path) -> None:

@@ -25,6 +25,7 @@ class TurnResult:
     outcome: str = "ok"
     exit_code: int | None = None
     unconfirmed_pid: int | None = None
+    exit_diagnostics: dict[str, int | str] = field(default_factory=dict)
 
 
 class ChatProvider(Protocol):

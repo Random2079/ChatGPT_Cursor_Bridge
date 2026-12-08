@@ -1,11 +1,91 @@
 """Owner-only closure of an uncertain incoming command, preserving its audit trail."""
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 
 from cli_dispatcher.delivery_dedupe import seen
 from cli_dispatcher.extension_gpt_bind import read_config
+from experiments.chrome_handoff.native_store import event_result
+
+
+def record_pending_execution(store, task_id, **fields):
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for row in db.execute("SELECT id,result FROM events WHERE state='pending'"):
+            meta = event_result(row['result'])
+            if meta.get('route_task_id') == task_id and meta.get('owner_pid') == os.getpid():
+                db.execute('UPDATE events SET result=? WHERE id=?',
+                           (json.dumps(dict(meta, **fields), ensure_ascii=False), row['id']))
+                return
+        raise RuntimeError('Pending task ownership not found')
+
+
+def recover_pending(store, hub, ledger, *, confirmed=None):
+    """Settle durable pending rows only when the previous execution is accounted for."""
+    from bridge.send_journal.store import _pid_alive
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+
+    recovered = []
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for row in db.execute("SELECT * FROM events WHERE state='pending'"):
+            meta = event_result(row['result'])
+            task_id = meta.get('route_task_id')
+            alias = meta.get('target')
+            if not task_id or not alias or not seen(ledger, row['pin'], row['response_id']):
+                continue
+            owner = meta.get('owner_pid')
+            if type(owner) is int and owner > 0 and _pid_alive(owner):
+                continue
+            identity = (row['id'], row['response_id'], task_id)
+            if confirmed is not None and identity not in confirmed:
+                continue
+            evidence = (confirmed or {}).get(identity)
+            try:
+                agent = hub.registry.get(alias)
+            except KeyError:
+                agent = None
+            project_id = meta.get('project_id') or (agent.project_id if agent else '')
+            if not project_id:
+                continue
+            item = hub.results.get(project_id, task_id) or {}
+            status = item.get('status')
+            pid = meta.get('unconfirmed_pid') or item.get('unconfirmed_pid') or meta.get('executor_pid')
+            if pid is not None and (type(pid) is not int or pid <= 0 or _pid_alive(pid)):
+                continue
+            terminal = status in ('answered', 'sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate')
+            queued_without_executor = (type(owner) is int and meta.get('executor') == 'codex'
+                                       and not meta.get('launching'))
+            if not (terminal or pid or queued_without_executor or evidence):
+                continue
+            if terminal:
+                outcome = 'sent' if status == 'answered' else status
+                reason = item.get('detail') or 'recovered_saved_result'
+            else:
+                outcome, reason = 'abandoned', 'executor_interrupted_before_final_report'
+                try:
+                    text = json.loads(row['envelope'])['text']
+                    parsed = parse_addressed_command(text)
+                    request_text = parsed.body if parsed else text
+                except (KeyError, ValueError, TypeError):
+                    request_text = ''
+                evidence = evidence or {}
+                hub.results.store(project_id=project_id, chat_id=meta.get('chat_id', ''),
+                                  task_id=task_id, alias=alias, status=outcome, detail=reason,
+                                  text=item.get('text') or evidence.get('text', ''),
+                                  session_id=item.get('session_id') or evidence.get('session_id', ''),
+                                  request_text=request_text, delivery=outcome)
+                hub.contexts.note_result(project_id, task_id, outcome)
+            meta.update(result=outcome, reason=reason, recovered_at_ms=time.time_ns()//1_000_000)
+            if evidence:
+                meta['recovery_evidence'] = evidence.get('reason', '')
+                meta['session_id'] = evidence.get('session_id', '')
+            db.execute("UPDATE events SET state=?, result=? WHERE id=? AND state='pending'",
+                       (outcome, json.dumps(meta, ensure_ascii=False), row['id']))
+            recovered.append(row['id'])
+    return recovered
 
 
 def inbox_location(config_path):

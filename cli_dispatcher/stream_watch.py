@@ -27,6 +27,7 @@ def iter_stdout_lines(
     should_stop: Callable[[], bool] | None = None,
     on_idle: Callable[[], bool] | None = None,
     process_exited: Callable[[], bool] | None = None,
+    on_eof: Callable[[], None] | None = None,
 ) -> Iterator[str]:
     """Yield lines until EOF, stop, or idle stall.
 
@@ -45,6 +46,9 @@ def iter_stdout_lines(
                 q.put(("line", line))
         except Exception as exc:  # noqa: BLE001
             q.put(("err", str(exc)))
+        else:
+            if on_eof:
+                on_eof()
         finally:
             q.put(("eof", None))
 

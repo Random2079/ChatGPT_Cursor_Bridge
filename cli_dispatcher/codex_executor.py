@@ -116,7 +116,7 @@ class CodexAutomaticExecutor:
             self._probe = dict(probe)
         return probe
 
-    def run(self, task, *, should_stop) -> dict:
+    def run(self, task, *, should_stop, checkpoint=None, save_partial=None) -> dict:
         from bridge.send_journal.store import _pid_alive
 
         probe = self.probe(task)
@@ -160,9 +160,15 @@ class CodexAutomaticExecutor:
             def warn():
                 task.budget_warning = True
 
+            recovery = {}
+            if checkpoint is not None:
+                checkpoint(launching=True, session_id=session_id or '')
+                recovery.update(on_process=lambda pid: checkpoint(executor_pid=pid),
+                                on_partial=save_partial)
             result = provider.send(
                 task.body, session_id=session_id, workspace=Path(task.repo),
-                should_stop=should_stop, on_budget_warning=warn, **({'model': model} if model else {}))
+                should_stop=should_stop, on_budget_warning=warn, **recovery,
+                **({'model': model} if model else {}))
             pid = getattr(result, 'unconfirmed_pid', None)
             if pid is not None:
                 with self._lock:
@@ -178,14 +184,17 @@ class CodexAutomaticExecutor:
         finally:
             with self._lock:
                 self._running.discard(session_id)
+        diagnostics = getattr(result, 'exit_diagnostics', None)
+        exit_fields = {'codex_exit_diagnostics': diagnostics} if diagnostics else {}
         if pid is not None:
             return dict(status='uncertain', text=result.text or '', detail=result.error or 'exit_unconfirmed',
-                        model=result.model or '', session_id=result.session_id or '', unconfirmed_pid=pid)
+                        model=result.model or '', session_id=result.session_id or '', unconfirmed_pid=pid, **exit_fields)
         if result.stopped or should_stop():
-            return dict(status='stopped', text=result.text or '', detail='stopped', model=result.model or '')
+            return dict(status='stopped', text=result.text or '', detail='stopped', model=result.model or '', **exit_fields)
         if result.outcome == 'ok' and result.text.strip():
-            return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '', model=result.model or '')
+            return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '',
+                        model=result.model or '', **exit_fields)
         return dict(
             status='error' if result.outcome in ('error', 'disconnect', 'stalled') else 'uncertain',
             text=result.text or '', detail=result.error or result.outcome, model=result.model or '',
-            session_id=result.session_id or '')
+            session_id=result.session_id or '', **exit_fields)

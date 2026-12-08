@@ -380,7 +380,7 @@ class AgentResultStore:
 
     def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
               request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None,
-              return_scope='', acp_diagnostics=None):
+              return_scope='', acp_diagnostics=None, codex_exit_diagnostics=None):
         with self._lock:
             existing = {}
             path = self._path(project_id, task_id)
@@ -406,6 +406,8 @@ class AgentResultStore:
                 payload['return_scope'] = return_scope
             if acp_diagnostics is not None:
                 payload['acp_diagnostics'] = acp_diagnostics
+            if codex_exit_diagnostics is not None:
+                payload['codex_exit_diagnostics'] = codex_exit_diagnostics
             if model:
                 payload['model'] = model
             if session_id:
@@ -611,7 +613,9 @@ class AgentLane:
     def request_stop(self):
         self.stop.set()
         with self.lock:
+            dropped = list(self.queue)
             self.queue.clear()
+            return dropped
 
 
 def probe_chat_availability(rows, chat_id: str) -> tuple[str, str]:
@@ -756,15 +760,27 @@ class MultiAgentHub:
     def stop_all(self):
         self.global_stop.set()
         with self._lock:
-            for lane in self._lanes.values():
-                lane.request_stop()
+            dropped = [task for lane in self._lanes.values() for task in lane.request_stop()]
+        self._report_stopped_queue(dropped)
 
     def stop_agent(self, alias: str):
         with self._lock:
             lane = self._lanes.get(alias)
             if lane is None:
                 raise KeyError(alias)
-            lane.request_stop()
+            dropped = lane.request_stop()
+        self._report_stopped_queue(dropped)
+
+    def _report_stopped_queue(self, tasks):
+        reports = []
+        for task in tasks:
+            item = self.results.store(
+                project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+                alias=task.alias, status='stopped', detail='stopped', request_text=task.body)
+            self.contexts.note_result(task.project_id, task.task_id, 'stopped')
+            if task.manual_permit is None:
+                reports.append(dict(result='stopped', task=item))
+        self._emit_completion(reports)
 
     def clear_global_stop(self):
         """New owner arm resumes global stop and recreates stopped lanes from the registry."""
@@ -1138,6 +1154,7 @@ class MultiAgentHub:
             model=str(details.get('model') or ''), session_id=details.get('session_id') or '',
             unconfirmed_pid=details.get('unconfirmed_pid'),
             acp_diagnostics=details.get('acp_diagnostics'),
+            codex_exit_diagnostics=details.get('codex_exit_diagnostics'),
             return_scope='local' if task.manual_permit is not None else 'gpt' if task.gpt_binding else '')
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:

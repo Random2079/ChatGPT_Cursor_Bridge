@@ -73,6 +73,52 @@ def test_legacy_at_cursor_has_no_target():
     assert parsed.body == 'Старое задание'
 
 
+def test_cursor_cli_preferences_persist_and_explicit_parameters_override(tmp_path):
+    from cli_dispatcher.multi_agent import ParsedCommand
+
+    root = tmp_path / 'multi'
+    registered = '0ad57f85-8718-48df-b78d-f669f41cc8d1'
+    session = '96504aa4-82e7-4df1-9385-b10acd01917d'
+    hub = MultiAgentHub(root, list_chats=lambda: [], deliver=lambda _: pytest.fail('unexpected launch'))
+    hub.register(alias='CursorCLI', executor='cursor_cli', chat_id=registered,
+                 bound_at_ms=1, repo=str(tmp_path), project_id='Search')
+    base = ParsedCommand(body='Task', target='CursorCLI', from_bridge=True)
+    assert hub.route(base, source_id='unset', received_at_ms=2, gpt_binding='bound')['reason'] == (
+        'cursor_acp_session_required'
+    )
+    with pytest.raises(ValueError, match='модел'):
+        hub.set_cursor_cli_preferences('CursorCLI', 'ask', '')
+    hub.set_cursor_cli_preferences('CursorCLI', 'agent', 'fixture[fast]')
+    hub = MultiAgentHub(root, list_chats=lambda: [], deliver=lambda _: pytest.fail('unexpected launch'))
+    record = hub.registry.get('CursorCLI')
+    assert (record.cursor_mode, record.cursor_model) == ('agent', 'fixture[fast]')
+    assert hub.route(base, source_id='missing-acp', received_at_ms=2, gpt_binding='bound')['reason'] == (
+        'cursor_acp_session_required'
+    )
+    hub.results.store(project_id='Search', chat_id=registered, task_id='known', alias='CursorCLI',
+                      status='answered', session_id=session, acp_diagnostics={'selected_model': 'fixture'})
+    assert hub.route(base, source_id='default', received_at_ms=2, gpt_binding='bound')['ok']
+    explicit = ParsedCommand(body='Task', target='CursorCLI', mode='ask', model='another', from_bridge=True)
+    assert hub.route(explicit, source_id='explicit', received_at_ms=2, gpt_binding='bound')['ok']
+    override = '93fee7cd-88f6-4c5e-ac8a-2bd8e9f59afc'
+    explicit_agent = ParsedCommand(body='Task', target='CursorCLI', mode='agent', model='other',
+                                   session=override, from_bridge=True)
+    assert hub.route(explicit_agent, source_id='explicit-agent', received_at_ms=2, gpt_binding='bound')['ok']
+    manual = ParsedCommand(body='Task', target='CursorCLI', from_bridge=True)
+    assert hub.route(manual, source_id='manual', received_at_ms=2, manual_permit=object())['ok']
+    queued = list(hub._lanes['CursorCLI'].queue)
+    assert [(x.cursor_mode, x.model, x.acp_session) for x in queued] == [
+        ('agent', 'fixture[fast]', session), ('ask', 'another', None),
+        ('agent', 'other', override), ('agent', 'fixture[fast]', session),
+    ]
+    hub.stop_agent('CursorCLI')
+    hub.set_cursor_cli_preferences('CursorCLI', 'ask', 'auto')
+    assert hub._lanes['CursorCLI'].stop.is_set()
+    restarted = MultiAgentHub(root)
+    assert restarted.route(base, source_id='explicit-auto', received_at_ms=2, gpt_binding='bound')['ok']
+    assert restarted._lanes['CursorCLI'].queue[0].model == 'auto'
+
+
 def test_unknown_target_refuses_without_delivery(hub):
     router, sends, _ = hub
     parsed = parse_addressed_command(task('missing', 'Не туда'))
@@ -200,10 +246,12 @@ def test_registry_persists(tmp_path):
 
 def test_codex_executor_skips_cursor_dom_and_stores_answer(tmp_path):
     delivered = []
+    exit_diagnostics = {'terminal_event': 'turn.completed', 'stdout_eof_ms': 50, 'exit_code': 0}
     router = MultiAgentHub(
         tmp_path / 'multi', list_chats=lambda: (_ for _ in ()).throw(AssertionError('no Cursor probe')),
         probe_executor=lambda agent: {'available': True, 'detail': 'chatgpt_login'},
-        deliver=lambda item: delivered.append(item) or {'status': 'sent', 'text': 'CODEX_OK'},
+        deliver=lambda item: delivered.append(item) or {
+            'status': 'sent', 'text': 'CODEX_OK', 'codex_exit_diagnostics': exit_diagnostics},
     )
     router.register(alias='Codex', repo=str(tmp_path), executor='codex', project_id='bridge')
     assert router.snapshot()['agents'][0]['status'] == 'available'
@@ -213,6 +261,7 @@ def test_codex_executor_skips_cursor_dom_and_stores_answer(tmp_path):
     assert report['result'] == 'sent' and report['answer'] == 'CODEX_OK'
     stored = router.results.get('bridge', routed['task_id'])
     assert stored['text'] == 'CODEX_OK'
+    assert stored['codex_exit_diagnostics'] == exit_diagnostics
     assert delivered[0].executor == 'codex' and delivered[0].chat_id == ''
 
 

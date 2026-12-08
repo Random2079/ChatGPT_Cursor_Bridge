@@ -40,11 +40,14 @@ def test_codex_budget_is_persistent_and_each_task_keeps_its_selected_value(tmp_p
         budgets.append(timeout)
         def send(*args, on_budget_warning, **kwargs):
             on_budget_warning()
-            return TurnResult(text='partial', outcome='uncertain', error='budget')
+            return TurnResult(text='partial', outcome='uncertain', error='budget',
+                              exit_diagnostics={'cleanup_started_ms': 1800000})
         return SimpleNamespace(send=send)
 
     monkeypatch.setattr(codex_executor, 'CodexCliProvider', provider)
-    assert executor.run(task, should_stop=lambda: False)['text'] == 'partial'
+    result = executor.run(task, should_stop=lambda: False)
+    assert result['text'] == 'partial'
+    assert result['codex_exit_diagnostics'] == {'cleanup_started_ms': 1800000}
     assert budgets == [1800] and hub.activity_snapshot()['agents'][0]['budget_warning']
     lane = hub._lanes['Codex']
     lane.finish(False, 'budget')

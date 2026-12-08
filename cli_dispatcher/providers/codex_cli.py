@@ -102,6 +102,8 @@ class CodexCliProvider:
         idle_timeout: float | None = None,
         model: str | None = None,
         on_budget_warning: Callable[[], None] | None = None,
+        on_process: Callable[[int], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
@@ -169,6 +171,10 @@ class CodexCliProvider:
         interrupted_process = False
         unconfirmed_pid = None
         exit_code = None
+        exit_diagnostics: dict[str, int | str] = {}
+
+        def mark_exit_event(name: str) -> None:
+            exit_diagnostics.setdefault(name, round((time.monotonic() - t0) * 1000))
 
         proc = subprocess.Popen(
             cmd,
@@ -182,6 +188,18 @@ class CodexCliProvider:
         )
         with self._lock:
             self._proc = proc
+        exit_diagnostics['pid'] = proc.pid
+
+        def observe_exit(code: int) -> None:
+            mark_exit_event('exit_observed_ms')
+            exit_diagnostics['exit_code'] = code
+
+        def process_exited() -> bool:
+            code = proc.poll()
+            if code is None:
+                return False
+            observe_exit(code)
+            return True
 
         stderr_lines: deque[str] = deque(maxlen=80)
 
@@ -210,6 +228,11 @@ class CodexCliProvider:
         def interrupt_process():
             nonlocal interrupted_process
             interrupted_process = True
+            mark_exit_event('cleanup_started_ms')
+            try:
+                process_exited()
+            except OSError:
+                pass
             try:
                 self.stop()
             except OSError:
@@ -226,13 +249,16 @@ class CodexCliProvider:
             return True
 
         try:
+            if on_process:
+                on_process(proc.pid)
             assert proc.stdout is not None
             for line in iter_stdout_lines(
                 proc.stdout,
                 idle_timeout=idle,
                 should_stop=interrupted,
                 on_idle=keep_waiting_on_idle,
-                process_exited=lambda: proc.poll() is not None,
+                process_exited=process_exited,
+                on_eof=lambda: mark_exit_event('stdout_eof_ms'),
             ):
                 if interrupted():
                     break
@@ -244,6 +270,10 @@ class CodexCliProvider:
                 except json.JSONDecodeError:
                     continue
                 events.append(ev)
+                et = ev.get("type")
+                if et in ("turn.completed", "turn.failed"):
+                    exit_diagnostics.setdefault('terminal_event', et)
+                    mark_exit_event('terminal_ms')
                 ev_model = extract_model_from_event(ev)
                 if ev_model:
                     reported = ev_model
@@ -254,7 +284,6 @@ class CodexCliProvider:
                     ne = normalize_codex_event(ev, provider=self.name)
                     if ne:
                         on_event(ne)
-                et = ev.get("type")
                 if et in ("turn.started", "item.started", "item.updated", "item.completed"):
                     turn_started = True
                 elif et in ("turn.completed", "turn.failed"):
@@ -279,6 +308,8 @@ class CodexCliProvider:
                                     on_delta(text if len(parts) == 1 else "\n" + text)
                         elif item_id and text:
                             partial_messages[item_id] = text
+                        if on_partial and text:
+                            on_partial("\n".join(parts + list(partial_messages.values())))
                 elif et == "error" or et == "turn.failed":
                     err = str(ev.get("message") or ev.get("error") or ev)
                     outcome = "error"
@@ -291,6 +322,7 @@ class CodexCliProvider:
                     continue
                 exited = True
                 exit_code = code
+                observe_exit(code)
                 stderr_reader.join(timeout=0.25)
                 if code not in (0, None):
                     err = err or ("".join(list(stderr_lines)).strip() or f"codex exit {code}")
@@ -332,6 +364,7 @@ class CodexCliProvider:
             if interrupted_process:
                 try:
                     exit_code = proc.wait(timeout=_EXIT_GRACE_S)
+                    observe_exit(exit_code)
                 except (OSError, subprocess.TimeoutExpired):
                     unconfirmed_pid = proc.pid
                     outcome = "uncertain"
@@ -368,4 +401,5 @@ class CodexCliProvider:
             outcome=outcome,
             exit_code=exit_code,
             unconfirmed_pid=unconfirmed_pid,
+            exit_diagnostics=exit_diagnostics.copy(),
         )
