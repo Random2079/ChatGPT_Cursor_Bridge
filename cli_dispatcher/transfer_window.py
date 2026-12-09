@@ -173,13 +173,24 @@ class TransferWindowHost:
             from cli_dispatcher.window_behavior import capture_position
             rect,_,_=capture_position(self.window);self.remember_position(rect[0],rect[1])
 
-    def hide(self):
+    def hide(self, *, remember_position=True):
         with self.lock:
-            self._remember_current()
+            if remember_position:self._remember_current()
             self.view_revision+=1;self.collapsed=True;self.mode='hidden';self._save_preferences()
             self._window_event('hidden')
             if self.window:self.window.hide()
         return dict(hidden=True)
+
+    def collapse_unavailable_panel(self, expected_revision):
+        import win32gui
+        with self.lock:
+            if self.view_revision!=expected_revision or self.collapsed or self.dragging:return
+            native=getattr(self.window,'native',None)
+            if native is None:return
+            hwnd=int(native.Handle.ToInt64())
+            # Recheck under the lock: an explicit open may have completed since the tick.
+            if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd):return
+            return self.hide(remember_position=False)
 
     def auto_hide(self, expected_revision):
         with self.lock:

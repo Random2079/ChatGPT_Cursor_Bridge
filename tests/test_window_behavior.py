@@ -19,14 +19,22 @@ def test_production_edge_timer_never_expands_and_hides_tab_on_leave(monkeypatch)
  from cli_dispatcher.window_behavior import WindowBehavior
  import cli_dispatcher.window_behavior as module
  monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(Control=SimpleNamespace(MouseButtons=0)))
- point=[(500,0)];events=[]
+ point=[(500,0)];events=[];visible=[False]
  monkeypatch.setattr(win32api,'GetCursorPos',lambda:point[0])
  monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
  monkeypatch.setattr(win32gui,'GetWindowRect',lambda _: (425,0,575,35))
+ monkeypatch.setattr(win32gui,'IsWindowVisible',lambda _:visible[0])
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:False)
+ def show_tab(*args, **kwargs):
+  visible[0]=True
+  events.append(('tab',args))
+ def release_tab():
+  visible[0]=False
+  events.append(('hide',))
  host=SimpleNamespace(closed=threading.Event(),collapsed=True,side='top',position=(335,0),
   window=SimpleNamespace(native=SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda:17),_scale=1)),
-  show_tab=lambda *p,**kw:events.append(('tab',p)),release_tab=lambda:events.append(('hide',)))
- policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.tab=False;policy.pending=False;policy.leave_since=None
+  show_tab=show_tab,release_tab=release_tab)
+ policy=WindowBehavior.__new__(WindowBehavior);policy.host=host;policy.pending=False;policy.leave_since=None
  clock=[0.];monkeypatch.setattr(module.time,'monotonic',lambda:clock[0])
  policy._clamp_main=lambda:None;policy.dispatch=lambda fn:fn()
  policy._tick();assert events==[('tab',())] and host.collapsed
@@ -38,7 +46,8 @@ def test_production_edge_timer_never_expands_and_hides_tab_on_leave(monkeypatch)
 
 
 @pytest.mark.parametrize('minimized',[False,True])
-def test_explicit_place_raises_normal_panel_without_focus_and_restores_hidden(monkeypatch,minimized):
+@pytest.mark.parametrize('collapsed',[False,True])
+def test_place_shows_panel_or_edge_tab_without_focus(monkeypatch,minimized,collapsed):
  import sys
  from types import SimpleNamespace
  import win32gui,win32con
@@ -50,6 +59,7 @@ def test_explicit_place_raises_normal_panel_without_focus_and_restores_hidden(mo
  monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(FormWindowState=SimpleNamespace(Normal='normal')))
  monkeypatch.setattr(module,'on_ui',lambda window,fn:fn())
  monkeypatch.setattr('cli_dispatcher.mini_native.independent',lambda window:events.append(('independent',form.WindowState)))
+ monkeypatch.setattr('cli_dispatcher.mini_native.allow_mouse_activation',lambda _,enabled:events.append(('activation',enabled)))
  monkeypatch.setattr(module,'monitor',lambda **kw:{'Work':(0,0,1920,1040)})
  monkeypatch.setattr(win32gui,'IsIconic',lambda _:minimized)
  monkeypatch.setattr(win32gui,'GetWindowRect',lambda _:(224,224,374,259))
@@ -58,11 +68,15 @@ def test_explicit_place_raises_normal_panel_without_focus_and_restores_hidden(mo
   assert form.WindowState=='normal'
   events.append(('show',cmd))
  monkeypatch.setattr(win32gui,'ShowWindow',show)
- module.place(SimpleNamespace(native=form),position=(224,224))
+ module.place(SimpleNamespace(native=form),position=(224,224),collapsed=collapsed,attention=collapsed)
  if minimized:assert events[0]=='hide'
  assert ('show',win32con.SW_SHOWNOACTIVATE) in events
- assert events[-1]==('position',win32con.HWND_TOP,
-     win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)
+ if collapsed:
+  assert events[-3:]==[('activation',False),('position',win32con.HWND_TOPMOST,win32con.SWP_NOACTIVATE),
+                      ('show',win32con.SW_SHOWNOACTIVATE)]
+ else:
+  assert events[-1]==('position',win32con.HWND_TOP,
+      win32con.SWP_NOACTIVATE|win32con.SWP_NOMOVE|win32con.SWP_NOSIZE)
  assert all(e[2]&win32con.SWP_NOACTIVATE for e in events if isinstance(e,tuple) and e[0]=='position')
  events.clear()
  monkeypatch.setattr(win32gui,'IsIconic',lambda _:False)
@@ -206,7 +220,7 @@ def test_getcursorpos_access_denied_is_ui_only_and_clears_window_error(monkeypat
  host.position=(100,0);host.side='top';host.show_tab=lambda *a,**k:(_ for _ in ()).throw(AssertionError('no tab'))
  host.release_tab=lambda:(_ for _ in ()).throw(AssertionError('no release'))
  policy.main=SimpleNamespace(native=SimpleNamespace(_scale=1))
- policy.tab=False;policy.leave_since=None;policy.pending=False
+ policy.leave_since=None;policy.pending=False
  policy.tick()
  assert host.window_error==''
 
@@ -218,3 +232,73 @@ def test_transfer_poll_extension_path_ignores_window_cursor_errors():
  src=inspect.getsource(tw.TransferWindowHost.poll_once)+inspect.getsource(tw.TransferWindowHost._publish_extension_mini)
  assert 'GetCursorPos' not in src
  assert 'cursor_pos' not in src
+
+
+@pytest.mark.parametrize('disappearance',['first_show_failed','tab_hidden','tab_minimized','panel_minimized','panel_hidden'])
+def test_edge_recall_recovers_from_native_visibility_loss(monkeypatch, disappearance):
+ import sys
+ from types import SimpleNamespace
+ import win32gui
+ import cli_dispatcher.window_behavior as module
+ from cli_dispatcher.transfer_window import TransferWindowHost
+
+ calls=[]
+ native=SimpleNamespace(visible=False, iconic=False, _scale=1,
+                        Handle=SimpleNamespace(ToInt64=lambda:17))
+ form=SimpleNamespace(native=native,hide=lambda:setattr(native,'visible',False))
+ host=TransferWindowHost(SimpleNamespace(),lambda:None)
+ host.window=form
+ host.side='right'
+ host.position=(1590,100)
+ panel_rect=(1590,100,330,680)
+ tab_rect=(1892,300,28,100)
+ point=[(1919,350)]
+ rect=[None]
+ monkeypatch.setitem(sys.modules,'System.Windows.Forms',SimpleNamespace(Control=SimpleNamespace(MouseButtons=0)))
+ monkeypatch.setattr(module,'cursor_pos',lambda:point[0])
+ monkeypatch.setattr(module,'monitor',lambda **kw:{'Monitor':(0,0,1920,1080),'Work':(0,0,1920,1040)})
+ monkeypatch.setattr(win32gui,'IsWindowVisible',lambda _:native.visible)
+ monkeypatch.setattr(win32gui,'IsIconic',lambda _:native.iconic)
+ def get_rect(_):
+  x,y,w,h=rect[0]
+  return x,y,x+w,y+h
+ monkeypatch.setattr(win32gui,'GetWindowRect',get_rect)
+ monkeypatch.setattr(host,'start_polling',lambda:None)
+ monkeypatch.setattr(host,'_remember_current',lambda:None)
+
+ def place(window, *, collapsed=False, **kwargs):
+  calls.append(collapsed)
+  if disappearance=='first_show_failed' and collapsed and calls.count(True)==1:
+   raise OSError('native show failed')
+  rect[0]=tab_rect if collapsed else panel_rect
+  native.visible=True
+  native.iconic=False
+
+ monkeypatch.setattr(module,'place',place)
+ policy=module.WindowBehavior.__new__(module.WindowBehavior)
+ policy.host=host
+ policy.pending=False
+ policy._clamp_main=lambda:None
+
+ def dispatch(action):
+  try:action()
+  except OSError as exc:host.window_error=str(exc)
+ policy.dispatch=dispatch
+
+ host.open()
+ if disappearance.startswith('panel_'):
+  native.iconic=disappearance=='panel_minimized'
+  native.visible=disappearance!='panel_hidden'
+ else:
+  host.auto_hide(host.view_revision)
+  policy._tick()
+  if disappearance=='tab_hidden':native.visible=False
+  if disappearance=='tab_minimized':native.iconic=True
+ policy._tick()
+ policy._tick()
+ assert host.collapsed and native.visible and not native.iconic and rect[0]==tab_rect
+ assert host.position==(1590,100)
+ show_attempts=1 if disappearance.startswith('panel_') else 2
+ assert calls.count(True)==show_attempts
+ policy._tick()
+ assert calls.count(True)==show_attempts

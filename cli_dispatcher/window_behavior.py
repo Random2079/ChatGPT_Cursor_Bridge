@@ -187,7 +187,7 @@ class WindowBehavior:
     """UI-thread timer survives main minimize. It never expands the console."""
     def __init__(self, main, host):
         from System.Windows.Forms import Timer
-        self.main,self.host=main,host;self.pending=False;self.tab=False;self.leave_since=None
+        self.main,self.host=main,host;self.pending=False;self.leave_since=None
         self.timer=Timer();self.timer.Interval=200;self.timer.Tick+=self.tick
         self.clamp_main();self.timer.Start()
         main.native.FormClosed+=lambda *_:self.timer.Stop()
@@ -235,16 +235,22 @@ class WindowBehavior:
         if host.closed.is_set():self.timer.Stop();return
         point=cursor_pos()
         mini=host.window
+        native=getattr(mini,'native',None)
+        hwnd=int(native.Handle.ToInt64()) if native is not None else None
+        displayed=hwnd is not None and win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd)
         revision=getattr(host,'view_revision',0)
         if revision!=getattr(self,'view_revision',None):
             self.view_revision=revision
-            self.tab=False;self.leave_since=None
+            self.leave_since=None
             self.panel_entered=getattr(host,'from_handle',False);self.panel_leave_since=None
         if not host.collapsed:
-            self.tab=False;self.leave_since=None
+            self.leave_since=None
             if getattr(host,'dragging',False):return
-            if mini and getattr(mini,'native',None) is not None and win32gui.IsWindowVisible(int(mini.native.Handle.ToInt64())) and not win32gui.IsIconic(int(mini.native.Handle.ToInt64())):
-                hwnd=int(mini.native.Handle.ToInt64());area=monitor(hwnd=hwnd)['Work']
+            if hwnd is not None and not displayed:
+                self.dispatch(lambda:host.collapse_unavailable_panel(revision))
+                return
+            if displayed:
+                area=monitor(hwnd=hwnd)['Work']
                 if not int(Control.MouseButtons):
                     r=win32gui.GetWindowRect(hwnd);rect=(r[0],r[1],r[2]-r[0],r[3]-r[1])
                     expanded=getattr(host,'expanded',False)
@@ -273,7 +279,6 @@ class WindowBehavior:
             return
         if _is_cursor_pos_error(getattr(host,'window_error','')):
             host.window_error=''
-        native=getattr(mini,'native',None)
         scale=native._scale if native is not None else self.main.native._scale
         saved=monitor(point=host.position or point)
         area,bounds=saved['Work'],saved['Monitor']
@@ -283,16 +288,16 @@ class WindowBehavior:
         position=host.position or (area[0]+max(0,area[2]-area[0]-int(BASE_WIDTH*scale))//2,
                                    area[1]+max(0,area[3]-area[1]-int(BASE_HEIGHT*scale))//2)
         edge=handle_zone(point,bounds,area,position,host.side,scale,approach=True)
-        if edge:
+        if edge or not displayed:
             self.leave_since=None
-            if not self.tab and not self.pending:
-                self.tab=True;self.dispatch(lambda:host.show_tab(attention=True,anchor=position,expected_revision=revision,handle_point=point))
-        elif self.tab and not self.pending and mini and getattr(mini,'native',None) is not None:
-            r=win32gui.GetWindowRect(int(mini.native.Handle.ToInt64()))
+            if edge and not displayed and not self.pending:
+                self.dispatch(lambda:host.show_tab(attention=True,anchor=position,expected_revision=revision,handle_point=point))
+        elif not self.pending:
+            r=win32gui.GetWindowRect(hwnd)
             margin=int(HANDLE_MARGIN_DIP*scale)
             near_handle=r[0]-margin<=point[0]<=r[2]+margin and r[1]-margin<=point[1]<=r[3]+margin
-            if near_handle or edge:
+            if near_handle:
                 self.leave_since=None
             elif self.leave_since is None:self.leave_since=time.monotonic()
             elif time.monotonic()-self.leave_since>=HANDLE_HIDE_DELAY_SECONDS:
-                self.tab=False;self.leave_since=None;self.dispatch(host.release_tab)
+                self.leave_since=None;self.dispatch(host.release_tab)
