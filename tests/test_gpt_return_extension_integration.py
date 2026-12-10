@@ -513,10 +513,11 @@ def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch
     monkeypatch.setattr('cli_dispatcher.providers.cursor_cli.find_agent_cmd', lambda: ['fixture'])
     monkeypatch.setattr('cli_dispatcher.model_prefs.cursor_model_catalog', lambda _: ['requested'])
     svc.select_cursor_cli_session(SESSION)
+    svc.set_cursor_acp_budget(7201)
     calls = []
 
-    def provider(workspace, *, model):
-        calls.append((workspace, model))
+    def provider(workspace, *, model, timeout):
+        calls.append((workspace, model, timeout))
         return SimpleNamespace(send=lambda *args, **kwargs: TurnResult(
             text='answer', session_id=SESSION, model='reported'))
 
@@ -528,7 +529,7 @@ def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch
     assert not calls
     assert capture(rig.config, source, 'CursorCLI', 'good-model', body='mode: ask\nmodel: requested\nRun')['ok']
     assert svc._dispatch_extension_inbox() == 'sent'
-    assert calls == [(rig.tmp, 'requested')]
+    assert calls == [(rig.tmp, 'requested', 7201)]
     assert svc.list_multi_agent_history('CursorCLI')['items'][0]['model'] == 'reported'
 
 

@@ -583,7 +583,12 @@ test('ACP automation shows a persistent budget and exact IDs from the backend ca
  fireEvent.click(screen.getByRole('button',{name:/Автоматизация/}));
  const controls=within(await screen.findByRole('group',{name:'Бюджет CursorCLI ACP'}));
  expect(controls.getByRole('button',{name:'30 мин'}).getAttribute('aria-pressed')).toBe('true');
- expect(controls.getAllByRole('button')).toHaveLength(5);
+ fireEvent.change(controls.getByRole('textbox',{name:'Свой лимит, секунды'}),{target:{value:'7201'}});
+ fireEvent.click(controls.getByRole('button',{name:'Сохранить лимит'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_cursor_acp_budget',7201));
+ await waitFor(()=>expect(controls.getByRole('textbox').getAttribute('placeholder')).toBe('7201 с'));
+ fireEvent.click(controls.getByRole('button',{name:'Без ограничения'}));
+ await waitFor(()=>expect(controls.getByRole('button',{name:'Без ограничения'}).getAttribute('aria-pressed')).toBe('true'));
  fireEvent.click(controls.getByRole('button',{name:'5 мин'}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('set_cursor_acp_budget',300));
  await waitFor(()=>expect(controls.getByRole('button',{name:'5 мин'}).getAttribute('aria-pressed')).toBe('true'));

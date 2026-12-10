@@ -25,7 +25,7 @@ def test_codex_budget_is_persistent_and_each_task_keeps_its_selected_value(tmp_p
     hub.set_codex_budget('Codex', 1800)
     hub.route(second, source_id='two')
     hub.route(first, source_id='one')
-    assert hub._lanes['Codex2'].take().budget_s == 600
+    assert hub._lanes['Codex2'].take().budget_s == 0
     task = hub._lanes['Codex'].take()
     assert task.budget_s == 1800
     hub.set_codex_budget('Codex', 1200)
@@ -56,9 +56,33 @@ def test_codex_budget_is_persistent_and_each_task_keeps_its_selected_value(tmp_p
     hub.stop_all()
     assert hub.activity_snapshot()['agents'][0]['budget_s'] == 1200
     restarted = MultiAgentHub(tmp_path/'hub')
-    assert restarted.registry.get('Codex2').budget_s == 600
+    assert restarted.registry.get('Codex2').budget_s == 0
     assert restarted.route(first, source_id='after restart')['ok']
     assert restarted._lanes['Codex'].take().budget_s == 1200
+
+
+def test_custom_execution_limits_survive_restart_for_both_cursor_transports(tmp_path):
+    from cli_dispatcher.multi_agent import MultiAgentHub, ParsedCommand
+
+    hub = MultiAgentHub(tmp_path/'hub')
+    assert hub.registry.cursor_acp_budget_s == 0
+    hub.register(alias='CursorCLI', repo=str(tmp_path), chat_id=SESSION_ID, executor='cursor_cli', bound_at_ms=1)
+    hub.register(alias='CursorACP', repo=str(tmp_path), chat_id=OTHER_ID, executor='cursor_cli',
+                 cursor_acp=True, bound_at_ms=1)
+    hub.register(alias='Codex', repo=str(tmp_path), executor='codex')
+    hub.set_cursor_acp_budget(7201)
+    hub.set_codex_budget('Codex', 987)
+    hub = MultiAgentHub(tmp_path/'hub')
+    assert hub.registry.cursor_acp_budget_s == 7201
+    assert hub.registry.get('Codex').budget_s == 987
+    for alias in ('CursorCLI', 'CursorACP'):
+        assert hub.route(ParsedCommand(target=alias, body='test', mode='ask'), source_id='one',
+                         received_at_ms=2)['ok']
+        assert hub._lanes[alias].take().budget_s == 7201
+    hub.set_cursor_acp_budget(0)
+    hub.set_codex_budget('Codex', 0)
+    hub = MultiAgentHub(tmp_path/'hub')
+    assert hub.registry.cursor_acp_budget_s == hub.registry.get('Codex').budget_s == 0
 
 
 def test_existing_session_is_preserved_when_creating_and_switching(tmp_path, monkeypatch):

@@ -15,12 +15,11 @@ from typing import Callable
 from cli_dispatcher.cli_events import CliEvent, normalize_codex_event, turn_result_event
 from cli_dispatcher.model_info import UNKNOWN, extract_model_from_event, read_codex_config_model
 from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
-from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, iter_stdout_lines
+from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, iter_stdout_lines
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EXIT_GRACE_S = 5.0
-DEFAULT_BUDGET_S = 600
-NEXT_BUDGETS_S = (DEFAULT_BUDGET_S, 1200, 1800, 3600)
+DEFAULT_BUDGET_S = 0
 
 
 def find_codex_exe() -> Path | None:
@@ -166,7 +165,7 @@ class CodexCliProvider:
         outcome = "ok"
         turn_started = False
         exit_deadline = None
-        deadline = t0 + self.timeout
+        deadline = t0 + self.timeout if self.timeout else float('inf')
         warning_sent = False
         interrupted_process = False
         unconfirmed_pid = None
@@ -239,9 +238,8 @@ class CodexCliProvider:
                 pass
 
         def keep_waiting_on_idle() -> bool:
-            if not turn_started:
-                return False
-            detail = "Waiting for CLI exit" if exit_deadline else "Turn active; no stdout"
+            detail = ("Waiting for CLI exit" if exit_deadline else
+                      "Turn active; no stdout" if turn_started else "Waiting for CLI activity")
             if on_event:
                 on_event(CliEvent("status", "CLI quiet", detail, provider=self.name))
             if on_status:
@@ -338,15 +336,6 @@ class CodexCliProvider:
                           if deadline <= exit_deadline else "Codex did not exit after the turn ended or stdout closed.")
                 err = f"{reason} Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
                 interrupt_process()
-        except StreamStall as stall:
-            outcome = "stalled"
-            err = (
-                f"Codex start unconfirmed: no CLI output for {stall.idle_timeout:g}s before turn activity. "
-                f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
-            )
-            if on_event:
-                on_event(CliEvent("error", "stalled / disconnect", err, provider=self.name))
-            interrupt_process()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             outcome = "disconnect"
             err = (

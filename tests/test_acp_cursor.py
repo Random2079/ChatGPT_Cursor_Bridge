@@ -1,6 +1,7 @@
 """ACP adapter against a local mock. No Cursor account and no model call."""
 import json
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,7 +27,14 @@ def open_client(tmp_path):
 
 
 def saved(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 def test_hidden_command_rejects_a_terminal_wrapper(monkeypatch):
@@ -43,7 +51,7 @@ def test_mock_round_trip_rejects_tools_and_file_edits(tmp_path):
         assert client.creationflags == getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
         assert Path(client.proc.args[0]).name.lower().startswith("python")
         session_id = client.new_session()
-        result = client.prompt("hello")
+        result = client.prompt("hello", timeout=0)
         assert result["text"] == "Ответ: hello"
         assert result["stopReason"] == "end_turn"
         assert result["resume_verified"] is False
@@ -72,15 +80,29 @@ def test_mock_error_is_not_retried(tmp_path):
         client.close()
 
 
-def test_cancel_stops_a_blocked_prompt(tmp_path):
+@pytest.mark.parametrize("timeout", [0, 5])
+def test_cancel_stops_a_blocked_prompt(tmp_path, timeout):
     client, state = open_client(tmp_path)
     try:
         client.new_session()
+        deadline = time.monotonic() + 2
         with pytest.raises(AcpError, match="Остановлено"):
-            client.prompt("block", should_stop=lambda: True, timeout=5)
+            client.prompt("block", should_stop=lambda: bool(client.permission_decisions)
+                          or time.monotonic() >= deadline, timeout=timeout)
+        assert client.permission_decisions
         log = saved(state)["log"]
         assert "session/cancel" in log
         assert not any("allow-once" in item or "allow-always" in item for item in log)
+    finally:
+        client.close()
+
+
+def test_unlimited_prompt_still_detects_process_exit(tmp_path):
+    client, _ = open_client(tmp_path)
+    try:
+        client.new_session()
+        with pytest.raises(AcpError, match="процесс закрыт"):
+            client.prompt("crash", timeout=0)
     finally:
         client.close()
 

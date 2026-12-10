@@ -69,6 +69,7 @@ def main() -> None:
                 continue
 
             def finish_cancel(cancel_message: dict) -> None:
+                save()
                 send({"jsonrpc": "2.0", "id": cancel_message.get("id"), "result": {}})
                 send({"jsonrpc": "2.0", "id": message_id, "result": {"stopReason": "cancelled"}})
 
@@ -94,6 +95,8 @@ def main() -> None:
                 save()
                 continue
             log.append("plan:" + json.dumps(plan.get("result"), ensure_ascii=False))
+            if text == "crash":
+                return
             if text == "fail":
                 send({"jsonrpc": "2.0", "id": message_id, "error": {"code": -32000, "message": "mock failure"}})
             elif text == "block":
@@ -108,6 +111,7 @@ def main() -> None:
                 "sessionId": session_id,
                 "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Ответ: " + text}}}})
                 sessions[session_id]["turns"].append(text)
+                save()
                 send({"jsonrpc": "2.0", "id": message_id, "result": {"stopReason": "end_turn"}})
             save()
         else:

@@ -263,33 +263,66 @@ def test_cursor_stop_preserves_resume_id_while_cli_is_silent(tmp_path: Path) -> 
     assert turn.stopped and turn.session_id == 'saved-session'
 
 
-def test_codex_stall_preserves_session_no_auto_retry(tmp_path: Path) -> None:
-    provider = CodexCliProvider(tmp_path, idle_timeout=0.4)
+def test_codex_waits_for_initial_output_past_the_former_execution_limit(tmp_path: Path) -> None:
+    provider = CodexCliProvider(tmp_path, idle_timeout=0.04)
+    quiet = threading.Event()
+    clock = SimpleNamespace(now=0.0)
 
-    class HangStdout:
-        def __iter__(self):
-            threading.Event().wait(timeout=30)
-            return
-            yield  # pragma: no cover
+    def stdout():
+        if quiet.wait(timeout=2):
+            clock.now = 1900.0
+            yield '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n'
+            yield '{"type":"turn.completed"}\n'
 
     proc = MagicMock()
     proc.pid = 1
     proc.poll.return_value = None
-    proc.stdout = HangStdout()
+    proc.stdout = stdout()
     proc.stderr = MagicMock()
     proc.stderr.read.return_value = ""
-    proc.wait.return_value = 1
+    proc.wait.return_value = 0
 
     with (
         patch("cli_dispatcher.providers.codex_cli.find_codex_exe", return_value=Path("C:/fake/codex.exe")),
         patch("cli_dispatcher.providers.codex_cli.subprocess.Popen", return_value=proc),
-        patch.object(provider, "stop"),
+        patch("cli_dispatcher.providers.codex_cli.time", SimpleNamespace(monotonic=lambda: clock.now)),
+        patch.object(provider, "stop") as stop_proc,
     ):
-        result = provider.send("hi", session_id="sess-keep")
+        result = provider.send("hi", session_id="sess-keep",
+                               on_status=lambda line: quiet.set() if line == "Waiting for CLI activity" else None)
 
-    assert result.outcome == "stalled"
+    assert quiet.is_set()
+    assert (result.outcome, result.text) == ("ok", "done")
+    assert result.exit_diagnostics['terminal_ms'] == 1_900_000
     assert result.session_id == "sess-keep"
-    assert result.error and "start unconfirmed" in result.error and "no auto-retry" in result.error
+    stop_proc.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [0, 0.06])
+def test_cursor_plain_waits_for_silent_output_or_stops_at_user_limit(tmp_path: Path, timeout: float):
+    provider = CursorCliProvider(tmp_path, timeout=timeout, idle_timeout=0.01)
+    closed = threading.Event()
+
+    def stdout():
+        if not closed.wait(timeout=0.2):
+            yield '{"type":"result","session_id":"kept","result":"done"}\n'
+
+    proc = MagicMock(stdout=stdout(), stderr=io.StringIO())
+    proc.poll.return_value = None
+    proc.wait.return_value = 0
+    with (
+        patch('cli_dispatcher.providers.cursor_cli.find_agent_cmd', return_value=['agent.exe']),
+        patch('cli_dispatcher.providers.cursor_cli.subprocess.Popen', return_value=proc) as launch,
+        patch.object(provider, 'stop', side_effect=closed.set) as stop_proc,
+    ):
+        turn = provider.send('ping', session_id='kept', mode='ask')
+    launch.assert_called_once()
+    if timeout:
+        assert turn.outcome == 'uncertain' and turn.error and 'лимит' in turn.error
+        stop_proc.assert_called_once()
+    else:
+        assert (turn.outcome, turn.text) == ('ok', 'done')
+        stop_proc.assert_not_called()
 
 
 @pytest.mark.parametrize('mode', ['complete', 'budget', 'stop'])

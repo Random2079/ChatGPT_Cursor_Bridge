@@ -16,7 +16,7 @@ from typing import Callable
 from cli_dispatcher.cli_events import CliEvent, normalize_cursor_event, turn_result_event
 from cli_dispatcher.model_info import UNKNOWN, extract_model_from_event, read_cursor_env_model
 from cli_dispatcher.providers.base import OnDelta, OnEvent, OnStatus, TurnResult
-from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, StreamStall, iter_stdout_lines
+from cli_dispatcher.stream_watch import DEFAULT_IDLE_TIMEOUT_S, iter_stdout_lines
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -66,7 +66,7 @@ class CursorCliProvider:
         self,
         workspace: Path,
         *,
-        timeout: float = 600.0,
+        timeout: float = 0,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT_S,
         model: str | None = None,
     ) -> None:
@@ -94,6 +94,7 @@ class CursorCliProvider:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
+                    timeout=5,
                 )
             else:
                 proc.terminate()
@@ -244,6 +245,9 @@ class CursorCliProvider:
         code = None
         outcome = "ok"
         got_result = False
+        deadline = t0 + self.timeout if self.timeout else float('inf')
+        exit_deadline = float('inf')
+        unconfirmed_pid = None
         process_options = {}
         launch = host_send_gate.cursor_process_launch(prompt, cwd)
         if automatic:
@@ -278,17 +282,21 @@ class CursorCliProvider:
         stderr_reader = threading.Thread(target=drain_stderr, name='cursor-cli-stderr', daemon=True)
         stderr_reader.start()
 
+        def interrupted():
+            return (bool(should_stop and should_stop())
+                    or time.monotonic() >= min(deadline, exit_deadline))
+
         try:
             assert proc.stdout is not None
             for line in iter_stdout_lines(
                 proc.stdout,
                 idle_timeout=idle,
-                should_stop=should_stop,
+                should_stop=interrupted,
+                on_idle=lambda: True,
+                process_exited=lambda: proc.poll() is not None,
             ):
                 if should_stop and should_stop():
                     stopped = True
-                    outcome = "stopped"
-                    self.stop()
                     break
                 line = line.strip()
                 if not line:
@@ -334,6 +342,7 @@ class CursorCliProvider:
                                 if on_delta:
                                     on_delta(t)
                 elif et == "result":
+                    exit_deadline = min(exit_deadline, time.monotonic() + 5)
                     got_result = True
                     if ev.get("session_id"):
                         chat_id = str(ev["session_id"])
@@ -346,24 +355,30 @@ class CursorCliProvider:
                     if ev.get("is_error"):
                         err = str(ev.get("result") or "cursor agent error")
                         outcome = "error"
-            if not stopped and should_stop and should_stop():
-                stopped = True
-                outcome = "stopped"
-                self.stop()
-            code = proc.wait(timeout=5)
+            exit_deadline = min(exit_deadline, time.monotonic() + 5)
+            while not stopped and not interrupted():
+                try:
+                    code = proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            stopped = stopped or bool(should_stop and should_stop())
+            if code is None:
+                outcome = "stopped" if stopped else "uncertain"
+                if not stopped:
+                    err = (f"Исчерпан лимит выполнения CursorCLI ({self.timeout:g} с)"
+                           if deadline <= exit_deadline else "CursorCLI не завершил процесс после окончания вывода")
+                try:
+                    self.stop()
+                    code = proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    unconfirmed_pid = proc.pid
+                    outcome = "uncertain"
+                    err = f"{err or 'CursorCLI остановлен'}. Завершение процесса не подтверждено"
             stderr_reader.join(timeout=0.5)
-            if code not in (0, None) and not stopped:
+            if code not in (0, None) and not stopped and outcome != "uncertain":
                 err = err or ("".join(stderr_tail).strip() or f"agent exit {code}")
                 outcome = "error"
-        except StreamStall as stall:
-            outcome = "stalled"
-            err = (
-                f"Connection stalled: no CLI output for {stall.idle_timeout:.0f}s. "
-                f"Session kept ({chat_id or 'none'}). Manual Resume only — no auto-retry."
-            )
-            if on_event:
-                on_event(CliEvent("error", "stalled / disconnect", err, provider=self.name))
-            self.stop()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             outcome = "disconnect"
             err = (
@@ -391,7 +406,7 @@ class CursorCliProvider:
                 "Новая сессия автоматически не принимается."
             )
             text = ""
-        if stopped:
+        if stopped and unconfirmed_pid is None:
             outcome = "stopped"
         elif automatic and outcome == "ok" and (not got_result or not text):
             outcome = "uncertain"
@@ -416,6 +431,7 @@ class CursorCliProvider:
             session_id=resume_id if resume_id and chat_id != resume_id else chat_id,
             raw_events=events,
             exit_code=code,
+            unconfirmed_pid=unconfirmed_pid,
             stopped=stopped,
             error=err if keep_err else None,
             model=reported or UNKNOWN,

@@ -1519,7 +1519,7 @@ class DesktopService:
         model = model or ModelPrefs().effective('Cursor') or 'auto'
         if should_stop():
             return dict(status='stopped')
-        provider = CursorCliProvider(workspace, model=model)
+        provider = CursorCliProvider(workspace, model=model, timeout=getattr(task, 'budget_s', 0))
         try:
             with host_send_gate.bound_automatic_cursor_cli(
                     task.body, workspace, task.chat_id, manual_permit=task.manual_permit):
@@ -1527,12 +1527,15 @@ class DesktopService:
         except host_send_gate.HostSendDenied:
             return dict(status='stopped' if should_stop() else 'disarmed')
         selected_model = getattr(result, 'model', None) or ''
+        if getattr(result, 'unconfirmed_pid', None):
+            return dict(status='uncertain', detail=result.error, text=result.text,
+                        model=selected_model, unconfirmed_pid=result.unconfirmed_pid)
         if result.stopped or should_stop():
             return dict(status='stopped', model=selected_model)
         if result.outcome == 'ok' and result.session_id == task.chat_id and result.text:
             return dict(status='sent', text=result.text, model=selected_model)
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
-                    detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model)
+                    detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model, text=result.text)
 
     def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model='', standalone=None):
         from contextlib import ExitStack, contextmanager

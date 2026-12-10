@@ -14,10 +14,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from cli_dispatcher.providers.codex_cli import DEFAULT_BUDGET_S, NEXT_BUDGETS_S
+from cli_dispatcher.providers.codex_cli import DEFAULT_BUDGET_S
 
 from cli_dispatcher.atomic_state import write_state
-from cli_dispatcher.acp_cursor import ACP_BUDGET_OPTIONS_S, DEFAULT_ACP_BUDGET_S
+from cli_dispatcher.acp_cursor import DEFAULT_ACP_BUDGET_S
 
 ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
 CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
@@ -116,7 +116,7 @@ class AgentRegistry:
         selected_at = data.get('default_selected_at_ms', 0)
         self.default_selected_at_ms = selected_at if type(selected_at) is int and selected_at >= 0 else 0
         budget = data.get('cursor_acp_budget_s')
-        if type(budget) is int and budget in ACP_BUDGET_OPTIONS_S:
+        if self._valid_budget(budget):
             self.cursor_acp_budget_s = budget
         for alias, raw in data['agents'].items():
             if not isinstance(raw, dict):
@@ -148,6 +148,11 @@ class AgentRegistry:
             agents={alias: agent.public() for alias, agent in sorted(self.agents.items())},
         ), ensure_ascii=False, indent=2)
         write_state(self.path, payload)
+
+    @staticmethod
+    def _valid_budget(seconds):
+        # The WebView passes JavaScript integers to these same settings.
+        return type(seconds) is int and 0 <= seconds <= 2**53 - 1
 
     @staticmethod
     def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0,
@@ -184,7 +189,7 @@ class AgentRegistry:
         project_id = str(project_id or alias).strip() or alias
         if len(project_id) > 128 or not re.fullmatch(r'[A-Za-z0-9_.-]+', project_id):
             raise ValueError('Некорректный project_id')
-        if type(budget_s) is not int or budget_s not in NEXT_BUDGETS_S:
+        if not AgentRegistry._valid_budget(budget_s):
             budget_s = DEFAULT_BUDGET_S
         return AgentRecord(alias=alias, title=title, repo=repo_path, chat_id=chat_id,
                            project_id=project_id, executor=executor, bound_at_ms=bound_at_ms, budget_s=budget_s,
@@ -266,8 +271,8 @@ class AgentRegistry:
             self._save()
 
     def set_codex_budget(self, alias, seconds):
-        if type(seconds) is not int or seconds not in NEXT_BUDGETS_S:
-            raise ValueError('Выберите бюджет Codex из списка')
+        if not self._valid_budget(seconds):
+            raise ValueError('Укажите целое число секунд от 0')
         with self._lock:
             agent = self.agents.get(alias)
             if agent is None or agent.executor != 'codex':
@@ -298,8 +303,8 @@ class AgentRegistry:
             return agent
 
     def set_cursor_acp_budget(self, seconds):
-        if type(seconds) is not int or seconds not in ACP_BUDGET_OPTIONS_S:
-            raise ValueError('Выберите бюджет CursorCLI ACP из списка')
+        if not self._valid_budget(seconds):
+            raise ValueError('Укажите целое число секунд от 0')
         with self._lock:
             prior = self.cursor_acp_budget_s
             if prior == seconds:
@@ -981,7 +986,7 @@ class MultiAgentHub:
             gpt_binding=gpt_binding,
             model=model,
             received_at_ms=received_at_ms,
-            budget_s=(self.registry.cursor_acp_budget_s if cursor_mode != 'ask' or agent.cursor_acp else agent.budget_s),
+            budget_s=self.registry.cursor_acp_budget_s if agent.executor == 'cursor_cli' else agent.budget_s,
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':

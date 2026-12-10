@@ -22,8 +22,7 @@ from cli_dispatcher.atomic_state import write_state
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
-ACP_BUDGET_OPTIONS_S = (300, 600, 1200, 1800, 3600)
-DEFAULT_ACP_BUDGET_S = 1800
+DEFAULT_ACP_BUDGET_S = 0
 
 
 # Empty session/new IDs are lost when the ACP process exits. A minimal Ask prompt
@@ -295,7 +294,7 @@ class AcpCursorClient:
                            ' (сообщил ' + (current or 'неизвестно') + ')')
         return chosen
 
-    def prompt(self, text: str, *, timeout: float = 30, should_stop=None) -> dict:
+    def prompt(self, text: str, *, timeout: float = DEFAULT_ACP_BUDGET_S, should_stop=None) -> dict:
         if not self.session_id:
             raise AcpError("Нет сессии ACP")
         self.chunks = []
@@ -385,9 +384,11 @@ class AcpCursorClient:
             self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
         try:
             clock = self.active_clock if method == 'session/prompt' else None
-            if (self.stop_check or clock) and method != 'session/cancel':
+            if (method == 'session/prompt' or self.stop_check) and method != 'session/cancel':
                 now = clock.active_time if clock else time.monotonic
                 deadline = (active_start if method == 'session/prompt' else now()) + timeout
+                if method == 'session/prompt' and timeout == 0:
+                    deadline = float('inf')
                 while not self.stop_check or not self.stop_check():
                     remaining = deadline - now()
                     if remaining <= 0:
@@ -398,6 +399,9 @@ class AcpCursorClient:
                     except TimeoutError:
                         if future.done():
                             raise
+                        if method == 'session/prompt' and self.proc and self.proc.poll() is not None:
+                            self._pending.pop(message_id, None)
+                            raise AcpError('ACP процесс закрыт')
                 else:
                     self._pending.pop(message_id, None)
                     raise AcpError('CursorCLI остановлен')

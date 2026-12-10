@@ -217,6 +217,29 @@ function BridgeMark(){
  </span>;
 }
 
+function ExecutionBudget({label,value,presets,disabled,save}:{
+ label:string;value:number;presets:number[];disabled:boolean;save:(seconds:number)=>void;
+}){
+ const [custom,setCustom]=useState('');
+ const seconds=Number(custom);
+ const valid=/^\d+$/.test(custom)&&Number.isSafeInteger(seconds);
+ return <div role="group" aria-label={label}>
+  <div className="mini-actions">
+   {[0,...presets].map(option=><button type="button" key={option}
+    className={option===value?'primary':''} disabled={disabled} aria-pressed={option===value}
+    onClick={()=>{setCustom('');save(option);}}>{option===0?'Без ограничения':`${option/60} мин`}</button>)}
+  </div>
+  <form className="mini-actions" onSubmit={event=>{
+   event.preventDefault();
+   if(valid&&!disabled){save(seconds);setCustom('');}
+  }}>
+   <input type="text" inputMode="numeric" aria-label="Свой лимит, секунды" placeholder={`${value} с`}
+    value={custom} disabled={disabled} onChange={event=>setCustom(event.target.value)}/>
+   <button type="submit" disabled={disabled||!valid}>Сохранить лимит</button>
+  </form>
+ </div>;
+}
+
 export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Promise<any>}){
  const [data,setData]=useState<any>(null),[error,setError]=useState(''),[feedback,setFeedback]=useState('');
  const [pollError,setPollError]=useState('');
@@ -849,13 +872,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    <section>
-    <strong>Бюджет выполнения · CursorCLI ACP</strong>
-    <div className="mini-actions" role="group" aria-label="Бюджет CursorCLI ACP">
-     {[300,600,1200,1800,3600].map(seconds=><button type="button" key={seconds}
-      className={seconds===(data?.cursor_acp_budget_s||1800)?'primary':''} disabled={pending||!data}
-      aria-pressed={seconds===(data?.cursor_acp_budget_s||1800)}
-      onClick={()=>void act('set_cursor_acp_budget',seconds)}>{seconds/60} мин</button>)}
-    </div>
+    <strong>Лимит выполнения · CursorCLI и ACP</strong>
+    <ExecutionBudget label="Бюджет CursorCLI ACP" value={data?.cursor_acp_budget_s??0}
+     presets={[300,600,1200,1800,3600]} disabled={pending||!data}
+     save={seconds=>void act('set_cursor_acp_budget',seconds)}/>
     <details className="mini-tech"><summary>Модели CursorCLI ACP</summary>
      <button type="button" onClick={()=>void call('cursor_acp_model_catalog').then(setAcpModels).catch(err=>setError(String(err)))}>Показать каталог ACP</button>
      {acpModels&&<div>
@@ -866,13 +886,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </section>
    <p className="muted">Включённые режимы запоминаются между обычными запусками. Pin, черновик, STOP и claim/redeem не ослабляются.</p>
    {agents.filter((agent:any)=>agent.executor==='codex').map((agent:any)=><section key={agent.alias}>
-    <strong>Бюджет выполнения · {agent.alias}</strong>
-    <div className="mini-actions" role="group" aria-label={`Бюджет ${agent.alias}`}>
-     {[600,1200,1800,3600].map(seconds=><button key={seconds} type="button"
-      className={seconds===(agent.budget_s||600)?'primary':''} disabled={pending}
-      aria-pressed={seconds===(agent.budget_s||600)}
-      onClick={()=>void act('set_codex_budget',agent.alias,seconds)}>{seconds/60} мин</button>)}
-    </div>
+    <strong>Лимит выполнения · {agent.alias}</strong>
+    <ExecutionBudget label={`Бюджет ${agent.alias}`} value={agent.budget_s??0}
+     presets={[600,1200,1800,3600]} disabled={pending}
+     save={seconds=>void act('set_codex_budget',agent.alias,seconds)}/>
    </section>)}
    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
     onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
