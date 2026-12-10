@@ -2,13 +2,25 @@
 
 Обновлено: **2026-12-11**.
 
+### Cursor: исследование источника лимитов (этап 2) — нет надёжного API
+
+- 🎯 Цель: рядом с Codex показать использование / остаток / сброс Cursor без выдуманных значений, без обхода авторизации и без траты токенов.
+- 📍 Проверено на `agent` `2026.11.22-e9042b2` (есть обновление `2026.12.10-878bda3`, не ставили):
+  - `agent status --format json` — только auth/`userInfo`, без процентов и `resetsAt`.
+  - `agent about --format json` — версия, `subscriptionTier` (Pro), email; без used/remaining/reset.
+  - Подкоманды `usage` / `limits` в CLI нет; `agent team` на этом аккаунте — без команд.
+  - ACP `initialize` → capabilities без usage; методы `account/rateLimits/read`, `account/usage`, `usage/read`, `cursor/usage` → `-32601 Method not found`. `session/list` работает, но лимитов не даёт. `session/prompt` не вызывали.
+- 🚫 Неподходящие источники: неофициальный `GET cursor.com/api/usage-summary` (cookie dashboard, reverse-engineer); Team Admin API `/teams/spend|daily-usage-data` (нужен team admin API key; аккаунт без команд; это spend/events команды, не личный %/сброс как у Codex); интерактивный `/usage` в TUI (не headless JSON, риск сессии/токенов); локальный кэш IDE — не контракт.
+- ✅ Официальная ручная проверка: панель использования Cursor. Реализацию в TransferMini не добавляли.
+- ⬜ Дальше: ждать штатный CLI/ACP RPC вроде Codex `account/rateLimits/read`, либо явный owner-approved официальный API key + контракт полей.
+
 ### Codex: динамические лимиты в пульте
 
 - 🎯 Цель: лимиты Codex в TransferMini обновляются без перезапуска Bridge; Cursor-лимиты — следующий этап.
 - ✅ `CodexRateLimits`: один фоновый цикл раз в 60 с, coalesce параллельных `refresh`, `updated_at` / `stale`, при ошибке сохраняются последние окна. `refresh_if_stale` по возрасту попытки (без долбёжки каждую секунду опроса). Старт цикла через `refresh_codex_rate_limits` (открытие пульта / после Codex-задания / вручную).
 - ✅ UI: обратный отсчёт до сброса, метка «Устарело», время последнего успешного обновления, ручной ↻ сохранён; при открытии с `stale` — один запрос обновления.
 - 🧪 Offline: 7 Python `test_codex_rate_limits` PASS; TransferMini 130 PASS; смежные desktop/agent 53+ профильные PASS; `npm run build` + CSS isolation PASS. Bridge не перезапускался.
-- ⬜ Дальше: лимиты Cursor (отдельный этап).
+- ⬜ Дальше: лимиты Cursor — см. блок исследования выше (источника пока нет).
 
 ### Автовозврат: восстановление файла relay
 
