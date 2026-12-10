@@ -10,6 +10,8 @@ import time
 from cli_dispatcher.providers.codex_cli import CREATE_NO_WINDOW, find_codex_exe
 from cli_dispatcher.stream_watch import StreamStall, iter_stdout_lines
 
+DEFAULT_REFRESH_INTERVAL_S = 60
+
 
 def _windows(result):
     limits = result.get('rateLimits')
@@ -83,17 +85,55 @@ def read_codex_rate_limits(timeout=12):
 
 
 class CodexRateLimits:
-    """One account snapshot shared by startup, task completion and manual refresh."""
+    """One account snapshot shared by startup, task completion and manual refresh.
 
-    def __init__(self):
+    A single background loop refreshes on an interval. Concurrent refresh requests
+    coalesce into one in-flight account/rateLimits/read — no parallel readers and
+    no accumulated worker threads.
+    """
+
+    def __init__(self, interval_s=DEFAULT_REFRESH_INTERVAL_S, clock=time.time):
         self._lock = threading.Lock()
         self._windows = []
         self._refreshing = False
         self._refresh_again = False
+        self._stale = False
+        self._updated_at = None
+        self._last_attempt_at = None
+        self._interval_s = max(1, float(interval_s))
+        self._clock = clock
+        self._stop = threading.Event()
+        self._started = False
+        self._bg = None
 
     def view(self):
         with self._lock:
-            return dict(windows=list(self._windows), refreshing=self._refreshing)
+            return dict(
+                windows=list(self._windows),
+                refreshing=self._refreshing,
+                stale=self._stale,
+                updated_at=self._updated_at,
+            )
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._stop.clear()
+            try:
+                self._bg = threading.Thread(
+                    target=self._background, name='codex-rate-limits-bg', daemon=True)
+                self._bg.start()
+            except RuntimeError:
+                self._started = False
+                self._bg = None
+
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            self._started = False
+            self._bg = None
 
     def refresh(self):
         with self._lock:
@@ -104,17 +144,47 @@ class CodexRateLimits:
             try:
                 threading.Thread(target=self._update, name='codex-rate-limits', daemon=True).start()
             except RuntimeError:
-                self._windows = []
                 self._refreshing = False
+
+    def refresh_if_stale(self, max_age_s=None):
+        """Refresh when never fetched or the last attempt is older than the interval.
+
+        Transient failures keep cached windows marked stale for the UI; this helper
+        does not retry every panel poll — only when the attempt age exceeds the limit.
+        """
+        age_limit = self._interval_s if max_age_s is None else max(0, float(max_age_s))
+        with self._lock:
+            if self._refreshing:
+                return
+            updated = self._updated_at
+            attempted = self._last_attempt_at
+            now = self._clock()
+        if updated is None and attempted is None:
+            self.refresh()
+            return
+        pivot = max(value for value in (updated, attempted) if value is not None)
+        if (now - pivot) >= age_limit:
+            self.refresh()
+
+    def _background(self):
+        self.refresh()
+        while not self._stop.wait(self._interval_s):
+            self.refresh()
 
     def _update(self):
         while True:
             try:
                 windows = read_codex_rate_limits()
             except (OSError, ValueError, subprocess.SubprocessError, StreamStall):
-                windows = []
+                windows = None
             with self._lock:
-                self._windows = windows
+                self._last_attempt_at = self._clock()
+                if windows is None:
+                    self._stale = True
+                else:
+                    self._windows = windows
+                    self._stale = False
+                    self._updated_at = self._last_attempt_at
                 if not self._refresh_again:
                     self._refreshing = False
                     return

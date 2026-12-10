@@ -15,6 +15,13 @@ type CodexLimitWindow={
  resets_at:number|null;
 };
 
+type CodexLimitsView={
+ windows:CodexLimitWindow[];
+ refreshing:boolean;
+ stale?:boolean;
+ updated_at?:number|null;
+};
+
 function limitPeriod(minutes:number|null,period:CodexLimitWindow['period']){
  if(!minutes)return period==='primary'?'Основной':'Дополнительный';
  if(minutes%1440===0)return minutes/1440+' д';
@@ -22,27 +29,65 @@ function limitPeriod(minutes:number|null,period:CodexLimitWindow['period']){
  return minutes+' мин';
 }
 
+function formatCountdown(resetsAt:number,nowMs:number){
+ const sec=Math.max(0,Math.floor(resetsAt-nowMs/1000));
+ if(sec<=0)return 'сейчас';
+ const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;
+ if(h>0)return h+' ч '+m+' мин';
+ if(m>0)return m+' мин '+s+' с';
+ return s+' с';
+}
+
+function formatUpdatedAt(updatedAt:number|null|undefined,nowMs:number){
+ if(updatedAt==null)return null;
+ const at=new Date(updatedAt*1000);
+ const age=Math.max(0,Math.floor(nowMs/1000-updatedAt));
+ const clock=at.toLocaleString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+ if(age<60)return 'Обновлено '+clock;
+ if(age<3600)return 'Обновлено '+clock+' · '+Math.floor(age/60)+' мин назад';
+ return 'Обновлено '+clock;
+}
+
 function CodexLimits({view,pending,onRefresh}:{
- view?:{windows:CodexLimitWindow[];refreshing:boolean};
+ view?:CodexLimitsView;
  pending:boolean;
  onRefresh:()=>void;
 }){
+ const [nowMs,setNowMs]=useState(()=>Date.now());
+ const askedStale=useRef(false);
+ useEffect(()=>{
+  const id=window.setInterval(()=>setNowMs(Date.now()),1000);
+  return()=>window.clearInterval(id);
+ },[]);
+ useEffect(()=>{
+  if(!view||pending||view.refreshing||askedStale.current)return;
+  if(view.stale||view.updated_at==null){
+   askedStale.current=true;
+   onRefresh();
+  }
+ },[view,pending,onRefresh]);
+ const updated=formatUpdatedAt(view?.updated_at,nowMs);
  return <section className="mini-rate-limits" aria-label="Лимиты Codex" aria-busy={!!view?.refreshing}>
   <div className="mini-rate-limits-head">
    <b>Лимиты Codex</b>
    <button type="button" className="mini-icon" aria-label="Обновить лимиты Codex"
     title="Обновить лимиты Codex" disabled={pending||view?.refreshing} onClick={onRefresh}>↻</button>
   </div>
+  {(view?.stale||updated)&&<small className="mini-rate-limits-meta">
+   {view?.stale?'Устарело':null}
+   {view?.stale&&updated?' · ':null}
+   {updated}
+  </small>}
   {view?.windows.length?<div className="mini-rate-limits-grid">
    {view.windows.map(window=>{
     const period=limitPeriod(window.duration_minutes,window.period);
     const reset=window.resets_at===null?null:new Date(window.resets_at*1000);
-    const remaining=reset&&reset.getTime()<=Date.now()?null:window.remaining_percent;
+    const remaining=reset&&reset.getTime()<=nowMs?null:window.remaining_percent;
     return <div className="mini-rate-window" key={window.period}>
      <div><b>{period}</b><span>{remaining===null?'Неизвестно':remaining.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%'}</span></div>
      {remaining!==null&&<meter min={0} max={100} value={remaining} aria-label={period+' · осталось'}/>}
      <small>{reset
-      ?<time dateTime={reset.toISOString()}>Сброс {reset.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</time>
+      ?<time dateTime={reset.toISOString()}>Сброс через {formatCountdown(window.resets_at!,nowMs)}</time>
       :'Сброс неизвестен'}</small>
     </div>;
    })}

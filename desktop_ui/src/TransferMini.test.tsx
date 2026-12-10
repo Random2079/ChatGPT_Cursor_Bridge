@@ -113,7 +113,38 @@ function openDirectory(label:string){
  return within(screen.getByRole('group',{name:label}));
 }
 
-test('Codex quota displays measured windows and manually refreshes to unknown',async()=>{
+test('Codex quota shows countdown, last update and stale mark',async()=>{
+ vi.useFakeTimers({shouldAdvanceTime:true});
+ const reset=Math.floor(Date.now()/1000)+3665;
+ const updatedAt=Math.floor(Date.now()/1000)-90;
+ const payload={
+  windows:[
+   {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:reset},
+   {period:'secondary',remaining_percent:0,duration_minutes:10080,resets_at:reset},
+  ],
+  refreshing:false,
+  stale:true,
+  updated_at:updatedAt,
+ };
+ const call=vi.fn(async(method:string)=>{
+  if(method==='refresh_codex_rate_limits')return {};
+  if(method==='list_multi_agent_history')return {items:[]};
+  return {...state(),codex_rate_limits:payload};
+ });
+ render(<TransferMini call={call}/>);
+ const limits=within(await screen.findByRole('region',{name:'Лимиты Codex'}));
+ expect(await limits.findByText('73%')).toBeTruthy();
+ expect(limits.getByText('0%')).toBeTruthy();
+ expect(limits.getByRole('meter',{name:'5 ч · осталось'}).getAttribute('value')).toBe('73');
+ expect(limits.getByText(/Устарел/i)).toBeTruthy();
+ expect(limits.getByText(/Обновлено/i)).toBeTruthy();
+ expect(limits.getAllByText(/Сброс через/)[0].getAttribute('datetime')).toBe(new Date(reset*1000).toISOString());
+ expect(limits.getAllByText(/Сброс через 1 ч/)[0]).toBeTruthy();
+ await act(async()=>{await vi.advanceTimersByTimeAsync(1000);});
+ expect(limits.getAllByText(/Сброс через/)[0].textContent).toMatch(/Сброс через/);
+});
+
+test('Codex quota keeps manual refresh to unknown',async()=>{
  const reset=Math.floor(Date.now()/1000)+3600;
  let windows=[
   {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:reset},
@@ -122,18 +153,30 @@ test('Codex quota displays measured windows and manually refreshes to unknown',a
  const call=vi.fn(async(method:string)=>{
   if(method==='refresh_codex_rate_limits'){windows=[];return {};}
   if(method==='list_multi_agent_history')return {items:[]};
-  return {...state(),codex_rate_limits:{windows,refreshing:false}};
+  return {...state(),codex_rate_limits:{windows,refreshing:false,stale:false,updated_at:reset-10}};
  });
  render(<TransferMini call={call}/>);
  const limits=within(screen.getByRole('region',{name:'Лимиты Codex'}));
  expect(await limits.findByText('73%')).toBeTruthy();
- expect(limits.getByText('0%')).toBeTruthy();
- expect(limits.getByRole('meter',{name:'5 ч · осталось'}).getAttribute('value')).toBe('73');
- expect(limits.getAllByText(/Сброс/)[0].getAttribute('datetime')).toBe(new Date(reset*1000).toISOString());
  fireEvent.click(limits.getByRole('button',{name:'Обновить лимиты Codex'}));
  await limits.findByText('Неизвестно');
  expect(limits.queryAllByRole('meter')).toHaveLength(0);
  expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits');
+});
+
+test('Codex quota requests refresh when panel opens with stale limits',async()=>{
+ const reset=Math.floor(Date.now()/1000)+600;
+ const call=vi.fn(async(method:string)=>{
+  if(method==='refresh_codex_rate_limits')return {};
+  if(method==='list_multi_agent_history')return {items:[]};
+  return {...state(),codex_rate_limits:{
+   windows:[{period:'primary',remaining_percent:12,duration_minutes:300,resets_at:reset}],
+   refreshing:false,stale:true,updated_at:Math.floor(Date.now()/1000)-120,
+  }};
+ });
+ render(<TransferMini call={call}/>);
+ await screen.findByText('12%');
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits'));
 });
 
 test.each([

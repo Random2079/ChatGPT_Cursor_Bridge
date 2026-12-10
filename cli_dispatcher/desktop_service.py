@@ -214,6 +214,7 @@ class DesktopService:
 
     def refresh_codex_rate_limits(self):
         if self.codex_rate_limits is not None:
+            self.codex_rate_limits.start()
             self.codex_rate_limits.refresh()
         return {}
 
@@ -4123,6 +4124,9 @@ class DesktopService:
             if self.busy:
                 raise RuntimeError('Сначала остановите текущую задачу')
             self.closed = True
+            limits = getattr(self, 'codex_rate_limits', None)
+            if limits is not None:
+                limits.stop()
             return_service = getattr(self, '_gpt_return_service', None)
             if return_service is not None:
                 return_service.close()
@@ -4182,6 +4186,7 @@ class DesktopApi:
             result['data']['connection_timing']=public_trace(getattr(self._service,'_connection_trace',None))
             limits = getattr(self._service, 'codex_rate_limits', None)
             if isinstance(self._service, DesktopService) and limits is not None:
+                limits.refresh_if_stale()
                 result['data']['codex_rate_limits'] = limits.view()
             if isinstance(self._service, DesktopService):
                 result['data']['cursor_acp_budget_s'] = self._service._multi_agent().registry.cursor_acp_budget_s
