@@ -18,6 +18,7 @@ from cli_dispatcher.atomic_state import write_state
 
 RESULT_OPEN = '<<<BRIDGE_RESULT>>>'
 RESULT_CLOSE = '<<<END_BRIDGE_RESULT>>>'
+OWNER_MANUAL_RETURNS = 'owner-manual-returns.json'
 _READY_TO_RETURN = ('pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')
 _DEFER_BEFORE_INSERT = {
     'insert_trusted_edit_changed': 'held_draft',
@@ -166,6 +167,35 @@ class GptReturnQueue:
                 sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
                 uncertain=sum(1 for item in self._data['items'] if item.get('status') == 'uncertain'),
             )
+
+    def apply_owner_manual_returns(self):
+        """Close owner-confirmed items before exposing this queue to the relay."""
+        try:
+            batch = json.loads((self.root / OWNER_MANUAL_RETURNS).read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return
+        if not isinstance(batch, dict) or batch.get('version') != 1 or not isinstance(batch.get('items'), list):
+            raise ValueError('invalid owner return confirmations')
+        with self._lock:
+            items = list(self._data['items'])
+            indexes = {item['item_id']: i for i, item in enumerate(items)}
+            for entry in batch['items']:
+                if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k]
+                                                         for k in ('item_id', 'task_id', 'digest')):
+                    raise ValueError('invalid owner return identity')
+                index = indexes.get(entry['item_id'])
+                if index is None:
+                    raise ValueError('owner-confirmed return missing from queue')
+                item = items[index]
+                if any(entry[k] != item.get(k) for k in ('task_id', 'digest')):
+                    raise ValueError('owner-confirmed return identity changed')
+                if item.get('status') == 'sending':
+                    raise ValueError('owner-confirmed return still has an active attempt')
+                if item.get('status') == 'sent' or (item.get('status'), item.get('detail')) == ('archived', 'manually_delivered'):
+                    continue
+                items[index] = dict(item, status='archived', detail='manually_delivered', updated_at=time.time())
+            if items != self._data['items']:
+                self._save_extension_changes(dict(items=items))
 
     def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
         with self._lock:
@@ -515,6 +545,8 @@ class GptReturnService:
         self._extension_protocol = None
         self._extension_endpoint = None
         self._check_extension_endpoint = None
+        self._manual_returns_loaded = False
+        self.relay_health = ''
         self._on_relay_event = on_relay_event
         self._closed = False
         self._allow_extension_return = allow_extension_return
@@ -536,6 +568,7 @@ class GptReturnService:
                 sent=snap['sent'],
                 uncertain=snap['uncertain'],
                 last_error=self.last_error,
+                relay_health=self.relay_health,
             )
         )
 
@@ -634,17 +667,35 @@ class GptReturnService:
                 self._extension_protocol = GptReturnProtocol(
                     self.queue, self.extension_config, allow_return=self._allow_extension_return)
             self._extension_protocol.reconcile()
+            if not self._manual_returns_loaded:
+                try:
+                    self.queue.apply_owner_manual_returns()
+                except (OSError, ValueError):
+                    if self.relay_health != 'manual_returns_unverified' and self._on_relay_event:
+                        self._on_relay_event('manual_returns_unverified')
+                    self.relay_health = 'manual_returns_unverified'
+                    return
+                self._manual_returns_loaded = True
             if self._extension_endpoint is None and self.extension_config.is_file():
-                endpoint = extension_return_endpoint(self._extension_protocol, on_event=self._on_relay_event)
+                previous = self.relay_health
+                def report(event, **details):
+                    if self._on_relay_event and event != previous:
+                        self._on_relay_event(event, **details)
+
+                endpoint = extension_return_endpoint(self._extension_protocol, on_event=report)
                 try:
                     self._check_extension_endpoint = endpoint.__enter__()
-                except OSError:
+                except OSError as exc:
                     self.last_error = 'extension_return_endpoint_unavailable'
+                    self.relay_health = str(exc) if str(exc) in ('owner_conflict', 'discovery_unreadable') else 'startup_failed'
                 else:
                     self._extension_endpoint = endpoint
                     self.last_error = ''
+                    self.relay_health = 'ready'
             elif self._check_extension_endpoint is not None:
-                self._check_extension_endpoint()
+                self.relay_health = self._check_extension_endpoint()
+            else:
+                self.relay_health = 'config_missing'
 
     def close(self):
         with self._lock:

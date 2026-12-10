@@ -4,6 +4,18 @@ import {afterEach,expect,test,vi} from 'vitest';
 import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {TransferMini} from './TransferMini';
 
+test('shows why return is unavailable and distinguishes owner-confirmed manual delivery',async()=>{
+ const item={task_id:'manual-result',status:'answered',title:'Ручной перенос',
+  gpt_return_status:'archived',gpt_return_detail:'manually_delivered'};
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{items:[item]}:
+  method==='get_transfer_window_state'?{...state(),
+   gpt_return:{armed:true,pending:1,relay_health:'discovery_restore_failed'}}:{});
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText(/Автовозврат недоступен.*не удалось восстановить файл/)).toBeTruthy();
+ expect(await screen.findByText('Перенесено вручную')).toBeTruthy();
+ expect(screen.queryByText('Ответ доставлен')).toBeNull();
+});
+
 test('shows why a captured command was not routed',async()=>{
  const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'
   ?{...state(),extension:{...state().extension,last_issue:{id:128,reason:'recipient_not_selected',state:'captured'}}}

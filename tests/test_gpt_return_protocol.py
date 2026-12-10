@@ -51,9 +51,9 @@ def rig(tmp_path):
     clock = SimpleNamespace(now=100.0)
     protocol = GptReturnProtocol(queue, config, clock=lambda: clock.now)
     try:
-        with extension_return_endpoint(protocol):
+        with extension_return_endpoint(protocol) as check_relay:
             yield SimpleNamespace(config=config, hello=hello, source=source, queue=queue,
-                                  item=item, clock=clock, protocol=protocol)
+                                  item=item, clock=clock, protocol=protocol, check_relay=check_relay)
     finally:
         gpt_return_auth.reset_process_state()
 
@@ -70,11 +70,92 @@ def test_relay_reports_lost_discovery_and_shutdown(rig, tmp_path):
     with extension_return_endpoint(protocol, on_event=lambda event, **info: observed.append(event)) as check:
         check()
         discovery = config.with_name('return-endpoint.json')
+        original = discovery.read_bytes()
         discovery.unlink()
-        check()
+        assert check() == 'ready'
+        assert discovery.read_bytes() == original
         check()
 
-    assert observed == ['started', 'discovery_missing', 'closing', 'thread_stopped', 'closed']
+    assert observed == ['started', 'discovery_missing', 'discovery_restored', 'closing', 'thread_stopped', 'closed']
+
+
+def test_second_owner_cannot_take_over_missing_discovery(rig):
+    discovery = rig.config.with_name('return-endpoint.json')
+    discovery.unlink()
+    competitor = GptReturnProtocol(rig.queue, rig.config)
+    with pytest.raises(OSError, match='owner_conflict'):
+        with extension_return_endpoint(competitor):
+            pytest.fail('A second instance started while the first still owned the path')
+    assert not discovery.exists()
+
+
+def test_active_legacy_owner_is_not_replaced(tmp_path):
+    import socket
+
+    config = tmp_path / 'config.json'
+    discovery = config.with_name('return-endpoint.json')
+    protocol = GptReturnProtocol(GptReturnQueue(tmp_path / 'return'), config)
+    with socket.socket() as legacy:
+        legacy.bind(('127.0.0.1', 0))
+        legacy.listen()
+        published = json.dumps(dict(port=legacy.getsockname()[1], key='a' * 64))
+        discovery.write_text(published)
+        with pytest.raises(OSError, match='owner_conflict'):
+            with extension_return_endpoint(protocol):
+                pytest.fail('A reachable legacy listener must retain its descriptor')
+        assert discovery.read_text() == published
+    with extension_return_endpoint(protocol):
+        assert json.loads(discovery.read_text())['key'] != 'a' * 64
+
+
+def test_live_owner_does_not_replace_or_remove_foreign_discovery(tmp_path):
+    config = tmp_path / 'config.json'
+    discovery = config.with_name('return-endpoint.json')
+    protocol = GptReturnProtocol(GptReturnQueue(tmp_path / 'return'), config)
+    with extension_return_endpoint(protocol) as check:
+        foreign = json.dumps(dict(port=12345, key='a' * 64))
+        discovery.write_text(foreign)
+        assert check() == 'discovery_replaced'
+        assert discovery.read_text() == foreign
+    assert discovery.read_text() == foreign
+
+
+def test_recovery_keeps_native_subscription_and_single_send(rig):
+    gpt_return_auth.arm_on()
+    discovery = rig.config.with_name('return-endpoint.json')
+    discovery.unlink()
+    assert poll(rig)['error'] == 'return_connection_lost'
+    assert state(rig)['status'] == 'pending'
+    assert rig.check_relay() == 'ready'
+    signal = relay(rig.config, dict(rig.source, kind='return_watch', after=''))
+    assert signal['ready']['item_id'] == rig.item['item_id']
+    offer = poll(rig)['offer']
+    request = commit_request(rig, offer)
+    assert prepare(rig, request)['prepared']
+    assert native(rig.config, request)['committed']
+    assert not native(rig.config, request).get('committed')
+    assert state(rig)['status'] == 'sending'
+    ack = dict(request, kind='return_ack', outcome='sent', turn_id='fixture-receipt')
+    assert native(rig.config, ack)['recorded']
+    assert state(rig)['detail'] == 'extension_receipt'
+    assert poll(rig)['offer'] is None
+
+
+def test_owner_reported_manual_return_survives_reload_without_receipt(rig):
+    queue = rig.queue
+    with queue.path.with_name('owner-manual-returns.json').open('w', encoding='utf-8') as file:
+        json.dump({'version': 1, 'items': [{key: rig.item[key] for key in ('task_id', 'item_id', 'digest')}]}, file)
+    queue.apply_owner_manual_returns()
+    reloaded = GptReturnQueue(queue.root)
+    item, = reloaded.snapshot()['items']
+    assert (item['status'], item['detail']) == ('archived', 'manually_delivered')
+    assert item['payload'] == rig.item['payload']
+    assert 'extension_attempt' not in item and reloaded.snapshot()['sent'] == 0
+    assert not reloaded.ready_items()
+    assert not json.loads(queue.path.read_text())['sent_digests']
+    assert reloaded.record_completed_answer(
+        project_id='test', chat_id='executor', task_id='task-1', alias='', gpt_binding='original',
+        text=rig.item['text'])['duplicate']
 
 
 def test_relay_reports_unexpected_thread_exit(rig, tmp_path, monkeypatch):

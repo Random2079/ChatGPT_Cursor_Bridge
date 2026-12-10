@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from cli_dispatcher import gpt_return_auth
 from cli_dispatcher.atomic_state import write_state
+from cli_dispatcher.desktop_lock import InstanceLock
 from experiments.chrome_handoff.return_wire import AUTH_HEADER, MAX_FRAME, RETURN_PATH, endpoint_path
 
 _SOURCE_FIELDS = frozenset(('kind', 'chat_id', 'document_id', 'lease'))
@@ -392,6 +394,51 @@ class GptReturnProtocol:
         return dict(ok=True, recorded=True)
 
 
+def _read_discovery(discovery):
+    value = json.loads(discovery.read_text(encoding='utf-8'))
+    if (not isinstance(value, dict) or type(value.get('port')) is not int
+            or not 1 <= value['port'] <= 65535 or not _matches(_TOKEN, value.get('key'))):
+        raise ValueError('invalid discovery descriptor')
+    return value
+
+
+@contextmanager
+def _relay_owner(discovery, report):
+    try:
+        lock = InstanceLock(discovery.parent / 'return-relay-owner')
+    except RuntimeError as exc:
+        report('owner_conflict')
+        raise OSError('owner_conflict') from exc
+    with lock:
+        try:
+            previous = _read_discovery(discovery)
+        except FileNotFoundError:
+            previous = None
+        except (OSError, ValueError) as exc:
+            report('discovery_unreadable')
+            raise OSError('discovery_unreadable') from exc
+        if previous is not None:
+            pid = previous.get('pid')
+            port = previous.get('port')
+            if type(pid) is int:
+                from bridge.send_journal.store import _pid_alive
+                alive = _pid_alive(pid)
+            else:
+                # Legacy instances have no PID in the descriptor and do not hold this lock.
+                try:
+                    # A closed Windows loopback port can take about two seconds to refuse.
+                    with socket.create_connection(('127.0.0.1', port), timeout=3):
+                        alive = True
+                except ConnectionRefusedError:
+                    alive = False
+                except OSError:
+                    alive = True  # If ownership cannot be ruled out, leave it alone.
+            if alive:
+                report('owner_conflict')
+                raise OSError('owner_conflict')
+        yield previous is not None
+
+
 @contextmanager
 def extension_return_endpoint(protocol, *, on_event=None):
     """Explicit Bridge-owned lifetime. Native-host requests cannot start it."""
@@ -453,8 +500,8 @@ def extension_return_endpoint(protocol, *, on_event=None):
             except OSError:
                 pass  # A committed attempt remains durable if the response was lost.
 
-    discovery = endpoint_path(protocol.config_path)
-    with Server(('127.0.0.1', 0), Handler) as server:
+    discovery = endpoint_path(protocol.config_path).resolve()
+    with _relay_owner(discovery, report) as stale_descriptor, Server(('127.0.0.1', 0), Handler) as server:
         serving_exited = threading.Event()
 
         def serve():
@@ -468,7 +515,7 @@ def extension_return_endpoint(protocol, *, on_event=None):
                 report('thread_stopped', expected=expected_exit)
 
         thread = threading.Thread(target=serve, name='bridge-return-endpoint', daemon=True)
-        published = dict(port=server.server_port, key=key)
+        published = dict(port=server.server_port, key=key, pid=os.getpid(), instance=instance)
         previous_health = 'ready'
 
         def check_health():
@@ -477,19 +524,39 @@ def extension_return_endpoint(protocol, *, on_event=None):
                 health = 'thread_missing'
             else:
                 try:
-                    health = ('ready' if json.loads(discovery.read_text(encoding='utf-8')) == published
+                    health = ('ready' if _read_discovery(discovery) == published
                               else 'discovery_replaced')
                 except FileNotFoundError:
                     health = 'discovery_missing'
                 except (OSError, ValueError):
                     health = 'discovery_unreadable'
-            if health != previous_health:
+            if health != previous_health and not (health == 'discovery_missing' and
+                                                   previous_health == 'discovery_restore_failed'):
                 report(health)
                 previous_health = health
+            if health == 'discovery_missing' and thread.is_alive() and not closing.is_set():
+                try:
+                    write_state(discovery, json.dumps(published), replace=False)
+                except FileExistsError:
+                    report('discovery_replaced')
+                    previous_health = 'discovery_replaced'
+                    return previous_health
+                except OSError as exc:
+                    if previous_health != 'discovery_restore_failed':
+                        report('discovery_restore_failed', error=type(exc).__name__)
+                    previous_health = 'discovery_restore_failed'
+                    return previous_health
+                report('discovery_restored')
+                previous_health = 'ready'
+                return 'ready'
+            return health
 
         try:
-            write_state(discovery, json.dumps(published))
+            write_state(discovery, json.dumps(published), replace=stale_descriptor)
             thread.start()
+        except FileExistsError as exc:
+            report('owner_conflict')
+            raise OSError('owner_conflict') from exc
         except Exception as exc:
             report('startup_failed', error=type(exc).__name__)
             raise
@@ -508,8 +575,8 @@ def extension_return_endpoint(protocol, *, on_event=None):
                 thread.join()
             discovery_state = 'not_owned'
             try:
-                owner = json.loads(discovery.read_text(encoding='utf-8'))
-                if isinstance(owner, dict) and owner.get('key') == key:
+                owner = _read_discovery(discovery)
+                if owner == published:
                     discovery.unlink()
                     discovery_state = 'removed'
             except FileNotFoundError:

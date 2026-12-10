@@ -70,7 +70,19 @@ const GPT_RETURN_LABEL:Record<string,string>={
  held_draft:'Ожидает пустого поля GPT',held_streaming:'Ожидает конца генерации GPT',
  uncertain:'Доставка в GPT не подтверждена',cancelled:'Возврат отменён',
  not_attempted:'Возврат не отправлен',
+ archived:'Возврат в архиве',
  local:'Результат сохранён в Bridge',not_queued:'Возврат в GPT не ставился в очередь',
+};
+const RETURN_SERVICE_ISSUE:Record<string,string>={
+ owner_conflict:'канал занят другим экземпляром Bridge',
+ thread_missing:'локальный сервис остановился',
+ discovery_missing:'отсутствует файл подключения',
+ discovery_restore_failed:'не удалось восстановить файл подключения',
+ discovery_replaced:'файл подключения принадлежит другому экземпляру',
+ discovery_unreadable:'не удалось прочитать файл подключения',
+ startup_failed:'локальный сервис не запустился',
+ config_missing:'отсутствует конфигурация Chrome',
+ manual_returns_unverified:'не удалось проверить отметки ручного переноса',
 };
 const INBOX_ISSUE_LABEL:Record<string,string>={
  recipient_not_selected:'выберите исполнителя или укажите target в новой команде',
@@ -151,6 +163,8 @@ function gptDeliveryKey(item:any){
 }
 
 function deliveryStatus(item:any){
+ if(gptDeliveryKey(item)==='archived'&&item?.gpt_return_detail==='manually_delivered')
+  return 'Перенесено вручную';
  return GPT_RETURN_LABEL[gptDeliveryKey(item)]||'';
 }
 
@@ -347,6 +361,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
  const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
  const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
+ const returnIssue=RETURN_SERVICE_ISSUE[data?.gpt_return?.relay_health];
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
  // Home chips: CursorCLI = selected CLI session readiness, not Desktop CDP (:9226).
@@ -544,6 +559,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     </button>
    </div>
 
+   {returnIssue&&(returnOn||data?.gpt_return?.pending>0)&&
+    <p className="muted" role="status">Автовозврат недоступен — {returnIssue}. Результаты остаются в очереди.</p>}
    <section className="mini-last" aria-label="Последняя задача">
     <span className="mini-last-label">Последняя задача</span>
     <b className="mini-clamp">{lastTitle}</b>
