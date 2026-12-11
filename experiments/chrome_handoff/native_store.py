@@ -156,7 +156,9 @@ class NativeStore:
             if any(db.execute(f'SELECT 1 FROM {table} WHERE pin=? AND response_id=?',
                               (self.pin,response_id)).fetchone() for table in ('events','events_archive')):
                 raise ValueError('duplicate_response_id')
-            for blocker in db.execute("SELECT result FROM events WHERE pin=? AND state IN ('pending','uncertain')",
+            # Queued/running pending work must not block new captures — MultiAgentHub
+            # serializes per alias. Uncertain still wedges the pin until owner closes it.
+            for blocker in db.execute("SELECT result FROM events WHERE pin=? AND state='uncertain'",
                                       (self.pin,)):
                 previous = event_result(blocker['result']).get('gpt_binding')
                 if not previous or previous == binding_id:

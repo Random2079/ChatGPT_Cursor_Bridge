@@ -161,7 +161,18 @@ def test_archives_automatically_on_capture_and_never_evicts_fresh_commands(tmp_p
         assert db.execute('SELECT state FROM events_archive WHERE id=?',(first,)).fetchone()[0]=='sent'
 
 
-@pytest.mark.parametrize('collision,expected', [(False,'sent'),(True,'ambiguous_target')])
+def _wait_aliases(hub, expected, timeout=2.0):
+    reports = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        reports.extend(hub.drain_completions())
+        if {item.get('task', {}).get('alias') for item in reports} >= set(expected):
+            break
+        time.sleep(0.01)
+    return reports
+
+
+@pytest.mark.parametrize('collision,expected', [(False,'pending'),(True,'ambiguous_target')])
 def test_bridge_routes_only_to_a_unique_explicit_target(tmp_path, collision, expected):
     from cli_dispatcher.multi_agent import MultiAgentHub
 
@@ -169,7 +180,7 @@ def test_bridge_routes_only_to_a_unique_explicit_target(tmp_path, collision, exp
     hub=MultiAgentHub(tmp_path/'agents',probe_executor=lambda _: {'available':True},
                       deliver=lambda task: delivered.append(task.alias) or {'status':'sent'})
     for alias in (['Codex','Other','CODEX'] if collision else ['Codex','Other']):
-        hub.register(alias=alias,repo=str(tmp_path),executor='codex')
+        hub.register(alias=alias,repo=str(tmp_path/alias),executor='codex')
     hub.registry.set_default('Other')
     store,event=inbox(tmp_path)
     text='@bridge\ntarget: codex\nOnly offline test\n@endbridge'
@@ -179,7 +190,11 @@ def test_bridge_routes_only_to_a_unique_explicit_target(tmp_path, collision, exp
     p=pair()
     assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
                          owner_live_go=True,approved_event_id=event_id,multi_agent=hub)==expected
-    assert delivered==([] if collision else ['Codex'])
+    if collision:
+        assert delivered == []
+    else:
+        _wait_aliases(hub, ['Codex'])
+        assert delivered == ['Codex']
 
 
 @pytest.mark.parametrize('explicit,expected', [('', 'Codex'), ('Other', 'Other')])
@@ -188,8 +203,8 @@ def test_selected_default_and_explicit_target_route_without_cursor(tmp_path, exp
     delivered=[]
     hub=MultiAgentHub(tmp_path/'agents', probe_executor=lambda _a: {'available':True},
                       deliver=lambda task: delivered.append(task.alias) or {'status':'sent','text':'ok'})
-    hub.register(alias='Codex', repo=str(tmp_path), executor='codex')
-    hub.register(alias='Other', repo=str(tmp_path), executor='codex')
+    hub.register(alias='Codex', repo=str(tmp_path/'Codex'), executor='codex')
+    hub.register(alias='Other', repo=str(tmp_path/'Other'), executor='codex')
     hub.registry.set_default('Codex')
     store,event=inbox(tmp_path)
     text='<<<CURSOR_TASK>>>\n'+(('target: '+explicit+'\n') if explicit else '')+'offline\n<<<END_CURSOR_TASK>>>'
@@ -198,7 +213,8 @@ def test_selected_default_and_explicit_target_route_without_cursor(tmp_path, exp
     arm_once()
     p=pair(); p.delivery_ledger=tmp_path/'seen.json'
     assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
-                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='sent'
+                         owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='pending'
+    _wait_aliases(hub, [expected])
     assert delivered == [expected]
     assert dispatch_once(store,event_id,object(),journal=p.journal,ledger=p.delivery_ledger,
                          owner_live_go=True,approved_event_id=event_id,multi_agent=hub)=='duplicate_or_uncertain'
@@ -482,6 +498,75 @@ def test_prepare_writes_only_reviewable_install_artifacts(tmp_path):
     assert 'host_permissions' not in extension and 'content_scripts' not in extension
     assert set(extension['permissions'])=={'activeTab','storage','scripting','webNavigation','alarms','nativeMessaging'}
     assert 'HKEY_CURRENT_USER' in (output/'register-host.reg').read_text(encoding='utf-16')
+
+
+def test_bridge_gate_keeps_accepting_while_two_codex_run_and_third_waits(tmp_path):
+    """GPT inbox → bridge_gate must not HOL-block on sync Codex; max_parallel holds."""
+    from cli_dispatcher.automatic_send_auth import arm_on
+    from cli_dispatcher.inbox_recovery import recover_pending
+    from cli_dispatcher.multi_agent import MultiAgentHub
+
+    holds = {alias: threading.Event() for alias in ('CodexA', 'CodexB')}
+    started = []
+    finished = []
+
+    def deliver(task):
+        started.append(task.alias)
+        if task.alias in holds:
+            holds[task.alias].wait(timeout=3)
+        finished.append(task.alias)
+        return {'status': 'sent', 'text': 'offline-' + task.alias}
+
+    root = tmp_path / 'agents'
+    hub = MultiAgentHub(root, probe_executor=lambda _: {'available': True}, deliver=deliver)
+    for alias in ('CodexA', 'CodexB', 'CodexC'):
+        hub.register(alias=alias, repo=str(tmp_path / alias), project_id='p-' + alias, executor='codex')
+
+    store = NativeStore(tmp_path / 'inbox.sqlite3', PIN)
+    lease = store.receive(dict(kind='hello', chat_id=PIN, document_id='doc-a'))['lease']
+    ledger = tmp_path / 'seen.json'
+    journal = pair().journal
+    arm_on()
+    event_ids = []
+    dispatch_ms = []
+    for index, alias in enumerate(('CodexA', 'CodexB', 'CodexC'), start=1):
+        now = int(time.time() * 1000)
+        text = (f'<<<CURSOR_TASK>>>\ntarget: {alias}\nlong offline {alias}\n<<<END_CURSOR_TASK>>>')
+        event = dict(kind='candidate', chat_id=PIN, document_id='doc-a', lease=lease,
+                     response_id=f'response-{alias}', anchor_id='anchor', text=text, complete=True,
+                     transition='streaming_to_complete', completed_at_ms=now - 600,
+                     detected_at_ms=now - 100, sha256=hashlib.sha256(text.encode()).hexdigest())
+        event_id = store.receive(event)['event_id']
+        event_ids.append(event_id)
+        began = time.monotonic()
+        outcome = dispatch_once(store, event_id, object(), journal=journal, ledger=ledger,
+                                owner_live_go=True, approved_event_id=event_id, multi_agent=hub)
+        dispatch_ms.append(time.monotonic() - began)
+        assert outcome == 'pending', (alias, outcome)
+    assert max(dispatch_ms) < 0.75
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and len(started) < 2:
+        time.sleep(0.01)
+    assert set(started) == {'CodexA', 'CodexB'}
+    assert hub._lanes['CodexC'].queue and not hub._lanes['CodexC'].busy
+    assert sum(1 for lane in hub._lanes.values() if lane.busy) == 2
+
+    # Restart keeps the waiting FIFO item; in-flight rows stay with inbox recovery.
+    restored = MultiAgentHub(root, probe_executor=lambda _: {'available': True},
+                             deliver=lambda task: finished.append(task.alias) or {'status': 'sent'})
+    assert [task.alias for task in restored._lanes['CodexC'].queue] == ['CodexC']
+    assert recover_pending(store, restored, ledger) == []
+
+    holds['CodexA'].set()
+    holds['CodexB'].set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and 'CodexC' not in finished:
+        restored.process_ready(wait=False)
+        time.sleep(0.02)
+    assert 'CodexC' in finished
+    with store.connect() as db:
+        states = {row['id']: row['state'] for row in db.execute('SELECT id,state FROM events')}
+    assert all(states[event_id] == 'pending' for event_id in event_ids)
 
 
 def test_extension_tracker_and_worker_offline():

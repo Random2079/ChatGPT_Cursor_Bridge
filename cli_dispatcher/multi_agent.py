@@ -1222,15 +1222,16 @@ class MultiAgentHub:
                       manual_only=False) -> list[dict]:
         """Start at most one turn per ready lane within max_parallel and worktree locks.
 
-        wait=True keeps the historical synchronous API for tasks without owner prompts.
-        wait=False starts bounded per-lane workers so a stalled Cursor/CLI turn
-        cannot head-of-line-block another executor or the polling loop.
+        wait=True is for offline tests that want a synchronous ask turn. Production
+        inbox dispatch must use wait=False so Codex/Cursor never HOL-block acceptance.
+        Both paths enforce max_parallel and the shared-worktree mutex.
         """
         finished = [] if manual_only else self.drain_completions()
         if wait:
             workers: list[threading.Thread] = []
+            # One claim wave only (at most one task per lane), still under max_parallel.
             for lane, task in self._claim_ready_batch(
-                    max_tasks=max_tasks, manual_only=manual_only, limit_parallel=False):
+                    max_tasks=max_tasks, manual_only=manual_only, limit_parallel=True):
                 if task.cursor_mode == 'ask':
                     finished.append(self._run_task(lane, task))
                 else:

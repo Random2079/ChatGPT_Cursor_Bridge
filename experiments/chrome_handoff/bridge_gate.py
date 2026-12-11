@@ -163,9 +163,11 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             result = 'sent'
             reason = 'bridge_agents_roster'
         elif routed is not None:
-            # Lane owns auth/claim per delivery. Keep inbox pending while queued on the
-            # same agent; other agents are processed in the same process_ready pass.
-            reports = multi_agent.process_ready()
+            # Lane owns auth/claim per delivery. Never wait=True here: Codex/ask turns
+            # would HOL-block the inbox poll and bypass max_parallel / worktree locks.
+            # Keep inbox pending while queued or running; DesktopService drains completions.
+            reports = list(multi_agent.process_ready(wait=False))
+            reports.extend(multi_agent.drain_completions())
             if callable(on_cursor_sent):
                 for report in reports:
                     task = report.get('task') if isinstance(report, dict) else None

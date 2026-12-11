@@ -22,6 +22,23 @@ ORIGIN = 'chrome-extension://' + 'a' * 32 + '/'
 SESSION = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
 
+def settle_dispatch(svc, want, *, timeout=5.0):
+    """Poll async MultiAgentHub completions without blocking production acceptance."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = svc._dispatch_extension_inbox()
+        hub = getattr(svc, '_multi_agent_hub', None)
+        busy = bool(hub and any(lane.busy for lane in hub._lanes.values()))
+        if last == want and not busy:
+            return last
+        if last == want and want in ('refused', 'stopped', 'unavailable', 'error', 'duplicate'):
+            return last
+        time.sleep(0.02)
+    assert last == want, f'expected {want!r}, got {last!r}'
+    return last
+
+
 def request(path, message, *, target=None):
     output = target if target is not None else io.BytesIO()
     encoded = json.dumps(message).encode('utf-8')
@@ -142,7 +159,7 @@ def test_completed_cli_task_survives_missing_extension_and_both_restarts(rig, al
     source = attach(rig.config)
     assert capture(rig.config, source, alias)['ok']
     # Agent result arrives before Chrome can reach any return endpoint.
-    assert svc._dispatch_extension_inbox() == 'sent'
+    assert settle_dispatch(svc, 'sent') == 'sent'
     assert len(attempts) == 1 and attempts[0].gpt_binding == 'original'
     history = svc.list_multi_agent_history(alias)['items'][0]
     assert history['gpt_return_status'] == 'pending'
@@ -531,10 +548,10 @@ def test_cursor_cli_model_override_reaches_provider_and_history(rig, monkeypatch
     source = attach(rig.config)
     automatic_send_auth.arm_on()
     assert capture(rig.config, source, 'CursorCLI', 'bad-model', body='mode: ask\nmodel: unknown\nRun')['ok']
-    assert svc._dispatch_extension_inbox() == 'refused'
+    assert settle_dispatch(svc, 'refused') == 'refused'
     assert not calls
     assert capture(rig.config, source, 'CursorCLI', 'good-model', body='mode: ask\nmodel: requested\nRun')['ok']
-    assert svc._dispatch_extension_inbox() == 'sent'
+    assert settle_dispatch(svc, 'sent') == 'sent'
     assert calls == [(rig.tmp, 'requested', 7201)]
     assert svc.list_multi_agent_history('CursorCLI')['items'][0]['model'] == 'reported'
 
@@ -558,7 +575,7 @@ def test_owner_closes_only_the_exact_uncertain_inbox_event_without_retry(rig, mo
     source = attach(rig.config)
     automatic_send_auth.arm_on()
     event = capture(rig.config, source, 'Codex', 'interrupted')['event_id']
-    assert svc._dispatch_extension_inbox() == 'uncertain'
+    assert settle_dispatch(svc, 'uncertain') == 'uncertain'
     assert capture(rig.config, source, 'Codex', 'blocked')['error'] == 'pending_or_uncertain'
     history = svc.list_multi_agent_history()
     assert history['inbox_uncertain'][0]['id'] == event

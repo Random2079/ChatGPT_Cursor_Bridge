@@ -1864,8 +1864,12 @@ class DesktopService:
             reports = list(reports) + hub.drain_completions()
             self._reconcile_multi_agent_pending(store, reports)
             self._note_gpt_return_expects(reports)
-            if reports and result == 'idle':
-                result = reports[-1].get('result') or result
+            # Async bridge_gate starts return pending; prefer a settled lane report when present.
+            for report in reversed(reports):
+                outcome = report.get('result')
+                if outcome in ('sent', 'refused', 'stopped', 'unavailable', 'error', 'duplicate', 'uncertain'):
+                    result = outcome
+                    break
         return result
 
     def _run_gpt_agent_command(self, command, response_id, revision, pin, binding_id):

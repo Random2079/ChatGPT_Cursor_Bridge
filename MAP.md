@@ -6,7 +6,9 @@
 
 - 🎯 Цель: ChatGPT шлёт новые задания, не дожидаясь конца предыдущих; без второго диспетчера.
 - ✅ На существующем `MultiAgentHub` / `AgentLane`: FIFO на alias, приём в очередь при `busy`, durable `lanes_queue.json` (без `manual_permit` и без авто-рестарта `uncertain`), `max_parallel` по умолчанию 2, mutex одного worktree (`repo_key`), `cancel_task` для очереди, `stop_agent` / STOP, независимые results / gpt_return.
-- 🧪 Offline: `tests/test_multi_agent.py` 29 PASS (parallel, same-repo, restart queue, cancel, failure isolation, STOP). LLM/лимиты моделей не трогали. UI / multi-block / activity stream — не в этом этапе. Bridge не перезапускался.
+- 🐛 Интеграция после `0cf5c3d`: `bridge_gate` звал `process_ready()` с `wait=True` → sync Codex/ask без `max_parallel`; inbox `receive` клинил новые команды на любом `pending`.
+- ✅ Финиш: `bridge_gate` → `process_ready(wait=False)` + drain completions; оба пути claim с `limit_parallel`; NativeStore блокирует только `uncertain`, не `pending`. Интеграционный тест: два долгих Codex + третья в очереди, restore queue + `recover_pending`.
+- 🧪 Offline: multi_agent + handoff mvp (bridge_gate parallel) + gpt_return_extension_integration PASS; известный baseline `…revokes_offer…[rebind]` FAIL. uncertain клинит capture. LLM не жгли. UI не меняли. Bridge не перезапускался.
 - ⬜ Дальше: живая приёмка после штатного restart Bridge; UI параллельности — отдельно.
 
 ### Автовозврат: надёжный отложенный resume после конфликта с вводом (этап 1)

@@ -135,6 +135,7 @@ def test_three_agents_route_independently(hub):
         parsed = parse_addressed_command(task(alias, 'Работа', source))
         assert router.route(parsed, source_id=source)['ok'] is True
     reports = router.process_ready()
+    reports += router.process_ready()
     assert len(reports) == 3
     assert {item['task']['alias'] for item in reports} == {'alpha', 'beta', 'gamma'}
     assert {item.body for item in sends} == {'Работа s1', 'Работа s2', 'Работа s3'}
@@ -195,6 +196,7 @@ def test_results_stored_separately_on_concurrent_finish(hub, tmp_path):
     for alias, source in (('alpha', 'r1'), ('beta', 'r2'), ('gamma', 'r3')):
         ids.append(router.route(parse_addressed_command(task(alias, 'Итог', source)), source_id=source)['task_id'])
     reports = router.process_ready()
+    reports += router.process_ready()
     assert len(reports) == 3
     for alias, task_id, project in zip(('alpha', 'beta', 'gamma'), ids, ('proj-a', 'proj-b', 'proj-c')):
         stored = router.results.get(project, task_id)

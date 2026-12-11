@@ -59,8 +59,9 @@ target: alpha
 
 `bridge_gate.dispatch_once(..., multi_agent=hub)`:
 
-- с `target` → queue + process_ready
+- с `target` → queue + `process_ready(wait=False)` (без sync HOL на Codex/ask)
 - без `target` → прежний `cursor.deliver_auto`
+- inbox `receive` допускает новые `captured` при живых `pending`; клинит только `uncertain`
 
 ## Обратный канал и контекст
 
