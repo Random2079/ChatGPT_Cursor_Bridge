@@ -29,13 +29,21 @@ function limitPeriod(minutes:number|null,period:CodexLimitWindow['period']){
  return minutes+' мин';
 }
 
-function formatCountdown(resetsAt:number,nowMs:number){
- const sec=Math.max(0,Math.floor(resetsAt-nowMs/1000));
- if(sec<=0)return 'сейчас';
- const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;
- if(h>0)return h+' ч '+m+' мин';
- if(m>0)return m+' мин '+s+' с';
- return s+' с';
+function pad2(n:number){return String(n).padStart(2,'0');}
+
+function sameLocalDay(a:Date,b:Date){
+ return a.getFullYear()===b.getFullYear()&&a.getMonth()===b.getMonth()&&a.getDate()===b.getDate();
+}
+
+function formatResetAt(resetsAt:number,durationMinutes:number|null,nowMs:number){
+ const reset=new Date(resetsAt*1000);
+ const now=new Date(nowMs);
+ const clock=`${pad2(reset.getHours())}:${pad2(reset.getMinutes())}`;
+ const day=`${pad2(reset.getDate())}.${pad2(reset.getMonth()+1)}`;
+ const weekly=durationMinutes!=null&&durationMinutes>=1440;
+ if(weekly)return `Сброс ${day} в ${clock}`;
+ if(sameLocalDay(reset,now))return `Сброс ${clock}`;
+ return `Сброс ${day} ${clock}`;
 }
 
 function formatUpdatedAt(updatedAt:number|null|undefined,nowMs:number){
@@ -87,7 +95,7 @@ function CodexLimits({view,pending,onRefresh}:{
      <div><b>{period}</b><span>{remaining===null?'Неизвестно':remaining.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%'}</span></div>
      {remaining!==null&&<meter min={0} max={100} value={remaining} aria-label={period+' · осталось'}/>}
      <small>{reset
-      ?<time dateTime={reset.toISOString()}>Сброс через {formatCountdown(window.resets_at!,nowMs)}</time>
+      ?<time dateTime={reset.toISOString()}>{formatResetAt(window.resets_at!,window.duration_minutes,nowMs)}</time>
       :'Сброс неизвестен'}</small>
     </div>;
    })}
