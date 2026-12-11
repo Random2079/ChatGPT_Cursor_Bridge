@@ -96,6 +96,26 @@ def inbox_location(config_path):
     return Path(inbox).resolve(), current.get('pin')
 
 
+def live_executor_tasks(config_path):
+    """Read evidence of executor processes that may have survived their Bridge owner."""
+    from bridge.send_journal.store import _pid_alive
+
+    try:
+        path, _ = inbox_location(config_path)
+    except ValueError:
+        return set()
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1) as db:
+        rows = db.execute("SELECT result FROM events WHERE state IN ('pending','uncertain')").fetchall()
+    live = set()
+    for (result,) in rows:
+        meta = event_result(result)
+        task_id = meta.get('route_task_id')
+        pids = (meta.get('executor_pid'), meta.get('unconfirmed_pid'))
+        if isinstance(task_id, str) and task_id and any(type(pid) is int and pid > 0 and _pid_alive(pid) for pid in pids):
+            live.add(task_id)
+    return live
+
+
 def _details(row):
     try:
         data = json.loads(row['result'] or '{}')

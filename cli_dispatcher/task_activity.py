@@ -153,20 +153,27 @@ def activity_from_acp_update(update: dict[str, Any]) -> dict[str, str] | None:
     return dict(kind='command', summary=f'{prefix} {title or "tool"}'.strip(), detail=detail)
 
 
-def _activity_view(row: dict) -> dict:
+def _activity_view(row: dict) -> dict | None:
     """Keep the original display fields as a read projection of structured rows."""
     protocol = row.get('protocol')
     if not protocol:
         return dict(row)
-    kind = row['type']
+    kind = row.get('type')
+    if not isinstance(kind, str) or not kind:
+        return None
+    if kind == 'plan':
+        steps = row.get('steps')
+        return dict(row, kind='plan', summary='План', detail='',
+                    steps=steps if isinstance(steps, list) else [])
+    if kind in ('message', 'reasoning_summary', 'error'):
+        text = row.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return None
+        labels = {'message': 'Сообщение агента', 'reasoning_summary': 'Сводка агента', 'error': 'Ошибка'}
+        return dict(row, kind=kind, summary=labels[kind], detail=text)
     title = row.get('title', '')
     path = ', '.join(row.get('paths', []))
     command = row.get('command', '')
-    if kind == 'plan':
-        return dict(row, kind='plan', summary='План', detail='')
-    if kind in ('message', 'reasoning_summary', 'error'):
-        labels = {'message': 'Сообщение агента', 'reasoning_summary': 'Сводка агента', 'error': 'Ошибка'}
-        return dict(row, kind=kind, summary=labels[kind], detail=row['text'])
     if protocol == 'cursor_acp':
         fields = activity_from_acp_update(dict(
             sessionUpdate='tool_call_update', title=title, kind=row.get('kind'),
@@ -252,18 +259,36 @@ class TaskActivityStore:
             self._order.remove(task_id)
         self._order.append(task_id)
         self._meta[task_id] = dict(alias=alias, updated_at_ms=int(time.time() * 1000))
+        self._trim_tasks(protect={task_id})
+
+    def _trim_tasks(self, *, protect: set[str]) -> None:
         while len(self._order) > self.max_tasks:
-            old = next((candidate for candidate in self._order if candidate != task_id
+            old = next((candidate for candidate in self._order if candidate not in protect
                         and not any(row.get('state') in _ACTIVE_STATES for row in self._load_task(candidate))), None)
             if old is None:
+                break
+            try:
+                self._task_path(old).unlink(missing_ok=True)
+            except OSError:
                 break
             self._order.remove(old)
             self._meta.pop(old, None)
             self._cache.pop(old, None)
-            try:
-                self._task_path(old).unlink(missing_ok=True)
-            except OSError:
-                pass
+
+    def recover_interrupted(self, *, live_task_ids: set[str]) -> None:
+        """Recover activity after the owner has acquired the Bridge instance lock."""
+        now = int(time.time() * 1000)
+        with self._lock:
+            for task_id in self._order:
+                if task_id in live_task_ids:
+                    continue
+                rows = self._load_task(task_id)
+                recovered = [dict(row, state='unconfirmed', closed_by='restart', closed_at_ms=now)
+                             if row.get('state') in _ACTIVE_STATES else row for row in rows]
+                if recovered != rows:
+                    self._persist_task(task_id, self._trim_rows(recovered))
+            self._trim_tasks(protect=live_task_ids)
+            self._save_index()
 
     def record(self, *, task_id: str, alias: str, kind: str, summary: str,
                detail: str = '', at_ms: int | None = None, provider: str = '') -> dict | None:
@@ -290,14 +315,17 @@ class TaskActivityStore:
         return event
 
     def _commit(self, task_id: str, alias: str, rows: list[dict]) -> None:
+        self._persist_task(task_id, self._trim_rows(rows))
+        self._touch(task_id, alias)
+        self._save_index()
+
+    def _trim_rows(self, rows: list[dict]) -> list[dict]:
         # Pin in-flight operations, current plans and execution outcomes separately
         # from the rolling history so bursts cannot hide an operation still running.
         recent = [i for i, row in enumerate(rows)
                   if row.get('state') not in _ACTIVE_STATES and row.get('type') not in ('plan', 'execution')]
         drop = set(recent[:-self.max_events_per_task])
-        self._persist_task(task_id, [row for i, row in enumerate(rows) if i not in drop])
-        self._touch(task_id, alias)
-        self._save_index()
+        return [row for i, row in enumerate(rows) if i not in drop]
 
     def _safe_fields(self, value):
         if isinstance(value, dict):
@@ -333,9 +361,12 @@ class TaskActivityStore:
                 if all(previous.get(key) == value for key, value in fields.items()):
                     return None
                 updated = dict(previous, **fields)
-                if event['type'] == 'plan' and fields['steps'] != previous['steps']:
-                    revision = dict(at_ms=previous['at_ms'], steps=previous['steps'])
-                    updated['revisions'] = (previous.get('revisions', []) + [revision])[-16:]
+                if event['type'] == 'plan':
+                    previous_steps = previous.get('steps')
+                    steps = fields.get('steps')
+                    if isinstance(previous_steps, list) and isinstance(steps, list) and steps != previous_steps:
+                        revision = dict(at_ms=previous['at_ms'], steps=previous_steps)
+                        updated['revisions'] = (previous.get('revisions', []) + [revision])[-16:]
                 del rows[previous_index]
             else:
                 updated = dict(fields, task_id=task_id, alias=alias, provider=provider, first_at_ms=now)
@@ -410,8 +441,10 @@ class TaskActivityStore:
                     if row.get('type') == 'execution':
                         executions[current] = dict(row)
                         continue
-                    matched = True
                     view = _activity_view(row)
+                    if view is None:
+                        continue
+                    matched = True
                     items.append(view)
                     if row.get('state') in _ACTIVE_STATES:
                         active_operations.append(view)

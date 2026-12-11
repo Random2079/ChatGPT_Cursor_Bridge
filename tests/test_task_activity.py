@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 
 from cli_dispatcher.cli_events import CliEvent, normalize_codex_event
 from cli_dispatcher.multi_agent import MultiAgentHub
@@ -185,6 +187,80 @@ def test_other_tasks_do_not_evict_a_quiet_active_operation(tmp_path):
     assert store.list(task_id='quiet')['active_operations'][0]['operation_id'] == 'tool'
     assert store.list(task_id='old')['items'] == []
     assert store.list(task_id='latest')['items']
+
+
+def test_restart_trims_stale_operations_but_keeps_live_tasks(tmp_path):
+    store = TaskActivityStore(tmp_path, max_tasks=2, max_events_per_task=1)
+    for task in ('old', 'recent', 'live'):
+        for operation in ('first', 'second'):
+            store.record_acp(task, 'Cursor', dict(sessionUpdate='tool_call', toolCallId=operation,
+                                                  title='Shell', status='in_progress'))
+    restored = TaskActivityStore(tmp_path, max_tasks=2, max_events_per_task=1)
+    # A reader reopening the store must not interfere with a live writer.
+    assert len(restored.list(task_id='live')['active_operations']) == 2
+    restored.recover_interrupted(live_task_ids={'live'})
+    assert not restored.list(task_id='old')['items']
+    recent = restored.list(task_id='recent')
+    assert not recent['active_operations']
+    assert [row['state'] for row in recent['items']] == ['unconfirmed']
+    assert not recent['executions']
+    assert len(restored.list(task_id='live')['active_operations']) == 2
+    restored = TaskActivityStore(tmp_path, max_tasks=2, max_events_per_task=1)
+    assert restored.list(task_id='recent')['items'][0]['closed_by'] == 'restart'
+    assert len(list((tmp_path / 'tasks').glob('*.json'))) == 2
+
+
+def test_desktop_startup_keeps_executor_still_alive_in_inbox(tmp_path, monkeypatch):
+    from cli_dispatcher.desktop_service import DesktopService
+
+    state = tmp_path / 'state'
+    store = TaskActivityStore(state / 'multi_agent' / 'activity')
+    for task in ('stale', 'live'):
+        store.record_acp(task, 'Cursor', dict(sessionUpdate='tool_call', toolCallId='tool',
+                                             title='Shell', status='in_progress'))
+    inbox = tmp_path / 'inbox.sqlite3'
+    with sqlite3.connect(inbox) as db:
+        db.execute('CREATE TABLE events(state TEXT, result TEXT)')
+        db.execute('INSERT INTO events VALUES (?, ?)', ('pending', json.dumps(
+            dict(route_task_id='live', executor_pid=os.getpid()))))
+    config = tmp_path / 'extension.json'
+    config.write_text(json.dumps(dict(inbox=str(inbox), pin='chat')), encoding='utf-8')
+    monkeypatch.setattr(DesktopService, '_extension_config', lambda _: config)
+    service = DesktopService(state, [], lambda *_: None, '', is_fixture=True)
+    try:
+        view = service.list_task_activity()
+        assert [row['task_id'] for row in view['active_operations']] == ['live']
+        assert next(row for row in view['items'] if row['task_id'] == 'stale')['state'] == 'unconfirmed'
+    finally:
+        service.close()
+
+
+def test_partial_plan_without_steps_does_not_break_next_update(tmp_path):
+    store = TaskActivityStore(tmp_path)
+    store.record_acp('t', 'Cursor', dict(sessionUpdate='plan', entries=[dict(content='Read', status='pending')]))
+    path = tmp_path / 'tasks' / 't.json'
+    data = json.loads(path.read_text(encoding='utf-8'))
+    del data['items'][0]['steps']
+    path.write_text(json.dumps(data), encoding='utf-8')
+    restored = TaskActivityStore(tmp_path)
+    assert restored.list(task_id='t')['plans'][0]['steps'] == []
+    restored.record_acp('t', 'Cursor', dict(sessionUpdate='plan'))
+    restored.record_acp('t', 'Cursor', dict(sessionUpdate='plan', entries=[dict(content='Write', status='pending')]))
+    assert restored.list(task_id='t')['plans'][0]['steps'] == [dict(text='Write', state='pending')]
+    assert not restored.list(task_id='t')['plans'][0].get('revisions')
+
+
+def test_corrupt_text_rows_do_not_hide_valid_history(tmp_path):
+    store = TaskActivityStore(tmp_path)
+    store.record(task_id='t', alias='Cursor', kind='command', summary='valid older row')
+    path = tmp_path / 'tasks' / 't.json'
+    data = json.loads(path.read_text(encoding='utf-8'))
+    for kind in ('message', 'reasoning_summary', 'error'):
+        data['items'].append(dict(task_id='t', alias='Cursor', type=kind, protocol='cursor_acp', at_ms=2))
+    path.write_text(json.dumps(data), encoding='utf-8')
+    rows = TaskActivityStore(tmp_path).list(task_id='t')['items']
+    assert len(rows) == 1
+    assert rows[0]['summary'] == 'valid older row'
 
 
 def test_codex_structure_keeps_paths_plan_and_public_summary(tmp_path):

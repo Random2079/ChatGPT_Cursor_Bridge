@@ -1381,9 +1381,15 @@ class DesktopService:
         hub = getattr(self, '_multi_agent_hub', None)
         if hub is not None:
             return hub
+        with self.lock:
+            hub = getattr(self, '_multi_agent_hub', None)
+            return hub if hub is not None else self._create_multi_agent()
+
+    def _create_multi_agent(self):
         from cli_dispatcher.automatic_cursor import open_cursor_chat
         from cli_dispatcher.multi_agent import MultiAgentHub
         from cli_dispatcher.codex_executor import CodexAutomaticExecutor
+        from cli_dispatcher.inbox_recovery import live_executor_tasks
         from cli_dispatcher.worker_executor import WorkerAutomaticExecutor
 
         codex = CodexAutomaticExecutor(self.data_dir / 'multi_agent' / 'codex_sessions.json')
@@ -1422,6 +1428,10 @@ class DesktopService:
             open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
             probe_executor=probe_executor,
         )
+        try:
+            hub.activity.recover_interrupted(live_task_ids=live_executor_tasks(self._extension_config()))
+        except (OSError, sqlite3.Error) as exc:
+            self.events.append('', 'activity_recovery', type(exc).__name__)
 
         def _on_lane_done(reports):
             try:
