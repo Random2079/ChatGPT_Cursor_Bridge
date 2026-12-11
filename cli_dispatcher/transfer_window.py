@@ -276,7 +276,8 @@ class TransferWindowHost:
                         row['status']='available' if row.get('availability')=='available' else 'unavailable'
                     agents.append(row)
                 result['multi_agents']=dict(agents=agents,global_stop=activity.get('global_stop', False),
-                                            default_alias=activity.get('default_alias', ''))
+                                            default_alias=activity.get('default_alias', ''),
+                                            max_parallel=activity.get('max_parallel', 2))
             if (result.get('observer_ready') or result.get('gpt_boundary_found')) and time.monotonic()-result.get('_mini_cached_at',0)>5:
                 result.update(gpt_boundary_found=False,observer_ready=False,observation_restored=False,live_available=False)
             result.pop('_mini_cached_at',None)

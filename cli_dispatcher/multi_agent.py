@@ -586,6 +586,7 @@ class AgentLane:
         self.last_error = ''
         self.seen_digests: set[str] = set()
         self.current: QueuedTask | None = None
+        self.started_at_ms: int = 0
 
     def status(self, *, chat_available: bool | None, chat_error: str = '') -> str:
         if self.stop.is_set():
@@ -637,6 +638,7 @@ class AgentLane:
                     return None
             self.busy = True
             self.current = self.queue.pop(index)
+            self.started_at_ms = int(time.time() * 1000)
             return self.current
 
     def cancel_queued(self, task_id: str) -> QueuedTask | None:
@@ -652,6 +654,18 @@ class AgentLane:
                 self.last_error = detail or self.last_error
             self.current = None
             self.busy = False
+            self.started_at_ms = 0
+
+    @staticmethod
+    def _task_title(task: QueuedTask) -> str:
+        source = (task.body or '').strip()
+        for marker in ('<<<CURSOR_TASK>>>', '<<<END_CURSOR_TASK>>>', '<<<BRIDGE_RESULT>>>', '<<<END_BRIDGE_RESULT>>>'):
+            source = source.replace(marker, '')
+        lines = [line.strip() for line in source.splitlines() if line.strip()]
+        while lines and lines[0].lower().startswith('target:'):
+            lines.pop(0)
+        first = lines[0] if lines else ''
+        return (first[:80] or task.task_id or 'Задача')
 
     def request_stop(self):
         self.stop.set()
@@ -1035,15 +1049,28 @@ class MultiAgentHub:
         for lane in lanes:
             with lane.lock:
                 task = lane.current
+                queue = [
+                    dict(
+                        task_id=item.task_id,
+                        title=AgentLane._task_title(item),
+                        received_at_ms=int(item.received_at_ms or 0),
+                        enqueued_at_ms=int((item.enqueued_at or 0) * 1000),
+                    )
+                    for item in lane.queue
+                ]
                 rows.append(dict(
                     **lane.agent.public(), busy=bool(lane.busy),
-                    queue_length=len(lane.queue), stopped=lane.stop.is_set(),
-                    current_title=(task.body[:180] if task else ''),
+                    queue_length=len(lane.queue), queue=queue,
+                    stopped=lane.stop.is_set(),
+                    current_task_id=(task.task_id if task else ''),
+                    current_started_at_ms=int(lane.started_at_ms or 0) if task else 0,
+                    current_title=(AgentLane._task_title(task) if task else ''),
                     **(dict(budget_warning=bool(task and task.budget_warning))
                        if lane.agent.executor == 'codex' else {}),
                 ))
         return dict(agents=rows, global_stop=self.global_stop.is_set(),
-                    default_alias=self.registry.default_alias)
+                    default_alias=self.registry.default_alias,
+                    max_parallel=self.max_parallel)
 
     def set_codex_budget(self, alias, seconds):
         with self._lock:

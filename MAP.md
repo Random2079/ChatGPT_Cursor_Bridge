@@ -2,6 +2,15 @@
 
 Обновлено: **2026-12-11**.
 
+### Этап 4 — UI диспетчера задач Bridge
+
+- 🎯 Цель: страница «Задачи» в TransferMini + шире expanded-пульт; счётчики активных/ожидающих; очередь, отмена, адресный STOP, `max_parallel` (default 2); автообновление `list_task_activity` с coalesce message chunks.
+- ✅ Геометрия: `EXPANDED_SIZE` 760×680 (шире, высота Home без роста). Стиль Astra / dock / no-activate / STOP / Codex limits / автовозврат сохранены.
+- ✅ Snapshot: `current_task_id`, `current_started_at_ms`, `queue[]`, `max_parallel`. API: `cancel_multi_agent_task`, `set_max_parallel`.
+- ✅ UI: home counts + nav «Задачи»; карточки исполнителей; раскрываемая активность; настройка параллелизма на Tasks и в «Автоматизация».
+- 🧪 Offline: `test_task_dispatcher_api` + multi_agent/activity/geometry/prefs 74 PASS; TransferMini + taskActivityView 53 PASS; `npm run build` + CSS isolation. Bridge не перезапускали. Main не трогали.
+- ⬜ Дальше: живая приёмка после штатного restart Bridge (новый UI в WebView2).
+
 ### Этап 3 — внутренняя активность исполнителей
 
 - 🎯 Цель: единый поток событий выполнения задач (Cursor ACP + Codex) для страницы «Задачи», без лишних вызовов модели и без UI в этом слое.
@@ -9,7 +18,7 @@
 - ✅ Источники — уже существующие протоколы: Codex JSONL → `CliEvent` → `record_cli`; ACP `session/update` tool/message → `on_activity` → `record_acp`; CursorCLI ask path тоже через `on_event`.
 - ✅ API: `DesktopService.list_task_activity(alias='', task_id='', limit=50)` + proxy на `DesktopApiHost`. Параллельность / очереди / STOP / автовозврат не менялись.
 - 🧪 Offline: `test_task_activity` 9 PASS; multi_agent + ACP development + cli_events 51 PASS суммарно. UI не трогали. Bridge не перезапускали. Main не трогали.
-- ⬜ Дальше: UI страницы «Задачи» на этом API; живая приёмка после штатного restart Bridge.
+- ✅ Этап 4: UI страницы «Задачи» на этом API — см. блок выше.
 
 ### Этап 2 — очереди и параллельное исполнение
 

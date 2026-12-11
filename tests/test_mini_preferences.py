@@ -30,7 +30,7 @@ def test_expanded_size_is_independent_and_restored_after_restart(tmp_path):
     prefs=tmp_path/'mini.json'
     host=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)
     host.resize_panel(365,610)
-    assert host.set_panel_expanded(True)['size']==[680,680]
+    assert host.set_panel_expanded(True)['size']==[760,680]
     assert host.resize_panel(740,755)['size']==[740,755]
     assert host.set_panel_expanded(False)['size']==[365,610]
     restarted=TransferWindowHost(SimpleNamespace(),Window,preferences=prefs)

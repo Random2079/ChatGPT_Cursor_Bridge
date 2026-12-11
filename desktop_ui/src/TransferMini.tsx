@@ -5,8 +5,9 @@ import {CursorChatPicker} from './CursorChatPicker';
 import {PendingAction} from './PendingAction';
 import {CodexSessionPicker} from './CodexSessionPicker';
 import {folderName,SessionDirectory,testFolder} from './SessionDirectory';
+import {ActivityRow,coalesceActivityMessages,countDispatcherLoad} from './taskActivityView';
 
-type Page='home'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
+type Page='home'|'tasks'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
 type CodexLimitWindow={
  period:'primary'|'secondary';
@@ -333,6 +334,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [expanded,setExpanded]=useState('');
  const [rebindAlias,setRebindAlias]=useState('');
  const [elapsedMs,setElapsedMs]=useState(0);
+ const [nowMs,setNowMs]=useState(()=>Date.now());
+ const [taskActivity,setTaskActivity]=useState<Record<string,ActivityRow[]>>({});
+ const [activityOpen,setActivityOpen]=useState('');
  const [hiddenDoc,setHiddenDoc]=useState(()=>typeof document!=='undefined'&&document.hidden);
  const doing=useRef(false),generation=useRef(0),mounted=useRef(true);
  const activeSince=useRef<number|null>(null);
@@ -391,6 +395,26 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   const id=window.setInterval(tick,1000);
   return()=>window.clearInterval(id);
  },[active,hiddenDoc]);
+ useEffect(()=>{
+  if(page!=='tasks'||hiddenDoc)return;
+  const id=window.setInterval(()=>setNowMs(Date.now()),1000);
+  return()=>window.clearInterval(id);
+ },[page,hiddenDoc]);
+ useEffect(()=>{
+  if(page!=='tasks'||!activityOpen||hiddenDoc)return;
+  let live=true;
+  const agent=(data?.multi_agents?.agents||[]).find((row:any)=>row.alias===activityOpen);
+  const taskId=String(agent?.current_task_id||'');
+  async function pull(){
+   try{
+    const view=await call('list_task_activity',activityOpen,taskId,80);
+    if(live&&mounted.current)setTaskActivity(prev=>({...prev,[activityOpen]:coalesceActivityMessages(view?.items||[])}));
+   }catch{/* activity is best-effort */}
+  }
+  void pull();
+  const id=window.setInterval(pull,1500);
+  return()=>{live=false;window.clearInterval(id);};
+ },[page,activityOpen,hiddenDoc,call,data?.multi_agents?.agents]);
 
  async function act(method:string,...args:any[]){
   if(doing.current)return false;
@@ -406,6 +430,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
  const cursorOptions=cursorChatOptions(data?.automatic_cursor_chats||[],data?.automatic_cursor);
  const agents=data?.multi_agents?.agents||[];
+ const loadCounts=countDispatcherLoad(agents);
+ const maxParallel=Number(data?.multi_agents?.max_parallel||2);
  const codexAgent=agents.find((a:any)=>a.executor==='codex');
  const codexOk=!!codexAgent&&(codexAgent.availability==='available'||codexAgent.status==='available'||codexAgent.busy===true);
  const defaultAlias=String(data?.multi_agents?.default_alias||'');
@@ -529,7 +555,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
  if(!fitsPanel)return <button className={'top-edge-tab edge-'+(data?.mini_side||'top')} aria-label="Развернуть пульт" onClick={()=>void act('collapse_transfer_window',false)}>Bridge</button>;
 
- const innerTitle=page==='history'?'История'
+ const innerTitle=page==='tasks'?'Задачи'
+  :page==='history'?'История'
   :page==='agents'?'Агенты'
   :page==='logs'?'Логи'
   :page==='settings'?'Настройки'
@@ -622,11 +649,82 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     </small>
    </section>
 
-   <nav className="mini-nav" aria-label="Разделы">
+   <section className="mini-load" aria-label="Нагрузка диспетчера">
+    <span>{loadCounts.active} активн.</span>
+    <span>{loadCounts.pending} в очереди</span>
+   </section>
+
+   <nav className="mini-nav mini-nav-4" aria-label="Разделы">
+    <button type="button" disabled={pending} onClick={()=>setPage('tasks')}><span className="mini-nav-ico" aria-hidden>□</span>Задачи</button>
     <button type="button" disabled={pending} onClick={()=>void openHistory('')}><span className="mini-nav-ico" aria-hidden>◷</span>История</button>
     <button type="button" disabled={pending} onClick={()=>setPage('agents')}><span className="mini-nav-ico" aria-hidden>⌘</span>Агенты</button>
     <button type="button" disabled={pending} onClick={()=>void openLogs()}><span className="mini-nav-ico" aria-hidden>&gt;_</span>Логи</button>
    </nav>
+  </div>}
+
+  {page==='tasks'&&<div className="mini-page mini-tasks-page" onPointerDown={stopProp}>
+   <label className="mini-parallel">
+    <span>Параллелизм</span>
+    <select aria-label="Параллелизм" disabled={pending} value={String(maxParallel)}
+     onChange={e=>void act('set_max_parallel',Number(e.target.value))}>
+     {[1,2,3,4].map(n=><option key={n} value={n}>{n}</option>)}
+    </select>
+   </label>
+   <p className="muted">{loadCounts.active} активн. · {loadCounts.pending} в очереди · лимит {maxParallel}</p>
+   {!agents.length&&<p className="mini-empty">Нет исполнителей. Добавьте их в «Агенты».</p>}
+   <ul className="mini-task-cards" aria-label="Исполнители и задачи">
+    {agents.map((agent:any)=>{
+     const started=Number(agent.current_started_at_ms||0);
+     const elapsed=agent.busy&&started>0?formatElapsed(nowMs-started):'';
+     const queue=Array.isArray(agent.queue)?agent.queue:[];
+     const open=activityOpen===agent.alias;
+     const rows=taskActivity[agent.alias]||[];
+     return <li className="mini-card mini-task-card" key={agent.alias}>
+      <div className="mini-card-top">
+       <b>{agent.title||agent.alias}</b>
+       <small className={'mini-dot '+statusClass(agent.status|| (agent.busy?'busy':'available'))}>
+        {agent.busy?'занят':STATUS_LABEL[agent.status]||agent.status||'—'}
+       </small>
+      </div>
+      <div className="mini-kv"><span>Исполнитель</span><b>{agent.executor||'—'}</b></div>
+      <div className="mini-kv"><span>Сейчас</span>
+       <b>{agent.busy?(agent.current_title||'Выполняется'):'—'}</b>
+      </div>
+      {elapsed&&<div className="mini-kv"><span>Время</span><b>{elapsed}</b></div>}
+      <div className="mini-actions">
+       <button type="button" disabled={pending||!(agent.busy||agent.status==='busy')}
+        aria-label={'Остановить '+agent.alias}
+        onClick={()=>void act('stop_multi_agent',agent.alias)}>Остановить {agent.alias}</button>
+      </div>
+      <div className="mini-queue" aria-label={'Очередь '+agent.alias}>
+       <span className="mini-section-label">Очередь</span>
+       {queue.length===0
+        ?<p className="mini-empty">Пусто</p>
+        :queue.map((item:any)=><div className="mini-queue-row" key={item.task_id}>
+         <b className="mini-clamp">{item.title||item.task_id}</b>
+         <button type="button" disabled={pending} aria-label={'Отменить '+String(item.title||item.task_id)}
+          onClick={()=>void act('cancel_multi_agent_task',item.task_id)}>Отменить</button>
+        </div>)}
+      </div>
+      <details className="mini-activity-fold"
+       onToggle={e=>{
+        const next=(e.target as HTMLDetailsElement).open;
+        setActivityOpen(current=>next?agent.alias:(current===agent.alias?'':current));
+       }}>
+       <summary>Активность</summary>
+       {open&&!agent.current_task_id&&!rows.length
+        ?<p className="mini-empty">Нет активного задания</p>
+        :open&&rows.length
+         ?<ul className="mini-activity-list">{rows.map((row,index)=><li key={(row.at_ms||0)+'-'+index+'-'+row.kind}>
+          <small>{row.kind}</small>
+          <b>{row.summary||row.kind}</b>
+          {row.detail&&<p>{row.detail}</p>}
+         </li>)}</ul>
+         :open?<p className="mini-empty">Загрузка…</p>:null}
+      </details>
+     </li>;
+    })}
+   </ul>
   </div>}
 
   {page==='history'&&<div className="mini-page mini-history-page" onPointerDown={stopProp} onClick={stopProp}>
@@ -941,6 +1039,17 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   </div>}
 
   {page==='settings-automation'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
+   <section>
+    <strong>Параллелизм исполнителей</strong>
+    <label className="mini-parallel">
+     <span>Максимум одновременно</span>
+     <select aria-label="Максимальный параллелизм" disabled={pending} value={String(maxParallel)}
+      onChange={e=>void act('set_max_parallel',Number(e.target.value))}>
+      {[1,2,3,4].map(n=><option key={n} value={n}>{n}</option>)}
+     </select>
+    </label>
+    <p className="muted">По умолчанию 2. Несколько lane работают параллельно; один worktree остаётся сериализован.</p>
+   </section>
    <section>
     <strong>Лимит выполнения · CursorCLI и ACP</strong>
     <ExecutionBudget label="Бюджет CursorCLI ACP" value={data?.cursor_acp_budget_s??0}

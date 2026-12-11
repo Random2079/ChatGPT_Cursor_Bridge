@@ -2551,13 +2551,16 @@ class DesktopService:
                 elif agent.get('status') == 'busy':
                     agent['status'] = 'available' if agent.get('availability') == 'available' else 'unavailable'
                 agents.append(agent)
-            view['multi_agents'] = dict(agents=agents, global_stop=activity['global_stop'],
-                                        default_alias=activity['default_alias'])
+            view['multi_agents'] = dict(
+                agents=agents, global_stop=activity['global_stop'],
+                default_alias=activity['default_alias'],
+                max_parallel=activity.get('max_parallel', hub.max_parallel))
             for agent in view['multi_agents']['agents']:
                 if agent.get('executor') == 'codex':
                     agent['session'] = self._codex_auto_executor.session_view(agent['alias'], agent['repo'])
         except Exception as exc:
-            view['multi_agents'] = dict(agents=[], global_stop=False, error=type(exc).__name__)
+            view['multi_agents'] = dict(agents=[], global_stop=False, max_parallel=2,
+                                        error=type(exc).__name__)
         return self._attach_cursor_catalog(view)
 
     def recover_connections(self):
@@ -2870,6 +2873,20 @@ class DesktopService:
             except Exception:
                 pass
         return self.automatic_cursor_view(refresh=False)
+
+    def cancel_multi_agent_task(self, task_id=''):
+        cancelled = self._multi_agent().cancel_task(str(task_id or ''))
+        view = self.automatic_cursor_view(refresh=False)
+        view['cancelled'] = bool(cancelled)
+        view['task_id'] = str(task_id or '')
+        return view
+
+    def set_max_parallel(self, value=2):
+        hub = self._multi_agent()
+        parallel = hub.set_max_parallel(int(value))
+        view = self.automatic_cursor_view(refresh=False)
+        view['max_parallel'] = parallel
+        return view
 
     def multi_agent_handoff(self, project_id):
         return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
@@ -4394,6 +4411,12 @@ class DesktopApi:
 
     def stop_multi_agent(self, alias=''):
         return self._call('stop_multi_agent', alias)
+
+    def cancel_multi_agent_task(self, task_id=''):
+        return self._call('cancel_multi_agent_task', task_id)
+
+    def set_max_parallel(self, value=2):
+        return self._call('set_max_parallel', value)
 
     def send_manual_agent_task(self, alias, text, cursor_mode=None):
         return self._call('send_manual_agent_task', alias, text, cursor_mode)

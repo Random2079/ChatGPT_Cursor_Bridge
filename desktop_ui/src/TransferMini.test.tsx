@@ -868,3 +868,56 @@ test.each([280,338,400])('home at %spx keeps controls without horizontal overflo
  expect(container.querySelector('.mini-matrix')).toBeTruthy();
  expect(root.scrollWidth).toBeLessThanOrEqual(root.clientWidth);
 });
+
+test('home shows active and pending task counts and opens Tasks page',async()=>{
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity')return {items:[
+   {task_id:'t1',alias:'Codex',kind:'message',detail:'Hel',at_ms:1},
+   {task_id:'t1',alias:'Codex',kind:'message',detail:'lo world',at_ms:2},
+   {task_id:'t1',alias:'Codex',kind:'command',summary:'git status',detail:'git status',at_ms:3},
+  ]};
+  if(method==='get_transfer_window_state')return {...state(),multi_agents:{
+   max_parallel:2,
+   agents:[{alias:'Codex',executor:'codex',status:'busy',busy:true,current_title:'Пишет UI',
+    current_task_id:'t1',current_started_at_ms:Date.now()-65000,queue_length:1,
+    queue:[{task_id:'t2',title:'Следующая задача'}]},
+    {alias:'CursorCLI',executor:'cursor_cli',status:'available',busy:false,queue_length:0,queue:[]}],
+  }};
+  return {};
+ });
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText(/1 активн/i)).toBeTruthy();
+ expect(screen.getByText(/1 в очереди/i)).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Задачи'}));
+ await screen.findByText('Задачи',{selector:'.mini-page-heading'});
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_transfer_window_expanded',true));
+ expect(await screen.findByText('Пишет UI')).toBeTruthy();
+ expect(screen.getByText('Следующая задача')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/Остановить Codex/i}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent','Codex'));
+ fireEvent.click(screen.getByRole('button',{name:/Отменить/i}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('cancel_multi_agent_task','t2'));
+ const codexCard=screen.getByText('Пишет UI').closest('li') as HTMLElement;
+ fireEvent.click(within(codexCard).getByText(/Активность/i));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('list_task_activity','Codex','t1',80));
+ expect(await screen.findByText(/Hello world/i)).toBeTruthy();
+ expect(screen.getAllByText(/git status/i).length).toBeGreaterThan(0);
+});
+
+test('Tasks page can change max parallel defaulting from state',async()=>{
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity')return {items:[]};
+  if(method==='set_max_parallel')return {max_parallel:args[0],multi_agents:{max_parallel:args[0],agents:[]}};
+  return method==='get_transfer_window_state'
+   ?{...state(),multi_agents:{max_parallel:2,agents:[{alias:'Codex',executor:'codex',status:'available',busy:false,queue:[]}]}}
+   :{};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Задачи'}));
+ const select=await screen.findByLabelText(/Параллелизм/i);
+ expect((select as HTMLSelectElement).value).toBe('2');
+ fireEvent.change(select,{target:{value:'3'}});
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('set_max_parallel',3));
+});
