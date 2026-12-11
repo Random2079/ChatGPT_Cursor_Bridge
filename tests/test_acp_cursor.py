@@ -81,6 +81,49 @@ def test_stderr_diagnostics_are_bounded_and_do_not_export_raw_text(tmp_path):
     assert "private" not in repr(client.process_exit)
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_load_timeout_preserves_protocol_progress_without_history(tmp_path, monkeypatch, replay):
+    child = """
+import json, sys
+for line in sys.stdin:
+    call = json.loads(line)
+    if call['method'] == 'session/load':
+        if sys.argv[1] == 'True':
+            for session in ('unrelated', call['params']['sessionId']):
+                print(json.dumps({'method': 'session/update', 'params': {
+                    'sessionId': session, 'update': {'sessionUpdate': 'user_message_chunk',
+                                                     'content': {'text': 'private history fixture'}},
+                }}), flush=True)
+    else:
+        print(json.dumps({'id': call['id'], 'result': {
+            'agentCapabilities': {'loadSession': True},
+        }}), flush=True)
+"""
+    monkeypatch.setattr("cli_dispatcher.acp_cursor.ACP_SESSION_SETUP_TIMEOUT_S", 1)
+    client = AcpCursorClient([sys.executable, "-u", "-c", child, str(replay)], tmp_path)
+    try:
+        client.start()
+        with pytest.raises(AcpSessionNotRestored, match="ACP не ответил: session/load"):
+            client.load_session("private-session-id", development=True)
+        assert client.proc.poll() is None
+    finally:
+        client.close()
+
+    setup = client.process_exit["last_setup_rpc"]
+    assert setup["outcome"] == "timeout"
+    stdout = setup["stdout"]
+    assert stdout["frames"] == (2 if replay else 0)
+    assert stdout["history_updates"] == int(replay)
+    assert stdout["server_requests"] == 0
+    if replay:
+        assert 0 <= stdout["first_history_ms"] <= stdout["last_history_ms"] <= setup["elapsed_ms"]
+    else:
+        assert "first_history_ms" not in stdout
+        assert "last_history_ms" not in stdout
+    assert "private" not in repr(client.process_exit)
+    assert client.partial_text() == ""
+
+
 def test_mock_round_trip_rejects_tools_and_file_edits(tmp_path):
     client, state = open_client(tmp_path)
     try:

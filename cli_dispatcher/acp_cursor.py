@@ -182,6 +182,8 @@ class AcpCursorClient:
         self._id = 0
         self._pending: dict[int, Future] = {}
         self._io = threading.Lock()
+        self._load_stdout_lock = threading.Lock()
+        self._load_stdout = None
         self._collecting = False
         self._collect_session: str | None = None
         self._foreign = False
@@ -402,7 +404,18 @@ class AcpCursorClient:
                 active_start = self.active_clock.active_time() if self.active_clock else wall_start
                 self.prompt_trace.update(prompt_id=message_id, budget_s=timeout,
                                          started_at_ms=int(time.time() * 1000))
-            self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
+            if method == 'session/load':
+                with self._load_stdout_lock:
+                    self._load_stdout = (params.get('sessionId'), time.monotonic(), {
+                        'frames': 0, 'history_updates': 0, 'server_requests': 0,
+                    })
+            try:
+                self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
+            except (AcpError, OSError):
+                if method == 'session/load':
+                    with self._load_stdout_lock:
+                        self._load_stdout = None
+                raise
         setup_start = time.monotonic() if method in _SETUP_METHODS else None
         setup_outcome = 'interrupted'
         try:
@@ -439,8 +452,14 @@ class AcpCursorClient:
             raise AcpError(f"ACP не ответил: {method}") from exc
         finally:
             if setup_start is not None:
-                self.last_setup_rpc = dict(method=method, outcome=setup_outcome, timeout_s=timeout,
-                                           elapsed_ms=round((time.monotonic() - setup_start) * 1000))
+                setup = dict(method=method, outcome=setup_outcome, timeout_s=timeout,
+                             elapsed_ms=round((time.monotonic() - setup_start) * 1000))
+                if method == 'session/load':
+                    with self._load_stdout_lock:
+                        _, started, counts = self._load_stdout
+                        setup.update(stdout=counts, elapsed_ms=round((time.monotonic() - started) * 1000))
+                        self._load_stdout = None
+                self.last_setup_rpc = setup
             if method == 'session/prompt':
                 wall_ms = round((time.monotonic() - wall_start) * 1000)
                 active_now = self.active_clock.active_time() if self.active_clock else time.monotonic()
@@ -566,6 +585,8 @@ class AcpCursorClient:
         if not isinstance(message, dict):
             return
         method = message.get("method")
+        if self._load_stdout is not None:
+            self._record_load_stdout(message, method)
         if message.get("id") is not None and method:
             self._on_server_request(message)
             return
@@ -602,6 +623,25 @@ class AcpCursorClient:
                     self.chunks.append(str(text))
                     self._message_buf.append(str(text))
                     self._flush_activity_message(force=False)
+
+    def _record_load_stdout(self, message: dict, method) -> None:
+        # Cursor sends replay notifications before the session/load reply.
+        with self._load_stdout_lock:
+            if self._load_stdout is None:
+                return
+            session_id, started, counts = self._load_stdout
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            counts['frames'] += 1
+            counts.setdefault('first_frame_ms', elapsed_ms)
+            counts['last_frame_ms'] = elapsed_ms
+            if method and message.get('id') is not None:
+                counts['server_requests'] += 1
+            elif method == 'session/update':
+                params = message.get('params')
+                if session_id and isinstance(params, dict) and params.get('sessionId') == session_id:
+                    counts['history_updates'] += 1
+                    counts.setdefault('first_history_ms', elapsed_ms)
+                    counts['last_history_ms'] = elapsed_ms
 
     def _on_server_request(self, message: dict) -> None:
         method = message.get("method")
