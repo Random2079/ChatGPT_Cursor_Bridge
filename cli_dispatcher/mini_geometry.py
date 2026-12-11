@@ -5,14 +5,14 @@ Shared DIP sizes for the compact Home and expanded secondary pages.
 from __future__ import annotations
 
 MIN_WIDTH = 280
-BASE_WIDTH = 338
-MAX_WIDTH = 400
+BASE_WIDTH = 450
+MAX_WIDTH = 520
 MIN_HEIGHT = 320
 BASE_HEIGHT = 680
 MAX_HEIGHT = 900
 DEFAULT_SIZE = (BASE_WIDTH, BASE_HEIGHT)
 # Secondary pages (Tasks etc.) grow sideways; Home height stays the baseline.
-EXPANDED_SIZE = (760, BASE_HEIGHT)
+EXPANDED_SIZE = (860, BASE_HEIGHT)
 EXPANDED_MIN_WIDTH = 480
 EXPANDED_MAX_WIDTH = 1200
 EXPANDED_MAX_HEIGHT = 1200

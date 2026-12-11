@@ -1,5 +1,11 @@
 import {describe,expect,test} from 'vitest';
-import {coalesceActivityMessages,countDispatcherLoad} from './taskActivityView';
+import {
+ ACTIVITY_KIND_LABEL,
+ coalesceActivityMessages,
+ countDispatcherLoad,
+ partitionTaskAgents,
+ renderSafeMarkdown,
+} from './taskActivityView';
 
 describe('coalesceActivityMessages',()=>{
  test('merges consecutive message chunks for the same task',()=>{
@@ -30,4 +36,33 @@ test('countDispatcherLoad uses busy and queue only',()=>{
   {busy:false,queue_length:1},
   {busy:true,queue:[]},
  ])).toEqual({active:2,pending:3});
+});
+
+test('partitionTaskAgents puts busy first and groups idle',()=>{
+ const {active,idle}=partitionTaskAgents([
+  {alias:'Free',busy:false,status:'available'},
+  {alias:'Work',busy:true,status:'busy'},
+  {alias:'Queued',busy:false,status:'queued',queue_length:1},
+  {alias:'AlsoFree',busy:false,status:'available'},
+ ]);
+ expect(active.map(a=>a.alias)).toEqual(['Work','Queued']);
+ expect(idle.map(a=>a.alias)).toEqual(['Free','AlsoFree']);
+});
+
+test('ACTIVITY_KIND_LABEL covers required kinds in Russian',()=>{
+ expect(ACTIVITY_KIND_LABEL.file_read).toMatch(/Чтен/i);
+ expect(ACTIVITY_KIND_LABEL.file_write).toMatch(/запис/i);
+ expect(ACTIVITY_KIND_LABEL.command).toMatch(/Команд/i);
+ expect(ACTIVITY_KIND_LABEL.test).toMatch(/Тест/i);
+ expect(ACTIVITY_KIND_LABEL.message).toMatch(/Сообщен/i);
+ expect(ACTIVITY_KIND_LABEL.error).toMatch(/Ошибк/i);
+});
+
+test('renderSafeMarkdown escapes HTML and keeps basic markup readable',()=>{
+ const html=renderSafeMarkdown('Hi **bold** and `code`\n<script>x</script>');
+ expect(html).toContain('<strong>bold</strong>');
+ expect(html).toContain('<code>code</code>');
+ expect(html).toContain('<br');
+ expect(html).not.toContain('<script>');
+ expect(html).toContain('&lt;script&gt;');
 });

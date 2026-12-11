@@ -8,7 +8,15 @@
 - 📍 Причина: allowlist `_DEFER_BEFORE_SEND` не покрывал переходные preflight-состояния (кнопка Send временно отсутствует и др.) → sticky `not_attempted` + `spent` без `waitingHint`/`retryIfReady`.
 - ✅ Политика: `held_status_for_uncommitted_failure` — по умолчанию defer для `preflight_*` / временных `insert_*` / `permit_*` до committed Send; sticky denylist только для unsafe (`manual_delivery_unconfirmed`, document/stop). Пользовательский черновик не трогаем; после Send без квитанции auto-retry нет. MutationObserver / input по-прежнему зовут `retryIfReady` после ответа ChatGPT.
 - 🧪 Offline: `test_gpt_return_protocol` + integration (кроме известного `[rebind]`) PASS; `test_extension_return.cjs` PASS (missing Send → defer → resume). Bridge не перезапускали. Main не трогали.
-- ⬜ Дальше: живая приёмка после reload расширения; UI-улучшения — отдельный коммит.
+- ✅ Часть 1 закрыта коммитом `e59ec5f`. ⬜ Живая приёмка после reload расширения.
+
+### UI: шире Home + страница «Задачи»
+
+- 🎯 Home +112 DIP (`BASE_WIDTH` 338→450, clamp до 520); высота 680 без роста. `EXPANDED_SIZE` 860×680. Чипы GPT/CLI/Codex в одну строку; home без вертикального скролла на стандартном размере.
+- ✅ «Задачи»: активные исполнители сверху; свободные в свёртке `Свободные · N`; активность без горизонтального скролла; безопасный Markdown (`**` / `` ` `` / переносы, HTML escape); русские ярлыки kinds.
+- 🔒 Astra / dock / no-activate / STOP / лимиты / настройки без изменений контракта.
+- 🧪 Offline: geometry/prefs/dispatcher 36 PASS; TransferMini + taskActivityView 57 PASS; `npm run build` + CSS isolation PASS. Bridge не перезапускали. Main не трогали.
+- ⬜ Дальше: живая приёмка после штатного restart Bridge (новый UI в WebView2).
 
 ### CursorCLI ACP — периодический таймаут `session/load`
 
@@ -21,7 +29,7 @@
 ### Этап 4 — UI диспетчера задач Bridge
 
 - 🎯 Цель: страница «Задачи» в TransferMini + шире expanded-пульт; счётчики активных/ожидающих; очередь, отмена, адресный STOP, `max_parallel` (default 2); автообновление `list_task_activity` с coalesce message chunks.
-- ✅ Геометрия: `EXPANDED_SIZE` 760×680 (шире, высота Home без роста). Стиль Astra / dock / no-activate / STOP / Codex limits / автовозврат сохранены.
+- ✅ Геометрия: Home `BASE_WIDTH` 450 / `EXPANDED_SIZE` 860×680 (высота Home без роста). Стиль Astra / dock / no-activate / STOP / Codex limits / автовозврат сохранены. См. блок «UI: шире Home + страница Задачи».
 - ✅ Snapshot: `current_task_id`, `current_started_at_ms`, `queue[]`, `max_parallel`. API: `cancel_multi_agent_task`, `set_max_parallel`.
 - ✅ UI: home counts + nav «Задачи»; карточки исполнителей; раскрываемая активность; настройка параллелизма на Tasks и в «Автоматизация».
 - 🧪 Offline: `test_task_dispatcher_api` + multi_agent/activity/geometry/prefs 74 PASS; TransferMini + taskActivityView 53 PASS; `npm run build` + CSS isolation. Bridge не перезапускали. Main не трогали.

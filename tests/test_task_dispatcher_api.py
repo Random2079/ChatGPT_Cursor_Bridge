@@ -15,7 +15,9 @@ def task(alias, body, marker):
 
 
 def test_expanded_panel_grows_in_width_not_height():
-    assert EXPANDED_SIZE[0] > 680
+    from cli_dispatcher.mini_geometry import BASE_WIDTH
+    assert BASE_WIDTH == 450
+    assert EXPANDED_SIZE[0] >= BASE_WIDTH + 100
     assert EXPANDED_SIZE[1] == BASE_HEIGHT == 680
 
 

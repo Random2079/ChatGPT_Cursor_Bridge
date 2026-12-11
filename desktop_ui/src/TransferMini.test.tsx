@@ -33,7 +33,7 @@ function setView(width:number,height:number){
 
 const state=()=>({state:'watching',transfer_source:'extension',extension:{installed:true,recording:true,pin_match:true,captured:0},
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
- multi_agents:{agents:[]},mini_size:[338,560]});
+ multi_agents:{agents:[]},mini_size:[450,560]});
 
 test('home shows queued return and technical history uses the final return reason',async()=>{
  const rows={items:[{task_id:'reply',status:'answered',detail:'gpt_return_queued',
@@ -824,7 +824,7 @@ test('home CursorCLI chip uses CLI session readiness, not Desktop CDP',async()=>
   }:{};
  });
  render(<TransferMini call={call}/>);
- expect(await screen.findByText('CursorCLI онлайн')).toBeTruthy();
+ expect(await screen.findByText('CLI онлайн')).toBeTruthy();
  expect(screen.getByText('GPT онлайн')).toBeTruthy();
  expect(screen.queryByText(/^Cursor недоступен$/)).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'Настройки'}));
@@ -845,11 +845,11 @@ test('home CursorCLI chip warns when CLI session is missing even if Desktop CDP 
   }:{};
  });
  render(<TransferMini call={call}/>);
- expect(await screen.findByText('CursorCLI нет сессии')).toBeTruthy();
- expect(screen.queryByText('CursorCLI онлайн')).toBeNull();
+ expect(await screen.findByText('CLI нет сессии')).toBeTruthy();
+ expect(screen.queryByText('CLI онлайн')).toBeNull();
 });
 
-test.each([280,338,400])('home at %spx keeps controls without horizontal overflow',async(width)=>{
+test.each([280,450,520])('home at %spx keeps controls without horizontal overflow',async(width)=>{
  setView(width,560);
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
@@ -920,4 +920,27 @@ test('Tasks page can change max parallel defaulting from state',async()=>{
  expect((select as HTMLSelectElement).value).toBe('2');
  fireEvent.change(select,{target:{value:'3'}});
  await waitFor(()=>expect(call).toHaveBeenCalledWith('set_max_parallel',3));
+});
+
+test('Tasks page lists busy agents first and collapses free ones',async()=>{
+ const call=vi.fn(async(method:string)=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity')return {items:[{kind:'command',detail:'**ok** `x`',summary:'run'}]};
+  return method==='get_transfer_window_state'?{...state(),multi_agents:{max_parallel:2,agents:[
+   {alias:'IdleOne',executor:'codex',status:'available',busy:false,queue:[]},
+   {alias:'BusyOne',executor:'codex',status:'busy',busy:true,current_title:'Работает',current_task_id:'t1',queue:[]},
+   {alias:'IdleTwo',executor:'cursor_cli',status:'available',busy:false,queue:[]},
+  ]}}:{};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Задачи'}));
+ const active=await screen.findByLabelText('Активные исполнители');
+ expect(within(active).getByText('BusyOne')).toBeTruthy();
+ expect(within(active).queryByText('IdleOne')).toBeNull();
+ expect(screen.getByText(/Свободные · 2/)).toBeTruthy();
+ fireEvent.click(screen.getByText(/Свободные · 2/));
+ expect(within(screen.getByLabelText('Свободные исполнители')).getByText('IdleOne')).toBeTruthy();
+ fireEvent.click(within(active).getByText(/Активность/i));
+ expect(await screen.findByText('Команда')).toBeTruthy();
+ expect(screen.getByText('ok').tagName).toBe('STRONG');
 });
