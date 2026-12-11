@@ -282,6 +282,41 @@ async function domTests(){
     f.w.close();
   }
 
+  // Text mismatch after insert must defer, keep any non-payload draft, then resume.
+  {
+    let reservations=0, deferredFail=false;
+    f=browser({edit:({source})=>{
+      source().addEventListener('input',event=>{
+        if(!event.data || reservations!==1) return;
+        source().value=payload+'\nuser note';
+      });
+    },request:async (message,send)=>{
+      if(message.kind==='return_prepare' && ++reservations===1)
+        return {ok:true,scope,prepared:true,item_id:offer.item_id,record_insert_time:true};
+      if(message.kind==='return_fail'){
+        assert.equal(message.reason,'preflight_composer_text_mismatch');
+        assert.ok(message.insert_at_ms);
+        deferredFail=true;
+        return {ok:true,recorded:true,deferred:true};
+      }
+      return send(message);
+    }});
+    runner=f.runNew();
+    await runner.run();
+    assert.equal(deferredFail,true);
+    assert.equal(f.clicks,0);
+    assert.equal(f.source().value,payload+'\nuser note');
+    assert.equal(f.calls.some(m=>m.kind==='return_commit'),false);
+    await runner.run();
+    assert.equal(reservations,1);
+    assert.equal(f.source().value,payload+'\nuser note');
+    f.source().value='';
+    await runner.run();
+    assert.equal(f.clicks,1);
+    assert.equal(reservations,2);
+    f.w.close();
+  }
+
   // Foreground reflow adds both the composer height and unrelated trailing layout.
   for(const variant of ['same-last-turn', 'last-turn-moved', 'user-scroll', 'edited']){
     let foreground=false;

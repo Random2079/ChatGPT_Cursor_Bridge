@@ -443,6 +443,9 @@ def test_expired_offer_can_be_replaced_before_any_attempt(rig):
     ('insert_streaming', 'held_streaming', False),
     ('preflight_user_edit_or_composition', 'held_draft', True),
     ('preflight_streaming', 'held_streaming', True),
+    ('preflight_composer_text_mismatch', 'held_draft', True),
+    ('preflight_draft_cleanup_unverified', 'held_draft', True),
+    ('preflight_send_button_disabled', 'held_busy', True),
 ])
 def test_busy_composer_can_release_uncommitted_reservation(rig, reason, held, inserted):
     gpt_return_auth.arm_on()
@@ -461,6 +464,34 @@ def test_busy_composer_can_release_uncommitted_reservation(rig, reason, held, in
     assert native(rig.config, second)['committed']
     assert not native(rig.config, dict(fail, grant=second['grant'])).get('deferred')
     assert state(rig)['status'] == 'sending'
+    assert poll(rig)['offer'] is None
+
+
+def test_uncommitted_preflight_conflict_survives_queue_reopen(rig, tmp_path):
+    gpt_return_auth.arm_on()
+    first = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, first)['prepared']
+    fail = dict(first, kind='return_fail', reason='preflight_composer_text_mismatch', insert_at_ms=100001)
+    assert native(rig.config, fail)['deferred']
+    assert state(rig)['status'] == 'held_draft'
+    restored = GptReturnQueue(rig.queue.root)
+    ready = restored.ready_items()
+    assert len(ready) == 1
+    assert ready[0]['item_id'] == first['item_id']
+    assert ready[0]['status'] == 'held_draft'
+    assert ready[0].get('extension_insert') in (None, {})
+    assert first['item_id'] not in restored._data.get('sent_digests', [])
+
+
+def test_manual_delivery_unconfirmed_is_not_auto_deferred(rig):
+    gpt_return_auth.arm_on()
+    first = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, first)['prepared']
+    fail = dict(first, kind='return_fail', reason='manual_delivery_unconfirmed', insert_at_ms=100001)
+    reply = native(rig.config, fail)
+    assert reply.get('recorded')
+    assert not reply.get('deferred')
+    assert state(rig)['status'] == 'not_attempted'
     assert poll(rig)['offer'] is None
 
 
@@ -489,9 +520,12 @@ def test_reserved_insert_failure_is_retained_and_never_reoffered(rig):
     assert poll(rig)['offer'] is None
     assert state(rig)['detail'] == 'insert_outcome_unreported'
     assert not prepare(rig, commit)['ok']
-    failure = dict(commit, kind='return_fail', reason='preflight_send_button_disabled', insert_at_ms=100001)
+    # Sticky pre-Send failure (not in _DEFER_BEFORE_SEND): keep reservation facts, never reoffer.
+    failure = dict(commit, kind='return_fail', reason='preflight_editor_model_unavailable', insert_at_ms=100001)
     assert not native(rig.config, dict(failure, grant='b'*64))['ok']
-    assert native(rig.config, failure)['recorded']
+    reply = native(rig.config, failure)
+    assert reply['recorded']
+    assert not reply.get('deferred')
     assert not native(rig.config, commit)['ok']
     gpt_return_auth.stop()
     rig.queue.cancel_all()

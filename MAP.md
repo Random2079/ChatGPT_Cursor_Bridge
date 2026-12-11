@@ -2,6 +2,14 @@
 
 Обновлено: **2026-12-11**.
 
+### Автовозврат: надёжный отложенный resume после конфликта с вводом (этап 1)
+
+- 🐛 Симптом (подтверждён владельцем): при конфликте с пользовательским вводом расширение снимает собственный черновик, но результат потом не возвращается.
+- 📍 Причина: часть preflight-отказов до Send (`preflight_composer_text_mismatch`, `preflight_draft_cleanup_unverified`, `preflight_send_button_disabled`) писалась как `not_attempted` без `deferred` → запись выпадала из ready/`held_*`, локальный `spent` блокировал повтор; после cleanup не вызывался `retryIfReady`.
+- ✅ Фикс: эти причины входят в `_DEFER_BEFORE_SEND` → `held_draft` / `held_busy`, резерв вставки снимается, очередь и digest переживают reopen; расширение после deferred fail снова ставит `waitingHint` и в `finally` зовёт `retryIfReady` когда composer свободен. Пользовательский черновик cleanup не трогает (только точное совпадение payload). `manual_delivery_unconfirmed` и committed Send по-прежнему без auto-defer. STOP / disarm / binding без изменений.
+- 🧪 Offline: `test_gpt_return_protocol` + `test_gpt_return_extension_integration` (кроме известного `…revokes_offer…[rebind]` на baseline) PASS; `test_extension_return.cjs` PASS (mismatch → keep draft → resume). Очереди исполнения и UI не менялись. Bridge не перезапускался.
+- ⬜ Дальше: живая приёмка после штатного перезапуска Bridge + reload расширения; очереди исполнения / UI — отдельные этапы.
+
 ### CursorCLI ACP — сроки подготовки сессии и диагностика
 
 - В историях заданий зафиксирован таймаут `session/load` и `session/new` при общем сроке ожидания 10 с. На установленном CursorCLI `2026.11.22-e9042b2` реальный `session/new` с окружением Bridge и обычным профилем ответил за 17,11 с. Ручной и скрытый запуск используют тот же Node и entrypoint. При успешных RPC процесс оставался жив, а `exit_code=1` наблюдался после его закрытия самим Bridge.

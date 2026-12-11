@@ -33,9 +33,12 @@ _DEFER_BEFORE_INSERT = {
 # A committed Send attempt cannot be deferred, regardless of the reported reason.
 _DEFER_BEFORE_SEND = {
     'preflight_user_edit_or_composition': 'held_draft',
+    'preflight_composer_text_mismatch': 'held_draft',
+    'preflight_draft_cleanup_unverified': 'held_draft',
     'preflight_streaming': 'held_streaming',
     'preflight_latest_assistant_not_complete': 'held_streaming',
     'preflight_composer_blocker': 'held_busy',
+    'preflight_send_button_disabled': 'held_busy',
 }
 _CURSOR_OPEN = '<<<CURSOR_TASK>>>'
 _CURSOR_CLOSE = '<<<END_CURSOR_TASK>>>'

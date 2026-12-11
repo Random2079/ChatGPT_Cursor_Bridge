@@ -268,8 +268,10 @@ def test_return_diagnostics_persist_without_draft_text_or_delivery_promotion(rig
         events = {'composer_mismatch': dict(clean, actual_text='private text', turn_id='wrong_stage')}
         expected = {'composer_mismatch': clean}
         result = request(rig.config, dict(commit, kind='return_fail',
-            reason='preflight_composer_text_mismatch', diagnostics={'events': events}))
-        status = 'not_attempted'
+            reason='preflight_composer_text_mismatch', insert_at_ms=now,
+            diagnostics={'events': events}))
+        assert result.get('deferred') is True
+        status = 'held_draft'
     else:
         assert request(rig.config, commit)['committed']
         earlier = dict(at_ms=now, reason='no_new_user_turn', editor_state='expected_text')
@@ -292,7 +294,11 @@ def test_return_diagnostics_persist_without_draft_text_or_delivery_promotion(rig
     logs = svc.copy_auto_transfer_diagnostics()['text']
     entry = next(json.loads(line) for line in logs.splitlines() if line.startswith('{"task_id"'))
     assert entry['document_events'] == expected
-    assert request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer'] is None
+    reoffer = request(rig.config, dict(source, kind='return_poll', insert_guard=True))['offer']
+    if stage == 'composer':
+        assert reoffer and reoffer['item_id'] == commit['item_id']
+    else:
+        assert reoffer is None
 
 
 @pytest.mark.parametrize('action', ['stop', 'rebind', 'project_busy'])

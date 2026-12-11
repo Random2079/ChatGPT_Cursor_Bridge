@@ -673,6 +673,7 @@
         const next=pendingHint;
         pendingHint=null;
         if(next && next.item_id!==waitingHint?.item_id) void run(next);
+        else if(waitingHint) retryIfReady();
       }
     }
     const cancel=(reason='controller_cancelled')=>{
