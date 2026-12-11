@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -27,10 +28,29 @@ STATUSES = ('available', 'busy', 'queued', 'unavailable', 'error')
 # Executors that never touch Cursor DOM / CDP send.
 CURSOR_CLI_ALIAS = 'CursorCLI'
 LOCAL_EXECUTORS = frozenset({'codex', 'worker', 'worker_ai', 'cursor_cli'})
+DEFAULT_MAX_PARALLEL = 2
+_MAX_PARALLEL_LIMIT = 32
+_SEEN_DIGEST_CAP = 500
+_QUEUE_TASK_FIELDS = (
+    'task_id', 'project_id', 'chat_id', 'alias', 'body', 'digest', 'source_id',
+    'executor', 'repo', 'enqueued_at', 'cursor_mode', 'acp_session', 'gpt_binding',
+    'model', 'received_at_ms', 'budget_s', 'budget_warning', 'cursor_acp',
+)
 
 
 def sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def repo_key(path: str) -> str:
+    """Stable worktree identity so two aliases cannot mutate the same folder at once."""
+    text = (path or '').strip()
+    if not text:
+        return ''
+    try:
+        return os.path.normcase(str(Path(text).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return os.path.normcase(str(Path(text)))
 
 
 @dataclass(frozen=True)
@@ -593,8 +613,18 @@ class AgentLane:
             if self.stop.is_set():
                 return 'stopped'
             self.seen_digests.add(task.digest)
+            if len(self.seen_digests) > _SEEN_DIGEST_CAP:
+                self.seen_digests = set(list(self.seen_digests)[-_SEEN_DIGEST_CAP:])
             self.queue.append(task)
             return 'queued'
+
+    def peek(self, *, manual_only=False) -> QueuedTask | None:
+        with self.lock:
+            if self.stop.is_set() or self.busy or not self.queue:
+                return None
+            if manual_only:
+                return next((task for task in self.queue if task.manual_permit is not None), None)
+            return self.queue[0]
 
     def take(self, *, manual_only=False) -> QueuedTask | None:
         with self.lock:
@@ -608,6 +638,13 @@ class AgentLane:
             self.busy = True
             self.current = self.queue.pop(index)
             return self.current
+
+    def cancel_queued(self, task_id: str) -> QueuedTask | None:
+        with self.lock:
+            for index, task in enumerate(self.queue):
+                if task.task_id == task_id:
+                    return self.queue.pop(index)
+            return None
 
     def finish(self, ok: bool, detail: str = ''):
         with self.lock:
@@ -645,12 +682,13 @@ class MultiAgentHub:
     """Registry + independent lanes + result/context stores."""
 
     def __init__(self, root: Path, *, list_chats=None, deliver=None, open_chat=None,
-                 probe_executor=None):
+                 probe_executor=None, max_parallel: int | None = None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.registry = AgentRegistry(self.root / 'agents.json')
         self.results = AgentResultStore(self.root / 'results')
         self.contexts = AgentContextStore(self.root / 'contexts')
+        self.queue_path = self.root / 'lanes_queue.json'
         self.list_chats = list_chats
         self.deliver = deliver
         self.open_chat = open_chat
@@ -658,6 +696,7 @@ class MultiAgentHub:
         self._lanes: dict[str, AgentLane] = {}
         self._lock = threading.RLock()
         self.global_stop = threading.Event()
+        self.max_parallel = DEFAULT_MAX_PARALLEL
         # Per-executor probe/cache: Cursor CDP failure must not wipe Codex (and vice versa).
         self._probe_cache: dict[str, dict] = {}
         self._probe_lock = threading.RLock()
@@ -666,6 +705,9 @@ class MultiAgentHub:
         self._worker_reports_lock = threading.Lock()
         for agent in self.registry.list():
             self._lane(self.registry.get(agent['alias']))
+        self._load_queues()
+        if max_parallel is not None:
+            self.set_max_parallel(max_parallel)
 
     def on_completion(self, callback) -> None:
         """Register inbox/result/gpt_return callback for async lane completions."""
@@ -767,6 +809,7 @@ class MultiAgentHub:
         self.global_stop.set()
         with self._lock:
             dropped = [task for lane in self._lanes.values() for task in lane.request_stop()]
+            self._save_queues()
         self._report_stopped_queue(dropped)
 
     def stop_agent(self, alias: str):
@@ -775,7 +818,32 @@ class MultiAgentHub:
             if lane is None:
                 raise KeyError(alias)
             dropped = lane.request_stop()
+            self._save_queues()
         self._report_stopped_queue(dropped)
+
+    def cancel_task(self, task_id: str) -> bool:
+        """Drop one queued task by id. Running turns stay with stop_agent / STOP."""
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        dropped = None
+        with self._lock:
+            for lane in self._lanes.values():
+                dropped = lane.cancel_queued(task_id)
+                if dropped is not None:
+                    self._save_queues()
+                    break
+        if dropped is None:
+            return False
+        self._report_stopped_queue([dropped])
+        return True
+
+    def set_max_parallel(self, value: int) -> int:
+        if type(value) is not int or not 1 <= value <= _MAX_PARALLEL_LIMIT:
+            raise ValueError(f'max_parallel must be 1..{_MAX_PARALLEL_LIMIT}')
+        with self._lock:
+            self.max_parallel = value
+            self._save_queues()
+        return value
 
     def _report_stopped_queue(self, tasks):
         reports = []
@@ -787,6 +855,113 @@ class MultiAgentHub:
             if task.manual_permit is None:
                 reports.append(dict(result='stopped', task=item))
         self._emit_completion(reports)
+
+    def _task_to_dict(self, task: QueuedTask) -> dict | None:
+        # Owner one-shot permits are process-local and must not revive after restart.
+        if task.manual_permit is not None:
+            return None
+        payload = {key: getattr(task, key) for key in _QUEUE_TASK_FIELDS}
+        return payload
+
+    def _task_from_dict(self, raw) -> QueuedTask | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            task = QueuedTask(
+                task_id=str(raw['task_id']),
+                project_id=str(raw.get('project_id') or ''),
+                chat_id=str(raw.get('chat_id') or ''),
+                alias=str(raw['alias']),
+                body=str(raw.get('body') or ''),
+                digest=str(raw['digest']),
+                source_id=str(raw.get('source_id') or ''),
+                executor=str(raw.get('executor') or 'cursor'),
+                repo=str(raw.get('repo') or ''),
+                enqueued_at=float(raw.get('enqueued_at') or time.time()),
+                cursor_mode=str(raw.get('cursor_mode') or 'ask'),
+                acp_session=raw.get('acp_session'),
+                gpt_binding=raw.get('gpt_binding'),
+                model=raw.get('model'),
+                received_at_ms=int(raw.get('received_at_ms') or 0),
+                budget_s=int(raw.get('budget_s') or DEFAULT_BUDGET_S),
+                budget_warning=bool(raw.get('budget_warning')),
+                cursor_acp=bool(raw.get('cursor_acp')),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not task.task_id or not task.alias or not task.digest:
+            return None
+        return task
+
+    def _save_queues(self):
+        lanes = {}
+        for alias, lane in sorted(self._lanes.items()):
+            with lane.lock:
+                queue = []
+                for task in lane.queue:
+                    payload = self._task_to_dict(task)
+                    if payload is not None:
+                        queue.append(payload)
+                lanes[alias] = dict(
+                    seen_digests=list(lane.seen_digests)[-_SEEN_DIGEST_CAP:],
+                    queue=queue,
+                )
+        write_state(self.queue_path, json.dumps(dict(
+            version=1, max_parallel=self.max_parallel, lanes=lanes,
+        ), ensure_ascii=False, indent=2))
+
+    def _load_queues(self):
+        try:
+            data = json.loads(self.queue_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        parallel = data.get('max_parallel', DEFAULT_MAX_PARALLEL)
+        if type(parallel) is int and 1 <= parallel <= _MAX_PARALLEL_LIMIT:
+            self.max_parallel = parallel
+        lanes = data.get('lanes')
+        if not isinstance(lanes, dict):
+            return
+        for alias, raw in lanes.items():
+            if not isinstance(raw, dict):
+                continue
+            lane = self._lanes.get(alias)
+            if lane is None or lane.stop.is_set():
+                continue
+            digests = raw.get('seen_digests')
+            queue_raw = raw.get('queue')
+            with lane.lock:
+                if isinstance(digests, list):
+                    lane.seen_digests = {str(item) for item in digests if isinstance(item, str)}
+                if isinstance(queue_raw, list):
+                    restored = []
+                    for item in queue_raw:
+                        task = self._task_from_dict(item)
+                        if task is None or task.alias != alias:
+                            continue
+                        if any(existing.digest == task.digest for existing in restored):
+                            continue
+                        restored.append(task)
+                        lane.seen_digests.add(task.digest)
+                    lane.queue = restored
+
+    def _active_count(self) -> int:
+        return sum(1 for lane in self._lanes.values() if lane.busy)
+
+    def _may_start(self, lane: AgentLane, task: QueuedTask) -> bool:
+        if self.global_stop.is_set() or lane.stop.is_set():
+            return False
+        key = repo_key(task.repo)
+        if not key:
+            return True
+        for other in self._lanes.values():
+            if other is lane or not other.busy:
+                continue
+            current = other.current
+            if current is not None and repo_key(current.repo) == key:
+                return False
+        return True
 
     def clear_global_stop(self):
         """New owner arm resumes global stop and recreates stopped lanes from the registry."""
@@ -994,6 +1169,7 @@ class MultiAgentHub:
             return dict(ok=False, result='duplicate', reason='duplicate', alias=agent.alias, task_id=task.task_id)
         if outcome == 'stopped':
             return dict(ok=False, result='stopped', reason='agent_stopped', alias=agent.alias)
+        self._save_queues()
         self.contexts.note_task(agent.project_id, task.task_id, parsed.body[:240])
         return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
                     project_id=agent.project_id, chat_id=agent.chat_id, executor=agent.executor)
@@ -1005,37 +1181,64 @@ class MultiAgentHub:
             self._worker_reports.clear()
         return reports
 
+    def _claim_ready_batch(self, *, max_tasks, manual_only, limit_parallel: bool
+                           ) -> list[tuple[AgentLane, QueuedTask]]:
+        batch: list[tuple[AgentLane, QueuedTask]] = []
+        with self._lock:
+            if self.global_stop.is_set():
+                return batch
+            active = self._active_count()
+            for alias in list(self._lanes.keys()):
+                if len(batch) >= max_tasks:
+                    break
+                if limit_parallel and active >= self.max_parallel:
+                    break
+                lane = self._lanes.get(alias)
+                if lane is None or lane.stop.is_set():
+                    continue
+                peeked = lane.peek(manual_only=manual_only)
+                if peeked is None:
+                    continue
+                # Concurrent workers must not share a worktree; sync ask turns run one-by-one.
+                if limit_parallel and not self._may_start(lane, peeked):
+                    continue
+                task = lane.take(manual_only=manual_only)
+                if task is None:
+                    continue
+                batch.append((lane, task))
+                active += 1
+            if batch:
+                self._save_queues()
+        return batch
+
+    def _start_ready_workers(self, *, max_tasks=8, manual_only=False) -> list[threading.Thread]:
+        workers: list[threading.Thread] = []
+        for lane, task in self._claim_ready_batch(
+                max_tasks=max_tasks, manual_only=manual_only, limit_parallel=True):
+            workers.append(self._spawn_lane_worker(lane, task))
+        return workers
+
     def process_ready(self, *, max_tasks=8, wait: bool = True, join_timeout: float | None = None,
                       manual_only=False) -> list[dict]:
-        """Start at most one turn per ready lane.
+        """Start at most one turn per ready lane within max_parallel and worktree locks.
 
         wait=True keeps the historical synchronous API for tasks without owner prompts.
         wait=False starts bounded per-lane workers so a stalled Cursor/CLI turn
         cannot head-of-line-block another executor or the polling loop.
         """
         finished = [] if manual_only else self.drain_completions()
-        workers: list[threading.Thread] = []
-        started = 0
-        with self._lock:
-            aliases = list(self._lanes.keys())
-        for alias in aliases:
-            if started >= max_tasks:
-                break
-            if self.global_stop.is_set():
-                break
-            lane = self._lanes.get(alias)
-            if lane is None or lane.stop.is_set():
-                continue
-            task = lane.take(manual_only=manual_only)
-            if task is None:
-                continue
-            started += 1
-            if wait and task.cursor_mode == 'ask':
-                finished.append(self._run_task(lane, task))
-            else:
-                workers.append(self._spawn_lane_worker(lane, task))
         if wait:
-            return finished
+            workers: list[threading.Thread] = []
+            for lane, task in self._claim_ready_batch(
+                    max_tasks=max_tasks, manual_only=manual_only, limit_parallel=False):
+                if task.cursor_mode == 'ask':
+                    finished.append(self._run_task(lane, task))
+                else:
+                    workers.append(self._spawn_lane_worker(lane, task))
+            if not workers:
+                return finished
+        else:
+            workers = self._start_ready_workers(max_tasks=max_tasks, manual_only=manual_only)
         if join_timeout is not None and workers:
             deadline = time.monotonic() + max(0.0, float(join_timeout))
             for worker in workers:
@@ -1055,6 +1258,11 @@ class MultiAgentHub:
             with self._worker_reports_lock:
                 self._worker_reports.append(report)
             self._emit_completion([report])
+            # Fill free parallel slots without draining completion reports.
+            try:
+                self._start_ready_workers()
+            except Exception:
+                pass
 
         worker = threading.Thread(
             target=run,

@@ -49,9 +49,13 @@ target: alpha
 ## Очереди и доставка
 
 `MultiAgentHub`: независимые `AgentLane` (busy / queue / stop).
-Занятый агент не блокирует process_ready других. Дубликаты по
-`alias+source_id+body` отбрасываются. Перед Send повторно сверяются
-`alias` и `chat_id` с реестром.
+Занятый агент не блокирует process_ready других. Очереди пишутся в
+`multi_agent/lanes_queue.json` и переживают перезапуск Bridge; in-flight
+`uncertain` автоматически не перезапускается. Одновременно не больше
+`max_parallel` (по умолчанию 2) async-задач; один `repo` / worktree —
+не больше одного running lane. `cancel_task` снимает элемент из очереди.
+Дубликаты по `alias+source_id+body` отбрасываются. Перед Send повторно
+сверяются `alias` и `chat_id` с реестром.
 
 `bridge_gate.dispatch_once(..., multi_agent=hub)`:
 

@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-11**.
 
+### Этап 2 — очереди и параллельное исполнение
+
+- 🎯 Цель: ChatGPT шлёт новые задания, не дожидаясь конца предыдущих; без второго диспетчера.
+- ✅ На существующем `MultiAgentHub` / `AgentLane`: FIFO на alias, приём в очередь при `busy`, durable `lanes_queue.json` (без `manual_permit` и без авто-рестарта `uncertain`), `max_parallel` по умолчанию 2, mutex одного worktree (`repo_key`), `cancel_task` для очереди, `stop_agent` / STOP, независимые results / gpt_return.
+- 🧪 Offline: `tests/test_multi_agent.py` 29 PASS (parallel, same-repo, restart queue, cancel, failure isolation, STOP). LLM/лимиты моделей не трогали. UI / multi-block / activity stream — не в этом этапе. Bridge не перезапускался.
+- ⬜ Дальше: живая приёмка после штатного restart Bridge; UI параллельности — отдельно.
+
 ### Автовозврат: надёжный отложенный resume после конфликта с вводом (этап 1)
 
 - 🐛 Симптом (подтверждён владельцем): при конфликте с пользовательским вводом расширение снимает собственный черновик, но результат потом не возвращается.

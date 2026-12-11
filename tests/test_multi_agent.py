@@ -401,3 +401,188 @@ def test_per_agent_stop_and_global_stop_no_redelivery(hub):
     assert router.route(parse_addressed_command(task('beta', 'Again', 's3')), source_id='s3')['result'] == 'stopped'
     assert router.process_ready() == []
     assert [item.alias for item in sends] == ['beta']
+
+
+def test_accepts_new_work_while_executor_busy(tmp_path):
+    hold = threading.Event()
+    finished = []
+    sends = []
+
+    def deliver(item):
+        if item.alias == 'alpha':
+            hold.wait(timeout=2)
+        finished.append(item.source_id)
+        sends.append(item)
+        return 'sent'
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=lambda: [row('chat-a'), row('chat-b')],
+                        deliver=deliver)
+    hub.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'a'), project_id='pa')
+    hub.register(alias='beta', chat_id='chat-b', repo=str(tmp_path / 'b'), project_id='pb')
+    assert hub.route(parse_addressed_command(task('alpha', 'First', '1')), source_id='a1')['ok']
+    hub.process_ready(wait=False)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and not hub._lanes['alpha'].busy:
+        time.sleep(0.02)
+    assert hub._lanes['alpha'].busy
+    assert hub.route(parse_addressed_command(task('alpha', 'Second', '2')), source_id='a2')['ok']
+    assert hub.route(parse_addressed_command(task('beta', 'Other', '3')), source_id='b1')['ok']
+    assert [task.source_id for task in hub._lanes['alpha'].queue] == ['a2']
+    hub.process_ready(wait=False)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'b1' not in finished:
+        time.sleep(0.02)
+    assert 'b1' in finished
+    assert 'a2' not in finished
+    hold.set()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'a2' not in finished:
+        hub.process_ready(wait=False)
+        time.sleep(0.02)
+    assert 'a1' in finished and 'a2' in finished
+
+
+def test_max_parallel_defaults_to_two_across_lanes(tmp_path):
+    started = []
+    release = {alias: threading.Event() for alias in ('alpha', 'beta', 'gamma')}
+
+    def deliver(item):
+        started.append(item.alias)
+        release[item.alias].wait(timeout=2)
+        return 'sent'
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=lambda: [
+        row('chat-a'), row('chat-b'), row('chat-c')], deliver=deliver)
+    assert hub.max_parallel == 2
+    for alias, pin, repo in (
+            ('alpha', 'chat-a', 'a'), ('beta', 'chat-b', 'b'), ('gamma', 'chat-c', 'c')):
+        hub.register(alias=alias, chat_id=pin, repo=str(tmp_path / repo), project_id='p-' + alias)
+        assert hub.route(parse_addressed_command(task(alias, 'Go', alias)), source_id=alias)['ok']
+    hub.process_ready(wait=False)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and len(started) < 2:
+        time.sleep(0.02)
+    assert len(started) == 2
+    assert len(hub._lanes['gamma'].queue) + len(hub._lanes['alpha'].queue) + len(hub._lanes['beta'].queue) >= 1
+    assert sum(1 for lane in hub._lanes.values() if lane.busy) == 2
+    for alias in list(started):
+        release[alias].set()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and len(started) < 3:
+        hub.process_ready(wait=False)
+        time.sleep(0.02)
+    assert set(started) == {'alpha', 'beta', 'gamma'}
+    for event in release.values():
+        event.set()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and any(lane.busy for lane in hub._lanes.values()):
+        time.sleep(0.02)
+
+
+def test_same_workdir_serialized_across_aliases(tmp_path):
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    order = []
+    hold_first = threading.Event()
+
+    def deliver(item):
+        order.append(item.alias + ':start')
+        if item.alias == 'alpha':
+            hold_first.wait(timeout=2)
+        order.append(item.alias + ':done')
+        return 'sent'
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=lambda: [row('chat-a'), row('chat-b')],
+                        deliver=deliver)
+    hub.register(alias='alpha', chat_id='chat-a', repo=str(shared), project_id='pa')
+    hub.register(alias='beta', chat_id='chat-b', repo=str(shared), project_id='pb')
+    assert hub.route(parse_addressed_command(task('alpha', 'A', '1')), source_id='a')['ok']
+    assert hub.route(parse_addressed_command(task('beta', 'B', '2')), source_id='b')['ok']
+    hub.process_ready(wait=False)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'alpha:start' not in order:
+        time.sleep(0.02)
+    assert 'alpha:start' in order
+    assert 'beta:start' not in order
+    assert hub._lanes['beta'].busy is False
+    assert len(hub._lanes['beta'].queue) == 1
+    hold_first.set()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and 'beta:done' not in order:
+        hub.process_ready(wait=False)
+        time.sleep(0.02)
+    assert order.index('alpha:done') < order.index('beta:start')
+
+
+def test_queued_tasks_survive_hub_restart_without_relaunching_uncertain(tmp_path):
+    root = tmp_path / 'multi'
+    first = MultiAgentHub(root, list_chats=lambda: [row('chat-a'), row('chat-b')],
+                          deliver=lambda item: 'sent')
+    first.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'a'), project_id='pa')
+    first.register(alias='beta', chat_id='chat-b', repo=str(tmp_path / 'b'), project_id='pb')
+    queued = first.route(parse_addressed_command(task('alpha', 'Keep', 'k')), source_id='keep')
+    assert queued['ok']
+    # Simulate an in-flight crash: leave a disk result as uncertain and do not requeue it.
+    first.results.store(project_id='pa', chat_id='chat-a', task_id='crash-1', alias='alpha',
+                        status='uncertain', detail='lost mid-flight', request_text='crash')
+    restored = MultiAgentHub(root, list_chats=lambda: [row('chat-a'), row('chat-b')],
+                             deliver=lambda item: 'sent')
+    assert [task.source_id for task in restored._lanes['alpha'].queue] == ['keep']
+    assert restored.results.get('pa', 'crash-1')['status'] == 'uncertain'
+    reports = restored.process_ready()
+    assert [item['task']['task_id'] for item in reports if item.get('task')] == [queued['task_id']]
+    assert restored.results.get('pa', 'crash-1')['status'] == 'uncertain'
+
+
+def test_cancel_queued_task_leaves_other_lanes_running(tmp_path):
+    hold = threading.Event()
+    finished = []
+
+    def deliver(item):
+        if item.alias == 'beta':
+            hold.wait(timeout=2)
+        finished.append(item.alias)
+        return 'sent'
+
+    hub = MultiAgentHub(tmp_path / 'multi', list_chats=lambda: [row('chat-a'), row('chat-b')],
+                        deliver=deliver)
+    hub.register(alias='alpha', chat_id='chat-a', repo=str(tmp_path / 'a'), project_id='pa')
+    hub.register(alias='beta', chat_id='chat-b', repo=str(tmp_path / 'b'), project_id='pb')
+    a1 = hub.route(parse_addressed_command(task('alpha', 'Drop', '1')), source_id='a1')
+    a2 = hub.route(parse_addressed_command(task('alpha', 'Keep', '2')), source_id='a2')
+    assert hub.route(parse_addressed_command(task('beta', 'Run', '3')), source_id='b1')['ok']
+    assert hub.cancel_task(a1['task_id']) is True
+    assert [task.source_id for task in hub._lanes['alpha'].queue] == ['a2']
+    hub.process_ready(wait=False)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and not hub._lanes['beta'].busy:
+        time.sleep(0.02)
+    assert hub._lanes['beta'].busy
+    hold.set()
+    reports = []
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and len(reports) < 2:
+        reports.extend(hub.drain_completions())
+        time.sleep(0.02)
+    aliases = {item['task']['alias'] for item in reports}
+    assert 'alpha' in aliases and 'beta' in aliases
+    assert hub.results.get('pa', a1['task_id'])['status'] == 'stopped'
+    assert a2['task_id'] in {item['task']['task_id'] for item in reports}
+
+
+def test_one_lane_failure_does_not_block_others(hub):
+    router, sends, _ = hub
+
+    def deliver(item):
+        if item.alias == 'alpha':
+            raise RuntimeError('boom')
+        sends.append(item)
+        return 'sent'
+
+    router.deliver = deliver
+    assert router.route(parse_addressed_command(task('alpha', 'Fail', '1')), source_id='a')['ok']
+    assert router.route(parse_addressed_command(task('beta', 'Ok', '2')), source_id='b')['ok']
+    reports = {item['task']['alias']: item for item in router.process_ready()}
+    assert reports['alpha']['result'] == 'error'
+    assert reports['beta']['result'] == 'sent'
+    assert [item.alias for item in sends] == ['beta']
