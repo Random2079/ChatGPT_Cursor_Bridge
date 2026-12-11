@@ -116,7 +116,7 @@ class CodexAutomaticExecutor:
             self._probe = dict(probe)
         return probe
 
-    def run(self, task, *, should_stop, checkpoint=None, save_partial=None) -> dict:
+    def run(self, task, *, should_stop, checkpoint=None, save_partial=None, on_event=None) -> dict:
         from bridge.send_journal.store import _pid_alive
 
         probe = self.probe(task)
@@ -167,8 +167,8 @@ class CodexAutomaticExecutor:
                                 on_partial=save_partial)
             result = provider.send(
                 task.body, session_id=session_id, workspace=Path(task.repo),
-                should_stop=should_stop, on_budget_warning=warn, **recovery,
-                **({'model': model} if model else {}))
+                should_stop=should_stop, on_budget_warning=warn, on_event=on_event,
+                **recovery, **({'model': model} if model else {}))
             pid = getattr(result, 'unconfirmed_pid', None)
             if pid is not None:
                 with self._lock:

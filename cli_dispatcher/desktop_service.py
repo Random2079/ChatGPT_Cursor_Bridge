@@ -1521,10 +1521,18 @@ class DesktopService:
         if should_stop():
             return dict(status='stopped')
         provider = CursorCliProvider(workspace, model=model, timeout=getattr(task, 'budget_s', 0))
+
+        def on_event(ev):
+            try:
+                hub.activity.record_cli(task.task_id, task.alias, ev)
+            except Exception:
+                pass
+
         try:
             with host_send_gate.bound_automatic_cursor_cli(
                     task.body, workspace, task.chat_id, manual_permit=task.manual_permit):
-                result = provider.send(task.body, session_id=task.chat_id, force=False, should_stop=should_stop)
+                result = provider.send(task.body, session_id=task.chat_id, force=False,
+                                       should_stop=should_stop, on_event=on_event)
         except host_send_gate.HostSendDenied:
             return dict(status='stopped' if should_stop() else 'disarmed')
         selected_model = getattr(result, 'model', None) or ''
@@ -1595,9 +1603,16 @@ class DesktopService:
                     return None
                 return True
 
+            def on_activity(update):
+                try:
+                    self._multi_agent().activity.record_acp(
+                        task.task_id, task.alias, update, provider='CursorACP')
+                except Exception:
+                    pass
+
             client = AcpCursorClient(command, workspace, action_guard=action_guard, active_clock=active_clock,
                 stop_check=lambda: done.is_set() or should_stop(),
-                 permission_handler=authorize_tool)
+                 permission_handler=authorize_tool, on_activity=on_activity)
         except AcpError as exc:
             return dict(status='unavailable', detail=str(exc))
         prompted = False
@@ -1640,6 +1655,12 @@ class DesktopService:
                 return report('stopped')
             gap = protocol_gap(result, read_only=False)
             if gap:
+                try:
+                    self._multi_agent().activity.record(
+                        task_id=task.task_id, alias=task.alias, kind='error',
+                        summary='protocol gap', detail=str(gap), provider='CursorACP')
+                except Exception:
+                    pass
                 return report('uncertain', detail=gap)
             return report('sent', text=result['text'])
         except host_send_gate.HostSendDenied:
@@ -1647,10 +1668,22 @@ class DesktopService:
         except AcpBudgetExhausted as exc:
             if should_stop():
                 return report('stopped')
+            try:
+                self._multi_agent().activity.record(
+                    task_id=task.task_id, alias=task.alias, kind='error',
+                    summary='budget exhausted', detail=str(exc), provider='CursorACP')
+            except Exception:
+                pass
             return report('budget_exhausted', detail=str(exc), text=client.partial_text())
         except (AcpError, OSError, ValueError) as exc:
             if should_stop():
                 return report('stopped')
+            try:
+                self._multi_agent().activity.record(
+                    task_id=task.task_id, alias=task.alias, kind='error',
+                    summary='acp error', detail=str(exc), provider='CursorACP')
+            except Exception:
+                pass
             return report('uncertain' if prompted else 'unavailable', detail=str(exc),
                           text=client.partial_text() if prompted else '')
         finally:
@@ -1726,8 +1759,14 @@ class DesktopService:
                                   text=text, request_text=task.body)
 
             checkpoints.update(checkpoint=checkpoint, save_partial=save_partial)
+        def on_event(ev):
+            try:
+                hub.activity.record_cli(task.task_id, task.alias, ev)
+            except Exception:
+                pass
+
         try:
-            return executor.run(task, should_stop=should_stop, **checkpoints)
+            return executor.run(task, should_stop=should_stop, on_event=on_event, **checkpoints)
         finally:
             self.refresh_codex_rate_limits()
 
@@ -2876,6 +2915,12 @@ class DesktopService:
             close_uncertain(self._extension_config(), self.data_dir/'delivery_seen.json',
                             event_id, response_id, verify_inactive=verify_inactive)
         return {}
+
+    def list_task_activity(self, alias='', task_id='', limit=50):
+        """Tasks-page API: per-executor activity stream (no UI side effects)."""
+        view = self._multi_agent().activity.list(
+            alias=str(alias or ''), task_id=str(task_id or ''), limit=int(limit or 50))
+        return view
 
     def list_multi_agent_history(self, alias='', limit=30):
         from cli_dispatcher.inbox_recovery import recovery_history
@@ -4367,6 +4412,9 @@ class DesktopApi:
 
     def close_uncertain_inbox_event(self, event_id, response_id):
         return self._call('close_uncertain_inbox_event', event_id, response_id)
+
+    def list_task_activity(self, alias='', task_id='', limit=50):
+        return self._call('list_task_activity', alias, task_id, limit)
 
     def list_multi_agent_history(self, alias='', limit=30):
         return self._call('list_multi_agent_history', alias, limit)

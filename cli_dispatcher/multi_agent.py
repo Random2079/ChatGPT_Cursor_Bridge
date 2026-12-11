@@ -688,6 +688,8 @@ class MultiAgentHub:
         self.registry = AgentRegistry(self.root / 'agents.json')
         self.results = AgentResultStore(self.root / 'results')
         self.contexts = AgentContextStore(self.root / 'contexts')
+        from cli_dispatcher.task_activity import TaskActivityStore
+        self.activity = TaskActivityStore(self.root / 'activity')
         self.queue_path = self.root / 'lanes_queue.json'
         self.list_chats = list_chats
         self.deliver = deliver

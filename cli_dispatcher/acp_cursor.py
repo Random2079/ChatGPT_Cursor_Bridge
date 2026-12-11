@@ -152,7 +152,8 @@ class AcpCursorClient:
     resume_verified = False
 
     def __init__(self, command: list[str], cwd: Path, *, session_path: Path | None = None,
-                 permission_handler=None, stop_check=None, action_guard=None, active_clock=None):
+                 permission_handler=None, stop_check=None, action_guard=None, active_clock=None,
+                 on_activity=None):
         names = {Path(part).name.lower() for part in list(command)[:2]}
         if names & _TERMINALS:
             raise AcpError("ACP не запускается через окно терминала")
@@ -163,6 +164,7 @@ class AcpCursorClient:
         self.stop_check = stop_check
         self.action_guard = action_guard
         self.active_clock = active_clock
+        self.on_activity = on_activity
         self.prompt_trace = {}
         self.process_exit = {}
         self.last_setup_rpc = {}
@@ -185,6 +187,8 @@ class AcpCursorClient:
         self._foreign = False
         self._missing_session = False
         self._actions: list[str] = []
+        self._message_buf: list[str] = []
+        self._message_flush_at = 0.0
         self._reader: threading.Thread | None = None
         self._stderr: threading.Thread | None = None
 
@@ -315,6 +319,8 @@ class AcpCursorClient:
         self.permission_decisions = []
         self._actions = []
         self._tool_details.clear()
+        self._message_buf = []
+        self._message_flush_at = 0.0
         self._foreign = False
         self._missing_session = False
         self._collect_session = self.session_id
@@ -343,6 +349,7 @@ class AcpCursorClient:
                 raise AcpError("Остановлено до завершения ответа ACP")
             worker.join(0.05)
         self._collecting = False
+        self._flush_activity_message(force=True)
         if "error" in box:
             raise box["error"]
         result = box.get("result") or {}
@@ -528,6 +535,29 @@ class AcpCursorClient:
         except (OSError, ValueError):
             return
 
+    def _emit_activity(self, update: dict) -> None:
+        if not callable(self.on_activity):
+            return
+        try:
+            self.on_activity(update)
+        except Exception:
+            pass
+
+    def _flush_activity_message(self, *, force: bool) -> None:
+        if not self._message_buf:
+            return
+        now = time.monotonic()
+        text = ''.join(self._message_buf)
+        if not force and len(text) < 160 and (now - self._message_flush_at) < 1.0:
+            return
+        self._message_buf = []
+        self._message_flush_at = now
+        if text.strip():
+            self._emit_activity({
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'text': text},
+            })
+
     def _on_line(self, line: str) -> None:
         try:
             message = json.loads(line)
@@ -563,11 +593,15 @@ class AcpCursorClient:
                 tool_id = update.get('toolCallId')
                 if self.permission_handler and isinstance(tool_id, str):
                     self._tool_details[tool_id] = {**self._tool_details.get(tool_id, {}), **update}
+                self._flush_activity_message(force=True)
+                self._emit_activity(update)
                 return
             if kind == "agent_message_chunk":
                 text = (update.get("content") or {}).get("text") or ""
                 if text:
                     self.chunks.append(str(text))
+                    self._message_buf.append(str(text))
+                    self._flush_activity_message(force=False)
 
     def _on_server_request(self, message: dict) -> None:
         method = message.get("method")

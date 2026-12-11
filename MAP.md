@@ -2,6 +2,15 @@
 
 Обновлено: **2026-12-11**.
 
+### Этап 3 — внутренняя активность исполнителей
+
+- 🎯 Цель: единый поток событий выполнения задач (Cursor ACP + Codex) для страницы «Задачи», без лишних вызовов модели и без UI в этом слое.
+- ✅ `TaskActivityStore` (`multi_agent/activity`): kinds `file_read` / `file_write` / `command` / `test` / `message` / `error`, `task_id` + `at_ms` + alias; cap 200 событий/задачу и 100 задач; redact секретов.
+- ✅ Источники — уже существующие протоколы: Codex JSONL → `CliEvent` → `record_cli`; ACP `session/update` tool/message → `on_activity` → `record_acp`; CursorCLI ask path тоже через `on_event`.
+- ✅ API: `DesktopService.list_task_activity(alias='', task_id='', limit=50)` + proxy на `DesktopApiHost`. Параллельность / очереди / STOP / автовозврат не менялись.
+- 🧪 Offline: `test_task_activity` 9 PASS; multi_agent + ACP development + cli_events 51 PASS суммарно. UI не трогали. Bridge не перезапускали. Main не трогали.
+- ⬜ Дальше: UI страницы «Задачи» на этом API; живая приёмка после штатного restart Bridge.
+
 ### Этап 2 — очереди и параллельное исполнение
 
 - 🎯 Цель: ChatGPT шлёт новые задания, не дожидаясь конца предыдущих; без второго диспетчера.
