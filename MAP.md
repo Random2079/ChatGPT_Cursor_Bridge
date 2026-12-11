@@ -2,6 +2,14 @@
 
 Обновлено: **2026-12-11**.
 
+### Автовозврат: структурный defer переходных состояний до Send
+
+- 🐛 Подтверждено: task `d1ee8c9d` → `completed` / `not_attempted` / `preflight_send_button_missing`. Пользователь писал одновременно с завершением; расширение вставило результат, сняло свой черновик и не возобновило доставку.
+- 📍 Причина: allowlist `_DEFER_BEFORE_SEND` не покрывал переходные preflight-состояния (кнопка Send временно отсутствует и др.) → sticky `not_attempted` + `spent` без `waitingHint`/`retryIfReady`.
+- ✅ Политика: `held_status_for_uncommitted_failure` — по умолчанию defer для `preflight_*` / временных `insert_*` / `permit_*` до committed Send; sticky denylist только для unsafe (`manual_delivery_unconfirmed`, document/stop). Пользовательский черновик не трогаем; после Send без квитанции auto-retry нет. MutationObserver / input по-прежнему зовут `retryIfReady` после ответа ChatGPT.
+- 🧪 Offline: `test_gpt_return_protocol` + integration (кроме известного `[rebind]`) PASS; `test_extension_return.cjs` PASS (missing Send → defer → resume). Bridge не перезапускали. Main не трогали.
+- ⬜ Дальше: живая приёмка после reload расширения; UI-улучшения — отдельный коммит.
+
 ### CursorCLI ACP — периодический таймаут `session/load`
 
 - На базе `3e44ba3` изучены истории BridgeCursor `a1c27e1d` и SubRipper `b1343906`. Оба RPC истекли через 45 с, stderr пуст, `session/prompt` отсутствует, процессы завершил Bridge. Успешная загрузка той же сессии BridgeCursor `dc114b71` заняла 6,047 с.

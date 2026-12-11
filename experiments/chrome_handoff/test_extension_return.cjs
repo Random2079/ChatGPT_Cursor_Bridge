@@ -639,6 +639,43 @@ async function domTests(){
   assert.equal(f.source().value,'');
   f.w.close();
 
+  // Missing Send control after insert must defer, clear our draft, then resume.
+  {
+    let reservations=0, deferredFail=false, hideSend=false;
+    f=browser({edit:({source,d})=>{
+      source().addEventListener('input',event=>{
+        if(!event.data || reservations!==1 || !hideSend) return;
+        const button=d.querySelector('[data-testid="send-button"]');
+        if(button) button.removeAttribute('data-testid');
+      });
+    },request:async (message,send)=>{
+      if(message.kind==='return_prepare' && ++reservations===1){
+        hideSend=true;
+        return {ok:true,scope,prepared:true,item_id:offer.item_id,record_insert_time:true};
+      }
+      if(message.kind==='return_fail'){
+        assert.equal(message.reason,'preflight_send_button_missing');
+        deferredFail=true;
+        return {ok:true,recorded:true,deferred:true};
+      }
+      return send(message);
+    }});
+    runner=f.runNew();
+    await runner.run();
+    assert.equal(deferredFail,true);
+    assert.equal(f.clicks,0);
+    assert.equal(f.source().value,'');
+    assert.equal(f.calls.some(m=>m.kind==='return_commit'),false);
+    assert.equal(reservations,1);
+    hideSend=false;
+    const buried=f.d.querySelector('form button[type="button"]');
+    if(buried && !buried.getAttribute('data-testid')) buried.setAttribute('data-testid','send-button');
+    await runner.run();
+    assert.equal(f.clicks,1);
+    assert.equal(reservations,2);
+    f.w.close();
+  }
+
   f=browser({request:async (msg,send)=>msg.kind==='return_commit'
     ?{ok:false,error:'return_bridge_busy'}:send(msg)});
   await f.runNew().run();

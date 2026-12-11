@@ -446,6 +446,11 @@ def test_expired_offer_can_be_replaced_before_any_attempt(rig):
     ('preflight_composer_text_mismatch', 'held_draft', True),
     ('preflight_draft_cleanup_unverified', 'held_draft', True),
     ('preflight_send_button_disabled', 'held_busy', True),
+    ('preflight_send_button_missing', 'held_busy', True),
+    ('preflight_send_button_ambiguous', 'held_busy', True),
+    ('preflight_editor_model_unavailable', 'held_busy', True),
+    ('preflight_composer_replaced', 'held_busy', True),
+    ('permit_return_bridge_busy', 'held_busy', True),
 ])
 def test_busy_composer_can_release_uncommitted_reservation(rig, reason, held, inserted):
     gpt_return_auth.arm_on()
@@ -520,8 +525,8 @@ def test_reserved_insert_failure_is_retained_and_never_reoffered(rig):
     assert poll(rig)['offer'] is None
     assert state(rig)['detail'] == 'insert_outcome_unreported'
     assert not prepare(rig, commit)['ok']
-    # Sticky pre-Send failure (not in _DEFER_BEFORE_SEND): keep reservation facts, never reoffer.
-    failure = dict(commit, kind='return_fail', reason='preflight_editor_model_unavailable', insert_at_ms=100001)
+    # Sticky uncommitted failure (identity/stop): keep reservation facts, never reoffer.
+    failure = dict(commit, kind='return_fail', reason='preflight_document_or_stop_changed', insert_at_ms=100001)
     assert not native(rig.config, dict(failure, grant='b'*64))['ok']
     reply = native(rig.config, failure)
     assert reply['recorded']
@@ -535,6 +540,14 @@ def test_reserved_insert_failure_is_retained_and_never_reoffered(rig):
                                                      insert=100001, return_fail=100000)
     assert state(rig)['payload'] == rig.item['payload']
     assert GptReturnQueue(rig.queue.root).ready_items() == []
+
+
+def test_held_status_classifies_transitional_preflight_without_allowlist_growth():
+    from cli_dispatcher.gpt_return import held_status_for_uncommitted_failure
+    assert held_status_for_uncommitted_failure('preflight_send_button_missing') == 'held_busy'
+    assert held_status_for_uncommitted_failure('preflight_brand_new_ui_glitch') == 'held_busy'
+    assert held_status_for_uncommitted_failure('manual_delivery_unconfirmed') is None
+    assert held_status_for_uncommitted_failure('preflight_document_or_stop_changed') is None
 
 
 def test_lost_prepare_reply_and_stop_never_release_reserved_result(rig):

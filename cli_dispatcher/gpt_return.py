@@ -29,8 +29,9 @@ _DEFER_BEFORE_INSERT = {
     'insert_composer_blocker': 'held_busy',
     'insert_thread_changed': 'held_busy',
 }
-# The document has left the user's draft intact or verified removal of its own.
-# A committed Send attempt cannot be deferred, regardless of the reported reason.
+# Explicit maps refine held_* for known pre-Send conflicts. New transitional
+# composer/UI reasons are classified by held_status_for_uncommitted_failure —
+# do not grow this table one reason at a time.
 _DEFER_BEFORE_SEND = {
     'preflight_user_edit_or_composition': 'held_draft',
     'preflight_composer_text_mismatch': 'held_draft',
@@ -39,7 +40,65 @@ _DEFER_BEFORE_SEND = {
     'preflight_latest_assistant_not_complete': 'held_streaming',
     'preflight_composer_blocker': 'held_busy',
     'preflight_send_button_disabled': 'held_busy',
+    'preflight_send_button_missing': 'held_busy',
+    'preflight_send_button_ambiguous': 'held_busy',
+    'preflight_editor_model_unavailable': 'held_busy',
+    'preflight_composer_replaced': 'held_busy',
 }
+# Auto-resume is unsafe: possible manual delivery, chat/stop identity loss.
+_STICKY_UNCOMMITTED = frozenset({
+    'manual_delivery_unconfirmed',
+    'insert_document_changed',
+    'preflight_document_or_stop_changed',
+    'insert_controller_stopped',
+    'insert_controller_cancelled',
+    'preflight_controller_stopped',
+    'preflight_controller_cancelled',
+})
+
+
+def held_status_for_uncommitted_failure(reason: str, *, has_insert_timing: bool = True) -> str | None:
+    """Map an uncommitted return failure to held_* for safe resume, else None.
+
+    Policy: before Send is committed, temporary composer/UI unavailability defers.
+    Sticky only when auto-retry would be unsafe (manual candidate, stop/rebind).
+    A committed Send attempt never reaches this helper.
+    """
+    text = str(reason or '')
+    if not text or text in _STICKY_UNCOMMITTED:
+        return None
+    if text in _DEFER_BEFORE_SEND:
+        return _DEFER_BEFORE_SEND[text]
+    if not has_insert_timing and text in _DEFER_BEFORE_INSERT:
+        return _DEFER_BEFORE_INSERT[text]
+    if text.startswith('preflight_'):
+        body = text[len('preflight_'):]
+        if body in ('streaming', 'latest_assistant_not_complete'):
+            return 'held_streaming'
+        if body in (
+                'user_edit_or_composition', 'composer_text_mismatch',
+                'draft_cleanup_unverified', 'draft_or_composition'):
+            return 'held_draft'
+        if body in ('document_or_stop_changed', 'controller_stopped', 'controller_cancelled'):
+            return None
+        return 'held_busy'
+    if text.startswith('insert_'):
+        body = text[len('insert_'):]
+        if body in ('document_changed', 'controller_stopped', 'controller_cancelled'):
+            return None
+        if body in ('streaming', 'latest_assistant_not_complete'):
+            return 'held_streaming'
+        if body in (
+                'trusted_edit_changed', 'composition_active', 'draft_present',
+                'draft_or_composition'):
+            return 'held_draft'
+        return 'held_busy'
+    if text.startswith('permit_'):
+        sticky = ('disarm', 'stop', 'binding', 'pin', 'document', 'cancelled')
+        if any(token in text for token in sticky):
+            return None
+        return 'held_busy'
+    return None
 _CURSOR_OPEN = '<<<CURSOR_TASK>>>'
 _CURSOR_CLOSE = '<<<END_CURSOR_TASK>>>'
 
@@ -421,9 +480,8 @@ class GptReturnQueue:
                         item.get('extension_attempt') or {}).get('receipt'):
                     items[index] = dict(item, detail=reason, updated_at=time.time(),
                                         **self._trace_fields(item, timings, diagnostics))
-                    held = _DEFER_BEFORE_SEND.get(reason)
-                    if 'insert' not in timings:
-                        held = held or _DEFER_BEFORE_INSERT.get(reason)
+                    held = held_status_for_uncommitted_failure(
+                        reason, has_insert_timing='insert' in timings)
                     can_defer = (held and item.get('status') == 'not_attempted'
                                  and item.get('detail') == 'insert_outcome_unreported'
                                  and not item.get('extension_attempt'))
