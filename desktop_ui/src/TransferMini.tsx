@@ -6,8 +6,8 @@ import {PendingAction} from './PendingAction';
 import {CodexSessionPicker} from './CodexSessionPicker';
 import {folderName,SessionDirectory,testFolder} from './SessionDirectory';
 import {
- ActivityRow,activityKindLabel,coalesceActivityMessages,countDispatcherLoad,
- partitionTaskAgents,renderSafeMarkdown,
+ ActivityRow,activityKindLabel,buildHomeLanes,coalesceActivityMessages,countDispatcherLoad,
+ formatElapsedMs,partitionTaskAgents,renderSafeMarkdown,
 } from './taskActivityView';
 
 type Page='home'|'tasks'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
@@ -190,10 +190,7 @@ function formatTime(ts:any){
 }
 
 function formatElapsed(ms:number){
- const s=Math.max(0,Math.floor(ms/1000));
- const m=Math.floor(s/60);
- const r=s%60;
- return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+ return formatElapsedMs(ms);
 }
 
 function historyTitle(item:any){
@@ -399,7 +396,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   return()=>window.clearInterval(id);
  },[active,hiddenDoc]);
  useEffect(()=>{
-  if(page!=='tasks'||hiddenDoc)return;
+  if(hiddenDoc)return;
+  if(page!=='tasks'&&page!=='home')return;
   const id=window.setInterval(()=>setNowMs(Date.now()),1000);
   return()=>window.clearInterval(id);
  },[page,hiddenDoc]);
@@ -418,6 +416,30 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   const id=window.setInterval(pull,1500);
   return()=>{live=false;window.clearInterval(id);};
  },[page,activityOpen,hiddenDoc,call,data?.multi_agents?.agents]);
+ const homeBusyKey=(data?.multi_agents?.agents||[])
+  .filter((row:any)=>row?.busy||row?.status==='busy')
+  .map((row:any)=>`${row.alias}:${row.current_task_id||''}`)
+  .join('|');
+ useEffect(()=>{
+  if(page!=='home'||hiddenDoc||!homeBusyKey)return;
+  let live=true;
+  const busy=(data?.multi_agents?.agents||[]).filter((row:any)=>row?.busy||row?.status==='busy');
+  async function pull(){
+   await Promise.all(busy.map(async(agent:any)=>{
+    const alias=String(agent.alias||'');
+    if(!alias)return;
+    try{
+     const view=await call('list_task_activity',alias,String(agent.current_task_id||''),40);
+     if(live&&mounted.current){
+      setTaskActivity(prev=>({...prev,[alias]:coalesceActivityMessages(view?.items||[])}));
+     }
+    }catch{/* home activity is best-effort */}
+   }));
+  }
+  void pull();
+  const id=window.setInterval(pull,1500);
+  return()=>{live=false;window.clearInterval(id);};
+ },[page,hiddenDoc,homeBusyKey,call,data?.multi_agents?.agents]);
 
  async function act(method:string,...args:any[]){
   if(doing.current)return false;
@@ -497,6 +519,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const lastDelivered=gptDeliveryKey(lastItem)==='sent';
  const activityWho=(agentBusy?.alias||data?.automatic_cursor?.title||'CURSOR').toString().toUpperCase();
  const activityWhere='BRIDGE';
+ const homeLanes=buildHomeLanes(agents,taskActivity,nowMs);
 
  async function openHistory(alias=''){
   try{
@@ -602,21 +625,42 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
 
   {page==='home'&&<div className="mini-page mini-page-home" onPointerDown={stopProp}>
    <section className={'mini-activity'+(active?' is-run':'')} aria-label="Текущая работа">
-    <div className="mini-activity-top">
-     <span className="mini-activity-meta">{activityWho} / {activityWhere}</span>
-     {active&&<span className="mini-activity-time">{formatElapsed(elapsedMs)}</span>}
-    </div>
-    <div className="mini-activity-body">
-     <div className="mini-activity-copy">
-      <b>{workHeadline(data,active)}</b>
-      <small>{workSubline(data,active)}</small>
-     </div>
-     <DotMatrix active={active&&!hiddenDoc}/>
-    </div>
-    <div className="mini-activity-foot">
-     <span>{active?'Выполняется':'Ожидание'}</span>
-     {active&&<span className="mini-activity-bar" aria-hidden/>}
-    </div>
+    {homeLanes.length>0
+     ?<>
+      <div className="mini-activity-body mini-activity-body-lanes">
+       <ul className="mini-home-lanes" aria-label="Активные исполнители">
+        {homeLanes.map(lane=><li key={lane.alias} className="mini-home-lane">
+         <div className="mini-home-lane-top">
+          <b className="mini-clamp" title={lane.project}>{lane.project}</b>
+          <span className="mini-activity-time">{lane.elapsed}</span>
+         </div>
+         <small className="mini-clamp" title={lane.action}>{lane.action}</small>
+        </li>)}
+       </ul>
+       <DotMatrix active={!hiddenDoc}/>
+      </div>
+      <div className="mini-activity-foot">
+       <span>Выполняется</span>
+       <span className="mini-activity-bar" aria-hidden/>
+      </div>
+     </>
+     :<>
+      <div className="mini-activity-top">
+       <span className="mini-activity-meta">{activityWho} / {activityWhere}</span>
+       {active&&<span className="mini-activity-time">{formatElapsed(elapsedMs)}</span>}
+      </div>
+      <div className="mini-activity-body">
+       <div className="mini-activity-copy">
+        <b>{workHeadline(data,active)}</b>
+        <small>{workSubline(data,active)}</small>
+       </div>
+       <DotMatrix active={active&&!hiddenDoc}/>
+      </div>
+      <div className="mini-activity-foot">
+       <span>{active?'Выполняется':'Ожидание'}</span>
+       {active&&<span className="mini-activity-bar" aria-hidden/>}
+      </div>
+     </>}
    </section>
 
    <div className="mini-status-row mini-status-row-single" aria-label="Подключение">

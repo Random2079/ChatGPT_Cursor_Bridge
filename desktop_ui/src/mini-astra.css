@@ -82,6 +82,12 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-page-home .mini-rate-limits{padding:4px 8px 6px}
 .transfer-mini.mini-astra .mini-page-home .mini-nav{margin-top:auto}
 .transfer-mini.mini-astra .mini-home-target{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-activity-body-lanes{align-items:stretch;gap:10px;margin-top:0}
+.transfer-mini.mini-astra .mini-home-lanes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;max-height:92px;overflow:hidden}
+.transfer-mini.mini-astra .mini-home-lane{min-width:0;display:flex;flex-direction:column;gap:1px}
+.transfer-mini.mini-astra .mini-home-lane-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
+.transfer-mini.mini-astra .mini-home-lane-top b{font-size:13px;font-weight:700;letter-spacing:-.2px}
+.transfer-mini.mini-astra .mini-home-lane small{font-size:11.5px;opacity:.78;min-width:0}
 .transfer-mini.mini-astra .mini-status-row{display:flex;flex-wrap:wrap;gap:6px;min-width:0;width:100%}
 .transfer-mini.mini-astra .mini-status-row-single{flex-wrap:nowrap;gap:6px}
 .transfer-mini.mini-astra .mini-status-row-single .mini-chip{flex:1 1 0;justify-content:center;max-width:none;padding:5px 8px;font-size:11.5px}

@@ -91,3 +91,72 @@ export function renderSafeMarkdown(text:string){
  value=value.replace(/\n/g,'<br/>');
  return value;
 }
+
+export function projectLabel(agent:{repo?:string;title?:string;alias?:string;project_id?:string}){
+ const repo=String(agent?.repo||'').trim().replace(/[\\/]+$/,'');
+ if(repo){
+  const parts=repo.split(/[/\\]/).filter(Boolean);
+  const name=parts[parts.length-1];
+  if(name)return name;
+ }
+ return String(agent?.title||agent?.alias||agent?.project_id||'Проект').trim()||'Проект';
+}
+
+export function clipHomeText(text:string,max=56){
+ const value=String(text||'').replace(/\s+/g,' ').trim();
+ if(!value)return '';
+ if(value.length<=max)return value;
+ return value.slice(0,Math.max(1,max-1)).trimEnd()+'…';
+}
+
+/** Newest coalesced activity text for the home lane (detail → summary → kind). */
+export function latestHomeAction(rows:ActivityRow[]){
+ const list=coalesceActivityMessages(rows||[]);
+ for(let i=list.length-1;i>=0;i-=1){
+  const row=list[i];
+  const detail=String(row.detail||'').trim();
+  const summary=String(row.summary||'').trim();
+  const raw=detail||summary||activityKindLabel(row.kind);
+  if(raw)return raw;
+ }
+ return '';
+}
+
+export function formatElapsedMs(ms:number){
+ const s=Math.max(0,Math.floor(Number(ms)||0)/1000);
+ const m=Math.floor(s/60);
+ const r=s%60;
+ return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+}
+
+export type HomeLaneView={
+ alias:string;
+ project:string;
+ action:string;
+ elapsed:string;
+};
+
+/** Compact home rows for currently busy executors only. */
+export function buildHomeLanes(
+ agents:Array<{alias?:string;busy?:boolean;status?:string;repo?:string;title?:string;project_id?:string;current_started_at_ms?:number}>,
+ activityByAlias:Record<string,ActivityRow[]>,
+ nowMs:number,
+ clipMax=56,
+):HomeLaneView[]{
+ const lanes:HomeLaneView[]=[];
+ for(const agent of agents||[]){
+  if(!(agent?.busy||agent?.status==='busy'))continue;
+  const alias=String(agent.alias||'').trim();
+  if(!alias)continue;
+  const raw=latestHomeAction(activityByAlias[alias]||[]);
+  const started=Number(agent.current_started_at_ms||0);
+  const elapsedMs=started>0?Math.max(0,(Number(nowMs)||0)-started):0;
+  lanes.push({
+   alias,
+   project:clipHomeText(projectLabel(agent),28),
+   action:raw?clipHomeText(raw,clipMax):'Ожидание событий',
+   elapsed:formatElapsedMs(elapsedMs),
+  });
+ }
+ return lanes;
+}

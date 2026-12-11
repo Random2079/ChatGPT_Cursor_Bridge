@@ -292,12 +292,16 @@ test('CursorCLI card saves the mode and model for automatic tasks',async()=>{
 test('shows live Codex separately and selects the default without hiding Cursor failure',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity')return {items:[{kind:'command',detail:'Работа над интерфейсом',at_ms:1}]};
   return method==='get_transfer_window_state'?{...state(),automatic_cursor:{available:false},
-   multi_agents:{default_alias:'Codex',agents:[{alias:'Codex',executor:'codex',status:'busy',busy:true,current_title:'Работа над интерфейсом'}]}}:{};
+   multi_agents:{default_alias:'Codex',agents:[{alias:'Codex',executor:'codex',status:'busy',busy:true,
+    repo:'C:\\Dev\\DS\\Portfolio_News',current_title:'Работа над интерфейсом',current_task_id:'t1'}]}}:{};
  });
  render(<TransferMini call={call}/>);
  expect(await screen.findByText('Codex онлайн')).toBeTruthy();
- expect(screen.getByText(/Codex · Работа над интерфейсом/)).toBeTruthy();
+ const activity=screen.getByLabelText('Текущая работа');
+ expect(within(activity).getByText('Portfolio_News')).toBeTruthy();
+ expect(await within(activity).findByText('Работа над интерфейсом')).toBeTruthy();
  expect(screen.getByText(/Без target → Codex/)).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Агенты'}));
  expect((screen.getByLabelText('Исполнитель по умолчанию') as HTMLSelectElement).value).toBe('Codex');
@@ -533,10 +537,12 @@ test('agent list shows status and queue, menu can stop and delete',async()=>{
 test('home treats busy multi-agent as active activity card',async()=>{
  const call=vi.fn(async(method:string)=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity')return {items:[]};
   return method==='get_transfer_window_state'?{
    ...state(),
    state:'watching',
-   multi_agents:{agents:[{alias:'Bridge Test',title:'Bridge test',chat_id:'15a1',status:'busy',busy:true,queue_length:1}]},
+   multi_agents:{agents:[{alias:'Bridge Test',title:'Bridge test',repo:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge',
+    chat_id:'15a1',status:'busy',busy:true,current_task_id:'t1',current_started_at_ms:Date.now()-12000,queue_length:1}]},
   }:{};
  });
  render(<TransferMini call={call}/>);
@@ -544,8 +550,49 @@ test('home treats busy multi-agent as active activity card',async()=>{
  expect(root.className).toContain('is-busy');
  const activity=screen.getByLabelText('Текущая работа');
  expect(activity.className).toContain('is-run');
- expect(within(activity).getByText(/BRIDGE TEST/)).toBeTruthy();
+ expect(within(activity).getByText('ChatGPT_Cursor_Bridge')).toBeTruthy();
+ expect(within(activity).getByText('Ожидание событий')).toBeTruthy();
  expect(activity.querySelector('.mini-matrix.is-active')).toBeTruthy();
+ expect(activity.querySelector('.mini-activity-bar')).toBeTruthy();
+});
+
+test('home idle keeps the waiting card without fabricated progress',async()=>{
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{alias:null,items:[]}:
+  method==='get_transfer_window_state'?{...state(),multi_agents:{agents:[]}}:{});
+ render(<TransferMini call={call}/>);
+ const activity=await screen.findByLabelText('Текущая работа');
+ expect(activity.className).not.toContain('is-run');
+ expect(within(activity).getByText('Ожидание задачи')).toBeTruthy();
+ expect(within(activity).getByText('Нет активной передачи')).toBeTruthy();
+ expect(within(activity).queryByText('Ожидание событий')).toBeNull();
+ expect(activity.querySelector('.mini-activity-bar')).toBeNull();
+});
+
+test('home lists every busy executor and refreshes task activity',async()=>{
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='list_multi_agent_history')return {alias:null,items:[]};
+  if(method==='list_task_activity'){
+   if(args[0]==='Codex')return {items:[{kind:'command',detail:'npm test --run TransferMini',at_ms:2}]};
+   return {items:[]};
+  }
+  return method==='get_transfer_window_state'?{...state(),multi_agents:{max_parallel:2,agents:[
+   {alias:'Codex',executor:'codex',status:'busy',busy:true,repo:'C:\\Dev\\DS\\Portfolio_News',
+    current_task_id:'t1',current_started_at_ms:Date.now()-90000,queue:[]},
+   {alias:'CLI',executor:'cursor_cli',status:'busy',busy:true,repo:'C:\\Dev\\DS\\SubRipper',
+    current_task_id:'t2',current_started_at_ms:Date.now()-4000,queue:[]},
+   {alias:'Idle',executor:'codex',status:'available',busy:false,repo:'C:\\Dev\\Idle',queue:[]},
+  ]}}:{};
+ });
+ render(<TransferMini call={call}/>);
+ const activity=await screen.findByLabelText('Текущая работа');
+ expect(within(activity).getByText('Portfolio_News')).toBeTruthy();
+ expect(within(activity).getByText('SubRipper')).toBeTruthy();
+ expect(within(activity).queryByText('Idle')).toBeNull();
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('list_task_activity','Codex','t1',40));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('list_task_activity','CLI','t2',40));
+ expect(await within(activity).findByText(/npm test/)).toBeTruthy();
+ expect(within(activity).getByText('Ожидание событий')).toBeTruthy();
+ expect(within(activity).queryByText(/%/)).toBeNull();
 });
 
 test('plus agent registers an existing chat with real preset paths',async()=>{
