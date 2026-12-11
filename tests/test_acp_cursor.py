@@ -45,6 +45,42 @@ def test_hidden_command_rejects_a_terminal_wrapper(monkeypatch):
     assert hidden_agent_acp_command()[-1] == "acp"
 
 
+@pytest.mark.parametrize("method", ["session/new", "session/load"])
+def test_session_setup_allows_response_after_generic_rpc_deadline(tmp_path, monkeypatch, method):
+    session = "saved-session"
+    client = AcpCursorClient(["agent"], tmp_path)
+    client.load_supported = True
+
+    def request(name, params, timeout=10):
+        assert name == method
+        if timeout <= 17:
+            raise AcpError("mock response would arrive after the deadline")
+        return {"sessionId": session}
+
+    monkeypatch.setattr(client, "request", request)
+    if method == "session/new":
+        assert client.new_session() == session
+    else:
+        assert client.load_session(session, development=True)["sessionId"] == session
+
+
+def test_stderr_diagnostics_are_bounded_and_do_not_export_raw_text(tmp_path):
+    program = ("import sys;sys.stdin.readline();"
+               "sys.stderr.write('EACCES token=secret-test-value C:/private/account\\n' * 40 +"
+               "'unknown private@example.test\\n');sys.stderr.flush()")
+    client = AcpCursorClient([sys.executable, "-u", "-c", program], tmp_path)
+    with pytest.raises(AcpError):
+        client.start()
+    client.proc.wait(timeout=2)
+    client.close()
+    diagnostics = client.process_exit["stderr"]
+    assert diagnostics["categories"] == {"filesystem": 40, "unclassified": 1}
+    assert diagnostics["records"] == 41
+    assert not client.process_exit["termination_requested_by_bridge"]
+    assert "secret-test-value" not in repr(client.process_exit)
+    assert "private" not in repr(client.process_exit)
+
+
 def test_mock_round_trip_rejects_tools_and_file_edits(tmp_path):
     client, state = open_client(tmp_path)
     try:

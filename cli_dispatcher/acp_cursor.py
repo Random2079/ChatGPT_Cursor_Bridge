@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +24,14 @@ from cli_dispatcher.atomic_state import write_state
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINALS = {"cmd.exe", "powershell.exe", "pwsh.exe"}
 DEFAULT_ACP_BUDGET_S = 0
+ACP_SESSION_SETUP_TIMEOUT_S = 45
+_SETUP_METHODS = frozenset(('initialize', 'authenticate', 'session/new', 'session/load'))
+_STDERR_CATEGORIES = {
+    'filesystem': re.compile(r'\b(?:EACCES|EPERM|ENOENT|ENOTDIR|ENOSPC|EBUSY|EEXIST|EROFS)\b', re.I),
+    'network': re.compile(r'\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ERR_TLS_\w+)\b', re.I),
+    'authentication': re.compile(r'\b(?:Unauthorized|authentication failed|not logged in)\b', re.I),
+    'runtime': re.compile(r'\b(?:SyntaxError|TypeError|ReferenceError|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|fatal error)\b', re.I),
+}
 
 
 # Empty session/new IDs are lost when the ACP process exits. A minimal Ask prompt
@@ -156,6 +165,8 @@ class AcpCursorClient:
         self.active_clock = active_clock
         self.prompt_trace = {}
         self.process_exit = {}
+        self.last_setup_rpc = {}
+        self._stderr_categories = {}
         self._tool_details = {}
         self._permission_ids = set()
         self.session_setup = {}
@@ -180,6 +191,8 @@ class AcpCursorClient:
     def start(self, *, launch=None, timeout=10, config_dir=None) -> None:
         if self.proc and self.proc.poll() is None:
             return
+        self.last_setup_rpc = {}
+        self._stderr_categories = {}
         self.cwd.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env["NO_OPEN_BROWSER"] = "1"
@@ -210,7 +223,8 @@ class AcpCursorClient:
         self.request("authenticate", {"methodId": "cursor_login"}, timeout=timeout)
 
     def new_session(self) -> str:
-        result = self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []})
+        result = self.request("session/new", {"cwd": str(self.cwd), "mcpServers": []},
+                              timeout=ACP_SESSION_SETUP_TIMEOUT_S)
         session_id = result.get("sessionId")
         if not isinstance(session_id, str) or not session_id:
             raise AcpError("ACP не подтвердил новую сессию")
@@ -230,7 +244,7 @@ class AcpCursorClient:
                 if not self.load_supported:
                     raise AcpError('CLI не поддерживает session/load')
                 params["mcpServers"] = []
-            result = self.request("session/load", params)
+            result = self.request("session/load", params, timeout=ACP_SESSION_SETUP_TIMEOUT_S)
         except AcpError as exc:
             self.session_id = None
             self.loaded_session_id = None
@@ -382,6 +396,8 @@ class AcpCursorClient:
                 self.prompt_trace.update(prompt_id=message_id, budget_s=timeout,
                                          started_at_ms=int(time.time() * 1000))
             self._write({"jsonrpc": "2.0", "id": message_id, "method": method, "params": params})
+        setup_start = time.monotonic() if method in _SETUP_METHODS else None
+        setup_outcome = 'interrupted'
         try:
             clock = self.active_clock if method == 'session/prompt' else None
             if (method == 'session/prompt' or self.stop_check) and method != 'session/cancel':
@@ -407,12 +423,17 @@ class AcpCursorClient:
                     raise AcpError('CursorCLI остановлен')
             else:
                 message = future.result(timeout=timeout)
+            setup_outcome = 'rpc_error' if message.get('error') else 'ok'
         except TimeoutError as exc:
+            setup_outcome = 'timeout'
             self._pending.pop(message_id, None)
             if method == 'session/prompt' and clock:
                 raise AcpBudgetExhausted('Исчерпан бюджет выполнения CursorCLI ACP') from exc
             raise AcpError(f"ACP не ответил: {method}") from exc
         finally:
+            if setup_start is not None:
+                self.last_setup_rpc = dict(method=method, outcome=setup_outcome, timeout_s=timeout,
+                                           elapsed_ms=round((time.monotonic() - setup_start) * 1000))
             if method == 'session/prompt':
                 wall_ms = round((time.monotonic() - wall_start) * 1000)
                 active_now = self.active_clock.active_time() if self.active_clock else time.monotonic()
@@ -433,8 +454,9 @@ class AcpCursorClient:
     def close(self) -> None:
         proc = self.proc
         self.proc = None
+        termination_requested = bool(proc and proc.poll() is None)
         try:
-            if proc and proc.poll() is None:
+            if termination_requested:
                 try:
                     if os.name == "nt":
                         subprocess.run(
@@ -454,8 +476,15 @@ class AcpCursorClient:
         finally:
             if proc:
                 code = proc.poll()
+                if self._stderr is not None:
+                    self._stderr.join(0.25)
+                categories = self._stderr_categories.copy()
                 self.process_exit = dict(pid=proc.pid, exit_confirmed=code is not None,
-                                         exit_code=code, checked_at_ms=int(time.time() * 1000))
+                                         exit_code=code, checked_at_ms=int(time.time() * 1000),
+                                         termination_requested_by_bridge=termination_requested,
+                                         last_setup_rpc=self.last_setup_rpc.copy(),
+                                         stderr=dict(records=sum(categories.values()), categories=categories,
+                                                     complete=self._stderr is not None and not self._stderr.is_alive()))
             self._fail_pending("ACP процесс закрыт")
 
     def _store(self) -> None:
@@ -492,9 +521,11 @@ class AcpCursorClient:
         if proc is None or proc.stderr is None:
             return
         try:
-            for _line in proc.stderr:
-                pass
-        except Exception:
+            while line := proc.stderr.readline(4096):
+                category = next((name for name, pattern in _STDERR_CATEGORIES.items()
+                                 if pattern.search(line)), 'unclassified')
+                self._stderr_categories[category] = self._stderr_categories.get(category, 0) + 1
+        except (OSError, ValueError):
             return
 
     def _on_line(self, line: str) -> None:

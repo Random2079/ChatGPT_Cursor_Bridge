@@ -16,7 +16,8 @@ def block(text):
     return f'<<<CURSOR_TASK>>>\n{text}\n<<<END_CURSOR_TASK>>>'
 
 
-def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ["fresh", "replace", "failed_replace"])
+def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatch, scenario):
     root = tmp_path / 'state'
     hub = MultiAgentHub(root / 'multi_agent')
     service = DesktopService.__new__(DesktopService)
@@ -24,11 +25,15 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
     service.lock = threading.RLock()
     service.closed = service.is_fixture = service.busy = False
     service._multi_agent = lambda: hub
+    service.events = SimpleNamespace(append=lambda *args, **kwargs: events.append((args, kwargs)))
     service.automatic_cursor_view = lambda **_: {}
     service.cursor_acp_model_catalog = lambda: {'models': [{'id': 'auto'}, {'id': 'default[]'}]}
     folder = tmp_path / 'SubRipper'
     folder.mkdir()
     service.register_cursor_cli_agent('SubRipper', str(folder), 'auto', 'agent')
+    original = 'a0000000-0000-4000-8000-000000000066'
+    if scenario != 'fresh':
+        hub.bind_cursor_acp_session('SubRipper', hub.registry.get('SubRipper').chat_id, original)
     events = []
 
     class Client:
@@ -46,6 +51,8 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
             events.append('start')
 
         def new_session(self):
+            if scenario == 'failed_replace':
+                raise acp_cursor.AcpError('fixture setup failure')
             self.session_id = 'a0000000-0000-4000-8000-000000000099'
             events.append('new')
             return self.session_id
@@ -63,6 +70,7 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
             return dict(text='BRIDGE_ACP_SESSION_READY', stopReason='end_turn')
 
         def close(self):
+            self.process_exit = {'last_setup_rpc': {'method': 'session/new', 'outcome': 'timeout'}}
             events.append('close')
 
     monkeypatch.setattr(acp_cursor, 'AcpCursorClient', Client)
@@ -73,7 +81,17 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
     monkeypatch.setattr('bridge.host_send_gate.cursor_process_launch', lambda *a, **k: nullcontext())
     auth.reset_process_state()
     try:
-        session = service.create_cursor_cli_acp_session('SubRipper')
+        if scenario == 'failed_replace':
+            with pytest.raises(ValueError, match='fixture setup failure'):
+                service.create_cursor_cli_acp_session('SubRipper', replace=True)
+            assert hub.registry.get('SubRipper').acp_session_id == original
+            assert MultiAgentHub(root / 'multi_agent').registry.get('SubRipper').acp_session_id == original
+            assert events[-1] == (('', 'acp_session', 'setup_failed'), {
+                'alias': 'SubRipper',
+                'process': {'last_setup_rpc': {'method': 'session/new', 'outcome': 'timeout'}},
+            })
+            return
+        session = service.create_cursor_cli_acp_session('SubRipper', replace=scenario == 'replace')
     finally:
         auth.reset_process_state()
     assert session == 'a0000000-0000-4000-8000-000000000099'

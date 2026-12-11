@@ -229,14 +229,15 @@ class AgentRegistry:
                 raise
             return record
 
-    def bind_acp_session(self, alias, chat_id, session_id):
+    def bind_acp_session(self, alias, chat_id, session_id, *, replace_session=None):
         from cli_dispatcher.cursor_cli_sessions import SESSION_RE
 
         with self._lock:
             agent = self.agents.get(alias)
             if (not agent or not agent.cursor_acp or agent.chat_id != chat_id
                     or not SESSION_RE.fullmatch(session_id or '')
-                    or (agent.acp_session_id and agent.acp_session_id != session_id)
+                    or (replace_session is not None and agent.acp_session_id != replace_session)
+                    or (replace_session is None and agent.acp_session_id and agent.acp_session_id != session_id)
                     or any(row.alias != alias and row.acp_session_id == session_id for row in self.agents.values())):
                 raise ValueError('Неверная привязка сессии ACP')
             updated = replace(agent, acp_session_id=session_id)
@@ -740,9 +741,9 @@ class MultiAgentHub:
         self.contexts.link_state_file(agent.project_id, str(self.root / 'agents.json'))
         return agent.public()
 
-    def bind_cursor_acp_session(self, alias, chat_id, session_id):
+    def bind_cursor_acp_session(self, alias, chat_id, session_id, *, replace_session=None):
         with self._lock:
-            agent = self.registry.bind_acp_session(alias, chat_id, session_id)
+            agent = self.registry.bind_acp_session(alias, chat_id, session_id, replace_session=replace_session)
             lane = self._lanes.get(alias)
             if lane is not None:
                 lane.agent = agent

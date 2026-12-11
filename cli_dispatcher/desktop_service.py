@@ -2691,12 +2691,12 @@ class DesktopService:
             self._require_idle_cli_lane(hub, alias)
             if agent.acp_session_id and not replace:
                 raise ValueError('У исполнителя уже есть ACP-сессия')
-            if agent.acp_session_id and replace:
-                hub.clear_cursor_acp_session(alias)
+            previous_session = agent.acp_session_id
             workspace = Path(agent.repo)
             chat_id = agent.chat_id
             model = agent.cursor_model or 'auto'
         client = None
+        setup_failed = False
         resources = ExitStack()
         try:
             try:
@@ -2733,19 +2733,25 @@ class DesktopService:
                 if _guard is not None:
                     _guard()
                 current = hub.registry.get(alias)
-                if current.chat_id != chat_id or current.acp_session_id:
+                self._require_idle_cli_lane(hub, alias)
+                if current.chat_id != chat_id or current.repo != agent.repo or current.acp_session_id != previous_session:
                     raise ValueError('Привязка исполнителя изменилась')
-                hub.bind_cursor_acp_session(alias, chat_id, session_id)
+                hub.bind_cursor_acp_session(alias, chat_id, session_id, replace_session=previous_session)
             return session_id
         except (AcpError, AcpSessionNotRestored) as exc:
+            setup_failed = True
             raise ValueError(str(exc)) from exc
         finally:
-            resources.close()
-            if client is not None:
-                try:
+            try:
+                if client is not None:
                     client.close()
-                except Exception:
-                    pass
+                    if setup_failed and getattr(self, 'events', None) is not None:
+                        self.events.append('', 'acp_session', 'setup_failed', alias=alias,
+                                           process=getattr(client, 'process_exit', {}))
+            except OSError:
+                pass
+            finally:
+                resources.close()
 
     def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
         """Register a local Worker lane. mode=direct|ai. Never touches real Cursor DOM."""
