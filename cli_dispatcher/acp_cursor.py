@@ -606,6 +606,7 @@ class AcpCursorClient:
                 return
             if not session_id:
                 self._missing_session = True
+            live_activity = bool(self._collect_session and session_id == self._collect_session)
             if session_id == self._collect_session:
                 self.prompt_trace.update(last_update_at_ms=int(time.time() * 1000),
                                          last_update=kind, update_count=self.prompt_trace.get('update_count', 0) + 1)
@@ -614,6 +615,11 @@ class AcpCursorClient:
                 tool_id = update.get('toolCallId')
                 if self.permission_handler and isinstance(tool_id, str):
                     self._tool_details[tool_id] = {**self._tool_details.get(tool_id, {}), **update}
+                if live_activity:
+                    self._flush_activity_message(force=True)
+                    self._emit_activity(update)
+                return
+            if kind == "plan" and live_activity:
                 self._flush_activity_message(force=True)
                 self._emit_activity(update)
                 return
@@ -621,8 +627,9 @@ class AcpCursorClient:
                 text = (update.get("content") or {}).get("text") or ""
                 if text:
                     self.chunks.append(str(text))
-                    self._message_buf.append(str(text))
-                    self._flush_activity_message(force=False)
+                    if live_activity:
+                        self._message_buf.append(str(text))
+                        self._flush_activity_message(force=False)
 
     def _record_load_stdout(self, message: dict, method) -> None:
         # Cursor sends replay notifications before the session/load reply.

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cli_dispatcher.activity_protocol import acp_update_activity
 from cli_dispatcher.cli_events import CliEvent
 from cli_dispatcher.atomic_state import write_state
 
@@ -19,6 +20,8 @@ DEFAULT_MAX_EVENTS_PER_TASK = 200
 DEFAULT_MAX_TASKS = 100
 DEFAULT_MAX_DETAIL = 240
 DEFAULT_MAX_SUMMARY = 160
+_ACTIVE_STATES = {'pending', 'in_progress'}
+_TERMINAL_STATES = {'completed', 'failed', 'declined', 'cancelled', 'interrupted', 'unconfirmed'}
 
 _SECRET_SUBS = (
     (re.compile(r'(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD))\s*[=:]\s*\S+'),
@@ -150,6 +153,37 @@ def activity_from_acp_update(update: dict[str, Any]) -> dict[str, str] | None:
     return dict(kind='command', summary=f'{prefix} {title or "tool"}'.strip(), detail=detail)
 
 
+def _activity_view(row: dict) -> dict:
+    """Keep the original display fields as a read projection of structured rows."""
+    protocol = row.get('protocol')
+    if not protocol:
+        return dict(row)
+    kind = row['type']
+    title = row.get('title', '')
+    path = ', '.join(row.get('paths', []))
+    command = row.get('command', '')
+    if kind == 'plan':
+        return dict(row, kind='plan', summary='План', detail='')
+    if kind in ('message', 'reasoning_summary', 'error'):
+        labels = {'message': 'Сообщение агента', 'reasoning_summary': 'Сводка агента', 'error': 'Ошибка'}
+        return dict(row, kind=kind, summary=labels[kind], detail=row['text'])
+    if protocol == 'cursor_acp':
+        fields = activity_from_acp_update(dict(
+            sessionUpdate='tool_call_update', title=title, kind=row.get('kind'),
+            rawInput=dict(path=path, command=command), status=row.get('state')))
+        return dict(row, **dict(fields, summary=title or {
+            'file_read': 'Чтение файла', 'file_write': 'Изменение файла', 'test': 'Тесты',
+            'error': 'Ошибка инструмента',
+        }.get(fields['kind'], 'Операция агента')))
+    source_kind = {'command_execution': 'test' if _looks_like_test(command) else 'command',
+                   'file_change': 'file_write'}.get(kind, 'command')
+    label = {'test': 'Тесты', 'command': 'Команда', 'file_write': 'Изменение файлов'}[source_kind]
+    detail = command or path or row.get('query') or row.get('tool') or ''
+    if 'exit_code' in row:
+        detail = f"exit={row['exit_code']} {detail}".rstrip()
+    return dict(row, kind=source_kind, summary=label, detail=detail)
+
+
 class TaskActivityStore:
     """Bounded durable activity log keyed by task_id, filterable by alias."""
 
@@ -219,7 +253,11 @@ class TaskActivityStore:
         self._order.append(task_id)
         self._meta[task_id] = dict(alias=alias, updated_at_ms=int(time.time() * 1000))
         while len(self._order) > self.max_tasks:
-            old = self._order.pop(0)
+            old = next((candidate for candidate in self._order if candidate != task_id
+                        and not any(row.get('state') in _ACTIVE_STATES for row in self._load_task(candidate))), None)
+            if old is None:
+                break
+            self._order.remove(old)
             self._meta.pop(old, None)
             self._cache.pop(old, None)
             try:
@@ -245,15 +283,93 @@ class TaskActivityStore:
         )
         with self._lock:
             rows = list(self._load_task(task_id))
+            if not self._open_scope(task_id, alias, rows):
+                return None
             rows.append(event)
-            if len(rows) > self.max_events_per_task:
-                rows = rows[-self.max_events_per_task:]
-            self._persist_task(task_id, rows)
-            self._touch(task_id, alias)
-            self._save_index()
+            self._commit(task_id, alias, rows)
         return event
 
+    def _commit(self, task_id: str, alias: str, rows: list[dict]) -> None:
+        # Pin in-flight operations, current plans and execution outcomes separately
+        # from the rolling history so bursts cannot hide an operation still running.
+        recent = [i for i, row in enumerate(rows)
+                  if row.get('state') not in _ACTIVE_STATES and row.get('type') not in ('plan', 'execution')]
+        drop = set(recent[:-self.max_events_per_task])
+        self._persist_task(task_id, [row for i, row in enumerate(rows) if i not in drop])
+        self._touch(task_id, alias)
+        self._save_index()
+
+    def _safe_fields(self, value):
+        if isinstance(value, dict):
+            return {key: self._safe_fields(data) for key, data in value.items()}
+        if isinstance(value, list):
+            return [self._safe_fields(data) for data in value]
+        if isinstance(value, str):
+            return redact_secrets(value)[:self.max_detail]
+        return value
+
+    def _record_structured(self, task_id, alias, provider, event):
+        if not task_id or not alias:
+            return None
+        with self._lock:
+            rows = list(self._load_task(task_id))
+            if not self._open_scope(task_id, alias, rows):
+                return None
+            fields = self._safe_fields({key: value for key, value in event.items() if key != 'operation_id'})
+            operation_id = event.get('operation_id')
+            keyed = operation_id is not None or event['type'] == 'plan'
+            previous_index = next((index for index, row in enumerate(rows)
+                                   if keyed and row.get('protocol') == event['protocol']
+                                   and row['alias'] == alias and row.get('provider') == provider
+                                   and row.get('type') == event['type']
+                                   and row.get('operation_id') == operation_id), None)
+            now = int(time.time() * 1000)
+            if previous_index is not None:
+                previous = rows[previous_index]
+                if previous.get('state') in _TERMINAL_STATES and fields.get('state') != previous.get('state'):
+                    fields = {key: value for key, value in fields.items() if key not in previous}
+                elif previous.get('state') == 'in_progress' and fields.get('state') == 'pending':
+                    fields.pop('state')
+                if all(previous.get(key) == value for key, value in fields.items()):
+                    return None
+                updated = dict(previous, **fields)
+                if event['type'] == 'plan' and fields['steps'] != previous['steps']:
+                    revision = dict(at_ms=previous['at_ms'], steps=previous['steps'])
+                    updated['revisions'] = (previous.get('revisions', []) + [revision])[-16:]
+                del rows[previous_index]
+            else:
+                updated = dict(fields, task_id=task_id, alias=alias, provider=provider, first_at_ms=now)
+                if operation_id is not None:
+                    updated['operation_id'] = operation_id
+            if 'state' in fields and (previous_index is None or fields['state'] != previous.get('state')):
+                transition = dict(state=fields['state'], at_ms=now)
+                updated['transitions'] = [*updated.get('transitions', []), transition]
+            updated['at_ms'] = now
+            rows.append(updated)
+            self._commit(task_id, alias, rows)
+            return _activity_view(updated)
+
+    def _open_scope(self, task_id, alias, rows):
+        owner = self._meta.get(task_id, {}).get('alias')
+        return (not owner or owner == alias) and not any(row.get('type') == 'execution' for row in rows)
+
+    def finish_execution(self, task_id: str, alias: str, status: str) -> None:
+        """Close the activity scope on the executor outcome, independently of GPT delivery."""
+        with self._lock:
+            rows = list(self._load_task(task_id))
+            if not self._open_scope(task_id, alias, rows):
+                return
+            now = int(time.time() * 1000)
+            state = 'cancelled' if status == 'stopped' else 'unconfirmed'
+            rows = [dict(row, state=state, closed_by='execution', closed_at_ms=now)
+                    if row['alias'] == alias and row.get('state') in _ACTIVE_STATES else row for row in rows]
+            rows.append(dict(protocol='bridge', type='execution', task_id=task_id, alias=alias,
+                             status=status, at_ms=now))
+            self._commit(task_id, alias, rows)
+
     def record_cli(self, task_id: str, alias: str, event: CliEvent) -> dict | None:
+        if event.activity is not None:
+            return self._record_structured(task_id, alias, event.provider, event.activity)
         mapped = activity_from_cli_event(event)
         if not mapped:
             return None
@@ -263,12 +379,8 @@ class TaskActivityStore:
 
     def record_acp(self, task_id: str, alias: str, update: dict[str, Any], *,
                    provider: str = 'CursorACP') -> dict | None:
-        mapped = activity_from_acp_update(update)
-        if not mapped:
-            return None
-        return self.record(
-            task_id=task_id, alias=alias, kind=mapped['kind'], summary=mapped['summary'],
-            detail=mapped.get('detail', ''), provider=provider)
+        event = acp_update_activity(update)
+        return self._record_structured(task_id, alias, provider, event) if event else None
 
     def list(self, *, alias: str = '', task_id: str = '', limit: int = 50) -> dict:
         alias = str(alias or '').strip()
@@ -280,6 +392,9 @@ class TaskActivityStore:
             else:
                 candidates = list(self._order)
             items: list[dict] = []
+            active_operations: list[dict] = []
+            plans: list[dict] = []
+            executions: dict[str, dict] = {}
             matched_tasks = 0
             for current in candidates:
                 meta = self._meta.get(current) or {}
@@ -292,12 +407,21 @@ class TaskActivityStore:
                         continue
                     if task_id and row.get('task_id') != task_id:
                         continue
-                    items.append(dict(row))
+                    if row.get('type') == 'execution':
+                        executions[current] = dict(row)
+                        continue
                     matched = True
+                    view = _activity_view(row)
+                    items.append(view)
+                    if row.get('state') in _ACTIVE_STATES:
+                        active_operations.append(view)
+                    if row.get('type') == 'plan':
+                        plans.append(view)
                 if matched:
                     matched_tasks += 1
             items.sort(key=lambda row: (int(row.get('at_ms') or 0), row.get('task_id') or ''))
             if len(items) > limit:
                 items = items[-limit:]
             return dict(alias=alias, task_id=task_id, limit=limit, items=items,
-                        task_count=matched_tasks)
+                        task_count=matched_tasks, active_operations=active_operations,
+                        plans=plans, executions=executions)

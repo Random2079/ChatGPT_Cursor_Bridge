@@ -1303,6 +1303,22 @@ class MultiAgentHub:
         return worker
 
     def _run_task(self, lane: AgentLane, task: QueuedTask) -> dict:
+        report = None
+        try:
+            report = self._execute_task(lane, task)
+            return report
+        finally:
+            if task.executor in ('codex', 'cursor_cli'):
+                outcome = report or {}
+                status = (outcome.get('task') or {}).get('status') or outcome.get('result') or 'error'
+                if status == 'sent':
+                    status = 'completed' if outcome.get('answer') else 'submitted'
+                try:
+                    self.activity.finish_execution(task.task_id, task.alias, status)
+                except OSError:
+                    pass  # Activity is optional; the result and delivery have their own stores.
+
+    def _execute_task(self, lane: AgentLane, task: QueuedTask) -> dict:
         # Re-check destination before any side effect.
         if (task.chat_id != lane.agent.chat_id or task.alias != lane.agent.alias
                 or task.executor != lane.agent.executor or task.repo != lane.agent.repo):

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
+
+from cli_dispatcher.activity_protocol import codex_item_activity
 
 
 @dataclass(frozen=True)
@@ -14,6 +16,7 @@ class CliEvent:
     detail: str = ""
     provider: str = ""
     elapsed_s: float | None = None
+    activity: dict | None = field(default=None, repr=False, compare=False)
 
     def line(self) -> str:
         ts = datetime.now().astimezone().strftime("%H:%M:%S")
@@ -36,6 +39,14 @@ def _short(text: str, n: int = 120) -> str:
 
 
 def normalize_codex_event(ev: dict[str, Any], *, provider: str = "Codex") -> CliEvent | None:
+    activity = codex_item_activity(ev)
+    event = _codex_log_event(ev, provider)
+    if event is None:
+        return None
+    return replace(event, activity=activity)
+
+
+def _codex_log_event(ev: dict[str, Any], provider: str) -> CliEvent | None:
     """Map Codex exec --json events we actually receive. Skip unknown silently? No — stage."""
     et = str(ev.get("type") or "")
     if not et:

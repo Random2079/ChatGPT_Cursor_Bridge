@@ -1,7 +1,9 @@
 """Offline task activity stream for Codex + Cursor ACP (no live model calls)."""
 from __future__ import annotations
 
-from cli_dispatcher.cli_events import CliEvent
+import json
+
+from cli_dispatcher.cli_events import CliEvent, normalize_codex_event
 from cli_dispatcher.multi_agent import MultiAgentHub
 from cli_dispatcher.task_activity import (
     TaskActivityStore,
@@ -105,6 +107,7 @@ def test_hub_records_codex_protocol_events_without_model_calls(tmp_path):
     assert {row['alias'] for row in a} == {'CodexA'}
     assert {row['alias'] for row in b} == {'CodexB'}
     assert 'CodexA' in events and 'CodexB' in events
+    assert {row['status'] for row in hub.activity.list()['executions'].values()} == {'submitted'}
 
 
 def test_desktop_list_task_activity_api(tmp_path):
@@ -149,3 +152,148 @@ def test_acp_client_emits_tool_activity_without_model(tmp_path):
     assert len(seen) == 1
     assert seen[0]['kind'] == 'read'
     assert seen[0]['title'] == 'Read MAP.md'
+
+
+def test_sparse_acp_updates_retain_the_original_operation_across_reopen(tmp_path):
+    root = tmp_path / 'activity'
+    store = TaskActivityStore(root, max_events_per_task=1)
+    for identifier, path in (('a', 'MAP.md'), ('b', 'ARCHITECTURE.md')):
+        store.record_acp('t', 'Cursor', dict(sessionUpdate='tool_call', toolCallId=identifier,
+                                             kind='read', title=f'Read {path}', status='in_progress',
+                                             locations=[dict(path=path)]))
+    store = TaskActivityStore(root, max_events_per_task=1)
+    assert {row['operation_id'] for row in store.list(task_id='t')['active_operations']} == {'a', 'b'}
+    end = dict(sessionUpdate='tool_call_update', toolCallId='a', status='completed')
+    store.record_acp('t', 'Cursor', end)
+    before_duplicate = store.list(task_id='t')
+    store.record_acp('t', 'Cursor', end)
+    store.record_acp('t', 'Cursor', dict(end, status='in_progress'))
+    assert store.list(task_id='t') == before_duplicate
+    done = before_duplicate['items'][-1]
+    assert (done['operation_id'], done['kind'], done['detail'], done['state']) == (
+        'a', 'file_read', 'MAP.md', 'completed')
+    assert done['summary'] != 'completed tool'
+    assert [row['operation_id'] for row in before_duplicate['active_operations']] == ['b']
+
+
+def test_other_tasks_do_not_evict_a_quiet_active_operation(tmp_path):
+    store = TaskActivityStore(tmp_path, max_tasks=2)
+    store.record_acp('quiet', 'Cursor', dict(sessionUpdate='tool_call', toolCallId='tool',
+                                             kind='execute', title='Shell', status='in_progress'))
+    for identifier in ('old', 'latest'):
+        store.record(task_id=identifier, alias='Codex', kind='message', summary='answer')
+    assert store.list(task_id='quiet')['active_operations'][0]['operation_id'] == 'tool'
+    assert store.list(task_id='old')['items'] == []
+    assert store.list(task_id='latest')['items']
+
+
+def test_codex_structure_keeps_paths_plan_and_public_summary(tmp_path):
+    store = TaskActivityStore(tmp_path)
+
+    def item(identifier, kind, event_type='item.completed', **fields):
+        ev = normalize_codex_event(dict(type=event_type, item=dict(id=identifier, type=kind, **fields)))
+        store.record_cli('t', 'Codex', ev)
+
+    item('edit', 'file_change', changes=[dict(path='a.py', kind='add', diff='private diff'),
+                                        dict(path='b.py', kind='update')], status='completed')
+    item('plan', 'todo_list', 'item.updated', items=[dict(text='Tests', completed=False)])
+    item('plan', 'todo_list', 'item.updated', items=[dict(text='Tests', completed=True)])
+    item('summary', 'reasoning', text='Public summary', content=['private raw reasoning'])
+    result = store.list(task_id='t')['items']
+    edit, plan, summary = result
+    assert edit['paths'] == ['a.py', 'b.py']
+    assert edit['changes'] == [dict(path='a.py', kind='add'), dict(path='b.py', kind='update')]
+    assert plan['steps'] == [dict(text='Tests', state='completed')]
+    assert plan['revisions'][0]['steps'] == [dict(text='Tests', state='pending')]
+    assert (summary['kind'], summary['detail']) == ('reasoning_summary', 'Public summary')
+    persisted = next((tmp_path / 'tasks').glob('*.json')).read_text(encoding='utf-8')
+    assert 'private' not in persisted
+    assert 'reasoning_summary' in persisted and 'operation_id' in persisted
+
+
+def test_activity_excludes_replay_private_and_foreign_updates(tmp_path):
+    from cli_dispatcher.acp_cursor import AcpCursorClient
+
+    store = TaskActivityStore(tmp_path)
+    client = AcpCursorClient(['agent'], tmp_path,
+                             on_activity=lambda frame: store.record_acp('t', 'Cursor', frame))
+
+    def frame(kind, session='local', **fields):
+        client._on_line(json.dumps(dict(method='session/update', params=dict(
+            sessionId=session, update=dict(sessionUpdate=kind, **fields)))))
+
+    frame('tool_call', toolCallId='old', title='replayed')
+    client._collecting = True
+    client._collect_session = 'local'
+    frame('tool_call', 'other', toolCallId='foreign', title='foreign')
+    frame('tool_call', None, toolCallId='unscoped', title='unscoped')
+    frame('agent_thought_chunk', content=dict(text='private reasoning'))
+    frame('plan', entries=[dict(content='Read', status='pending', priority='medium')])
+    frame('plan', entries=[dict(content='Read', status='in_progress', priority='medium')])
+    assert [row['kind'] for row in store.list(task_id='t')['items']] == ['plan']
+    assert store.list(task_id='t')['items'][0]['steps'] == [dict(text='Read', state='in_progress', priority='medium')]
+
+
+def test_codex_merges_parallel_lifecycles_and_keeps_failed_exit(tmp_path):
+    store = TaskActivityStore(tmp_path)
+
+    def item(identifier, phase, **fields):
+        ev = normalize_codex_event(dict(type=f'item.{phase}', item=dict(
+            id=identifier, type='command_execution', **fields)))
+        return store.record_cli('t', 'Codex', ev)
+
+    item('a', 'started', command='pytest -q', status='in_progress')
+    item('b', 'started', command='git status', status='in_progress')
+    assert item('b', 'updated', status='in_progress') is None
+    assert item('b', 'updated', status='pending') is None
+    done = item('a', 'completed', exit_code=1, status='failed')
+    assert (done['state'], done['exit_code'], done['detail']) == ('failed', 1, 'exit=1 pytest -q')
+    assert [step['state'] for step in done['transitions']] == ['in_progress', 'failed']
+    assert [row['operation_id'] for row in store.list(task_id='t')['active_operations']] == ['b']
+    assert store.record_acp('t', 'WrongAlias', dict(
+        sessionUpdate='tool_call', toolCallId='b', title='foreign')) is None
+    assert len(store.list(task_id='t')['items']) == 2
+
+
+def test_stop_closes_only_its_active_operations_and_preserves_legacy_rows(tmp_path):
+    store = TaskActivityStore(tmp_path)
+    store.record(task_id='old', alias='Cursor', kind='command', summary='legacy')
+    for task, alias in (('stop-me', 'Cursor'), ('next', 'Cursor'), ('peer', 'Codex')):
+        store.record_acp(task, alias, dict(sessionUpdate='tool_call', toolCallId='same',
+                                          kind='execute', title='Shell', status='in_progress'))
+    store.finish_execution('stop-me', 'Cursor', 'stopped')
+    store.record_acp('stop-me', 'Cursor', dict(sessionUpdate='tool_call_update', toolCallId='same',
+                                               status='completed'))
+    restored = TaskActivityStore(tmp_path)
+    assert restored.list(task_id='old')['items'][0]['summary'] == 'legacy'
+    stopped = restored.list(task_id='stop-me')
+    assert stopped['executions']['stop-me']['status'] == 'stopped'
+    assert not stopped['active_operations']
+    assert stopped['items'][0]['state'] == 'cancelled'
+    assert len(restored.list(alias='Cursor')['active_operations']) == 1
+    assert len(restored.list(alias='Codex')['active_operations']) == 1
+    assert 'gpt_return_status' not in stopped['executions']['stop-me']
+
+
+def test_dispatcher_stop_is_recorded_separately_from_delivery(tmp_path):
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+
+    def deliver(task):
+        ev = normalize_codex_event(dict(type='item.started', item=dict(
+            id='running', type='command_execution', status='in_progress', command='pytest -q')))
+        hub.activity.record_cli(task.task_id, task.alias, ev)
+        assert hub.activity.list(task_id=task.task_id)['active_operations']
+        hub.stop_agent(task.alias)
+        return dict(status='stopped')
+
+    hub = MultiAgentHub(tmp_path, deliver=deliver, probe_executor=lambda _: {'available': True})
+    hub.register(alias='Codex', repo=str(tmp_path), project_id='p', executor='codex')
+    command = parse_addressed_command('<<<CURSOR_TASK>>>\ntarget: Codex\nCheck\n<<<END_CURSOR_TASK>>>')
+    assert hub.route(command, source_id='offline-stop')['ok']
+    report, = hub.process_ready(join_timeout=5)
+    assert report['result'] == 'stopped'
+    task_id = report['task']['task_id']
+    view = hub.activity.list(task_id=task_id)
+    assert view['executions'][task_id]['status'] == 'stopped'
+    assert view['items'][0]['state'] == 'cancelled'
+    assert not view['active_operations']
