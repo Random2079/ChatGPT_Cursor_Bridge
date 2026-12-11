@@ -1,6 +1,14 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-12-11**.
+Обновлено: **2026-12-12**.
+
+### Cursor + Codex: реальные лимиты в пульте
+
+- 🎯 Цель: на Home рядом показывать остаток Codex (5 ч / 7 д) и Cursor (Auto / API) с локальным временем сброса; общий Cursor — в details; без выдуманных % и без траты токенов.
+- ✅ Backend `cursor_rate_limits.py`: `GetCurrentPeriodUsage` на `api2.cursor.sh`, Bearer из CLI `auth.dpapi` (DPAPI); `remaining = 100 − server used%` только; кэш/coalesce/60 с / `stale` как у Codex; 401/429/5xx/timeout/network → typed error + last-known; без auth → `no_auth` / «Нет данных»; токены не пишем и не логируем.
+- ✅ UI: секция «Лимиты» (Codex — 5 часов / 7 дней, Cursor — Auto / API); `↻` обновляет оба провайдера последовательно; устарело + время обновления; без вертикального скролла Home.
+- 🧪 Offline: 10 `test_cursor_rate_limits` + 7 Codex PASS; TransferMini 53 PASS; `npm run build` + CSS isolation PASS; живой RO-probe usage (Auto/API/total + billing end) и cache smoke без печати секретов. Bridge не перезапускали. Main не трогали.
+- ⬜ Дальше: живая приёмка панели после штатного restart Bridge.
 
 ### Home: компактные строки активных исполнителей
 
@@ -76,25 +84,16 @@
 - Реальная проверка изменённого клиента с изолированной конфигурацией Bridge прошла без `session/prompt`: новая сессия ответила за 2,11 с, прежняя сессия BridgeCursor загрузилась за 2,95 с. Живой реестр и работающий Bridge не менялись.
 - Регрессии: 67 прошли. Два старых сбоя отдельно подтверждены на `da74f75`: ожидание поля `acp_live_armed` и устаревшее ожидание бюджета 1800 с вместо 0. Для применения нужен штатный перезапуск Bridge после доставки отчёта.
 
-### Cursor: исследование источника лимитов (этап 2) — нет надёжного API
+### Cursor: исследование источника лимитов (этап 2) → закрыто реализацией
 
-- 🎯 Цель: рядом с Codex показать использование / остаток / сброс Cursor без выдуманных значений, без обхода авторизации и без траты токенов.
-- 📍 Проверено на `agent` `2026.11.22-e9042b2` (есть обновление `2026.12.10-878bda3`, не ставили):
-  - `agent status --format json` — только auth/`userInfo`, без процентов и `resetsAt`.
-  - `agent about --format json` — версия, `subscriptionTier` (Pro), email; без used/remaining/reset.
-  - Подкоманды `usage` / `limits` в CLI нет; `agent team` на этом аккаунте — без команд.
-  - ACP `initialize` → capabilities без usage; методы `account/rateLimits/read`, `account/usage`, `usage/read`, `cursor/usage` → `-32601 Method not found`. `session/list` работает, но лимитов не даёт. `session/prompt` не вызывали.
-- 🚫 Неподходящие источники: неофициальный `GET cursor.com/api/usage-summary` (cookie dashboard, reverse-engineer); Team Admin API `/teams/spend|daily-usage-data` (нужен team admin API key; аккаунт без команд; это spend/events команды, не личный %/сброс как у Codex); интерактивный `/usage` в TUI (не headless JSON, риск сессии/токенов); локальный кэш IDE — не контракт.
-- ✅ Официальная ручная проверка: панель использования Cursor. Реализацию в TransferMini не добавляли.
-- ⬜ Дальше: ждать штатный CLI/ACP RPC вроде Codex `account/rateLimits/read`, либо явный owner-approved официальный API key + контракт полей.
+- 📍 CLI/ACP по-прежнему без usage RPC (`agent status/about`, ACP `account/*` → method not found).
+- ✅ Рабочий источник (probe `983ac822`): ConnectRPC `GetCurrentPeriodUsage` + CLI `auth.dpapi`. Cookies / Team Admin / TUI `/usage` не используем.
+- ✅ Реализация — см. блок «Cursor + Codex: реальные лимиты в пульте» выше.
 
 ### Codex: динамические лимиты в пульте
 
-- 🎯 Цель: лимиты Codex в TransferMini обновляются без перезапуска Bridge; Cursor-лимиты — следующий этап.
-- ✅ `CodexRateLimits`: один фоновый цикл раз в 60 с, coalesce параллельных `refresh`, `updated_at` / `stale`, при ошибке сохраняются последние окна. `refresh_if_stale` по возрасту попытки (без долбёжки каждую секунду опроса). Старт цикла через `refresh_codex_rate_limits` (открытие пульта / после Codex-задания / вручную).
-- ✅ UI: локальное время сброса (5 ч → `HH:mm`, в другой день + `DD.MM`; неделя → `DD.MM в HH:mm`), без длинного «через N ч»; метка «Устарело», время последнего успешного обновления, ручной ↻; при открытии с `stale` — один запрос обновления.
-- 🧪 Offline: 7 Python `test_codex_rate_limits` PASS; TransferMini 130 PASS; смежные desktop/agent 53+ профильные PASS; `npm run build` + CSS isolation PASS. Bridge не перезапускался.
-- ⬜ Дальше: лимиты Cursor — см. блок исследования выше (источника пока нет).
+- ✅ `CodexRateLimits`: фон 60 с, coalesce, `updated_at` / `stale`, last-known при ошибке; старт через `refresh_codex_rate_limits`.
+- ✅ UI объединён с Cursor в секции «Лимиты» (см. блок выше).
 
 ### Автовозврат: восстановление файла relay
 

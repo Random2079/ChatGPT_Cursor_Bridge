@@ -168,6 +168,7 @@ def launch(service, root, *, ready_callback=None,
             try:
                 if isinstance(service, DesktopService) and not service.is_fixture:
                     service.refresh_codex_rate_limits()
+                    service.refresh_cursor_rate_limits()
                     window_host.start_polling()
                 window_host.restore_view()
             except Exception as exc:window_host.window_error=str(exc)

@@ -210,12 +210,20 @@ class DesktopService:
         self.closed = False
         self.connection = None
         from cli_dispatcher.codex_rate_limits import CodexRateLimits
+        from cli_dispatcher.cursor_rate_limits import CursorRateLimits
         self.codex_rate_limits = None if self.is_fixture else CodexRateLimits()
+        self.cursor_rate_limits = None if self.is_fixture else CursorRateLimits()
 
     def refresh_codex_rate_limits(self):
         if self.codex_rate_limits is not None:
             self.codex_rate_limits.start()
             self.codex_rate_limits.refresh()
+        return {}
+
+    def refresh_cursor_rate_limits(self):
+        if self.cursor_rate_limits is not None:
+            self.cursor_rate_limits.start()
+            self.cursor_rate_limits.refresh()
         return {}
 
     def ensure_connection(self):
@@ -1769,6 +1777,7 @@ class DesktopService:
             return executor.run(task, should_stop=should_stop, on_event=on_event, **checkpoints)
         finally:
             self.refresh_codex_rate_limits()
+            self.refresh_cursor_rate_limits()
 
     def _deliver_worker_task(self, task):
         """Run one targeted task through local Direct Worker or Ollama Worker AI."""
@@ -4199,6 +4208,9 @@ class DesktopService:
             limits = getattr(self, 'codex_rate_limits', None)
             if limits is not None:
                 limits.stop()
+            cursor_limits = getattr(self, 'cursor_rate_limits', None)
+            if cursor_limits is not None:
+                cursor_limits.stop()
             return_service = getattr(self, '_gpt_return_service', None)
             if return_service is not None:
                 return_service.close()
@@ -4260,12 +4272,19 @@ class DesktopApi:
             if isinstance(self._service, DesktopService) and limits is not None:
                 limits.refresh_if_stale()
                 result['data']['codex_rate_limits'] = limits.view()
+            cursor_limits = getattr(self._service, 'cursor_rate_limits', None)
+            if isinstance(self._service, DesktopService) and cursor_limits is not None:
+                cursor_limits.refresh_if_stale()
+                result['data']['cursor_rate_limits'] = cursor_limits.view()
             if isinstance(self._service, DesktopService):
                 result['data']['cursor_acp_budget_s'] = self._service._multi_agent().registry.cursor_acp_budget_s
         return result
 
     def refresh_codex_rate_limits(self):
         return self._call('refresh_codex_rate_limits')
+
+    def refresh_cursor_rate_limits(self):
+        return self._call('refresh_cursor_rate_limits')
 
     def hide_transfer_window(self):
         return self._window_call('hide')

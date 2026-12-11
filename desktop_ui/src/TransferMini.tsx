@@ -19,6 +19,12 @@ type CodexLimitWindow={
  resets_at:number|null;
 };
 
+type CursorLimitWindow={
+ period:'auto'|'api';
+ remaining_percent:number|null;
+ resets_at:number|null;
+};
+
 type CodexLimitsView={
  windows:CodexLimitWindow[];
  refreshing:boolean;
@@ -26,12 +32,23 @@ type CodexLimitsView={
  updated_at?:number|null;
 };
 
-function limitPeriod(minutes:number|null,period:CodexLimitWindow['period']){
- if(!minutes)return period==='primary'?'Основной':'Дополнительный';
- if(minutes%1440===0)return minutes/1440+' д';
- if(minutes%60===0)return minutes/60+' ч';
- return minutes+' мин';
-}
+type CursorLimitsView={
+ windows:CursorLimitWindow[];
+ total_remaining_percent?:number|null;
+ refreshing:boolean;
+ stale?:boolean;
+ updated_at?:number|null;
+ error?:string|null;
+};
+
+type RateLimitRow={
+ key:string;
+ label:string;
+ remaining_percent:number|null;
+ resets_at:number|null;
+ duration_minutes:number|null;
+ weekly:boolean;
+};
 
 function pad2(n:number){return String(n).padStart(2,'0');}
 
@@ -39,12 +56,11 @@ function sameLocalDay(a:Date,b:Date){
  return a.getFullYear()===b.getFullYear()&&a.getMonth()===b.getMonth()&&a.getDate()===b.getDate();
 }
 
-function formatResetAt(resetsAt:number,durationMinutes:number|null,nowMs:number){
+function formatResetAt(resetsAt:number,weekly:boolean,nowMs:number){
  const reset=new Date(resetsAt*1000);
  const now=new Date(nowMs);
  const clock=`${pad2(reset.getHours())}:${pad2(reset.getMinutes())}`;
  const day=`${pad2(reset.getDate())}.${pad2(reset.getMonth()+1)}`;
- const weekly=durationMinutes!=null&&durationMinutes>=1440;
  if(weekly)return `Сброс ${day} в ${clock}`;
  if(sameLocalDay(reset,now))return `Сброс ${clock}`;
  return `Сброс ${day} ${clock}`;
@@ -60,50 +76,113 @@ function formatUpdatedAt(updatedAt:number|null|undefined,nowMs:number){
  return 'Обновлено '+clock;
 }
 
-function CodexLimits({view,pending,onRefresh}:{
- view?:CodexLimitsView;
+function formatRemaining(value:number|null|undefined){
+ if(value==null||Number.isNaN(value))return 'Нет данных';
+ return value.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%';
+}
+
+function codexLabel(period:CodexLimitWindow['period'],minutes:number|null){
+ if(minutes!=null&&minutes>0){
+  if(minutes%1440===0){
+   const days=minutes/1440;
+   return `Codex — ${days} ${days===1?'день':days<5?'дня':'дней'}`;
+  }
+  if(minutes%60===0){
+   const hours=minutes/60;
+   return `Codex — ${hours} ${hours===1?'час':hours<5?'часа':'часов'}`;
+  }
+  return `Codex — ${minutes} мин`;
+ }
+ return period==='primary'?'Codex — 5 часов':'Codex — 7 дней';
+}
+
+function cursorLabel(period:CursorLimitWindow['period']){
+ return period==='auto'?'Cursor — Auto':'Cursor — API';
+}
+
+function buildRateLimitRows(codex?:CodexLimitsView,cursor?:CursorLimitsView):RateLimitRow[]{
+ const rows:RateLimitRow[]=[];
+ for(const window of codex?.windows||[]){
+  const minutes=window.duration_minutes;
+  rows.push({
+   key:'codex-'+window.period,
+   label:codexLabel(window.period,minutes),
+   remaining_percent:window.remaining_percent,
+   resets_at:window.resets_at,
+   duration_minutes:minutes,
+   weekly:minutes!=null&&minutes>=1440,
+  });
+ }
+ for(const window of cursor?.windows||[]){
+  rows.push({
+   key:'cursor-'+window.period,
+   label:cursorLabel(window.period),
+   remaining_percent:window.remaining_percent,
+   resets_at:window.resets_at,
+   duration_minutes:null,
+   weekly:true,
+  });
+ }
+ return rows;
+}
+
+function RateLimits({codex,cursor,pending,onRefresh}:{
+ codex?:CodexLimitsView;
+ cursor?:CursorLimitsView;
  pending:boolean;
  onRefresh:()=>void;
 }){
  const [nowMs,setNowMs]=useState(()=>Date.now());
  const askedStale=useRef(false);
+ const refreshing=!!(codex?.refreshing||cursor?.refreshing);
+ const stale=!!(codex?.stale||cursor?.stale);
+ const updatedAt=[codex?.updated_at,cursor?.updated_at]
+  .filter((value):value is number=>typeof value==='number')
+  .sort((a,b)=>b-a)[0]??null;
  useEffect(()=>{
   const id=window.setInterval(()=>setNowMs(Date.now()),1000);
   return()=>window.clearInterval(id);
  },[]);
  useEffect(()=>{
-  if(!view||pending||view.refreshing||askedStale.current)return;
-  if(view.stale||view.updated_at==null){
+  if(pending||refreshing||askedStale.current)return;
+  const codexNeeds=!!codex&&(!!codex.stale||codex.updated_at==null);
+  const cursorNeeds=!!cursor&&(!!cursor.stale||cursor.updated_at==null);
+  if(codexNeeds||cursorNeeds){
    askedStale.current=true;
    onRefresh();
   }
- },[view,pending,onRefresh]);
- const updated=formatUpdatedAt(view?.updated_at,nowMs);
- return <section className="mini-rate-limits" aria-label="Лимиты Codex" aria-busy={!!view?.refreshing}>
+ },[codex,cursor,pending,refreshing,onRefresh]);
+ const updated=formatUpdatedAt(updatedAt,nowMs);
+ const rows=buildRateLimitRows(codex,cursor);
+ const total=cursor?.total_remaining_percent;
+ return <section className="mini-rate-limits" aria-label="Лимиты" aria-busy={refreshing}>
   <div className="mini-rate-limits-head">
-   <b>Лимиты Codex</b>
-   <button type="button" className="mini-icon" aria-label="Обновить лимиты Codex"
-    title="Обновить лимиты Codex" disabled={pending||view?.refreshing} onClick={onRefresh}>↻</button>
+   <b>Лимиты</b>
+   <button type="button" className="mini-icon" aria-label="Обновить лимиты"
+    title="Обновить лимиты" disabled={pending||refreshing} onClick={onRefresh}>↻</button>
   </div>
-  {(view?.stale||updated)&&<small className="mini-rate-limits-meta">
-   {view?.stale?'Устарело':null}
-   {view?.stale&&updated?' · ':null}
+  {(stale||updated)&&<small className="mini-rate-limits-meta">
+   {stale?'Устарело':null}
+   {stale&&updated?' · ':null}
    {updated}
   </small>}
-  {view?.windows.length?<div className="mini-rate-limits-grid">
-   {view.windows.map(window=>{
-    const period=limitPeriod(window.duration_minutes,window.period);
-    const reset=window.resets_at===null?null:new Date(window.resets_at*1000);
-    const remaining=reset&&reset.getTime()<=nowMs?null:window.remaining_percent;
-    return <div className="mini-rate-window" key={window.period}>
-     <div><b>{period}</b><span>{remaining===null?'Неизвестно':remaining.toLocaleString('ru-RU',{maximumFractionDigits:1})+'%'}</span></div>
-     {remaining!==null&&<meter min={0} max={100} value={remaining} aria-label={period+' · осталось'}/>}
+  {rows.length?<div className="mini-rate-limits-grid">
+   {rows.map(row=>{
+    const reset=row.resets_at==null?null:new Date(row.resets_at*1000);
+    const remaining=reset&&reset.getTime()<=nowMs?null:row.remaining_percent;
+    return <div className="mini-rate-window" key={row.key}>
+     <div><b>{row.label}</b><span>{formatRemaining(remaining)}</span></div>
+     {remaining!=null&&<meter min={0} max={100} value={remaining} aria-label={row.label+' · осталось'}/>}
      <small>{reset
-      ?<time dateTime={reset.toISOString()}>{formatResetAt(window.resets_at!,window.duration_minutes,nowMs)}</time>
-      :'Сброс неизвестен'}</small>
+      ?<time dateTime={reset.toISOString()}>{formatResetAt(row.resets_at!,row.weekly,nowMs)}</time>
+      :'Нет данных'}</small>
     </div>;
    })}
-  </div>:<small>{view?.refreshing?'Обновление…':'Неизвестно'}</small>}
+  </div>:<small>{refreshing?'Обновление…':'Нет данных'}</small>}
+  <details className="mini-rate-limits-details">
+   <summary>Общий лимит Cursor</summary>
+   <small>{formatRemaining(total)}</small>
+  </details>
  </section>;
 }
 
@@ -670,7 +749,15 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    </div>
    <p className="muted mini-home-target">Без target → {defaultAlias?(defaultAgent?.title||defaultAlias+' · не найден'):'Cursor'}</p>
 
-   <CodexLimits view={data?.codex_rate_limits} pending={pending||!data} onRefresh={()=>void act('refresh_codex_rate_limits')}/>
+   <RateLimits
+    codex={data?.codex_rate_limits}
+    cursor={data?.cursor_rate_limits}
+    pending={pending||!data}
+    onRefresh={()=>{void (async()=>{
+     await act('refresh_codex_rate_limits');
+     await act('refresh_cursor_rate_limits');
+    })();}}
+   />
 
    <div className="mini-toggle-card" aria-label="Режимы">
     <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}

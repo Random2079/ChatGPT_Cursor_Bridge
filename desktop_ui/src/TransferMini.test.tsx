@@ -113,38 +113,58 @@ function openDirectory(label:string){
  return within(screen.getByRole('group',{name:label}));
 }
 
-test('Codex quota shows local reset clock, last update and stale mark',async()=>{
+test('Rate limits show Codex and Cursor remaining percent with local reset clocks',async()=>{
  vi.useFakeTimers({shouldAdvanceTime:true});
  const now=new Date();
  const sameDay=new Date(now.getFullYear(),now.getMonth(),now.getDate(),now.getHours()+1,5,0,0);
  const nextWeek=new Date(now.getFullYear(),now.getMonth(),now.getDate()+5,14,30,0,0);
+ const billingEnd=new Date(now.getFullYear(),now.getMonth()+1,6,12,0,0,0);
  const updatedAt=Math.floor(now.getTime()/1000)-90;
  const pad=(n:number)=>String(n).padStart(2,'0');
  const primaryLabel=`Сброс ${pad(sameDay.getHours())}:${pad(sameDay.getMinutes())}`;
  const weeklyLabel=`Сброс ${pad(nextWeek.getDate())}.${pad(nextWeek.getMonth()+1)} в ${pad(nextWeek.getHours())}:${pad(nextWeek.getMinutes())}`;
- const payload={
-  windows:[
-   {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:Math.floor(sameDay.getTime()/1000)},
-   {period:'secondary',remaining_percent:0,duration_minutes:10080,resets_at:Math.floor(nextWeek.getTime()/1000)},
-  ],
-  refreshing:false,
-  stale:true,
-  updated_at:updatedAt,
- };
+ const billingLabel=`Сброс ${pad(billingEnd.getDate())}.${pad(billingEnd.getMonth()+1)} в ${pad(billingEnd.getHours())}:${pad(billingEnd.getMinutes())}`;
  const call=vi.fn(async(method:string)=>{
-  if(method==='refresh_codex_rate_limits')return {};
+  if(method==='refresh_codex_rate_limits'||method==='refresh_cursor_rate_limits')return {};
   if(method==='list_multi_agent_history')return {items:[]};
-  return {...state(),codex_rate_limits:payload};
+  return {...state(),
+   codex_rate_limits:{
+    windows:[
+     {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:Math.floor(sameDay.getTime()/1000)},
+     {period:'secondary',remaining_percent:0,duration_minutes:10080,resets_at:Math.floor(nextWeek.getTime()/1000)},
+    ],
+    refreshing:false,stale:true,updated_at:updatedAt,
+   },
+   cursor_rate_limits:{
+    windows:[
+     {period:'auto',remaining_percent:75.3,resets_at:Math.floor(billingEnd.getTime()/1000)},
+     {period:'api',remaining_percent:100,resets_at:Math.floor(billingEnd.getTime()/1000)},
+    ],
+    total_remaining_percent:77.5,
+    refreshing:false,stale:false,updated_at:updatedAt,error:null,
+   },
+  };
  });
  render(<TransferMini call={call}/>);
- const limits=within(await screen.findByRole('region',{name:'Лимиты Codex'}));
- expect(await limits.findByText('73%')).toBeTruthy();
+ const limits=within(await screen.findByRole('region',{name:'Лимиты'}));
+ expect(await limits.findByText('Codex — 5 часов')).toBeTruthy();
+ expect(limits.getByText('Codex — 7 дней')).toBeTruthy();
+ expect(limits.getByText('Cursor — Auto')).toBeTruthy();
+ expect(limits.getByText('Cursor — API')).toBeTruthy();
+ expect(limits.getByText('73%')).toBeTruthy();
  expect(limits.getByText('0%')).toBeTruthy();
- expect(limits.getByRole('meter',{name:'5 ч · осталось'}).getAttribute('value')).toBe('73');
+ expect(limits.getByText('75,3%')).toBeTruthy();
+ expect(limits.getByText('100%')).toBeTruthy();
+ expect(limits.getByRole('meter',{name:'Codex — 5 часов · осталось'}).getAttribute('value')).toBe('73');
+ expect(limits.getByRole('meter',{name:'Cursor — Auto · осталось'}).getAttribute('value')).toBe('75.3');
  expect(limits.getByText(/Устарел/i)).toBeTruthy();
  expect(limits.getByText(/Обновлено/i)).toBeTruthy();
  expect(limits.getByText(primaryLabel).getAttribute('datetime')).toBe(sameDay.toISOString());
  expect(limits.getByText(weeklyLabel).getAttribute('datetime')).toBe(nextWeek.toISOString());
+ expect(limits.getAllByText(billingLabel)[0].getAttribute('datetime')).toBe(billingEnd.toISOString());
+ const details=limits.getByText('Общий лимит Cursor',{selector:'summary'}).parentElement as HTMLDetailsElement;
+ details.open=true;
+ expect(within(details).getByText(/77,5%/)).toBeTruthy();
  expect(limits.queryByText(/Сброс через/)).toBeNull();
  expect(limits.queryByText(/\d+ ч \d+ мин/)).toBeNull();
 });
@@ -162,44 +182,61 @@ test('Codex five-hour reset shows date when it falls on another day',async()=>{
   }};
  });
  render(<TransferMini call={call}/>);
- const limits=within(await screen.findByRole('region',{name:'Лимиты Codex'}));
+ const limits=within(await screen.findByRole('region',{name:'Лимиты'}));
  expect(await limits.findByText(label)).toBeTruthy();
  expect(limits.queryByText(/Сброс через/)).toBeNull();
 });
 
-test('Codex quota keeps manual refresh to unknown',async()=>{
+test('Rate limits manual refresh clears to Нет данных and hits both providers',async()=>{
  const reset=Math.floor(Date.now()/1000)+3600;
- let windows=[
+ let codexWindows=[
   {period:'primary',remaining_percent:73,duration_minutes:300,resets_at:reset},
   {period:'secondary',remaining_percent:0,duration_minutes:10080,resets_at:reset},
  ];
+ let cursorWindows=[
+  {period:'auto',remaining_percent:80,resets_at:reset},
+  {period:'api',remaining_percent:90,resets_at:reset},
+ ];
  const call=vi.fn(async(method:string)=>{
-  if(method==='refresh_codex_rate_limits'){windows=[];return {};}
+  if(method==='refresh_codex_rate_limits'){codexWindows=[];return {};}
+  if(method==='refresh_cursor_rate_limits'){cursorWindows=[];return {};}
   if(method==='list_multi_agent_history')return {items:[]};
-  return {...state(),codex_rate_limits:{windows,refreshing:false,stale:false,updated_at:reset-10}};
+  return {...state(),
+   codex_rate_limits:{windows:codexWindows,refreshing:false,stale:false,updated_at:reset-10},
+   cursor_rate_limits:{windows:cursorWindows,total_remaining_percent:null,refreshing:false,stale:false,updated_at:reset-10,error:null},
+  };
  });
  render(<TransferMini call={call}/>);
- const limits=within(screen.getByRole('region',{name:'Лимиты Codex'}));
+ const limits=within(screen.getByRole('region',{name:'Лимиты'}));
  expect(await limits.findByText('73%')).toBeTruthy();
- fireEvent.click(limits.getByRole('button',{name:'Обновить лимиты Codex'}));
- await limits.findByText('Неизвестно');
+ fireEvent.click(limits.getByRole('button',{name:'Обновить лимиты'}));
+ await limits.findByText('Нет данных');
  expect(limits.queryAllByRole('meter')).toHaveLength(0);
  expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits');
+ expect(call).toHaveBeenCalledWith('refresh_cursor_rate_limits');
 });
 
-test('Codex quota requests refresh when panel opens with stale limits',async()=>{
+test('Rate limits request refresh when panel opens with stale Codex or Cursor data',async()=>{
  const reset=Math.floor(Date.now()/1000)+600;
  const call=vi.fn(async(method:string)=>{
-  if(method==='refresh_codex_rate_limits')return {};
+  if(method==='refresh_codex_rate_limits'||method==='refresh_cursor_rate_limits')return {};
   if(method==='list_multi_agent_history')return {items:[]};
-  return {...state(),codex_rate_limits:{
-   windows:[{period:'primary',remaining_percent:12,duration_minutes:300,resets_at:reset}],
-   refreshing:false,stale:true,updated_at:Math.floor(Date.now()/1000)-120,
-  }};
+  return {...state(),
+   codex_rate_limits:{
+    windows:[{period:'primary',remaining_percent:12,duration_minutes:300,resets_at:reset}],
+    refreshing:false,stale:true,updated_at:Math.floor(Date.now()/1000)-120,
+   },
+   cursor_rate_limits:{
+    windows:[{period:'auto',remaining_percent:null,resets_at:null},{period:'api',remaining_percent:null,resets_at:null}],
+    total_remaining_percent:null,refreshing:false,stale:true,updated_at:null,error:'no_auth',
+   },
+  };
  });
  render(<TransferMini call={call}/>);
  await screen.findByText('12%');
+ expect(await screen.findAllByText('Нет данных')).not.toHaveLength(0);
  await waitFor(()=>expect(call).toHaveBeenCalledWith('refresh_codex_rate_limits'));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('refresh_cursor_rate_limits'));
 });
 
 test.each([
