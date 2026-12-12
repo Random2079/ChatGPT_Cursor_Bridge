@@ -35,6 +35,22 @@ def test_format_neutralizes_cursor_task_markers():
     assert 'project_id: p1' in payload
 
 
+def test_extension_pending_count_follows_active_binding_without_removing_history(tmp_path):
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps({'binding_id': 'm5'}), encoding='utf-8')
+    svc = GptReturnService(tmp_path / 'return', extension_config=config)
+    for task, binding in [('old-1', 'm5'), ('old-2', 'm5'), ('new-1', 'dev'), ('legacy', '')]:
+        svc.queue.record_completed_answer(project_id='test', chat_id='executor', task_id=task,
+                                          alias='agent', gpt_binding=binding, text=f'Answer {task}')
+
+    assert svc.view()['gpt_return']['pending'] == 2
+    config.write_text(json.dumps({'binding_id': 'dev'}), encoding='utf-8')
+    assert svc.view()['gpt_return']['pending'] == 1
+    config.write_text('{}', encoding='utf-8')
+    assert svc.view()['gpt_return']['pending'] == 0
+    assert [row['task_id'] for row in svc.queue.snapshot()['items']] == ['old-1', 'old-2', 'new-1', 'legacy']
+
+
 def test_expect_match_and_dedupe(tmp_path: Path):
     svc = GptReturnService(tmp_path / 'ret')
     svc.expect(project_id='p', chat_id='chat-a', task_id='task-1', alias='A')

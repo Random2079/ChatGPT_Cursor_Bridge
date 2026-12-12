@@ -444,7 +444,6 @@ def test_expired_offer_can_be_replaced_before_any_attempt(rig):
     ('preflight_user_edit_or_composition', 'held_draft', True),
     ('preflight_streaming', 'held_streaming', True),
     ('preflight_composer_text_mismatch', 'held_draft', True),
-    ('preflight_draft_cleanup_unverified', 'held_draft', True),
     ('preflight_send_button_disabled', 'held_busy', True),
     ('preflight_send_button_missing', 'held_busy', True),
     ('preflight_send_button_ambiguous', 'held_busy', True),
@@ -486,6 +485,26 @@ def test_uncommitted_preflight_conflict_survives_queue_reopen(rig, tmp_path):
     assert ready[0]['status'] == 'held_draft'
     assert ready[0].get('extension_insert') in (None, {})
     assert first['item_id'] not in restored._data.get('sent_digests', [])
+
+
+def test_unverified_draft_cleanup_keeps_answer_and_releases_next_offer(rig):
+    second = rig.queue.record_completed_answer(project_id='test', chat_id='executor', task_id='task-2',
+                                               alias='agent', gpt_binding='original', text='second answer')
+    gpt_return_auth.arm_on()
+    first = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, first)['prepared']
+
+    reason = 'preflight_draft_cleanup_unverified'
+    reply = native(rig.config, dict(first, kind='return_fail', reason=reason, insert_at_ms=100001))
+    assert reply.get('recorded')
+    assert not reply.get('deferred')
+    assert not native(rig.config, first).get('committed')
+    assert poll(rig)['offer']['item_id'] == second['item_id']
+    restored = GptReturnQueue(rig.queue.root)
+    parked, ready = restored.snapshot()['items']
+    assert (parked['status'], parked['detail'], parked['payload']) == ('not_attempted', reason, rig.item['payload'])
+    assert ready == restored.ready_items()[0]
+    assert ready['item_id'] == second['item_id']
 
 
 def test_manual_delivery_unconfirmed_is_not_auto_deferred(rig):

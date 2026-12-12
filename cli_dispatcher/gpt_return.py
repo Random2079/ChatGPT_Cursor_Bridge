@@ -35,7 +35,6 @@ _DEFER_BEFORE_INSERT = {
 _DEFER_BEFORE_SEND = {
     'preflight_user_edit_or_composition': 'held_draft',
     'preflight_composer_text_mismatch': 'held_draft',
-    'preflight_draft_cleanup_unverified': 'held_draft',
     'preflight_streaming': 'held_streaming',
     'preflight_latest_assistant_not_complete': 'held_streaming',
     'preflight_composer_blocker': 'held_busy',
@@ -45,9 +44,10 @@ _DEFER_BEFORE_SEND = {
     'preflight_editor_model_unavailable': 'held_busy',
     'preflight_composer_replaced': 'held_busy',
 }
-# Auto-resume is unsafe: possible manual delivery, chat/stop identity loss.
+# Auto-resume is unsafe after an unverified cleanup, possible manual delivery, or identity loss.
 _STICKY_UNCOMMITTED = frozenset({
     'manual_delivery_unconfirmed',
+    'preflight_draft_cleanup_unverified',
     'insert_document_changed',
     'preflight_document_or_stop_changed',
     'insert_controller_stopped',
@@ -77,7 +77,7 @@ def held_status_for_uncommitted_failure(reason: str, *, has_insert_timing: bool 
             return 'held_streaming'
         if body in (
                 'user_edit_or_composition', 'composer_text_mismatch',
-                'draft_cleanup_unverified', 'draft_or_composition'):
+                'draft_or_composition'):
             return 'held_draft'
         if body in ('document_or_stop_changed', 'controller_stopped', 'controller_cancelled'):
             return None
@@ -219,12 +219,15 @@ class GptReturnQueue:
     def _save(self):
         write_state(self.path, json.dumps(self._data, ensure_ascii=False, indent=2))
 
-    def snapshot(self) -> dict:
+    def snapshot(self, *, pending_binding: str | None = None) -> dict:
         with self._lock:
             return dict(
                 expects=list(self._data['expects']),
                 items=list(self._data['items']),
-                pending=sum(1 for item in self._data['items'] if item.get('status') in _READY_TO_RETURN),
+                pending=sum(1 for item in self._data['items']
+                            if item.get('status') in _READY_TO_RETURN
+                            and (pending_binding is None or
+                                 (pending_binding and item.get('gpt_binding') == pending_binding))),
                 sending=sum(1 for item in self._data['items'] if item.get('status') == 'sending'),
                 sent=sum(1 for item in self._data['items'] if item.get('status') == 'sent'),
                 uncertain=sum(1 for item in self._data['items'] if item.get('status') == 'uncertain'),
@@ -616,8 +619,14 @@ class GptReturnService:
 
     def view(self) -> dict:
         from cli_dispatcher import gpt_return_auth
+        from cli_dispatcher.extension_gpt_bind import read_config
         auth = gpt_return_auth.status()
-        snap = self.queue.snapshot()
+        binding = None
+        if self.extension_config is not None:
+            binding = read_config(self.extension_config).get('binding_id')
+            if not isinstance(binding, str):
+                binding = ''
+        snap = self.queue.snapshot(pending_binding=binding)
         return dict(
             gpt_return=dict(
                 armed=bool(auth.get('armed')),
