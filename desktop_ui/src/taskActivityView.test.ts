@@ -2,14 +2,18 @@ import {describe,expect,test} from 'vitest';
 import {
  ACTIVITY_KIND_LABEL,
  buildHomeLanes,
- clipHomeText,
  coalesceActivityMessages,
  countDispatcherLoad,
- latestHomeAction,
+ formatElapsedMs,
  partitionTaskAgents,
  projectLabel,
  renderSafeMarkdown,
 } from './taskActivityView';
+
+test.each([[999,'00:00'],[59_999,'00:59'],[65_123,'01:05'],[3_600_123,'1:00:00'],[36_061_333,'10:01:01']])(
+ 'formats %i milliseconds as %s without fractions', (elapsed, label)=>{
+  expect(formatElapsedMs(elapsed)).toBe(label);
+ });
 
 describe('coalesceActivityMessages',()=>{
  test('merges consecutive message chunks for the same task',()=>{
@@ -77,34 +81,24 @@ test('projectLabel prefers the repo folder name',()=>{
  expect(projectLabel({title:'Bridge Test',alias:'x'})).toBe('Bridge Test');
 });
 
-test('latestHomeAction uses the newest real activity text',()=>{
- expect(latestHomeAction([])).toBe('');
- expect(latestHomeAction([
-  {kind:'message',detail:'Hel',at_ms:1},
-  {kind:'message',detail:'lo',at_ms:2},
-  {kind:'command',summary:'run',detail:'git status',at_ms:3},
- ])).toBe('git status');
-});
-
-test('clipHomeText truncates without breaking compact home rows',()=>{
- expect(clipHomeText('short')).toBe('short');
- expect(clipHomeText('x'.repeat(80),40).endsWith('…')).toBe(true);
- expect(clipHomeText('x'.repeat(80),40).length).toBeLessThanOrEqual(40);
-});
-
 test('buildHomeLanes lists every busy executor with project, action and elapsed',()=>{
  const now=1_700_000_065_000;
  const lanes=buildHomeLanes([
   {alias:'Idle',busy:false,status:'available',repo:'C:\\Dev\\Idle'},
   {alias:'Codex',busy:true,status:'busy',repo:'C:\\Dev\\DS\\Portfolio_News',
-   current_started_at_ms:now-65_000},
+   current_started_at_ms:now-65_000,current_task_id:'current'},
   {alias:'CLI',busy:true,status:'busy',repo:'C:\\Dev\\DS\\SubRipper',
-   current_started_at_ms:now-5_000},
+   current_started_at_ms:now-5_000,current_task_id:'next'},
  ],{
-  Codex:[{kind:'command',detail:'pytest -q',at_ms:10}],
-  CLI:[],
+  Codex:{queriedTaskId:'current',active_operations:[
+   {kind:'command',command:'pytest -q',state:'in_progress',task_id:'current',at_ms:10},
+   {kind:'command',command:'stale',state:'in_progress',task_id:'older',at_ms:20},
+  ]},
+  CLI:{queriedTaskId:'older',active_operations:[
+   {kind:'command',command:'stale',state:'in_progress',task_id:'older',at_ms:30},
+  ]},
  },now);
  expect(lanes.map(row=>row.alias)).toEqual(['Codex','CLI']);
- expect(lanes[0]).toMatchObject({project:'Portfolio_News',action:'pytest -q',elapsed:'01:05'});
+ expect(lanes[0]).toMatchObject({project:'Portfolio_News',action:'Команда · pytest -q',elapsed:'01:05',running:1});
  expect(lanes[1]).toMatchObject({project:'SubRipper',action:'Ожидание событий',elapsed:'00:05'});
 });

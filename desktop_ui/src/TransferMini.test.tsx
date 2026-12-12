@@ -338,7 +338,7 @@ test('shows live Codex separately and selects the default without hiding Cursor 
  expect(await screen.findByText('Codex онлайн')).toBeTruthy();
  const activity=screen.getByLabelText('Текущая работа');
  expect(within(activity).getByText('Portfolio_News')).toBeTruthy();
- expect(await within(activity).findByText('Работа над интерфейсом')).toBeTruthy();
+ expect(within(activity).getByTitle('Работа над интерфейсом').textContent).toBe('Portfolio_News');
  expect(screen.getByText(/Без target → Codex/)).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:'Агенты'}));
  expect((screen.getByLabelText('Исполнитель по умолчанию') as HTMLSelectElement).value).toBe('Codex');
@@ -609,7 +609,7 @@ test('home lists every busy executor and refreshes task activity',async()=>{
  const call=vi.fn(async(method:string,...args:any[])=>{
   if(method==='list_multi_agent_history')return {alias:null,items:[]};
   if(method==='list_task_activity'){
-   if(args[0]==='Codex')return {items:[{kind:'command',detail:'npm test --run TransferMini',at_ms:2}]};
+   if(args[0]==='Codex')return {active_operations:[{kind:'command',task_id:'t1',state:'in_progress',command:'npm test --run TransferMini',at_ms:2}]};
    return {items:[]};
   }
   return method==='get_transfer_window_state'?{...state(),multi_agents:{max_parallel:2,agents:[
@@ -630,6 +630,60 @@ test('home lists every busy executor and refreshes task activity',async()=>{
  expect(await within(activity).findByText(/npm test/)).toBeTruthy();
  expect(within(activity).getByText('Ожидание событий')).toBeTruthy();
  expect(within(activity).queryByText(/%/)).toBeNull();
+});
+
+test('home names the actual running operation and retains the full tooltip',async()=>{
+ const title='Проверить синхронизацию параллельных операций и порядок подтверждения доставки после завершения';
+ const file='desktop_ui/src/very-long-folder-name-for-the-operation/TransferMini.test.tsx';
+ const started=Date.now()-3_605_500;
+ const ops=[
+  {task_id:'task',alias:'Codex',kind:'command',operation_id:'shell',state:'in_progress',command:'git status',at_ms:3},
+  {task_id:'task',alias:'Codex',kind:'file_read',operation_id:'file',state:'in_progress',paths:[file],at_ms:4},
+ ];
+ const view={...state(),multi_agents:{agents:[{alias:'Codex',repo:'C:/Dev/Bridge',busy:true,status:'busy',
+  current_task_id:'task',current_title:'Короткое название',current_title_full:title,current_started_at_ms:started}]}};
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?view:
+  method==='list_task_activity'?{task_id:'task',items:[...ops,
+   {kind:'message',task_id:'task',detail:'Позднее сообщение',at_ms:5}],active_operations:ops}:{items:[]});
+ render(<TransferMini call={call}/>);
+ const activity=await screen.findByLabelText('Текущая работа');
+ expect(await within(activity).findByText('Чтение файла · TransferMini.test.tsx')).toBeTruthy();
+ expect(within(activity).getByTitle(title)).toBeTruthy();
+ expect(within(activity).getByTitle('Чтение файла · '+file)).toBeTruthy();
+ expect(within(activity).getByText('2 операции')).toBeTruthy();
+ expect(within(activity).getByText(/^1:00:0[56]$/)).toBeTruthy();
+ expect(within(activity).queryByText('Позднее сообщение')).toBeNull();
+});
+
+test('Tasks shows plan, grouped actions, terminal details and delivery independently',async()=>{
+ const rows=[
+  {task_id:'stopped',alias:'Codex',kind:'command',operation_id:'a',state:'cancelled',command:'git diff',first_at_ms:1000,at_ms:2200},
+  {task_id:'stopped',alias:'Codex',kind:'command',operation_id:'b',state:'unconfirmed',command:'npm run build',first_at_ms:1100,at_ms:2400},
+  {task_id:'stopped',alias:'Codex',kind:'file_read',operation_id:'c',state:'completed',paths:['docs/overview.md'],at_ms:3200},
+  {task_id:'stopped',alias:'Codex',kind:'agent_thought_chunk',detail:'Приватный поток',at_ms:3300},
+ ];
+ const task={task_id:'stopped',alias:'Codex',title:'Проверка',execution_status:'stopped',gpt_return_status:'uncertain',stored_at:9};
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?{...state(),
+  multi_agents:{agents:[{alias:'Codex',status:'available',busy:false,queue:[]}]}}:
+  method==='list_task_activity'?{items:rows,active_operations:[],executions:{stopped:{status:'stopped',at_ms:4000}},
+   plans:[{task_id:'stopped',kind:'plan',steps:[{text:'Сверить изменения',state:'completed'},
+    {text:'Проверить сборку',state:'in_progress'}]}]}:{items:[task]});
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Задачи'}));
+ fireEvent.click(await screen.findByText(/Свободные · 1/));
+ fireEvent.click(screen.getByText('Активность'));
+ expect(await screen.findByText('Сверить изменения')).toBeTruthy();
+ expect(screen.getByText('Проверить сборку')).toBeTruthy();
+ expect(screen.getByText('Команды · 2')).toBeTruthy();
+ expect(within(screen.getByTitle('Команда · git diff')).getByText('Отменено')).toBeTruthy();
+ expect(within(screen.getByTitle('Команда · npm run build')).getByText('Исход не подтверждён')).toBeTruthy();
+ expect(screen.getByText('Остановлено')).toBeTruthy();
+ expect(screen.getByText('Доставка не подтверждена')).toBeTruthy();
+ expect(screen.queryByText('Приватный поток')).toBeNull();
+ const operation=screen.getByTitle('Команда · git diff');
+ fireEvent.click(operation);
+ expect(within(operation.parentElement!).getByText('Результат')).toBeTruthy();
+ expect(screen.getByText('docs/overview.md',{selector:'code'})).toBeTruthy();
 });
 
 test('plus agent registers an existing chat with real preset paths',async()=>{

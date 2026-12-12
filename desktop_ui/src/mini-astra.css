@@ -77,10 +77,10 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-activity-bar{flex:1;max-width:42%;height:2px;border-radius:2px;background:color-mix(in srgb,currentColor 35%,transparent);position:relative;overflow:hidden}
 .transfer-mini.mini-astra .mini-activity-bar::after{content:"";position:absolute;inset:0 auto 0 0;width:40%;background:currentColor;animation:mini-bar 1.2s ease-in-out infinite}
 
-.transfer-mini.mini-astra .mini-page-home{overflow:hidden;gap:8px}
+.transfer-mini.mini-astra .mini-page-home{gap:8px}
 .transfer-mini.mini-astra .mini-page-home .mini-activity{padding:10px 12px}
 .transfer-mini.mini-astra .mini-page-home .mini-rate-limits{padding:4px 8px 6px}
-.transfer-mini.mini-astra .mini-page-home .mini-nav{margin-top:auto}
+.transfer-mini.mini-astra .mini-home-nav.mini-nav{flex:none;margin-top:0}
 .transfer-mini.mini-astra .mini-home-target{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .transfer-mini.mini-astra .mini-activity-body-lanes{align-items:stretch;gap:10px;margin-top:0}
 .transfer-mini.mini-astra .mini-home-lanes{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;max-height:92px;overflow:hidden}

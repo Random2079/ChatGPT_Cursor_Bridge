@@ -6,9 +6,9 @@ import {PendingAction} from './PendingAction';
 import {CodexSessionPicker} from './CodexSessionPicker';
 import {folderName,SessionDirectory,testFolder} from './SessionDirectory';
 import {
- ActivityRow,activityKindLabel,buildHomeLanes,coalesceActivityMessages,countDispatcherLoad,
- formatElapsedMs,partitionTaskAgents,renderSafeMarkdown,
+ ActivitySnapshot,buildHomeLanes,countDispatcherLoad,formatElapsedMs,partitionTaskAgents,
 } from './taskActivityView';
+import {TaskActivityTimeline} from './TaskActivityTimeline';
 
 type Page='home'|'tasks'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
@@ -414,7 +414,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [rebindAlias,setRebindAlias]=useState('');
  const [elapsedMs,setElapsedMs]=useState(0);
  const [nowMs,setNowMs]=useState(()=>Date.now());
- const [taskActivity,setTaskActivity]=useState<Record<string,ActivityRow[]>>({});
+ const [taskActivity,setTaskActivity]=useState<Record<string,ActivitySnapshot>>({});
+ const [activityHistory,setActivityHistory]=useState<Record<string,any[]>>({});
  const [activityOpen,setActivityOpen]=useState('');
  const [hiddenDoc,setHiddenDoc]=useState(()=>typeof document!=='undefined'&&document.hidden);
  const doing=useRef(false),generation=useRef(0),mounted=useRef(true);
@@ -480,45 +481,47 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   const id=window.setInterval(()=>setNowMs(Date.now()),1000);
   return()=>window.clearInterval(id);
  },[page,hiddenDoc]);
+ const openTaskId=String((data?.multi_agents?.agents||[])
+  .find((row:any)=>row.alias===activityOpen)?.current_task_id||'');
  useEffect(()=>{
   if(page!=='tasks'||!activityOpen||hiddenDoc)return;
-  let live=true;
-  const agent=(data?.multi_agents?.agents||[]).find((row:any)=>row.alias===activityOpen);
-  const taskId=String(agent?.current_task_id||'');
+  let live=true,timer:ReturnType<typeof setTimeout>;
   async function pull(){
-   try{
-    const view=await call('list_task_activity',activityOpen,taskId,80);
-    if(live&&mounted.current)setTaskActivity(prev=>({...prev,[activityOpen]:coalesceActivityMessages(view?.items||[])}));
-   }catch{/* activity is best-effort */}
+   await Promise.allSettled([
+    call('list_task_activity',activityOpen,openTaskId,80).then(view=>{
+     if(live&&mounted.current)setTaskActivity(prev=>({...prev,[activityOpen]:{...view,queriedTaskId:openTaskId}}));
+    }),
+    call('list_multi_agent_history',activityOpen,30).then(view=>{
+     if(live&&mounted.current)setActivityHistory(prev=>({...prev,[activityOpen]:view?.items||[]}));
+    }),
+   ]);
+   if(live)timer=setTimeout(pull,1500);
   }
   void pull();
-  const id=window.setInterval(pull,1500);
-  return()=>{live=false;window.clearInterval(id);};
- },[page,activityOpen,hiddenDoc,call,data?.multi_agents?.agents]);
- const homeBusyKey=(data?.multi_agents?.agents||[])
+  return()=>{live=false;clearTimeout(timer);};
+ },[page,activityOpen,openTaskId,hiddenDoc,call]);
+ const homeBusyKey=JSON.stringify((data?.multi_agents?.agents||[])
   .filter((row:any)=>row?.busy||row?.status==='busy')
-  .map((row:any)=>`${row.alias}:${row.current_task_id||''}`)
-  .join('|');
+  .filter((row:any)=>row.alias&&row.current_task_id)
+  .map((row:any)=>[String(row.alias),String(row.current_task_id)]));
  useEffect(()=>{
-  if(page!=='home'||hiddenDoc||!homeBusyKey)return;
-  let live=true;
-  const busy=(data?.multi_agents?.agents||[]).filter((row:any)=>row?.busy||row?.status==='busy');
+  if(page!=='home'||hiddenDoc||homeBusyKey==='[]')return;
+  let live=true,timer:ReturnType<typeof setTimeout>;
+  const busy:[string,string][]=JSON.parse(homeBusyKey);
   async function pull(){
-   await Promise.all(busy.map(async(agent:any)=>{
-    const alias=String(agent.alias||'');
-    if(!alias)return;
+   await Promise.all(busy.map(async([alias,taskId])=>{
     try{
-     const view=await call('list_task_activity',alias,String(agent.current_task_id||''),40);
+     const view=await call('list_task_activity',alias,taskId,40);
      if(live&&mounted.current){
-      setTaskActivity(prev=>({...prev,[alias]:coalesceActivityMessages(view?.items||[])}));
+      setTaskActivity(prev=>({...prev,[alias]:{...view,queriedTaskId:taskId}}));
      }
     }catch{/* home activity is best-effort */}
    }));
+   if(live)timer=setTimeout(pull,1500);
   }
   void pull();
-  const id=window.setInterval(pull,1500);
-  return()=>{live=false;window.clearInterval(id);};
- },[page,hiddenDoc,homeBusyKey,call,data?.multi_agents?.agents]);
+  return()=>{live=false;clearTimeout(timer);};
+ },[page,hiddenDoc,homeBusyKey,call]);
 
  async function act(method:string,...args:any[]){
   if(doing.current)return false;
@@ -702,7 +705,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <PendingAction action={pendingAction}/>
   </div>}
 
-  {page==='home'&&<div className="mini-page mini-page-home" onPointerDown={stopProp}>
+  {page==='home'&&<><div className="mini-page mini-page-home" onPointerDown={stopProp}>
    <section className={'mini-activity'+(active?' is-run':'')} aria-label="Текущая работа">
     {homeLanes.length>0
      ?<>
@@ -710,10 +713,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        <ul className="mini-home-lanes" aria-label="Активные исполнители">
         {homeLanes.map(lane=><li key={lane.alias} className="mini-home-lane">
          <div className="mini-home-lane-top">
-          <b className="mini-clamp" title={lane.project}>{lane.project}</b>
-          <span className="mini-activity-time">{lane.elapsed}</span>
+          <b className="mini-clamp" title={lane.taskTitle||lane.project}>{lane.project}</b>
+          {lane.running>0&&<small className="mini-home-count">{lane.running} {lane.running===1?'операция':
+           [2,3,4].includes(lane.running%10)&&![12,13,14].includes(lane.running%100)?'операции':'операций'}</small>}
+          {lane.elapsed&&<span className="mini-activity-time" aria-label="Время выполнения">{lane.elapsed}</span>}
          </div>
-         <small className="mini-clamp" title={lane.action}>{lane.action}</small>
+         <small className="mini-clamp" title={lane.actionTitle||undefined}>{lane.action}</small>
         </li>)}
        </ul>
        <DotMatrix active={!hiddenDoc}/>
@@ -788,13 +793,14 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     <span>{loadCounts.pending} в очереди</span>
    </section>
 
-   <nav className="mini-nav mini-nav-4" aria-label="Разделы">
+   </div>
+   <nav className="mini-nav mini-nav-4 mini-home-nav" aria-label="Разделы" onPointerDown={stopProp}>
     <button type="button" disabled={pending} onClick={()=>setPage('tasks')}><span className="mini-nav-ico" aria-hidden>□</span>Задачи</button>
     <button type="button" disabled={pending} onClick={()=>void openHistory('')}><span className="mini-nav-ico" aria-hidden>◷</span>История</button>
     <button type="button" disabled={pending} onClick={()=>setPage('agents')}><span className="mini-nav-ico" aria-hidden>⌘</span>Агенты</button>
     <button type="button" disabled={pending} onClick={()=>void openLogs()}><span className="mini-nav-ico" aria-hidden>&gt;_</span>Логи</button>
    </nav>
-  </div>}
+  </>}
 
   {page==='tasks'&&(()=>{
    const {active:busyAgents,idle:idleAgents}=partitionTaskAgents(agents);
@@ -803,7 +809,22 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     const elapsed=agent.busy&&started>0?formatElapsed(nowMs-started):'';
     const queue=Array.isArray(agent.queue)?agent.queue:[];
     const open=activityOpen===agent.alias;
-    const rows=taskActivity[agent.alias]||[];
+    const currentTask=String(agent.current_task_id||'');
+    const snapshot=taskActivity[agent.alias]?.queriedTaskId===currentTask?taskActivity[agent.alias]:undefined;
+    const historyRows=(activityHistory[agent.alias]||[]).filter(row=>!row.alias||row.alias===agent.alias);
+    const latestExecution=Object.entries(snapshot?.executions||{}).sort((a,b)=>(b[1].at_ms||0)-(a[1].at_ms||0))[0];
+    const currentHistory=historyRows[0];
+    const lastRow=snapshot?.items?.at(-1);
+    const taskId=currentTask||((latestExecution?.[1].at_ms||0)>(Number(currentHistory?.stored_at)||0)*1000
+     ?latestExecution[0]:String(currentHistory?.task_id||lastRow?.task_id||''));
+    const saved=historyRows.find(row=>row.task_id===taskId);
+    const executionKeyForTask=snapshot?.executions?.[taskId]?.status||executionKey(saved);
+    const execution=executionKeyForTask==='stopped'?'Остановлено':
+     ['unconfirmed','uncertain'].includes(executionKeyForTask)?'Исход не подтверждён':
+     EXEC_LABEL[executionKeyForTask]||(executionKeyForTask==='submitted'?'Передано исполнителю':
+      currentTask&&(agent.busy||agent.status==='busy')?'Выполняется':'');
+    const delivery=saved?.gpt_return_status==='uncertain'?'Доставка не подтверждена':deliveryStatus(saved);
+    const currentTitle=agent.current_title_full||agent.current_title||'Выполняется';
     return <li className="mini-card mini-task-card" key={agent.alias}>
      <div className="mini-card-top">
       <b>{agent.title||agent.alias}</b>
@@ -813,7 +834,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
      </div>
      <div className="mini-kv"><span>Исполнитель</span><b>{agent.executor||'—'}</b></div>
      <div className="mini-kv"><span>Сейчас</span>
-      <b>{agent.busy?(agent.current_title||'Выполняется'):'—'}</b>
+       <b title={agent.busy?currentTitle:undefined}>{agent.busy?(agent.current_title||currentTitle):'—'}</b>
      </div>
      {elapsed&&<div className="mini-kv"><span>Время</span><b>{elapsed}</b></div>}
      <div className="mini-actions">
@@ -826,26 +847,21 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       {queue.length===0
        ?<p className="mini-empty">Пусто</p>
        :queue.map((item:any)=><div className="mini-queue-row" key={item.task_id}>
-        <b className="mini-clamp">{item.title||item.task_id}</b>
+        <b className="mini-clamp" title={item.title_full||item.title||item.task_id}>{item.title||item.task_id}</b>
         <button type="button" disabled={pending} aria-label={'Отменить '+String(item.title||item.task_id)}
          onClick={()=>void act('cancel_multi_agent_task',item.task_id)}>Отменить</button>
        </div>)}
      </div>
      <details className="mini-activity-fold" open={open}
       onToggle={e=>{
+        if(e.target!==e.currentTarget)return;
        const next=(e.target as HTMLDetailsElement).open;
        setActivityOpen(current=>next?agent.alias:(current===agent.alias?'':current));
       }}>
       <summary>Активность</summary>
-      {open&&!agent.current_task_id&&!rows.length
-       ?<p className="mini-empty">Нет активного задания</p>
-       :open&&rows.length
-        ?<ul className="mini-activity-list">{rows.map((row,index)=><li key={(row.at_ms||0)+'-'+index+'-'+row.kind}>
-         <small>{activityKindLabel(row.kind)}</small>
-         <b>{row.summary||activityKindLabel(row.kind)}</b>
-         {row.detail&&<p className="mini-md" dangerouslySetInnerHTML={{__html:renderSafeMarkdown(row.detail)}}/>}
-        </li>)}</ul>
-        :open?<p className="mini-empty">Загрузка…</p>:null}
+       {open&&(snapshot
+        ?<TaskActivityTimeline key={taskId} snapshot={snapshot} taskId={taskId} execution={execution} delivery={delivery}/>
+        :<p className="mini-empty">Загрузка…</p>)}
      </details>
     </li>;
    };

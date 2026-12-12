@@ -35,6 +35,26 @@ assert.equal(addressedBody('<<<CURSOR_TASK>>>\nmodel: --invalid\nreal task\n<<<E
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
+{
+ const tracker=new Tracker(pin);
+ const command='@bridge\nbridge: list_agents\n@endbridge';
+ tracker.seed(snap([old]));
+ tracker.update(snap([old,row('live','in_progress','Rendering…')]),100);
+ tracker.update(snap([old,row('live','complete','Rendering…')]),200);
+ assert.deepEqual(tracker.update(snap([old,row('live','complete','Rendering…')]),550),[]);
+ assert.equal(tracker.lastNote.reason,'marker_missing');
+ assert.deepEqual(tracker.update(snap([old,row('live','complete',command)]),900),[]);
+ assert.deepEqual(tracker.update(snap([old,row('live','complete',command)]),1250).map(e=>e.response_id),['live']);
+ assert.deepEqual(tracker.update(snap([old,row('live','complete',command)]),1600),[]);
+ const retired=new Tracker(pin);
+ retired.seed(snap([old]));
+ retired.update(snap([old,row('live','in_progress','Rendering…')]),100);
+ retired.update(snap([old,row('live','complete','Rendering…')]),200);
+ retired.update(snap([old,row('live','complete','Rendering…')]),550);
+ retired.update(snap([old,row('next','in_progress')]),900);
+ assert.deepEqual(retired.update(snap([old,row('live','complete',command)]),1300),[]);
+ assert.deepEqual(retired.update(snap([old,row('live','complete',command)]),1650),[]);
+}
 const commandCases=require('./command_cases.json');
 for(const {name,text,body,reason} of commandCases){
  assert.equal(addressedBody(text),body??null,name);
@@ -357,11 +377,12 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
   assert.equal(got.length,1);
   assert.match(got[0].text,/BRIDGE_M2_CODEX_FINAL_8F31C2/);
   assert.equal(tracker.seen.has('x'),true);
-  // Ordinary non-command complete still seals once and never re-emits.
+  // Ordinary non-command text emits nothing; it is retired when the tail moves.
   now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','in_progress','просто текст')]),now),[]);
   now+=50; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','complete','просто текст')]),now),[]);
   now+=400; assert.deepEqual(tracker.update(snap([row('anchor','complete','baseline'),row('x','complete',full),row('y','complete','просто текст')]),now),[]);
   assert.equal(tracker.lastNote.reason,'marker_missing');
+  now+=50; assert.deepEqual(tracker.update(snap([row('y','complete','просто текст'),row('next','in_progress')]),now),[]);
   assert.equal(tracker.seen.has('y'),true);
 }
 

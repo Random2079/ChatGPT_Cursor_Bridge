@@ -8,6 +8,22 @@ export type ActivityRow={
  detail?:string;
  at_ms?:number;
  provider?:string;
+ operation_id?:string;
+ first_at_ms?:number;
+ state?:string;
+ paths?:string[];
+ command?:string;
+ exit_code?:number;
+ changes?:{path:string;kind?:string}[];
+ steps?:{text:string;state:string}[];
+};
+
+export type ActivitySnapshot={
+ queriedTaskId:string;
+ items?:ActivityRow[];
+ active_operations?:ActivityRow[];
+ plans?:ActivityRow[];
+ executions?:Record<string,{status:string;at_ms?:number}>;
 };
 
 export const ACTIVITY_KIND_LABEL:Record<string,string>={
@@ -22,7 +38,43 @@ export const ACTIVITY_KIND_LABEL:Record<string,string>={
  status:'Статус',
  result:'Результат',
  session:'Сессия',
+ reasoning_summary:'Сводка агента',
+ plan:'План',
 };
+
+const groupLabels:Record<string,string>={
+ file_read:'Чтение файлов',file_write:'Изменения файлов',command:'Команды',test:'Тесты',
+};
+const operationStates:Record<string,string>={
+ pending:'Ожидает запуска',in_progress:'Выполняется',completed:'Завершено',failed:'Ошибка',
+ declined:'Отклонено',cancelled:'Отменено',interrupted:'Прервано',unconfirmed:'Исход не подтверждён',
+};
+
+export function operationStatus(state?:string){
+ return state?operationStates[state]||'Исход неизвестен':'';
+}
+
+export function operationName(row:ActivityRow, compact=false){
+ const paths=row.paths||[];
+ const path=compact?paths[0]?.split(/[/\\]/).pop():paths.join(', ');
+ const target=row.command||path||row.detail||row.summary;
+ const label=activityKindLabel(row.kind);
+ return target&&target!==label?label+' · '+target:label;
+}
+
+export function groupActivity(rows:ActivityRow[],taskId:string){
+ const visible=rows.filter(row=>Object.hasOwn(ACTIVITY_KIND_LABEL,row.kind)&&row.kind!=='plan'
+  &&(!taskId||!row.task_id||row.task_id===taskId));
+ const ordered=[...visible].sort((a,b)=>(a.first_at_ms??a.at_ms??0)-(b.first_at_ms??b.at_ms??0));
+ const groups:{label:string;rows:ActivityRow[]}[]=[];
+ for(const row of coalesceActivityMessages(ordered)){
+  const prev=groups.at(-1);
+  if(groupLabels[row.kind]&&prev?.rows[0].kind===row.kind)prev.rows.push(row);
+  else groups.push({label:activityKindLabel(row.kind),rows:[row]});
+ }
+ return groups.map(group=>group.rows.length>1
+  ?{...group,label:groupLabels[group.rows[0].kind]+' · '+group.rows.length}:group);
+}
 
 export function activityKindLabel(kind:string){
  const key=String(kind||'').trim();
@@ -37,6 +89,7 @@ export function coalesceActivityMessages(items:ActivityRow[]):ActivityRow[]{
   const kind=String(row.kind||'');
   const prev=out[out.length-1];
   if(kind==='message'&&prev&&prev.kind==='message'
+   &&!prev.operation_id&&!row.operation_id
    &&String(prev.task_id||'')===String(row.task_id||'')
    &&String(prev.alias||'')===String(row.alias||'')){
    const left=String(prev.detail||'');
@@ -102,60 +155,55 @@ export function projectLabel(agent:{repo?:string;title?:string;alias?:string;pro
  return String(agent?.title||agent?.alias||agent?.project_id||'Проект').trim()||'Проект';
 }
 
-export function clipHomeText(text:string,max=56){
- const value=String(text||'').replace(/\s+/g,' ').trim();
- if(!value)return '';
- if(value.length<=max)return value;
- return value.slice(0,Math.max(1,max-1)).trimEnd()+'…';
-}
-
-/** Newest coalesced activity text for the home lane (detail → summary → kind). */
-export function latestHomeAction(rows:ActivityRow[]){
- const list=coalesceActivityMessages(rows||[]);
- for(let i=list.length-1;i>=0;i-=1){
-  const row=list[i];
-  const detail=String(row.detail||'').trim();
-  const summary=String(row.summary||'').trim();
-  const raw=detail||summary||activityKindLabel(row.kind);
-  if(raw)return raw;
- }
- return '';
-}
-
 export function formatElapsedMs(ms:number){
- const s=Math.max(0,Math.floor(Number(ms)||0)/1000);
- const m=Math.floor(s/60);
- const r=s%60;
- return String(m).padStart(2,'0')+':'+String(r).padStart(2,'0');
+ const seconds=Number.isFinite(ms)?Math.max(0,Math.floor(ms/1000)):0;
+ const hours=Math.floor(seconds/3600);
+ const pad=(value:number)=>String(value).padStart(2,'0');
+ return (hours?hours+':':'')+pad(Math.floor(seconds/60)%60)+':'+pad(seconds%60);
 }
 
 export type HomeLaneView={
  alias:string;
  project:string;
+ taskTitle:string;
  action:string;
+ actionTitle:string;
+ running:number;
  elapsed:string;
 };
 
 /** Compact home rows for currently busy executors only. */
 export function buildHomeLanes(
- agents:Array<{alias?:string;busy?:boolean;status?:string;repo?:string;title?:string;project_id?:string;current_started_at_ms?:number}>,
- activityByAlias:Record<string,ActivityRow[]>,
+ agents:Array<{alias?:string;busy?:boolean;status?:string;repo?:string;title?:string;project_id?:string;
+  current_started_at_ms?:number;current_task_id?:string;current_title?:string;current_title_full?:string}>,
+ activityByAlias:Record<string,ActivitySnapshot>,
  nowMs:number,
- clipMax=56,
 ):HomeLaneView[]{
  const lanes:HomeLaneView[]=[];
  for(const agent of agents||[]){
   if(!(agent?.busy||agent?.status==='busy'))continue;
   const alias=String(agent.alias||'').trim();
   if(!alias)continue;
-  const raw=latestHomeAction(activityByAlias[alias]||[]);
+  const taskId=agent.current_task_id||'';
+  const snapshot=activityByAlias[alias];
+  const ops=taskId&&snapshot?.queriedTaskId===taskId
+   ?(snapshot.active_operations??snapshot.items??[]).filter(row=>row.task_id===taskId
+    &&(!row.alias||row.alias===alias)&&Object.hasOwn(groupLabels,row.kind)):[];
+  const running=ops.filter(row=>row.state==='in_progress');
+  const pool=running.length?running:ops.filter(row=>row.state==='pending');
+  const operation=pool.reduce<ActivityRow|undefined>((latest,row)=>
+   !latest||(row.at_ms??0)>=(latest.at_ms??0)?row:latest,undefined);
+  const prefix=operation?.state==='pending'?'Ожидает · ':'';
   const started=Number(agent.current_started_at_ms||0);
   const elapsedMs=started>0?Math.max(0,(Number(nowMs)||0)-started):0;
   lanes.push({
    alias,
-   project:clipHomeText(projectLabel(agent),28),
-   action:raw?clipHomeText(raw,clipMax):'Ожидание событий',
-   elapsed:formatElapsedMs(elapsedMs),
+   project:projectLabel(agent),
+   taskTitle:agent.current_title_full||agent.current_title||'',
+   action:operation?prefix+operationName(operation,true):'Ожидание событий',
+   actionTitle:operation?prefix+operationName(operation):'',
+   running:running.length,
+   elapsed:started>0?formatElapsedMs(elapsedMs):'',
   });
  }
  return lanes;

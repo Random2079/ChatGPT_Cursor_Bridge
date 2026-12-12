@@ -169,7 +169,19 @@ def test_astra_home_visual_and_boxes(mini_page, width):
     assert err <= MAX_MEAN_ABS, f'visual drift width={width}: mean_abs={err:.1f} > {MAX_MEAN_ABS}'
 
 
-def test_cursor_chip_short_label(mini_page):
-    text = mini_page.locator('.mini-chip', has_text='Cursor').inner_text()
-    assert 'Cursor Cursor' not in text
-    assert text.strip().startswith('Cursor')
+def test_cursor_cli_chip_short_label(mini_page):
+    text = mini_page.locator('.mini-chip', has_text='CLI').inner_text()
+    assert text.strip().startswith('CLI ')
+
+
+def test_home_navigation_remains_clickable_when_content_overflows(mini_page):
+    mini_page.set_viewport_size({'width': 338, 'height': 440})
+    try:
+        for label in ('Задачи', 'История', 'Агенты', 'Логи', 'STOP'):
+            button = mini_page.get_by_role('button', name=label, exact=label!='STOP')
+            assert button.evaluate("""button => {
+                const r = button.getBoundingClientRect();
+                return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            }"""), label
+    finally:
+        mini_page.set_viewport_size({'width': 338, 'height': HOME_H})

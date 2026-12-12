@@ -474,7 +474,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       const granted=await hostGranted();
       check(signal);
       await setStatus(granted
-        ? 'Наблюдение · только локальная запись, отправка выключена'
+        ? 'Наблюдение активно · отправка и возврат управляются в пульте Bridge'
         : 'Наблюдение этой вкладки. Чтобы оно возвращалось само, разрешите chatgpt.com');
       return {ok:true};
     }

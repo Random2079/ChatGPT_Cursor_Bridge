@@ -81,7 +81,7 @@
     } catch (_) { return null; }
   };
   class Tracker {
-    constructor(pin) { this.pin=pin; this.seen=new Set(); this.started=new Set(); this.pending=new Map(); this.anchor=null; this.blocked=false; this.lastNote=null; }
+    constructor(pin) { this.pin=pin; this.seen=new Set(); this.started=new Set(); this.pending=new Map(); this.awaitingMarkup=null; this.anchor=null; this.blocked=false; this.lastNote=null; }
     seed(s) {
       if (!s || s.ok!==true) throw Error((s && s.reason) || 'baseline_or_DOM_unproven');
       if (s.pin!==this.pin) throw Error('pin_mismatch');
@@ -98,6 +98,13 @@
       if (!s || s.ok!==true || s.pin!==this.pin) { note('snapshot_unproven',{detail:s&&s.reason}); return []; }
       const events=[];
       const latestAssistant=s.rows.findLast(r=>r.role==='assistant')?.id;
+      const tail=s.rows.at(-1)?.id;
+      if(this.awaitingMarkup && this.awaitingMarkup!==tail) {
+        this.seen.add(this.awaitingMarkup);
+        this.started.delete(this.awaitingMarkup);
+        this.pending.delete(this.awaitingMarkup);
+        this.awaitingMarkup=null;
+      }
       for(const r of s.rows) {
         if(this.seen.has(r.id)) continue;
         if(r.role!=='assistant') { this.seen.add(r.id); continue; }
@@ -133,6 +140,14 @@
           note('marker_incomplete',{id:r.id,detail:footerDom(dom?.id===r.id?dom.content:null)});
           continue;
         }
+        // ChatGPT can replace the last turn's markup after it reports complete.
+        // Keep only this live turn eligible, and require the new text to stabilize.
+        if(!markerOk && !command.reason && r.id===tail) {
+          this.awaitingMarkup=r.id;
+          note('marker_missing',{id:r.id});
+          continue;
+        }
+        if(this.awaitingMarkup===r.id) this.awaitingMarkup=null;
         this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
         if(this.anchor && this.anchor!==r.id && markerOk) {
           note('emitted',{id:r.id});
