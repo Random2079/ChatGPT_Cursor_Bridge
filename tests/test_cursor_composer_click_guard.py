@@ -17,7 +17,9 @@ def _node_run(harness: str) -> dict:
     node = shutil.which("node")
     if not node:
         pytest.skip("Node required")
-    proc = subprocess.run([node, "-e", harness], text=True, capture_output=True, timeout=10)
+    # A cold jsdom startup can take over 10s on the Windows test host.
+    # This deadline bounds the offline subprocess, not the composer guard.
+    proc = subprocess.run([node, "-e", harness], text=True, capture_output=True, timeout=30)
     assert proc.returncode == 0, proc.stderr or proc.stdout
     return json.loads(proc.stdout)
 

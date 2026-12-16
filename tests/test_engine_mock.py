@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import time
 import tkinter as tk
+
+import pytest
 
 from bridge.adapters.base import AgentRole
 from bridge.adapters.mock import MockAgentAdapter, MockChatWindow
@@ -13,9 +16,45 @@ from bridge.markers import SEND_MARKER, STOP_MARKER
 from bridge.safety import SafetyConfig
 
 
-def test_bidirectional_until_stop():
+@pytest.fixture
+def collect_tk_cycles():
+    yield
+    # Tk widgets can retain Python cycles after destroy(). Release them on
+    # the creator thread before the next test starts an Engine worker.
+    gc.collect()
+
+
+@pytest.fixture
+def tk_root(collect_tk_cycles, monkeypatch):
+    clipboard = ""
+
+    def copy(text):
+        nonlocal clipboard
+        clipboard = text
+
+    monkeypatch.setattr("pyperclip.copy", copy)
+    monkeypatch.setattr("pyperclip.paste", lambda: clipboard)
+    monkeypatch.setattr(tk.Toplevel, "focus_force", lambda self: None)
     root = tk.Tk()
     root.withdraw()
+    try:
+        yield root
+    finally:
+        root.destroy()
+
+
+def stop_engine(engine, root):
+    engine.stop()
+    deadline = time.monotonic() + 5
+    while engine._thread.is_alive() and time.monotonic() < deadline:
+        root.update()
+        engine.join(0.02)
+    assert not engine._thread.is_alive(), "Engine worker must finish before Tk teardown"
+
+
+def test_bidirectional_until_stop(tk_root):
+    root = tk_root
+    engine = None
     try:
         a = MockChatWindow(
             root,
@@ -60,12 +99,13 @@ def test_bidirectional_until_stop():
         assert all(SEND_MARKER not in ln for ln in user_lines)
         assert all(STOP_MARKER not in ln for ln in user_lines)
     finally:
-        root.destroy()
+        if engine is not None:
+            stop_engine(engine, root)
 
 
-def test_missing_marker_pauses():
-    root = tk.Tk()
-    root.withdraw()
+def test_missing_marker_pauses(tk_root):
+    root = tk_root
+    engine = None
     try:
         a = MockChatWindow(root, "A", script=[], generate_delay=0.1)
         b = MockChatWindow(root, "B", script=[], generate_delay=0.1)
@@ -84,6 +124,6 @@ def test_missing_marker_pauses():
                 break
             time.sleep(0.05)
         assert engine.state == BridgeState.PAUSED
-        engine.stop()
     finally:
-        root.destroy()
+        if engine is not None:
+            stop_engine(engine, root)

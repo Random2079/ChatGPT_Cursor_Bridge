@@ -229,8 +229,11 @@ def test_transport_choice_does_not_arm_live_send(tmp_path):
         chosen = api.set_auto_transfer_cursor_transport("acp")["data"]
         assert chosen["cursor_transport"] == "acp" and chosen["acp_live_armed"] is False
         assert chosen["acp_resume_verified"] is False and chosen["live_available"] is False
+        # RELEASE.2: the legacy CDP live route was removed in d15250c and ACP is the
+        # only transport, so this call refuses with the explicit "route removed"
+        # message instead of the old "не вооружена" wording.
         failed = api.start_auto_transfer_live("op", True, "gpt", "cursor")
-        assert not failed["ok"] and "не вооружена" in failed["error"]["message"]
+        assert not failed["ok"] and "удалён" in failed["error"]["message"]
         assert service.auto_transfer_live is None  # ACP never constructs a CDP reader.
         lane = SimpleNamespace(engine=SimpleNamespace(data={"state": "uncertain"}),close=lambda:None)
         service.auto_transfer_live = lane

@@ -53,6 +53,11 @@ def test_native_rebind_invalidates_lease_and_preserves_inbox(tmp_path):
         new_store.receive(dict(kind='hello', chat_id=old, document_id='old-doc'))
     assert new_store.receive(dict(kind='hello', chat_id=new, document_id='new-doc'))['ok']
     assert rebind(updated, path, new_store, command) == updated
+    # RELEASE.2: rebind of the SAME pin keeps binding_id but drops the document
+    # lease, so a permit issued before the rebind cannot still commit.
+    with store.connect() as db:
+        assert db.execute('SELECT * FROM source').fetchone() is None
+    assert new_store.receive(dict(kind='hello', chat_id=new, document_id='new-doc'))['ok']
     with store.connect() as db:
         assert db.execute('SELECT doc FROM source').fetchone()['doc'] == 'new-doc'
     with pytest.raises(ValueError, match='binding_changed'):

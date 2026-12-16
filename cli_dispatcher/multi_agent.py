@@ -1396,7 +1396,9 @@ class MultiAgentHub:
             details = result if isinstance(result, dict) else {}
             status = result if isinstance(result, str) else str(details.get('status') or 'uncertain')
             answer = str(details.get('text') or '')
-            result_detail = str(details.get('detail') or detail)
+            # Probe readiness (e.g. cursor_cli_ready) must never become the failure
+            # reason when deliver omits detail — that hid STOP as "ready" (#432/434).
+            result_detail = str(details.get('detail') or ('' if status == 'sent' else status))
         except Exception as exc:
             lane.finish(False, str(exc)[:160])
             payload = self.results.store(

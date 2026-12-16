@@ -21,7 +21,10 @@ def test_manual_task_uses_same_lane_and_stop_revokes_waiting_permits(tmp_path):
                             deliver=lambda task: dict(status='sent', text='answer')
                             if auth.redeem(task.manual_permit) else dict(status='stopped'))
         hub.register(alias=CURSOR_CLI_ALIAS, chat_id=SESSION, repo=str(tmp_path),
-                     executor='cursor_cli', bound_at_ms=10)
+                     executor='cursor_cli', bound_at_ms=10,
+                     # RELEASE.2: CursorCLI defaults to Agent+ACP since 7177ac4.
+                     # This test exercises the plain CLI lane, so pin Ask explicitly.
+                     cursor_mode='ask')
         command = ParsedCommand(body='test', target=CURSOR_CLI_ALIAS)
         hub.route(command, source_id='auto', received_at_ms=11)
         permit = auth.authorize_manual()
@@ -46,7 +49,9 @@ def test_manual_task_uses_same_lane_and_stop_revokes_waiting_permits(tmp_path):
 def test_cursor_cli_lane_persists_binding_and_refuses_old_or_duplicate_commands(tmp_path):
     agents = tmp_path / 'agents'
     MultiAgentHub(agents).register(alias=CURSOR_CLI_ALIAS, chat_id=SESSION, repo=str(tmp_path),
-                                   executor='cursor_cli', bound_at_ms=10)
+                                   executor='cursor_cli', bound_at_ms=10,
+                                   # RELEASE.2: pin the plain CLI lane (default is Agent+ACP).
+                                   cursor_mode='ask')
     sent = []
     hub = MultiAgentHub(agents, list_chats=lambda: pytest.fail('CLI does not use IDE CDP'),
                         probe_executor=lambda _: dict(available=True),

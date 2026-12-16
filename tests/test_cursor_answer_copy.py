@@ -179,6 +179,11 @@ def test_desktop_live_state_merges_answer_copy(tmp_path, monkeypatch):
     service.data_dir = tmp_path
     service.lock = __import__('threading').RLock()
     service.busy = False
+    # RELEASE.2: live_state now also reports the GPT return queue, which builds a
+    # GptReturnService. A partial object needs the fixture flag and notifications.
+    service.is_fixture = True
+    service.closed = False
+    service._notifications = None
     service._automatic_cursor = FakeCursor(text='seed')
     service._answer_auto_copy = CursorAnswerCopy(
         tmp_path / 'answer_auto_copy.json',

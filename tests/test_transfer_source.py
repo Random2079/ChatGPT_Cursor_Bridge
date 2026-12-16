@@ -237,6 +237,9 @@ def test_switch_on_delivers_each_fresh_command_until_it_is_turned_off(tmp_path, 
     config.write_text(json.dumps(dict(pin=PIN, inbox=str(store.path))), encoding="utf-8")
     service = DesktopService(tmp_path / "state", [], lambda *_args: pytest.fail("provider"), "", is_fixture=True)
     monkeypatch.setattr(service, "_extension_config", lambda: config)
+    # This fixture represents a verified destination regardless of the host's
+    # installed or running Cursor builds.
+    monkeypatch.setattr("bridge.cdp.launch.diagnose_cursor", lambda _port: {"state": "ready"})
     calls = []
 
     class Cursor:
@@ -258,7 +261,9 @@ def test_switch_on_delivers_each_fresh_command_until_it_is_turned_off(tmp_path, 
     monkeypatch.setattr(service, "_automatic", lambda: Cursor())
     set_journal_path(tmp_path / "journal.sqlite3")
     try:
-        assert DesktopApi(service).arm_automatic_send()["data"]["automatic_send"]["mode"] == "on"
+        armed = DesktopApi(service).arm_automatic_send()
+        assert armed["ok"], armed.get("error")
+        assert armed["data"]["automatic_send"]["mode"] == "on"
         first = service.get_auto_transfer_live_state()
         assert calls == [("Only offline test", "response-a")]
         assert first["dispatch"] == "pin_content_or_age_unproven"
@@ -274,6 +279,7 @@ def test_switch_on_delivers_each_fresh_command_until_it_is_turned_off(tmp_path, 
         assert calls == [("Only offline test", "response-a"), ("Second command", "response-b")]
         assert second["dispatch"] == "sent" and status()["mode"] == "on"
         stopped = DesktopApi(service).stop_automatic_send()
+        assert stopped["ok"], stopped.get("error")
         assert stopped["data"]["automatic_send"]["mode"] == "disarmed"
         third = service.get_auto_transfer_live_state()
         assert calls == [("Only offline test", "response-a"), ("Second command", "response-b")]

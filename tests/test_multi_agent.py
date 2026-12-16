@@ -588,3 +588,27 @@ def test_one_lane_failure_does_not_block_others(hub):
     assert reports['alpha']['result'] == 'error'
     assert reports['beta']['result'] == 'sent'
     assert [item.alias for item in sends] == ['beta']
+
+
+def test_stopped_cursor_cli_keeps_stopped_detail_not_probe_ready(tmp_path):
+    """STOP must not inherit probe readiness (cursor_cli_ready) as the failure reason."""
+    from cli_dispatcher.multi_agent import CURSOR_CLI_ALIAS, ParsedCommand
+
+    session = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    hub = MultiAgentHub(
+        tmp_path / 'multi',
+        list_chats=lambda: [],
+        probe_executor=lambda _agent: dict(available=True, detail='cursor_cli_ready'),
+        deliver=lambda _task: dict(status='stopped'),
+    )
+    (tmp_path / 'repo').mkdir()
+    hub.register(alias=CURSOR_CLI_ALIAS, chat_id=session, repo=str(tmp_path / 'repo'),
+                 project_id='p', executor='cursor_cli', bound_at_ms=1, cursor_mode='ask')
+    routed = hub.route(ParsedCommand(body='Work', target=CURSOR_CLI_ALIAS),
+                       source_id='s1', received_at_ms=11)
+    assert routed['ok'] or routed.get('result') == 'queued'
+    report = hub.process_ready()[0]
+    stored = hub.results.get('p', routed['task_id'])
+    assert report['result'] == 'stopped'
+    assert stored['status'] == 'stopped'
+    assert stored['detail'] == 'stopped'

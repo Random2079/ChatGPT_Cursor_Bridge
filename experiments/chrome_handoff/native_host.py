@@ -85,13 +85,15 @@ def rebind(config, config_path, store, message, *, deadline_ms=None):
         if deadline_ms is not None and isinstance(previous, int) and deadline_ms <= previous:
             raise ValueError('binding_changed')
         same_binding = pin == config.get('pin') and bool(config.get('binding_id'))
-        if same_binding and deadline_ms is None:
-            return config
         updated = dict(config)
         if not same_binding:
             store.archive_events(db, int(time.time()*1000), detached_pin=config.get('pin'))
             updated.update(pin=pin, binding_id=uuid4().hex)
-            db.execute('DELETE FROM source WHERE id=1')
+        # RELEASE.2: rebind invalidates the document lease even when the pin is
+        # unchanged. Otherwise a return permit issued before the rebind keeps a
+        # valid source and can still commit. binding_id is preserved, so chat
+        # identity survives; the worker re-attaches and hello issues a fresh lease.
+        db.execute('DELETE FROM source WHERE id=1')
         if deadline_ms is not None:
             updated['rebind_deadline_ms'] = deadline_ms
         tmp = None

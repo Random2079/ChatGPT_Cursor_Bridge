@@ -1,6 +1,147 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-12-12**.
+Обновлено: **2026-12-16**.
+
+## 🔧 RELEASE.2 — исправление регрессий перед публикацией
+
+Ветка `cursor/autonomous-project-loop-f69a`, база `89abb94`. Push/merge не выполнялись.
+Обновлено после восстановления прерванной команды №434 (BridgeCursor / DeepSeek):
+**2026-12-16 ~14:50** (UTC+5).
+
+Воспроизведены все 12 падений из RELEASE.1. Разбор по каждому — ниже в таблице;
+итог: **3 настоящие регрессии кода** и **9 устаревших тестов** (контракт менялся
+намеренно ранее, тесты не обновлялись). После STOP №434 добавлен ещё один
+закрытый дефект отображения STOP (см. ниже).
+
+### Восстановление после STOP №434
+
+- 📍 WIP DeepSeek сохранён (не откатывался). HEAD по-прежнему `89abb94`, локально
+  dirty + untracked (B-DIAG / visual / release2 правки).
+- ✅ Все **12** исходных падений RELEASE.1 закрыты точечным прогоном:
+  `work/release2/pytest_twelve.log` → **46 passed** (12 кейсов + `test_delivery_notify`).
+- ❌ Финальный полный прогон **не завершился**: `work/release2/pytest_final.log`
+  оборван на **~78%** (последняя запись 14:39:39). Ранее `pytest_full` /
+  `pytest_no_engine` упали на известном `0x80000003` в `test_engine_*`.
+- ✅ Дочерних pytest/engine процессов после остановки **нет**.
+- 🐛 Уведомление в **14:38** «Ответ не доставлен в ChatGPT (CursorCLI)»: не живой
+  сбой доставки. Интеграционный тест
+  `test_final_scroll_refusal_shows_answer_without_pending_or_uncertain_return`
+  создаёт `DesktopService(is_fixture=False)` → включается `NotificationDispatcher`
+  → реальное Windows-balloon на `delivery_failed` / alias `CursorCLI`
+  (`pytest-335/.../desktop_events.jsonl`, seq 5, `2026-12-16T09:38:33Z`).
+  Режим уведомлений рабочего Bridge — `all`. Добавлен запрет OS-balloon при
+  `PYTEST_CURRENT_TEST`.
+- 🐛 **stopped / cursor_cli_ready** (№432/434): при STOP deliver без `detail`
+  `multi_agent` подставлял probe `cursor_cli_ready`. Живой результат №434:
+  `status=stopped`, `detail=cursor_cli_ready`. Исправлено: detail берётся из
+  deliver либо равен `status`, probe readiness больше не наследуется.
+  Регрессия: `test_stopped_cursor_cli_keeps_stopped_detail_not_probe_ready` PASS.
+- ⬜ Полный офлайн-прогон без `test_engine*` — не перезапускался (есть достоверный
+  точечный PASS по 12 + известный engine crash). Push по запросу владельца запрещён.
+
+### Настоящие регрессии кода (исправлены)
+
+**1. Перепривязка GPT-чата оставляла старое разрешение commit действительным.**
+`native_host.rebind()` при том же pin возвращал конфиг без изменений и не трогал
+`source` — lease оставался валидным, поэтому permit, выданный до rebind, мог
+пройти commit. Теперь rebind всегда удаляет lease (`DELETE FROM source`), даже
+если pin не изменился. `binding_id` сохраняется — идентичность чата не теряется,
+worker после re-attach получает свежий lease через `hello`.
+Тест: `test_existing_desktop_owner_revokes_offer_before_send[rebind]` PASS;
+`test_extension_gpt_bind` обновлён под новый контракт (rebind того же pin
+инвалидирует lease, но не меняет `binding_id`).
+
+**2. `uncertain` скрывался состоянием `watching`.** `extension_poll()` всегда
+возвращал `state="watching"` при здоровом канале наблюдения и перекрывал
+durable-запись `auto_transfer_cdp/state.json` со `state="uncertain"`. То есть
+незавершённая отправка переставала быть видимой в пульте. Добавлен
+`_restore_terminal_transfer_state()`: терминальное состояние (`uncertain`,
+`finalizing_unsent`, `stopped`) из durable-файла побеждает статус транспорта, а
+`live_available`/`permitted`/`preview` при этом принудительно сбрасываются.
+Это усиление защиты от повтора, не ослабление.
+Тест: `test_actual_service_rpc_restart_stop_and_separate_owner_confirmation` PASS.
+
+**3. Несогласованная форма ответа ACP.** ACP-ветка возвращала состояние без
+ключей `acp_live_armed` / `acp_resume_verified` / `acp_live`, которые вызывающая
+сторона читает безусловно (`KeyError`). Ключи добавлены через `setdefault`;
+`_acp_live_view()` сделан устойчивым к частичным объектам (`getattr`).
+
+### Устаревшие тесты (контракт изменён ранее, код не менялся)
+
+| Тест | Причина | Контракт изменён в |
+|---|---|---|
+| `test_manual_task_uses_same_lane_and_stop_revokes_waiting_permits` | CursorCLI по умолчанию Agent+ACP; тест ждал plain CLI | `7177ac4` (06.12) |
+| `test_cursor_cli_lane_persists_binding_and_refuses_old_or_duplicate_commands` | то же | `7177ac4` |
+| `test_manual_and_automatic_share_persisted_preferences_and_resume` | очередь стала durable; восстановленная задача сохраняет режим, с которым принята | `0cf5c3d` (11.12) |
+| `test_acp_budget_is_snapshotted_and_survives_stop_and_restart` | дефолт бюджета 1800 → 0 («без ограничения»), список опций → любое целое ≥ 0 | `fb12e30` (11.12) |
+| `test_transport_choice_does_not_arm_live_send` | CDP-маршрут удалён, текст отказа изменился | `d15250c` (25.11) |
+| `test_service_preview_is_wired_and_live_cli_is_not_called` | ACP стал единственным транспортом, отказа «сначала выберите ACP» больше нет | `d15250c` |
+| `test_malformed_block_rejected` | `addressed_command()` возвращает `None` вместо `ValueError` для пары END→BEGIN | `9232a55` (30.11) |
+| `test_bridge_command_parity_and_legacy_mentions` | проза после `@endbridge` — допустимый контракт, хвост в тело не попадает | `9232a55` |
+| `test_desktop_live_state_merges_answer_copy` | `live_state` теперь включает автовозврат; частичный объект нужен `is_fixture`/`_notifications` | RELEASE.1/WIP |
+| `test_browser_stop_and_cancel` | пилюли GPT/Cursor тоже имеют `role=status` → селектор неоднозначен | UI-изменения |
+
+Во всех случаях защита не ослаблена: `_command_text_ok()` по-прежнему отвергает
+все malformed-блоки (проверяется в тесте), STOP и антидублирование не тронуты.
+
+### Причина аварии Engine
+
+- До исправления последовательность `test_engine_mock.py → test_engine_simple.py
+  → test_engine_skip_send.py` завершалась с `0x80000003`.
+  Tcl вывел `Tcl_AsyncDelete: async handler deleted by the wrong thread`.
+- Контрольный опыт с одним `tkinter.Tcl()` воспроизвёл тот же код только
+  при сборке цикла ссылок в рабочем потоке. Сборка в потоке, создавшем Tcl,
+  завершилась с кодом 0. Qt, SQLite и код Bridge в опыте не участвовали.
+- Исправлено завершение Tk-тестов: сначала STOP и ожидание выхода Engine с
+  обработкой оставшихся событий Tk, затем уничтожение окон и сборка циклических
+  ссылок в главном потоке. Тест использует отдельный буфер обмена. Режим
+  сборки мусора Python и код рабочего Engine сохранены. Повтор той же
+  последовательности дал **6 PASS**.
+
+### Проверки
+
+- Точечно (восстановление): 12 бывших FAIL + notify → **46 PASS**.
+- Предыдущий прогон DeepSeek прерван на ~78% (`pytest_final.log`).
+- Полная регрессия Windows завершилась без нативной аварии: **1 583 PASS,
+  64 SKIP, 2 FAIL** из 1 649 (`work/release2/pytest_regression.log`).
+  Оба отказа относятся к тестовому окружению, подробности ниже.
+- Desktop UI: **154 PASS**. Расширение: **7 наборов PASS** на офлайн-данных.
+- Изолированная копия будущего коммита: **155 PASS**, включая Engine,
+  восстановление неопределённого состояния, STOP, ACP и отзыв разрешения Send
+  при перепривязке. Отдельная проверка в WIP подтвердила, что уведомления под
+  pytest не запускают системный процесс Windows.
+- В регрессии выявлен отдельный таймаут тестового Node при запуске jsdom.
+  Контрольный запуск простого DOM занял от 4,17 до 13,12 с при прежнем лимите
+  10 с. Дедлайн только этого офлайн-стенда увеличен до 30 с. Проверки черновика,
+  условия отправки и таймауты Bridge сохранены. Повтор всего модуля дал
+  **15 PASS**, включая запрет клика при изменённом черновике.
+- Второй отказ в `test_switch_on_delivers_each_fresh_command_until_it_is_turned_off`
+  зависел от `diagnose_cursor(9226)` на машине. При `wrong_install` неполный
+  двойник Cursor не содержал `reason`, поэтому RPC возвращал
+  `REQUEST_BLOCKED` вместо данных. Фикстура теперь явно задаёт результат
+  диагностики, соответствующий проверяемому сценарию. Реальные проверки
+  установки Cursor и логика STOP сохранены.
+- Итоговый целевой прогон с обеими правками фикстур и всеми тестами Engine
+  дал **32 PASS**. После этих правок целиком повторялись затронутые группы.
+- Постоянный журнал диагностики (B-DIAG.1) проверен вживую:
+  `python -B -m cli_dispatcher.capture_route --state "<runtime>/state"` вернул
+  структурированные события (`stage`/`reason`/`response_id`/`binding_id`),
+  `tests/test_capture_trace.py` 3 PASS. Регрессий в журнале нет.
+- Живой `state.json` рабочего Bridge: `state=complete`, поэтому новая проверка
+  терминальных состояний на него не влияет. Новый grant перезаписывает состояние
+  в `watching`, «залипания» `stopped` нет.
+
+### Граница публикации
+
+- Локальный коммит включает исправления RELEASE.2 и тесты. Остальной WIP,
+  в том числе визуальный транспорт, диагностика и реализация уведомлений,
+  остаётся в рабочем дереве. Офлайн-тесты расширения и пульта проверяют это
+  дерево, включая WIP.
+- Изолированные проверки старого Tk и опциональных интеграций допустимо
+  оставить в тестовом долге, пока базовый набор проверяет защиту и проходит
+  без аварии. Перед публичным релизом нужны проверка целевой установки,
+  согласованный состав и проверка истории на приватные данные, а также
+  решение владельца о лицензии. Рабочий Bridge не перезапускался.
 
 ### Автовозврат после смены GPT-чата
 

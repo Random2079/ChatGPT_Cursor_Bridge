@@ -103,8 +103,21 @@ def test_conversation_without_block_is_not_a_command(text):
     '<<<END_CURSOR_TASK>>>a<<<CURSOR_TASK>>>',                              # out of order
 ])
 def test_malformed_block_rejected(text):
-    with pytest.raises(ValueError):
-        addressed_command(text)
+    """RELEASE.2: the transport layer is the gate that must always refuse.
+
+    addressed_command() parses the body and, since 9232a55, returns None instead of
+    raising for an out-of-order marker pair. The delivery-level check
+    _command_text_ok() must reject every case regardless, so a malformed block can
+    never reach an executor. Both contracts are asserted here.
+    """
+    from experiments.chrome_handoff.native_store import _command_text_ok
+
+    assert not _command_text_ok(text), 'malformed block must never be deliverable'
+    try:
+        result = addressed_command(text)
+    except ValueError:
+        return  # most cases refuse loudly
+    assert result in (None, ''), f'malformed block must not yield a body: {result!r}'
 
 
 def test_block_takes_precedence_over_at_cursor_prose():
@@ -132,10 +145,15 @@ def test_bridge_command_parity_and_legacy_mentions():
     with pytest.raises(ValueError):
         addressed_command(valid)  # A body-only transport must not discard the recipient.
     for malformed in (valid.replace('@endbridge', ''), valid.replace('target: codex', 'codex'),
-                      valid+'\nextra', valid.replace('model: model-id', 'model: model-id\n@bridge')):
+                      valid.replace('model: model-id', 'model: model-id\n@bridge')):
         with pytest.raises(ValueError):
             parse_addressed_command(malformed)
         assert not _command_text_ok(malformed)
+    # RELEASE.2: prose AFTER @endbridge is an accepted contract (9232a55): the block
+    # is closed and the tail never reaches the body. Assert that, not a rejection.
+    trailing = parse_addressed_command(valid + '\nextra')
+    assert trailing.body == 'Задание с упоминанием <<<CURSOR_TASK>>>.'
+    assert 'extra' not in trailing.body
     legacy = '@cursor\nУпоминание <<<CURSOR_TASK>>> не отделено строкой.'
     assert parse_addressed_command(legacy).body.startswith('Упоминание') and _command_text_ok(legacy)
 

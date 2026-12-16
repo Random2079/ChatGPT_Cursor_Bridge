@@ -62,9 +62,13 @@ def test_manual_and_automatic_share_persisted_preferences_and_resume(tmp_path):
     hub.process_ready = lambda **_: None
     assert route(hub, source='restored')['ok']
     assert service.send_manual_agent_task('CursorCLI', 'manual after restart')['ok']
-    assert [(row.cursor_mode, row.model) for row in hub._lanes['CursorCLI'].queue] == [
-        ('ask', 'saved'), ('ask', 'saved'),
-    ]
+    # RELEASE.2: per-agent queues became durable in 0cf5c3d, so the task queued
+    # before the restart is restored from lanes_queue.json with the frozen
+    # ('agent','auto') it was accepted with. Only NEW tasks pick up the new
+    # preferences; queue order is preserved (restored first, then new).
+    rows = [(row.cursor_mode, row.model) for row in hub._lanes['CursorCLI'].queue]
+    assert rows[0] == ('agent', 'auto'), 'restored task keeps the mode it was queued with'
+    assert rows[-1] == ('ask', 'saved'), 'new task uses the saved preferences'
 
 
 def test_manual_agent_missing_session_explains_refusal(tmp_path):

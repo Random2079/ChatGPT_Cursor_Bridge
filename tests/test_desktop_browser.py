@@ -69,5 +69,7 @@ def test_browser_stop_and_cancel(page,setup):
     page.get_by_role('button',name='Начать работу',exact=True).click()
     page.get_by_role('button',name='Подтвердить и запустить').click()
     page.get_by_role('button',name='Остановить',exact=True).click()
-    expect(page.get_by_role('status')).to_contain_text('Остановлено',timeout=15000)
+    # RELEASE.2: pills GPT/Cursor also carry role="status", so the bare role locator
+    # is ambiguous now. The feedback line is still a <p role="status">.
+    expect(page.locator('p[role=status]').filter(has_text='Остановлено')).to_be_visible(timeout=15000)
     assert page.locator('.stages li[data-status=done]').count()==0

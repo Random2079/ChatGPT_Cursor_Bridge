@@ -107,9 +107,13 @@ def test_acp_budget_is_snapshotted_and_survives_stop_and_restart(tmp_path):
     assert hub.route(parsed, source_id='a', received_at_ms=11, gpt_binding='binding')['ok']
     hub.set_cursor_acp_budget(600)
     assert hub.route(parsed, source_id='b', received_at_ms=11, gpt_binding='binding')['ok']
-    assert [x.budget_s for x in hub._lanes['CursorCLI'].queue] == [1800, 600]
+    # RELEASE.2: DEFAULT_ACP_BUDGET_S became 0 ("без ограничения") in fb12e30,
+    # documented in ARCHITECTURE.md. The first task snapshots 0, the second 600.
+    assert [x.budget_s for x in hub._lanes['CursorCLI'].queue] == [0, 600]
+    # RELEASE.2: fb12e30 replaced the fixed option list with "any integer >= 0",
+    # so 15 is now valid. The guard that remains is a negative value.
     with pytest.raises(ValueError):
-        hub.set_cursor_acp_budget(15)
+        hub.set_cursor_acp_budget(-1)
     hub.stop_all()
     restarted = MultiAgentHub(tmp_path, deliver=lambda _: pytest.fail('cancelled task relaunched'))
     assert restarted.registry.cursor_acp_budget_s == 600

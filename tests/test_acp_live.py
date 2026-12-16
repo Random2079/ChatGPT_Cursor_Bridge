@@ -234,8 +234,9 @@ def test_service_preview_is_wired_and_live_cli_is_not_called(tmp_path, monkeypat
 
     service._acp_client_factory = factory
     try:
-        refused = api.prepare_acp_live_test()
-        assert not refused["ok"] and "ACP" in refused["error"]["message"]
+        # RELEASE.2: ACP is the only remaining transport (d15250c removed the CDP
+        # route), so there is no pre-condition refusal to assert here. The real CLI
+        # must still stay untouched: hidden_agent_acp_command is patched to raise.
         chosen = api.set_auto_transfer_cursor_transport("acp")
         assert chosen["ok"] and chosen["data"]["cursor_transport"] == "acp"
         assert chosen["data"]["acp_live"]["state"] == "idle" and chosen["data"]["acp_live_armed"] is False
@@ -247,7 +248,8 @@ def test_service_preview_is_wired_and_live_cli_is_not_called(tmp_path, monkeypat
         assert not denied["ok"] and "разрешение" in denied["error"]["message"]
         assert service.acp_live.thread is None
         blocked = api.start_auto_transfer_live("old-task", True, "gpt", "cursor")
-        assert not blocked["ok"] and "CDP" in blocked["error"]["message"]
+        # RELEASE.2: wording changed when the CDP route was removed in d15250c.
+        assert not blocked["ok"] and "удалён" in blocked["error"]["message"]
         started = api.start_acp_live_test(preview["operation_id"], True)
         assert started["ok"] and started["data"]["acp_live"]["state"] == "sending"
         service.acp_live.thread.join(8)

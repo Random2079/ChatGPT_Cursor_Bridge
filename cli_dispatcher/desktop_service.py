@@ -2021,7 +2021,13 @@ class DesktopService:
         # After command delivery: one completed-answer check. Does not arm send or touch inbox.
         state.update(self._poll_answer_auto_copy(busy=busy))
         state.update(self._poll_gpt_return(busy=busy))
-        return state
+        # RELEASE.2: keep one response shape across transports. The ACP path does not
+        # build a CDP lane, so live send is never armed here — state it explicitly
+        # instead of omitting the keys, which callers read unconditionally.
+        state.setdefault('acp_live_armed', False)
+        state.setdefault('acp_resume_verified', False)
+        state.setdefault('acp_live', self._acp_live_view())
+        return self._restore_terminal_transfer_state(state)
 
     def _answer_copy(self):
         watcher = getattr(self, '_answer_auto_copy', None)
@@ -3422,7 +3428,8 @@ class DesktopService:
             return self.get_auto_transfer_live_state()
 
     def _acp_live_view(self):
-        if self.acp_live is not None:
+        # getattr: partial objects built via __new__ in tests have no acp_live slot.
+        if getattr(self, 'acp_live', None) is not None:
             return self.acp_live.view()
         path=self.data_dir / 'auto_transfer_cdp' / 'acp_live' / 'state.json'
         if not path.is_file():
@@ -3705,6 +3712,35 @@ class DesktopService:
         if data.get('operation_id')==GPT_RETURN_ACK_CASE['task_id'] and data.get('state') in ('uncertain','finalizing_unsent'):
             return 'gpt_return_ack'
         return ''
+
+    def _restore_terminal_transfer_state(self, state):
+        """RELEASE.2: a durable unresolved/closed attempt wins over transport status.
+
+        The extension poll reports a healthy observation channel as `watching`, which
+        used to hide an unfinished send recorded in auto_transfer_cdp/state.json. A
+        not-proven delivery must stay visible (uncertain/stopped) until the owner
+        closes it — this strengthens, never weakens, the no-repeat guarantee.
+        """
+        path = self.data_dir / 'auto_transfer_cdp' / 'state.json'
+        if not path.is_file():
+            return state
+        try:
+            saved = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            return state
+        if not isinstance(saved, dict):
+            return state
+        if saved.get('state') not in ('uncertain', 'finalizing_unsent', 'stopped'):
+            return state
+        restored = dict(state)
+        for key in ('state', 'operation_id', 'closure_outcome', 'error', 'recipient'):
+            if key in saved:
+                restored[key] = saved[key]
+        # Never expose a permission to send while the outcome is unresolved.
+        restored['live_available'] = False
+        restored['permitted'] = False
+        restored['preview'] = None
+        return restored
 
     def _cursor_facts(self):
         """CLI presence only. Never starts Cursor, ACP, or a model request."""
