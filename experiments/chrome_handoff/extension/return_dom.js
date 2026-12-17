@@ -238,6 +238,10 @@
     let waitEvents={};
     let waitingHint, pendingHint, retryQueued=false;
     let deliveryRetry, probeInFlight=false;
+    // B-DIAG.3 C: a trusted user send, captured at the gesture (before the composer
+    // clears). Holds the user-turn count seen at that moment, so we can wait for the
+    // corresponding turn to render instead of guessing from last-row state.
+    let userSend=null;
     const probes=[];
     async function flushProbes(){
       if(probeInFlight || !active) return;
@@ -277,6 +281,33 @@
     };
     const watched=['beforeinput','input','compositionstart','compositionend','paste','drop'];
     watched.forEach(type=>document.addEventListener(type,onInput,true));
+    // B-DIAG.3 C: capture the user's own send at the gesture, before ChatGPT clears
+    // the composer. `isTrusted` is the discriminator: Bridge's own Send is a
+    // programmatic element.click(), which is never trusted, so it cannot arm this.
+    const onUserSend=event=>{
+      if(!event.isTrusted || !active) return;
+      let looksLikeSend=false;
+      if(event.type==='keydown'){
+        if(event.key!=='Enter' || event.shiftKey || event.isComposing) return;
+        looksLikeSend=!!event.target?.closest && !!scopeOf(event.target);
+      }
+      const shot=looksLikeSend?surface(scope):null;
+      if(!looksLikeSend){
+        const button=event.target?.closest?.('button');
+        if(!button || !visible(button)) return;
+        const probeShot=surface(scope);
+        if(!probeShot || !sendButtons(probeShot.root).includes(button)) return;
+        looksLikeSend=true;
+      }
+      const live=shot || surface(scope);
+      const text=live?read(live.composer):null;
+      if(text===null || text==='') return;  // empty composer is not a real send
+      userSend={at:now(),lastId:live.rows.at(-1)?.id||'',rows:live.rows.length};
+      trace('user_send','captured');
+      retryIfReady();
+    };
+    document.addEventListener('click',onUserSend,true);
+    document.addEventListener('keydown',onUserSend,true);
     const current=token=>active && revision===token && pinOf(location.href)===scope.pin;
     const call=(kind,fields={})=>request({kind,scope,...fields});
     const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
@@ -292,6 +323,13 @@
       if(manual){
         op.record('manual_candidate',{turn_id:manual.id,reason:'manual_delivery_unconfirmed'});
         return {reason:'manual_delivery_unconfirmed'};
+      }
+      // B-DIAG.3: a captured user send outranks every other readiness signal. Waiting
+      // cannot be replaced by a timer — only the DOM proves the turn is done.
+      const pending=userSendBlocker(shot);
+      if(pending){
+        probe.user_send=pending;
+        return {reason:pending,user_send:pending};
       }
       reason=idleBlocker(shot);
       if(reason) return {reason};
@@ -403,7 +441,25 @@
       } while(now()<deadline);
       return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
     }
+    function userSendBlocker(shot){
+      // B-DIAG.3 A: after a captured user send, the dialog must prove itself before
+      // Bridge may insert. Two conditions, both from the DOM (no timers):
+      //   1. the user's own turn is rendered (row count grew past the send moment);
+      //   2. ChatGPT finished that turn and the composer is free (idleBlocker).
+      if(!userSend || !shot) return '';
+      if(shot.rows.length<=userSend.rows) return 'user_turn_pending';
+      const busy=idleBlocker(shot);
+      if(busy) return 'user_generation_pending';
+      if(!empty(shot.composer)) return 'user_generation_pending';
+      userSend=null;  // proven resolved: safe to deliver the waiting result
+      return '';
+    }
     function editorBlocker(shot){
+      // B-DIAG.3 C+A: the user's own send outranks every other signal, so the most
+      // specific reason wins. A user turn with no answer yet is reported as
+      // user_turn_pending / user_generation_pending, not as a generic assistant state.
+      const pending=userSendBlocker(shot);
+      if(pending) return pending;
       const blocker=idleBlocker(shot);
       if(blocker) return blocker;
       const draft=read(shot.composer);
@@ -678,11 +734,17 @@
     }
     const cancel=(reason='controller_cancelled')=>{
       invalidation=reason;revision++;waitingHint=null;pendingHint=null;
+      // B-DIAG.3 C+A: STOP/rebind/document change clears the captured user send.
+      // Without this a gate armed in one chat could never be satisfied in another
+      // (different history length), leaving delivery blocked indefinitely.
+      userSend=null;
       clearTimeout(deliveryRetry);deliveryRetry=null;probes.length=0;cleanup(operation);
     };
     return {run,retryIfReady,cancel,stop:(reason='controller_stopped')=>{
       active=false;cancel(reason);
       watched.forEach(type=>document.removeEventListener(type,onInput,true));
+      document.removeEventListener('click',onUserSend,true);
+      document.removeEventListener('keydown',onUserSend,true);
     }};
   }
 

@@ -891,6 +891,164 @@ async function domTests(){
   f.w.close();
 }
 
+// B-DIAG.3 C+A: the user's own send gates Bridge delivery.
+async function deliveryGateTests(){
+  const sendButton=f=>f.d.querySelector('[data-testid="send-button"]');
+  const addUserTurn=(f,id,text)=>{const n=f.d.createElement('div');
+    n.setAttribute('data-message-author-role','user');n.setAttribute('data-message-id',id);
+    n.textContent=text;f.d.querySelector('.thread-scroll-container').append(n);};
+  const addAssistantTurn=(f,id,text)=>{const box=f.d.createElement('div');
+    box.setAttribute('data-talvt-turn-state','complete');
+    const inner=f.d.createElement('div');
+    inner.setAttribute('data-message-author-role','assistant');
+    inner.setAttribute('data-message-id',id);inner.textContent=text;
+    box.append(inner);f.d.querySelector('.thread-scroll-container').append(box);};
+
+  // 1. Обычная доставка без активности пользователя: скорость сохранена.
+  let f=browser();
+  let started=Date.now();
+  await f.runNew().run();
+  assert.equal(f.clicks,1,'idle path must still deliver');
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  assert.ok(Date.now()-started<5000,'idle path must not wait for a timer');
+  f.w.close();
+
+  // 2. Пользователь отправил сообщение во время работы агента:
+  //    гейт взведён, Bridge не вставляет и не жмёт Send.
+  //    ChatGPT очищает composer сразу после Send, но turn ещё не отрисован.
+  f=browser({diagnostics:true});
+  const runner=f.runNew();
+  f.source().value='user question';
+  f.userEvent('click',sendButton(f));
+  f.source().value='';   // ChatGPT cleared the composer, turn not rendered yet
+  const gateHint={trigger:'native',item_id:offer.item_id,queued_at_ms:900,received_at_ms:990};
+  await runner.run(gateHint);
+  assert.equal(f.clicks,0,'must not Send while the user turn is unproven');
+  // The gate holds the item in the queue: it reports a wait, not a terminal refusal.
+  const held=f.calls.filter(m=>m.kind==='return_probe')
+    .map(m=>m.probe?.reason).filter(Boolean);
+  assert.ok(held.some(r=>['user_turn_pending','user_generation_pending'].includes(r)),
+    'queue must report the gate wait, got: '+JSON.stringify(held));
+  assert.ok(!f.calls.some(m=>m.kind==='return_prepare'),
+    'no reservation while the dialog is busy');
+  f.w.close();
+
+  // 3. Задержка появления user turn в DOM: пока turn нет — не отправляем.
+  f=browser();
+  const delayed=f.runNew();
+  f.source().value='delayed question';
+  f.userEvent('click',sendButton(f));
+  f.source().value='';   // composer cleared by ChatGPT
+  const delayedHint={trigger:'native',item_id:offer.item_id,queued_at_ms:900,received_at_ms:990};
+  await delayed.run(delayedHint);
+  assert.equal(f.clicks,0,'missing user turn must block');
+  assert.equal(f.calls.findLast(m=>m.kind==='return_probe').probe.reason,'user_turn_pending');
+
+  // 4. Длительная генерация ChatGPT: turn есть, но генерация идёт — ждём.
+  addUserTurn(f,'q-1','delayed question');
+  await delayed.run(delayedHint);
+  assert.equal(f.clicks,0,'generation in progress must block');
+  assert.equal(f.calls.findLast(m=>m.kind==='return_probe').probe.reason,
+    'user_generation_pending');
+
+  // 5. Генерация завершилась: теперь доставка разрешена автоматически.
+  addAssistantTurn(f,'a-1','ChatGPT answer');
+  await delayed.run(delayedHint);
+  assert.equal(f.clicks,1,'after generation the waiting result is delivered');
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  f.w.close();
+
+  // 6. Повторный рендер истории (смена id существующих turns) не считается
+  //    пользовательской отправкой и не тормозит доставку.
+  f=browser();
+  f.d.querySelector('[data-message-id="old-user"]').setAttribute('data-message-id','rerendered-user');
+  await f.runNew().run();
+  assert.equal(f.clicks,1,'history re-render is not a user send');
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  f.w.close();
+
+  // 7. Новый пользовательский ввод во время ожидания: черновик не затирается,
+  //    доставка ждёт, затем идёт сама.
+  f=browser();
+  const busyRunner=f.runNew();
+  f.source().value='user question';
+  f.userEvent('click',sendButton(f));
+  f.source().value='';   // ChatGPT cleared the composer
+  await busyRunner.run();
+  f.source().value='typing more';
+  f.userEvent('input',f.source());
+  await busyRunner.run();
+  assert.equal(f.clicks,0);
+  assert.equal(f.source().value,'typing more','user draft must be preserved');
+  f.source().value='';
+  addUserTurn(f,'q-2','user question');
+  addAssistantTurn(f,'a-2','answer');
+  await busyRunner.run();
+  assert.equal(f.clicks,1,'delivery resumes after the dialog settles');
+  f.w.close();
+
+  // 8. Защита от повторной доставки: второй run не жмёт Send снова.
+  f=browser();
+  const once=f.runNew();
+  await once.run();
+  assert.equal(f.clicks,1);
+  await once.run();
+  assert.equal(f.clicks,1,'no second Send for the same item');
+  assert.equal(f.calls.filter(m=>m.kind==='return_commit').length,1);
+  f.w.close();
+
+  // 9. Программная отправка Bridge не считается пользовательской: isTrusted=false
+  //    не взводит гейт (иначе Bridge ждал бы сам себя). Нативный .click() в jsdom
+  //    недоверенный; снимаем обработчик харнесса, чтобы клик считал только Bridge.
+  //    Доказательство: Bridge дошёл до return_prepare, то есть гейт его не задержал.
+  f=browser({diagnostics:true});
+  const btn=sendButton(f);
+  const clean=btn.cloneNode(true);
+  btn.replaceWith(clean);
+  setModel(f.source(),payload);
+  f.source().value=payload;
+  clean.dispatchEvent(new f.w.MouseEvent('click',{bubbles:true}));
+  f.source().value='';
+  await f.runNew().run();
+  assert.ok(f.calls.some(m=>m.kind==='return_prepare'),
+    'untrusted click must not arm the user-send gate (prepare must be reached)');
+  assert.ok(!f.calls.some(m=>m.kind==='return_probe' &&
+    ['user_turn_pending','user_generation_pending'].includes(m.probe?.reason)),
+    'no user-send gate may be armed by a programmatic click');
+  f.w.close();
+
+  // 10. Переключение чата: STOP/rebind сбрасывает ожидание, доставки нет.
+  f=browser();
+  const stopping=f.runNew();
+  f.source().value='question';
+  f.userEvent('click',sendButton(f));
+  f.source().value='';   // ChatGPT cleared the composer
+  await stopping.run();
+  stopping.stop('controller_stopped');
+  await stopping.run();
+  assert.equal(f.clicks,0,'stopped controller must not deliver');
+  f.w.close();
+
+  // 11. Гейт не «залипает»: после завершения диалога следующий результат идёт
+  //     без ожидания, то есть снятие гейта доказано (нет вечной блокировки).
+  f=browser();
+  const stuck=f.runNew();
+  const stuckHint={trigger:'native',item_id:offer.item_id,queued_at_ms:900,received_at_ms:990};
+  f.source().value='question';
+  f.userEvent('click',sendButton(f));
+  f.source().value='';
+  await stuck.run(stuckHint);
+  assert.equal(f.clicks,0);
+  addUserTurn(f,'q-stuck','question');
+  addAssistantTurn(f,'a-stuck','answer');
+  await stuck.run(stuckHint);
+  assert.equal(f.clicks,1,'gate must clear once the dialog settles');
+  assert.equal(f.calls.at(-1).kind,'return_ack');
+  assert.equal(f.calls.at(-1).outcome,'sent');
+  f.w.close();
+
+  console.log('PASS bdiag3 safe delivery gate (C+A): 11 scenarios');
+}
 function worker(pageUrl=url,{watch=false}={}){
   const listeners={},calls=[],sent=[],ports=[];
   const data={selected:{tabId:1,pin},session:{tabId:1,pin,documentId:scope.document_id,
@@ -1160,6 +1318,7 @@ async function workerTests(){
 
 (async()=>{
   await domTests();
+  await deliveryGateTests();
   await workerTests();
   await eventDeliveryTest(false,false,false);
   await eventDeliveryTest(true,false,true);
