@@ -1,7 +1,6 @@
 # GPT Main: message_content_missing и ложная категория pin error
 
-Read-only target: `8DB0B695455A9455782283629F9BD016`, URL
-https://chatgpt.com/c/6af2fef3-3c7c-83ed-80c8-b1e374a3d37f.
+Read-only target: `8DB0B695455A9455782283629F9BD016`, URL выбранного чата (ID не публикуется).
 
 На момент диагностики исходный message_content_missing не воспроизвёлся:
 старый парсер уже отдавал ok=true, pin совпадал, последние текстовые turns были

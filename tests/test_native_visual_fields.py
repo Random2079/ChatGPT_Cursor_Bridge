@@ -50,7 +50,7 @@ def test_visual_candidate_with_path_accepted(tmp_path: Path):
     lease = _hello(store)
     sha = "a" * 64
     out = store.receive(_payload(lease, VISUAL,
-                                 visual_path="C:\\Users\\Home\\Downloads\\bridge-visual\\x.png",
+                                 visual_path=str(tmp_path / 'bridge-visual' / 'x.png'),
                                  visual_sha256=sha))
     assert out["ok"], out
 
