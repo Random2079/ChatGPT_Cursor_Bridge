@@ -916,6 +916,8 @@ def install() -> Path | None:
         raise ValueError("test build path resolves outside the expected directory")
     if DST.exists() and not DST.is_dir():
         raise ValueError("test build path is not a directory")
+    # RELEASE.3: a fresh clone has no work/ tree, so create the output parent.
+    DST.parent.mkdir(parents=True, exist_ok=True)
     backup = None
     candidate = DST.with_name(f".extension-stage-{uuid.uuid4().hex}")
     candidate.mkdir()  # Inherit the parent ACL when Chrome loads the published directory.
