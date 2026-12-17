@@ -1,6 +1,12 @@
 (function bridgeReturn(){
   const {pinOf,snapshot}=globalThis.BridgeHandoff;
   const lineEndings=text=>text.replace(/\r\n?/g,'\n');
+  // Match the chat's text extractor for this comparison only.
+  const userTurnText=text=>lineEndings(text).replace(/\u00a0/g,' ').replace(/\n{3,}/g,'\n\n').trim();
+  const sameTurnContent=(row,anchor)=>!!row && !!anchor && row.role===anchor.role &&
+    typeof anchor.text==='string' && anchor.text!=='' && row.text===anchor.text;
+  const uniqueTail=(rows,previous,last)=>rows.filter((row,i)=>
+    sameTurnContent(row,previous) && sameTurnContent(rows[i+1],last)).length===1;
   const timing={readyMs:1500,attachmentReadyMs:15000,ackMs:55000,ackMarginMs:5000,stepMs:100};
   const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
   const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
@@ -345,9 +351,7 @@
     let waitEvents={};
     let waitingHint, pendingHint, retryQueued=false;
     let deliveryRetry, probeInFlight=false;
-    // B-DIAG.3 C: a trusted user send, captured at the gesture (before the composer
-    // clears). Holds the user-turn count seen at that moment, so we can wait for the
-    // corresponding turn to render instead of guessing from last-row state.
+    // Send evidence stays in this document's controller. Diagnostics only use wait codes.
     let userSend=null;
     const probes=[];
     async function flushProbes(){
@@ -409,7 +413,9 @@
       const live=shot || surface(scope);
       const text=live?read(live.composer):null;
       if(text===null || text==='') return;  // empty composer is not a real send
-      userSend={at:now(),lastId:live.rows.at(-1)?.id||'',rows:live.rows.length};
+      const last=live.rows.at(-1), previous=live.rows.at(-2);
+      userSend={text:userTurnText(text),ids:new Set(live.rows.map(row=>row.id)),last,previous,
+        uniqueTail:uniqueTail(live.rows,previous,last)};
       trace('user_send','captured');
       retryIfReady();
     };
@@ -685,13 +691,23 @@
       } while(now()<deadline);
       return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
     }
+    function userTurnAfterTail(rows){
+      const index=rows.findLastIndex(row=>row.role==='user');
+      if(index<1) return false;
+      const turn=rows[index], prior=rows[index-1], {last,previous}=userSend;
+      if(!userSend.text || turn.text===null || userTurnText(turn.text)!==userSend.text ||
+        userSend.ids.has(turn.id)) return false;
+      if(prior.id===last.id) return prior.role===last.role &&
+        (last.state==='in_progress' || last.text===null || prior.text===last.text);
+      // On remount, two consecutive turn contents identify the old tail without IDs.
+      // Prepending older history cannot advance that tail. Ambiguity stays held.
+      return !rows.some(row=>row.id===last.id) && userSend.uniqueTail &&
+        sameTurnContent(rows[index-2],previous) && sameTurnContent(prior,last) &&
+        uniqueTail(rows,previous,last);
+    }
     function userSendBlocker(shot){
-      // B-DIAG.3 A: after a captured user send, the dialog must prove itself before
-      // Bridge may insert. Two conditions, both from the DOM (no timers):
-      //   1. the user's own turn is rendered (row count grew past the send moment);
-      //   2. ChatGPT finished that turn and the composer is free (idleBlocker).
       if(!userSend || !shot) return '';
-      if(shot.rows.length<=userSend.rows) return 'user_turn_pending';
+      if(!userTurnAfterTail(shot.rows)) return 'user_turn_pending';
       const busy=idleBlocker(shot);
       if(busy) return 'user_generation_pending';
       if(!empty(shot.composer)) return 'user_generation_pending';
@@ -827,7 +843,11 @@
           return blocked('wait_dom','payload_scope_or_edit_changed',before);
         if(traceEnabled) byText.set(offer.payload,Promise.resolve(payloadHash));
         const candidate=surface(scope);
-        if(!sameEditor(candidate,before) || idleBlocker(candidate) || !empty(candidate.composer))
+        if(!sameEditor(candidate,before))
+          return blocked('wait_dom','composer_unavailable_or_busy',candidate);
+        const userSendPending=userSendBlocker(candidate);
+        if(userSendPending) return blocked('wait_dom',userSendPending,candidate);
+        if(idleBlocker(candidate) || !empty(candidate.composer))
           return blocked('wait_dom','composer_unavailable_or_busy',candidate);
         const payload=lineEndings(offer.payload);
         const manualBeforePrepare=existingResult(candidate,payload);
@@ -859,7 +879,7 @@
           record('manual_candidate',{turn_id:manual.id,reason:'manual_delivery_unconfirmed'});
           return await fail('manual_delivery_unconfirmed');
         }
-        const insertBlocker=idleBlocker(confirm);
+        const insertBlocker=userSendBlocker(confirm)||idleBlocker(confirm);
         if(insertBlocker) return await fail('insert_'+insertBlocker);
         if(!empty(confirm.composer)) return await fail('insert_draft_present');
         const images=imageOffers(offer);
@@ -1016,9 +1036,7 @@
     }
     const cancel=(reason='controller_cancelled')=>{
       invalidation=reason;revision++;waitingHint=null;pendingHint=null;
-      // B-DIAG.3 C+A: STOP/rebind/document change clears the captured user send.
-      // Without this a gate armed in one chat could never be satisfied in another
-      // (different history length), leaving delivery blocked indefinitely.
+      // STOP/rebind/document change invalidates the captured evidence.
       userSend=null;
       clearTimeout(deliveryRetry);deliveryRetry=null;probes.length=0;
       cleanup(operation);cleanupAttachments(operation);

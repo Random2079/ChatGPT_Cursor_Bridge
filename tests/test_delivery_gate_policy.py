@@ -4,9 +4,9 @@ Contract:
   C — a trusted (isTrusted) user Send is captured at the gesture, before ChatGPT
       clears the composer. Bridge's own programmatic element.click() is never
       trusted, so it cannot arm the gate (no self-deadlock).
-  A — after that capture, delivery waits for DOM facts only: the user's turn must
-      appear (row count grew) and ChatGPT must finish it (no streaming, composer
-      empty). No timers.
+  A — after that capture, delivery waits for the submitted user turn after the
+      old chat tail and for ChatGPT to finish it (no streaming, composer empty).
+      No timers. DOM behavior is exercised in test_extension_return.cjs.
 
 While the gate is armed the result stays in the queue: it must map to a held_*
 state (safe auto-resume), never to a sticky refusal.
@@ -49,7 +49,7 @@ def test_source_captures_trusted_send_only():
 
 def test_source_waits_for_turn_and_generation():
     assert 'function userSendBlocker(shot)' in SRC
-    assert 'shot.rows.length<=userSend.rows' in SRC, 'must wait for the user turn to render'
+    assert 'userTurnAfterTail(shot.rows)' in SRC, 'must wait for the submitted turn after the old tail'
     assert 'user_generation_pending' in SRC, 'must wait for ChatGPT to finish'
     assert 'userSend=null;' in SRC, 'gate must clear after the dialog settles'
 

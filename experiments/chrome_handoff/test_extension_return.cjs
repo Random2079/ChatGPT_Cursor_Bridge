@@ -1049,6 +1049,134 @@ async function deliveryGateTests(){
 
   console.log('PASS bdiag3 safe delivery gate (C+A): 11 scenarios');
 }
+async function rollingDeliveryGateTests(){
+  const hint={trigger:'native',item_id:offer.item_id};
+  const failures=[];
+  for(const scenario of ['constant_window','remounted_constant_window','prepended_history']){
+    const f=browser({diagnostics:true});
+    const thread=f.d.querySelector('.thread-scroll-container');
+    const runner=f.runNew(), button=f.d.querySelector('[data-testid="send-button"]');
+    const appendAnswer=(id,text,state='complete')=>{
+      const box=f.d.createElement('div'), node=f.d.createElement('div');
+      box.dataset.talvtTurnState=state;
+      node.dataset.messageAuthorRole='assistant';node.dataset.messageId=id;
+      node.textContent=text;box.append(node);thread.append(box);
+      return box;
+    };
+    const prependOldPair=(prefix)=>{
+      f.addTurn(prefix+'-user','question');
+      appendAnswer(prefix+'-assistant','earlier reply');
+      thread.prepend(...[...thread.children].slice(-2));
+    };
+    const remountHistory=()=>{
+      const clone=thread.cloneNode(true);
+      for(const row of clone.querySelectorAll('[data-message-id]')) row.dataset.messageId+='-new';
+      thread.replaceChildren(...clone.children);
+    };
+    const observer=new f.w.MutationObserver(()=>runner.retryIfReady());
+    observer.observe(thread,{childList:true,subtree:true,attributes:true});
+    try {
+      prependOldPair('before');
+      const before=[...thread.children];
+      // Repeating the previous question must still require a genuinely new occurrence.
+      f.source().value='question';
+      f.userEvent('click',button);
+      f.source().value='';
+      await runner.run(hint);
+      assert.equal(f.calls.findLast(m=>m.kind==='return_probe').probe.reason,'user_turn_pending');
+      if(scenario==='prepended_history'){
+        remountHistory();
+        prependOldPair('loaded');
+        await runner.run(hint);
+        assert.equal(f.clicks,0,'older history must not prove a trusted send');
+        assert.equal(f.calls.findLast(m=>m.kind==='return_probe').probe.reason,'user_turn_pending');
+      } else {
+        before.slice(0,2).forEach(node=>node.remove());
+        if(scenario==='remounted_constant_window') remountHistory();
+      }
+      f.addTurn('just-sent','question');
+      const answer=appendAnswer('just-answered','new reply','in_progress');
+      if(scenario!=='prepended_history') assert.equal(thread.children.length,before.length);
+      await runner.run(hint);
+      assert.equal(f.clicks,0,'the real user turn still needs a finished reply');
+      assert.equal(f.calls.findLast(m=>m.kind==='return_probe').probe.reason,'user_generation_pending');
+      answer.dataset.talvtTurnState='complete';
+      await until(()=>f.calls.some(m=>m.kind==='return_ack' && m.outcome==='sent'));
+      await runner.run(hint);
+      assert.equal(f.clicks,1,'return must resume once without replaying the item');
+      assert.ok(!JSON.stringify(f.calls.filter(m=>m.kind==='return_probe')).includes('question'),
+        'send evidence must not enter diagnostics');
+    } catch(error) {
+      failures.push(new Error(scenario+': '+error.message,{cause:error}));
+    } finally {
+      observer.disconnect();
+      f.w.close();
+    }
+  }
+  if(failures.length) throw new AggregateError(failures,'Safe Delivery Gate window regressions');
+  console.log('PASS bdiag4 rolling window and history reconciliation');
+}
+async function queuedDeliveryGateTest(){
+  const secondPayload=payload.replace('answer','second answer');
+  const second={...offer,item_id:'item-two',grant:'b'.repeat(64),payload:secondPayload,
+    payload_sha256:createHash('sha256').update(secondPayload).digest('hex')};
+  const pending=[offer,second], receipts=[];
+  let armedDuringPoll=false;
+  const f=browser({
+    request:async(m,send)=>{
+      if(m.kind==='return_poll'){
+        if(!armedDuringPoll){
+          armedDuringPoll=true;
+          f.source().value='submitted during poll';
+          f.userEvent('keydown',f.source(),'Enter');
+          f.source().value='';
+        }
+        return {ok:true,scope,offer:pending[0]};
+      }
+      if(m.kind==='return_prepare') return {ok:true,scope,prepared:true,item_id:m.item_id};
+      if(m.kind==='return_commit') return {ok:true,scope,committed:true,item_id:m.item_id,
+        send_before_ms:1100,receipt_before_ms:1200};
+      if(m.kind==='return_ack' && m.outcome==='sent'){
+        assert.equal(m.item_id,pending[0].item_id);
+        receipts.push(pending.shift().item_id);
+      }
+      return send(m);
+    },
+    onClick:fixture=>{
+      fixture.addTurn('delivered-'+fixture.clicks,pending[0].payload);
+      fixture.source().value='';
+    }
+  });
+  const runner=f.runNew(), thread=f.d.querySelector('.thread-scroll-container');
+  const observer=new f.w.MutationObserver(()=>runner.retryIfReady());
+  observer.observe(thread,{childList:true,subtree:true,attributes:true});
+  const finishAnswer=id=>{
+    const answer=thread.querySelector('[data-talvt-turn-state]').cloneNode(true);
+    const message=answer.firstElementChild;
+    message.dataset.messageId=id;
+    message.textContent='complete '+id;
+    thread.append(answer);
+  };
+  try {
+    await runner.run({trigger:'native',item_id:offer.item_id});
+    assert.ok(!f.calls.some(m=>m.kind==='return_prepare'),'user Send during poll must block prepare');
+    f.addTurn('own-submit','submitted during poll');
+    finishAnswer('answer-own-submit');
+    await until(()=>receipts.length===1);
+    // The usual next-head notification arrives while the first result is being answered.
+    await runner.run({trigger:'native',item_id:second.item_id});
+    assert.equal(f.clicks,1);
+    finishAnswer('answer-first-result');
+    await until(()=>receipts.length===2);
+    await runner.run({trigger:'native',item_id:second.item_id});
+    assert.deepEqual(receipts,[offer.item_id,second.item_id]);
+    assert.equal(f.clicks,2);
+  } finally {
+    observer.disconnect();
+    f.w.close();
+  }
+  console.log('PASS bdiag4 user send during poll and two queued returns');
+}
 async function attachmentTests(){
   const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAen63NgAAAAASUVORK5CYII=','base64');
   const sha=createHash('sha256').update(png).digest('hex');
@@ -1421,6 +1549,8 @@ async function workerTests(){
 (async()=>{
   await domTests();
   await deliveryGateTests();
+  await rollingDeliveryGateTests();
+  await queuedDeliveryGateTest();
   await attachmentTests();
   await workerTests();
   await eventDeliveryTest(false,false,false);
