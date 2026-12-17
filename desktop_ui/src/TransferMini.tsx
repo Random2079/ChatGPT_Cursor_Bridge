@@ -6,7 +6,7 @@ import {PendingAction} from './PendingAction';
 import {CodexSessionPicker} from './CodexSessionPicker';
 import {folderName,SessionDirectory,testFolder} from './SessionDirectory';
 import {
- ActivitySnapshot,buildHomeLanes,countDispatcherLoad,formatElapsedMs,partitionTaskAgents,
+ ActivitySnapshot,buildCopyReport,buildHomeLanes,countDispatcherLoad,formatElapsedMs,partitionTaskAgents,
 } from './taskActivityView';
 import {TaskActivityTimeline} from './TaskActivityTimeline';
 
@@ -841,6 +841,20 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       <button type="button" disabled={pending||!(agent.busy||agent.status==='busy')}
        aria-label={'Остановить '+agent.alias}
        onClick={()=>void act('stop_multi_agent',agent.alias)}>Остановить {agent.alias}</button>
+      {/* B-FINAL.1: copy the event log for this task, including while it is running. */}
+      <button type="button" disabled={pending}
+       aria-label={'Скопировать ход событий '+agent.alias}
+       title="Скопировать хронологию, время, статусы, ошибки и последнее событие"
+       onClick={()=>{
+        const report=buildCopyReport({
+         taskId, alias:agent.alias, title:agent.current_title_full||agent.current_title||agent.title||'',
+         execution, delivery, snapshot,
+         startedAtMs:started,
+         nowMs,
+         processState:agent.busy?'занят':(agent.status?STATUS_LABEL[agent.status]||agent.status:''),
+        });
+        void copyText('Ход событий скопирован',report);
+       }}>Скопировать ход событий</button>
      </div>
      <div className="mini-queue" aria-label={'Очередь '+agent.alias}>
       <span className="mini-section-label">Очередь</span>
