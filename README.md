@@ -73,19 +73,33 @@ cd ..
 
 Расширение Chrome:
 
-1. Откройте `chrome://extensions`, включите «Режим разработчика».
-2. «Загрузить распакованное расширение» → каталог `experiments/chrome_handoff/extension`.
-3. Скопируйте ID расширения и UUID разговора из URL ChatGPT. Подставьте их в команду
+> ⚠️ **Каталог `experiments/chrome_handoff/extension` — это исходники, а не готовая
+> сборка.** В нём версия 0.1.14 без разрешений `debugger`/`downloads`. Для работы
+> нужна сборка: она добавляет эти разрешения, генерирует `capture_find.js` и
+> `capture_markers.js` и пишет `build-info.json` с отпечатком.
+
+1. Соберите расширение из корня проекта:
+
+   ```powershell
+   .\.venv\Scripts\python.exe tools\build_extension.py
+   ```
+
+   Результат — `work/bimg2b/extension_test`. Проверка соответствия сборки
+   исходникам: `--check` (код выхода 0 = совпадает).
+
+2. Откройте `chrome://extensions`, включите «Режим разработчика».
+3. «Загрузить распакованное расширение» → каталог **`work/bimg2b/extension_test`**.
+4. Скопируйте ID расширения и UUID разговора из URL ChatGPT. Подставьте их в команду
    из корня проекта:
 
    ```powershell
    .\.venv\Scripts\python.exe experiments/chrome_handoff/prepare_install.py --extension-id YOUR_EXTENSION_ID --pin YOUR_CHAT_UUID --output work/chrome-handoff-install
    ```
 
-4. Сверьте ID в `native-host.json` и UUID в `config.json`, затем импортируйте
+5. Сверьте ID в `native-host.json` и UUID в `config.json`, затем импортируйте
    `work/chrome-handoff-install/register-host.reg` в свой профиль Windows. Файлы
    содержат абсолютные пути. При переносе копии проекта подготовьте их заново.
-5. В нужном чате Chrome откройте расширение и нажмите «Подключить этот чат».
+6. В нужном чате Chrome откройте расширение и нажмите «Подключить этот чат».
 
 ### Запуск
 
