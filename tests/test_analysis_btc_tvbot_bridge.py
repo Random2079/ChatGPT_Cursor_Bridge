@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,9 @@ FIX = Path(__file__).parent / 'fixtures' / 'gpt_analysis'
 SYN = FIX / 'btc_snapshot_synthetic.example.json'
 CTRL = FIX / 'btc_snapshot_tvbot_controlled.example.json'
 PIN = '00000000-0000-4000-8000-000000000001'
-TV_ROOT = Path(r'C:\Users\Home\OneDrive\Desktop\Инвестиции\trading')
+# Path to a local TV_Bot checkout, used only by optional integration tests.
+# Supply it via TV_BOT_ROOT; when unset, those tests skip.
+TV_ROOT = Path(os.environ['TV_BOT_ROOT']).expanduser() if os.environ.get('TV_BOT_ROOT') else None
 
 
 @pytest.fixture
@@ -105,8 +108,8 @@ def test_operation_reuse_of_same_sha_blocked(tmp_path):
 
 
 def test_unconfirmed_only_local_export_validates_but_blocks_send(tmp_path):
-    if not TV_ROOT.exists():
-        pytest.skip('TV_Bot checkout missing')
+    if TV_ROOT is None or not TV_ROOT.exists():
+        pytest.skip('TV_Bot checkout missing (set TV_BOT_ROOT)')
     sys.path.insert(0, str(TV_ROOT))
     import btc_snapshot_export as exp
     import btc_snapshot_from_local as local
@@ -147,8 +150,8 @@ def test_unconfirmed_only_local_export_validates_but_blocks_send(tmp_path):
 
 
 def test_real_tvbot_file_adapter_fail_closed_without_inventing_sealed():
-    if not (TV_ROOT / 'data' / 'BTCUSDT_240.json').is_file():
-        pytest.skip('local BTCUSDT_240.json missing')
+    if TV_ROOT is None or not (TV_ROOT / 'data' / 'BTCUSDT_240.json').is_file():
+        pytest.skip('local BTCUSDT_240.json missing (set TV_BOT_ROOT)')
     sys.path.insert(0, str(TV_ROOT))
     import btc_snapshot_from_local as local
     series = local.load_local_btc_series(TV_ROOT / 'data', timeframes=('4h',))

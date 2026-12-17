@@ -1,6 +1,6 @@
 # Part 04 — React Desktop R1 (offline fixture)
 
-Техническое приложение к [REACT_MIGRATION_TZ.md](file:///C:/Users/Home/.codex/visualizations/2026/10/30/01a18e3e-09de-7350-872c-62098b7c65c0/REACT_MIGRATION_TZ.md). Статус/очередь → **[MAP.md](../../MAP.md)**.
+Техническое приложение к внутреннему ТЗ по миграции на React (REACT_MIGRATION_TZ.md, хранится локально и не входит в репозиторий). Статус/очередь → **[MAP.md](../../MAP.md)**.
 
 ## Граница R1
 
