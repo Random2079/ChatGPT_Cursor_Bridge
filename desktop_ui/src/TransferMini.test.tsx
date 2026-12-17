@@ -68,6 +68,50 @@ test('Logs exports technical return diagnostics to the clipboard',async()=>{
  }
 });
 
+test('Logs copies the route of a refusal with no task in history',async()=>{
+ const previous=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+ const writeText=vi.fn(async()=>{});
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ const route={events:[{response_id:'fallback-turn-0',at_ms:1760000000000,
+  reason:'no_streaming_seen'}],inbox:[],tasks:{},returns:[]};
+ try{
+  const call=vi.fn(async(method:string)=>method==='get_capture_route'?route:
+   method==='list_multi_agent_history'?{items:[]}:state());
+  render(<TransferMini call={call}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Логи'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Скопировать маршрут fallback-turn-0'}));
+  await waitFor(()=>expect(writeText).toHaveBeenCalledWith(JSON.stringify(route,null,2)));
+  expect(call).toHaveBeenCalledWith('get_capture_route','fallback-turn-0');
+ }finally{
+  if(previous)Object.defineProperty(navigator,'clipboard',previous);
+  else Reflect.deleteProperty(navigator,'clipboard');
+ }
+});
+
+test('diagnostics warns when the loaded extension differs from the verified package',async()=>{
+ const warning='Загруженное расширение не совпадает с тестовой сборкой Bridge.';
+ const call=vi.fn(async()=>({...state(),extension:{...state().extension,
+  build_check:{state:'mismatch',warning}}}));
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(await screen.findByRole('button',{name:/^Диагностика/}));
+ expect(await screen.findByText(warning)).toBeTruthy();
+});
+
+test('notification test reports the result from Windows without changing the saved mode',async()=>{
+ const message='Windows подтвердила показ тестового уведомления.';
+ const call=vi.fn(async(method:string)=>method==='test_notification'?{status:'shown',message}:
+  {...state(),notifications:{mode:'off'}});
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));
+ fireEvent.click(await screen.findByRole('button',{name:/^Автоматизация/}));
+ fireEvent.click(await screen.findByRole('button',{name:'Проверить уведомление'}));
+ expect(await screen.findByText(message)).toBeTruthy();
+ expect((screen.getByRole('combobox',{name:'Режим уведомлений'}) as HTMLSelectElement).value).toBe('off');
+ expect(call.mock.calls.filter(([method])=>method==='test_notification')).toHaveLength(1);
+ expect(call.mock.calls.some(([method])=>method==='set_notification_mode')).toBe(false);
+});
+
 test('history copies technical identifiers, both statuses and the entire delivery reason',async()=>{
  const previous=Object.getOwnPropertyDescriptor(navigator,'clipboard');
  const writeText=vi.fn(async()=>{});

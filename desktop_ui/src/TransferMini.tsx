@@ -189,7 +189,6 @@ function RateLimits({codex,cursor,pending,onRefresh}:{
 const PRESETS=[
  {alias:'Bridge',repo:'C:\\Dev\\DS\\ChatGPT_Cursor_Bridge'},
  {alias:'SubRipper',repo:'C:\\Dev\\DS\\YouTube_Translator'},
- {alias:'TV_Bot',repo:'C:\\Users\\Home\\OneDrive\\Desktop\\Инвестиции\\trading'},
 ];
 
 const STATUS_LABEL:Record<string,string>={
@@ -409,6 +408,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [acpModels,setAcpModels]=useState<any>(null);
  const [menuFor,setMenuFor]=useState('');
  const [history,setHistory]=useState<any>(null);
+ const [captureEvents,setCaptureEvents]=useState<any[]>([]);
+ const [captureSelector,setCaptureSelector]=useState('');
  const [confirmInbox,setConfirmInbox]=useState('');
  const [expanded,setExpanded]=useState('');
  const [rebindAlias,setRebindAlias]=useState('');
@@ -421,6 +422,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const doing=useRef(false),generation=useRef(0),mounted=useRef(true);
  const activeSince=useRef<number|null>(null);
  const [pendingAction,setPendingAction]=useState('');
+ const [testingNotification,setTestingNotification]=useState(false);
+ const [notificationCheck,setNotificationCheck]=useState('');
  const [fitsPanel,setFitsPanel]=useState(()=>{const w=window.innerWidth,h=window.innerHeight;return w<1||h<1||(w>=100&&h>=70);});
  const resizeRef=useRef<{x:number,y:number,w:number,h:number,direction:number}|null>(null);
  const geometryQueue=useRef<Promise<void>>(Promise.resolve());
@@ -610,10 +613,31 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   }catch(e){setError(String(e));}
  }
  async function openLogs(){
+  void refreshCapture();
   try{
    const result=await call('list_multi_agent_history','',20);
    setHistory(result);setPage('logs');
   }catch(e){setError(String(e));setPage('logs');}
+ }
+ async function refreshCapture(){
+  try{
+   const report=await call('get_capture_route','');
+   setCaptureEvents(report?.events||[]);
+   if(report?.error||report?.errors?.length)
+    setFeedback('Диагностика захвата недоступна · '+(report.error||report.errors.join(', ')));
+  }catch(e){setFeedback(String(e));}
+ }
+ async function copyCaptureRoute(selector:string){
+  try{
+   const report=await call('get_capture_route',selector.trim());
+   if(report?.error) {setFeedback('Маршрут недоступен · '+report.error);return;}
+   if(!report?.events?.length&&!report?.inbox?.length&&!report?.returns?.length&&!Object.keys(report?.tasks||{}).length){
+    setFeedback(report?.errors?.length?'Маршрут недоступен · '+report.errors.join(', '):'Событий по этому ID нет');
+    return;
+   }
+   await copyToClipboard(JSON.stringify(report,null,2));
+   setFeedback('Маршрут команды скопирован');
+  }catch(e){setFeedback(String(e));}
  }
  async function copyLogs(){
   try{
@@ -621,6 +645,15 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    const report=await call('copy_auto_transfer_diagnostics',build);
    await copyToClipboard(report.text);setFeedback('Логи скопированы');
   }catch(e){setFeedback(String(e));}
+ }
+ async function checkNotification(){
+  if(testingNotification)return;
+  setTestingNotification(true);setNotificationCheck('');
+  try{
+   const result=await call('test_notification');
+   setNotificationCheck(result?.message||'Windows не подтвердила тестовое уведомление.');
+  }catch(e){setNotificationCheck(String(e));}
+  finally{setTestingNotification(false);}
  }
  function registerAgent(){
   if(regExecutor==='cursor_cli'){
@@ -837,7 +870,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
        <b title={agent.busy?currentTitle:undefined}>{agent.busy?(agent.current_title||currentTitle):'—'}</b>
      </div>
      {elapsed&&<div className="mini-kv"><span>Время</span><b>{elapsed}</b></div>}
-     <div className="mini-actions">
+    <div className="mini-actions">
       <button type="button" disabled={pending||!(agent.busy||agent.status==='busy')}
        aria-label={'Остановить '+agent.alias}
        onClick={()=>void act('stop_multi_agent',agent.alias)}>Остановить {agent.alias}</button>
@@ -855,7 +888,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         });
         void copyText('Ход событий скопирован',report);
        }}>Скопировать ход событий</button>
-     </div>
+    </div>
      <div className="mini-queue" aria-label={'Очередь '+agent.alias}>
       <span className="mini-section-label">Очередь</span>
       {queue.length===0
@@ -972,6 +1005,30 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   {page==='logs'&&<div className="mini-page mini-logs-page" onPointerDown={stopProp}>
    <p className="mini-section-label">События · Bridge</p>
    <button type="button" className="primary mini-wide" disabled={pending} onClick={()=>void copyLogs()}>Скопировать технические логи</button>
+   <section className="mini-add-form" aria-label="Маршрут команды">
+    <label>Маршрут команды
+     <input value={captureSelector} onChange={event=>setCaptureSelector(event.target.value)}
+      placeholder="ID ответа, ID задачи или #номер inbox" />
+    </label>
+    <button type="button" disabled={!captureSelector.trim()} onClick={()=>void copyCaptureRoute(captureSelector)}>
+     Скопировать маршрут
+    </button>
+    <button type="button" onClick={()=>void refreshCapture()}>Обновить события захвата</button>
+   </section>
+   <ul className="mini-log-timeline" aria-label="Захват команд">
+    {Array.from(new Map(captureEvents.slice().reverse().map(event=>[
+     event.inbox_id?'#'+event.inbox_id:event.response_id||(event.document_id?'doc:'+event.document_id:''),
+     event
+    ])).entries()).reverse().slice(0,12).map(([selector,event])=>
+     <li key={selector||'unidentified'}>
+      <div>
+       <small>{new Date(event.at_ms).toLocaleTimeString()}</small>
+       <b>{event.reason}{event.cause?' · '+event.cause:''}</b>
+       {selector&&<button type="button" onClick={()=>void copyCaptureRoute(selector)}
+        aria-label={'Скопировать маршрут '+selector}>{selector.startsWith('doc:')?'Документ':selector}</button>}
+      </div>
+     </li>)}
+   </ul>
    <ul className="mini-log-timeline" aria-label="Лента событий">
     {(history?.items||[]).length===0&&<li className="mini-empty">Пока пусто — события появятся после задач</li>}
     {(history?.items||[]).slice(0,12).map((item:any,idx:number)=>
@@ -1225,6 +1282,21 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     <p className="muted">По умолчанию 2. Несколько lane работают параллельно; один worktree остаётся сериализован.</p>
    </section>
    <section>
+    <strong>Уведомления Windows</strong>
+    <label className="mini-parallel">
+     <span>Показывать</span>
+     <select aria-label="Режим уведомлений" disabled={pending} value={String(data?.notifications?.mode||'important')}
+      onChange={e=>void act('set_notification_mode',String(e.target.value))}>
+      <option value="all">Все</option>
+      <option value="important">Важные</option>
+      <option value="off">Выключены</option>
+     </select>
+    </label>
+    <p className="muted">«Все» — завершение задач, подтверждённая доставка и ошибки. «Важные» — ошибки и неподтверждённые исходы.</p>
+    <button type="button" disabled={testingNotification} onClick={()=>void checkNotification()}>Проверить уведомление</button>
+    {notificationCheck&&<p role="status">{notificationCheck}</p>}
+   </section>
+   <section>
     <strong>Лимит выполнения · CursorCLI и ACP</strong>
     <ExecutionBudget label="Бюджет CursorCLI ACP" value={data?.cursor_acp_budget_s??0}
      presets={[300,600,1200,1800,3600]} disabled={pending||!data}
@@ -1268,6 +1340,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   {page==='settings-diagnostics'&&<div className="mini-page mini-settings-page" onPointerDown={stopProp}>
    <p className="muted">Pin: {(data?.extension?.pin||'—').toString().slice(0,12)}…</p>
    <p className="muted">Recording: {String(!!data?.extension?.recording)} · match: {String(!!data?.extension?.pin_match)}</p>
+   {data?.extension?.build_check?.warning&&<p role="status">{String(data.extension.build_check.warning)}</p>}
+   {data?.extension?.build_check?.state==='match'&&<p className="muted" title={data.extension.build_check.build}>
+    Тестовое расширение {data.extension.build_check.version} подтверждено при подключении
+   </p>}
    <p className="muted">gpt_return: {data?.gpt_return?.mode||'—'} · pending {data?.gpt_return?.pending??'—'}</p>
    <p className="muted" title={desktopCdpDetail}>Desktop CDP (:9226): {desktopCdpState}
     {data?.cursor_recovery?.state?` · ${String(data.cursor_recovery.state)}`:''}
