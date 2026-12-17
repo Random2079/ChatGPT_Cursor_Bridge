@@ -35,7 +35,9 @@ def parse_addressed_command(text: str):
         return None
     return ParsedCommand(body=command.body, target=command.target, model=command.model,
                          from_block=command.protocol == 'cursor_task', mode=command.mode,
-                         session=command.session, from_bridge=command.protocol == 'bridge')
+                         session=command.session, from_bridge=command.protocol == 'bridge',
+                         images=tuple(getattr(command, 'images', ()) or ()),
+                         visual=getattr(command, 'visual', None))
 
 
 def addressed_command(text: str) -> str | None:

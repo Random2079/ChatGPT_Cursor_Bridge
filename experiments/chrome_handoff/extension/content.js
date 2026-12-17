@@ -1,33 +1,51 @@
 (function bridgeContent(){
   if(globalThis.bridgeHandoffStop) globalThis.bridgeHandoffStop('controller_reinjected');
-  const {pinOf,Tracker,snapshot}=globalThis.BridgeHandoff;
+  const core=globalThis.BridgeHandoff, returnApi=globalThis.BridgeHandoffReturn;
+  const {pinOf,Tracker,snapshot}=core;
   const pin=pinOf(location.href); if(!pin) return;
   let observer,timer,doubt,seeded=false,closed=false,lastNoteKey='';
   let returner,returnScope;
   const tracker=new Tracker(pin);
+  const recentDecisions=new Set();
   const activeBinding=()=>returnScope?.binding_id || '';
   const stop=reason=>{closed=true;observer?.disconnect();clearTimeout(timer);clearTimeout(doubt);returner?.stop(reason);};
   globalThis.bridgeHandoffStop=stop;
+  const current=()=>globalThis.bridgeHandoffStop===stop;
+  // Hash the functions loaded in this isolated world even if binding or DOM readiness fails.
+  const fingerprint=Promise.resolve().then(async()=>{
+    if(typeof core.buildSource!=='function' || typeof returnApi?.buildSource!=='function')
+      return {build:'',build_error:'runtime_incomplete'};
+    const text=[core.buildSource(),returnApi.buildSource(),bridgeContent.toString()]
+      .join('\0').replace(/\r\n/g,'\n');
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+    const build=[...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+    return {build};
+  }).catch(()=>({build:'',build_error:'digest_failed'}));
   const block=(reason,detail)=>{
     stop();
     chrome.runtime.sendMessage({kind:'blocked',chat_id:pin,binding_id:activeBinding(),
       reason:reason||'baseline_or_DOM_unproven',detail:detail||''}).catch(()=>{});
   };
   chrome.runtime.onMessage.addListener((message,sender,reply)=>{
-    if(sender.id!==chrome.runtime.id) return;
+    if(sender.id!==chrome.runtime.id || !current()) return;
     // Answer even after a hard stop, so a dead document is the only reason to inject again.
-    if(message.kind==='ping') reply({ok:true});
+    if(message.kind==='ping'){
+      void fingerprint.then(info=>reply(current()?{ok:true,...info}:{ok:false,error:'document_replaced'}));
+      return true;
+    }
     if(message.kind==='stop') {
       stop('controller_stopped');
       reply({ok:true});
       return;
     }
-    const canReturn=!closed && returner && globalThis.BridgeHandoffReturn.sameScope(message.scope,returnScope);
+    const canReturn=!closed && returner && returnApi.sameScope(message.scope,returnScope);
     if(message.kind==='return_tick' && (!canReturn || !seeded)){
       console.debug('Bridge return document','return_tick',closed?'observer_closed':
         !returner?'return_scope_missing':!canReturn?'return_scope_changed':'baseline_not_seeded');
     }
     if(canReturn){
+      if(message.kind==='return_attachment_control' && seeded)
+        reply(returner.attachmentControl(message.token,message.control));
       if(message.kind==='return_cancel') returner.cancel();
       if(message.kind==='return_tick' && seeded){
         returner.run({...message.hint,trigger:message.hint?.trigger||'alarm',document_at_ms:Date.now()});
@@ -44,13 +62,11 @@
       if(!globalThis.BridgeHandoff.snapshotRetryable(shot.reason)) { block(shot.reason,shot.detail); return; }
       // Keep the last diagnostic visible while a transient DOM gap is retried; otherwise
       // the popup freezes on "streaming" and looks like capture died.
-      if(seeded) {
-        const key='snapshot_unproven:'+(shot.reason||'');
-        if(key!==lastNoteKey){
-          lastNoteKey=key;
-          chrome.runtime.sendMessage({kind:'note',chat_id:pin,binding_id:activeBinding(),
-            note:{reason:'snapshot_unproven',detail:shot.reason||'',at:Date.now()}}).catch(()=>{});
-        }
+      const key='snapshot_unproven:'+(shot.reason||'');
+      if(key!==lastNoteKey){
+        lastNoteKey=key;
+        chrome.runtime.sendMessage({kind:'note',chat_id:pin,binding_id:activeBinding(),
+          note:{reason:'snapshot_unproven',detail:shot.reason||'',at:Date.now()}}).catch(()=>{});
       }
       // The composer mounts after document complete. Keep this document and try again.
       if(doubt) return;
@@ -66,11 +82,13 @@
         else if(!doubt) doubt=setTimeout(()=>{ doubt=null; if(!closed) scan(); },1000);
         return;
       }
-      chrome.runtime.sendMessage({kind:'ready',chat_id:pin,binding_id:activeBinding()}).catch(()=>{});
+      chrome.runtime.sendMessage({kind:'ready',chat_id:pin,binding_id:activeBinding(),
+        anchor_id:tracker.anchor}).catch(()=>{});
       returner?.run({trigger:'document_ready',document_at_ms:Date.now()});
     }
-    const events=tracker.update(shot,Date.now());
-    // Diagnostic trace only (why a row was/wasn't emitted). Never sent to native.
+    const decisions=[];
+    const events=tracker.update(shot,Date.now(),decisions);
+    // Keep the popup's existing latest decision and status.
     const n=tracker.lastNote;
     if(n) { const key=n.reason+':'+(n.id||'')+':'+(n.detail||''); if(key!==lastNoteKey){ lastNoteKey=key;
       chrome.runtime.sendMessage({kind:'note',chat_id:pin,binding_id:activeBinding(),note:n}).catch(()=>{}); } }
@@ -78,26 +96,32 @@
       // No retries. Worker persists a dedupe tombstone BEFORE native delivery.
       chrome.runtime.sendMessage({kind:'candidate',binding_id:activeBinding(),event}).catch(()=>stop());
     }
+    // Trace supplementary decisions after the normal capture messages have been posted.
+    void Promise.resolve().then(async()=>{
+      const novel=decisions.filter(note=>{
+        const key=JSON.stringify([note.reason,note.id,note.detail]);
+        if(recentDecisions.has(key)) return false;
+        recentDecisions.add(key);
+        if(recentDecisions.size>256) recentDecisions.delete(recentDecisions.values().next().value);
+        return true;
+      });
+      for(let i=0;i<novel.length;i+=32)
+        await chrome.runtime.sendMessage({kind:'capture_notes',chat_id:pin,binding_id:activeBinding(),
+          notes:novel.slice(i,i+32).map(({reason,id,detail,at})=>({reason,id,detail,at}))});
+    }).catch(()=>{});
   };
   (async()=>{
     try {
       const helloStarted=Date.now();
-      const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin});
+      const info=await fingerprint;
+      if(closed || !current()) return;
+      const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin,...info});
       if(closed) return;
       if(!hello?.ok) throw Error(hello?.error || 'not_selected');
-      if(hello.scope?.pin===pin && hello.scope.binding_id && hello.scope.document_id && globalThis.BridgeHandoffReturn){
-        let build='';
-        // Hash the functions in this document's isolated world, not files on disk.
-        void Promise.resolve().then(()=>{
-          const parts=[globalThis.BridgeHandoff.buildSource(),globalThis.BridgeHandoffReturn.buildSource(),
-            bridgeContent.toString()];
-          return crypto.subtle.digest('SHA-256',new TextEncoder().encode(parts.join('\0')));
-        }).then(digest=>{
-          build=[...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
-        }).catch(()=>{});
+      if(hello.scope?.pin===pin && hello.scope.binding_id && hello.scope.document_id && returnApi){
         returnScope=hello.scope;
-        returner=globalThis.BridgeHandoffReturn.create(returnScope,{
-          request:message=>chrome.runtime.sendMessage(message),build:()=>build
+        returner=returnApi.create(returnScope,{
+          request:message=>chrome.runtime.sendMessage(message),build:()=>info.build
         });
       }
       console.debug('Bridge source verified', {helloMs:Math.round(Date.now()-helloStarted)});

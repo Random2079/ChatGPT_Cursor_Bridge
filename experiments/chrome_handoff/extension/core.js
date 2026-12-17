@@ -90,11 +90,14 @@
       // and rows mounted while the reader is away from the bottom. None of them is a command.
       this.seen=new Set(s.rows.map(r=>r.id)); this.anchor=s.rows.at(-1).id; this.blocked=false;
     }
-    update(s, now) {
+    update(s, now, trace) {
       // A virtualized thread unmounts the anchor, and layout moves the scroll gap.
       // That is not a reordered conversation. Keep watching and do not emit history.
       // Decision traces contain IDs and structural details only.
-      const note=(reason,extra)=>{this.lastNote={reason,at:now,...extra};};
+      const note=(reason,extra)=>{
+        this.lastNote={reason,at:now,...extra};
+        trace?.push(this.lastNote);
+      };
       if (!s || s.ok!==true || s.pin!==this.pin) { note('snapshot_unproven',{detail:s&&s.reason}); return []; }
       const events=[];
       const latestAssistant=s.rows.findLast(r=>r.role==='assistant')?.id;

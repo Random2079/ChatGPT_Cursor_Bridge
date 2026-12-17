@@ -7,6 +7,10 @@ CURSOR_TASK_END = '<<<END_CURSOR_TASK>>>'
 TARGET_LINE = re.compile(r'(?ai)^target:[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})[ \t]*$')
 MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}\Z')
 SESSION_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
+# A local image reference for the executor: absolute path or a bare sha-named file.
+IMAGE_REF = re.compile(r'[A-Za-z]:[\\/][^\r\n:*?"<>|]{1,220}\.png\Z|/mnt/[^\r\n]{1,220}\.png\Z')
+# Marker id from VISUAL_BEGIN:<id> / VISUAL_END:<id>.
+VISUAL_ID = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 
 
 class CommandSyntax(NamedTuple):
@@ -16,6 +20,8 @@ class CommandSyntax(NamedTuple):
     model: str | None = None
     mode: str | None = None
     session: str | None = None
+    images: tuple[str, ...] = ()
+    visual: str | None = None
 
 
 _BLOCKS = {'@bridge': ('@endbridge', 'bridge'),
@@ -82,16 +88,35 @@ def _payload(protocol, body):
     if match:
         body = rest.strip()
     metadata = {}
+    images = []
+    visual = None
     while body:
         first, _, rest = body.partition('\n')
         key, sep, value = first.strip().partition(':')
         key, value = key.lower(), value.strip()
-        if not sep or key not in ('model', 'mode', 'session'):
+        if not sep or key not in ('model', 'mode', 'session', 'image', 'visual'):
             break
+        if key == 'image':
+            # Several images are allowed: one `image:` line each.
+            if not value or len(images) >= 4 or not IMAGE_REF.fullmatch(value):
+                raise ValueError('Нужна корректная строка image:')
+            if value not in images:
+                images.append(value)
+            body = rest.lstrip()
+            continue
+        if key == 'visual':
+            # Id of the marked block (VISUAL_BEGIN:<id> … VISUAL_END:<id>) to capture.
+            if not value or not VISUAL_ID.fullmatch(value) or visual is not None:
+                raise ValueError('Нужна одна корректная строка visual:')
+            visual = value
+            body = rest.lstrip()
+            continue
         if key in metadata or not value:
             raise ValueError(f'Нужна одна корректная строка {key}:')
         metadata[key] = value
         body = rest.lstrip()
+    if visual and images:
+        raise ValueError('Укажите либо visual:, либо image:, не оба сразу')
     model, mode, session = (metadata.get(key) for key in ('model', 'mode', 'session'))
     if model and not MODEL_ID.fullmatch(model):
         raise ValueError('Нужна корректная строка model:')
@@ -104,7 +129,7 @@ def _payload(protocol, body):
         raise ValueError('В режиме Agent укажите session: <ID существующей ACP-сессии>')
     if not body:
         raise ValueError('После заголовков нужно непустое задание')
-    return CommandSyntax(protocol, body, target, model, mode, session)
+    return CommandSyntax(protocol, body, target, model, mode, session, tuple(images), visual)
 
 
 def parse_command(text):

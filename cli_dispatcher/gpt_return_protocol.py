@@ -1,6 +1,7 @@
 """Bridge-owned request/commit/receipt protocol for GPT returns."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ from experiments.chrome_handoff.return_wire import AUTH_HEADER, MAX_FRAME, RETUR
 
 _SOURCE_FIELDS = frozenset(('kind', 'chat_id', 'document_id', 'lease'))
 _OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
+
 _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
 _REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
@@ -31,7 +33,7 @@ _VIEW_STAGES = ('insert_view_before', 'insert_view_after', 'preflight_first', 'p
 _DIFF_STAGES = ('composer_mismatch', 'receipt_mismatch', 'composer_layout_difference')
 _STAGES = ('payload', 'prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
            'before_cleanup', 'after_cleanup', 'trusted_edit',
-           'receipt_observation', 'receipt_user_turn', 'receipt_rejection',
+           'receipt_observation', 'receipt_user_turn', 'receipt_rejection', 'receipt_attachment',
            'permit_reply', 'failure', 'turn_isolation', 'manual_candidate') + _VIEW_STAGES + _DIFF_STAGES
 _WAIT_STAGES = ('wait_dom', 'wait_poll', 'turn_isolation')
 _METRICS = ('scrollTop', 'scrollHeight', 'clientHeight', 'clientWidth', 'composerHeight', 'bottomGap',
@@ -43,6 +45,7 @@ _DOM_KINDS = frozenset(('text', 'textarea', 'div', 'p', 'br', 'hr', 'span', 'a',
                        'ol', 'ul', 'li', 'strong', 'b', 'em', 'i', 'blockquote', 'table', 'tbody',
                        'thead', 'tr', 'th', 'td', 'section', 'other'))
 _OFFER_SECONDS = 30
+_ATTACHMENT_TRANSFER_SECONDS = 300
 _SEND_SECONDS = 2
 _RECEIPT_SECONDS = 60
 
@@ -70,6 +73,43 @@ def _dom_region(nodes):
             and isinstance(node.get('kind'), str)
             and _bounded_int(node.get('depth'), 10)
             and all(_bounded_int(node.get(key)) for key in ('offset', 'length'))]
+
+
+def _short_text(value):
+    """Bounded single-line text from the page (diagnostics only)."""
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(value.split())
+    return text[:96]
+
+
+def _attachment_region(raw):
+    """B-IMG.9.4: facts about the rendered attachment cards.
+
+    Card count plus, for at most 4 cards, the attributes that the readiness check reads.
+    Strings are clamped; nothing else from the page is retained.
+    """
+    if not isinstance(raw, dict):
+        return None
+    items = []
+    source = raw.get('items')
+    for node in (source if isinstance(source, list) else [])[:4]:
+        if not isinstance(node, dict):
+            continue
+        tag = node.get('tag')
+        items.append(dict(
+            tag=tag if isinstance(tag, str) and tag.islower() and len(tag) <= 16 else 'other',
+            title=_short_text(node.get('title')),
+            alt=_short_text(node.get('alt')),
+            label=_short_text(node.get('label')),
+            text=_short_text(node.get('text')),
+            busy=node.get('busy') is True,
+            matched=node.get('matched') if _bounded_int(node.get('matched'), 4) else 0,
+            matched_index=node.get('matched_index') if _bounded_int(node.get('matched_index'), 4) else -1,
+        ))
+    return dict(cards=raw.get('cards') if _bounded_int(raw.get('cards'), 64) else -1,
+                names=raw.get('names') if _bounded_int(raw.get('names'), 4) else 0,
+                items=items)
 
 
 def _diagnostics(raw, stages=_STAGES):
@@ -108,6 +148,10 @@ def _diagnostics(raw, stages=_STAGES):
                         row[key] = event[key]
                 if event.get('composer_kind') in ('textarea', 'contenteditable', 'unavailable'):
                     row['composer_kind'] = event['composer_kind']
+                if isinstance(event.get('attachment_region'), dict):
+                    row['attachment_region'] = _attachment_region(event['attachment_region'])
+            if stage == 'receipt_attachment' and isinstance(event.get('attachment_region'), dict):
+                row['attachment_region'] = _attachment_region(event['attachment_region'])
             if stage == 'payload' or stage in _VIEW_STAGES:
                 if _bounded_int(event.get('text_length')):
                     row['text_length'] = event['text_length']
@@ -164,7 +208,10 @@ class GptReturnProtocol:
         self.reconcile()
 
     def reconcile(self):
-        self.queue.expire_extension_attempts(self.owner, self.clock())
+        with self.lock:
+            now = self.clock()
+            self.queue.expire_extension_attempts(self.owner, now)
+            self._expire_attachment_offer(now)
 
     def watch(self, message, closing=None):
         closing = closing if closing is not None else threading.Event()
@@ -213,6 +260,10 @@ class GptReturnProtocol:
                 fields = fields | {'reason'}
         elif kind == 'return_trace':
             fields = fields | _OFFER_FIELDS
+        elif kind == 'return_chunk':
+            # B-IMG.7.1: bytes travel in bounded frames, metadata stays in the offer.
+            fields = fields | {'item_id', 'binding_id', 'grant', 'payload_sha256',
+                              'attachment', 'index'}
         else:
             return _denied('invalid_return_request')
         if 'diagnostics' in message:
@@ -258,11 +309,18 @@ class GptReturnProtocol:
                             message['item_id'], identity=identity, diagnostics=diagnostics)
                     else:
                         timings['return_fail'] = int(now * 1000)
-                        outcome = self.queue.note_extension_failure(message['item_id'], identity, message['reason'],
-                                                                    timings, diagnostics)
+                        with gpt_return_auth.extension_authorization() as generation:
+                            offer = self.offer
+                            allow_defer = bool(offer and generation is not None
+                                               and offer['identity']['generation'] == generation
+                                               and now < offer['deadline']
+                                               and offer['grant'] == identity['grant'])
+                            outcome = self.queue.note_extension_failure(
+                                message['item_id'], identity, message['reason'], timings, diagnostics,
+                                allow_defer=allow_defer)
+                        if outcome and offer and offer['grant'] == identity['grant']:
+                            self.offer = None
                         if outcome == 'deferred':
-                            if self.offer and self.offer['grant'] == identity['grant']:
-                                self.offer = None
                             return dict(ok=True, recorded=True, deferred=True)
                         recorded = bool(outcome)
                     if recorded:
@@ -284,18 +342,23 @@ class GptReturnProtocol:
                             or not hmac.compare_digest(offer['grant'], message['grant'])):
                         return _denied('return_grant_invalid')
                     if now >= offer['deadline']:
+                        self._expire_attachment_offer(now)
                         return _denied('return_grant_expired')
                     if kind == 'return_prepare':
                         timings = dict(poll=offer['poll_at_ms'], return_prepare=int(now * 1000))
                         if not self.queue.reserve_extension_insert(message['item_id'], identity, timings, diagnostics):
                             return _denied('return_insert_already_reserved_or_unavailable')
+                        offer['prepared'] = True
                         return dict(ok=True, prepared=True, item_id=message['item_id'], record_insert_time=True)
-                    result = self._commit(message, identity, now, timings, diagnostics)
-                    if result.get('committed') and release_commit is not None:
-                        # Order the wire reply itself against STOP and rebind.
-                        release_commit(result)
-                        return None
-                    return result
+                    if kind == 'return_commit':
+                        result = self._commit(message, identity, now, timings, diagnostics)
+                        if result.get('committed') and release_commit is not None:
+                            # Order the wire reply itself against STOP and rebind.
+                            release_commit(result)
+                            return None
+                        return result
+                # Do not make STOP wait for filesystem I/O. _chunk checks auth again before release.
+                return self._chunk(message, offer)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return _denied('return_state_unavailable')
 
@@ -340,7 +403,76 @@ class GptReturnProtocol:
             pass
         return dict(ok=True)
 
+    def _end_attachment_offer(self, reason, now):
+        offer = self.offer
+        identity = dict(offer['identity'], grant=offer['grant'])
+        self.queue.note_extension_failure(identity['item_id'], identity, reason,
+                                          {'return_fail': int(now * 1000)}, allow_defer=False)
+        self.offer = None
+
+    def _expire_attachment_offer(self, now):
+        offer = self.offer
+        if offer and 'transfer_deadline' in offer and now >= offer['deadline']:
+            self._end_attachment_offer('return_attachment_offer_expired', now)
+
+    def _chunk(self, message, offer):
+        from cli_dispatcher.return_attachments import CHUNK_BYTES
+
+        slot, index = message['attachment'], message['index']
+        if type(slot) is not int or type(index) is not int or not 0 <= slot < 3 or index < 0:
+            return _denied('invalid_return_chunk')
+        if 'transfer_deadline' not in offer:
+            return _denied('return_chunk_unknown_attachment')
+        item = next((row for row in self.queue.snapshot()['items']
+                     if row.get('item_id') == message['item_id']), {})
+        metas, paths = item.get('attachments', []), item.get('attachment_paths', [])
+        if slot >= len(metas) or slot >= len(paths):
+            return _denied('return_chunk_unknown_attachment')
+        meta = metas[slot]
+        if index >= meta['parts']:
+            return _denied('return_chunk_out_of_range')
+        try:
+            path = Path(paths[slot])
+            size = meta['bytes']
+            if path.stat().st_size != size:
+                raise ValueError('attachment size changed')
+            offset = index * CHUNK_BYTES
+            with path.open('rb') as handle:
+                handle.seek(offset)
+                raw = handle.read(CHUNK_BYTES)
+            if not raw or len(raw) != min(CHUNK_BYTES, size - offset):
+                raise ValueError('short attachment read')
+        except FileNotFoundError:
+            self._end_attachment_offer('return_chunk_file_missing', self.clock())
+            return _denied('return_chunk_file_missing')
+        except (OSError, ValueError, TypeError):
+            self._end_attachment_offer('return_chunk_unavailable', self.clock())
+            return _denied('return_chunk_unavailable')
+        reply = dict(ok=True, index=index, total=meta['parts'],
+                     data=base64.b64encode(raw).decode('ascii'), final=index == meta['parts'] - 1)
+        if len(json.dumps(reply).encode('utf-8')) > MAX_FRAME:
+            self._end_attachment_offer('return_chunk_too_large', self.clock())
+            return _denied('return_chunk_too_large')
+        with gpt_return_auth.extension_authorization() as generation:
+            if generation is None:
+                return _denied('return_disarmed')
+            if generation != offer['identity']['generation']:
+                return _denied('return_grant_invalid')
+            now = self.clock()
+            if now >= offer['deadline']:
+                self._expire_attachment_offer(now)
+                return _denied('return_grant_expired')
+            offer['deadline'] = min(now + _OFFER_SECONDS, offer['transfer_deadline'])
+            return reply
+
     def _poll(self, source, generation, now, diagnostics):
+        self._expire_attachment_offer(now)
+        offer = self.offer
+        if offer and 'transfer_deadline' in offer and offer.get('prepared'):
+            identity = offer['identity']
+            if identity['generation'] == generation and all(identity[key] == value for key, value in source.items()):
+                return dict(ok=True, offer=None)
+            self._end_attachment_offer('return_attachment_source_changed', now)
         if any(item.get('status') == 'sending' and item.get('gpt_binding') == source['binding_id']
                for item in self.queue.snapshot()['items']):
             return dict(ok=True, offer=None)
@@ -353,9 +485,14 @@ class GptReturnProtocol:
         if (self.offer is None or self.offer['identity'] != identity
                 or now >= self.offer['deadline']):
             self.offer = dict(identity=identity, grant=secrets.token_hex(32), deadline=now + _OFFER_SECONDS)
+            if item.get('attachments'):
+                self.offer['transfer_deadline'] = now + _ATTACHMENT_TRANSFER_SECONDS
         result = dict(ok=True, offer=dict(item_id=item['item_id'], binding_id=source['binding_id'],
                       payload=item['payload'], payload_sha256=identity['payload_sha256'],
                       grant=self.offer['grant']))
+        # B-IMG.7: attachments travel with the offer, bound to this item_id only.
+        if item.get('attachments'):
+            result['offer']['attachments'] = item['attachments']
         if len(json.dumps(result).encode('utf-8')) > MAX_FRAME:
             return _denied('return_payload_too_large')
         if len(json.dumps(dict(result, diagnostics_v1=True)).encode('utf-8')) <= MAX_FRAME:

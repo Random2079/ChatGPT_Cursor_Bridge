@@ -114,7 +114,10 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                 if type(pid) is int and pid > 0 and _pid_alive(pid):
                     return refuse('executor_busy')
             routed = multi_agent.route(parsed, source_id=event['response_id'],
-                                       received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding)
+                                       received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding,
+                                       gpt_pin=store.pin,
+                                       visual_path=event.get('visual_path') or '',
+                                       visual_sha256=event.get('visual_sha256') or '')
             if not routed.get('ok'):
                 return refuse(routed.get('result') or 'unknown_target', reason=routed.get('reason'))
             target = routed.get('alias') or target

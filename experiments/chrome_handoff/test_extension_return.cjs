@@ -2,7 +2,8 @@ const assert=require('node:assert/strict');
 const {createHash,webcrypto}=require('node:crypto');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {JSDOM}=require('../../desktop_ui/node_modules/jsdom');
-const script=name=>fs.readFileSync(path.join(__dirname,'extension',name),'utf8');
+const extensionDir=process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname,'extension');
+const script=name=>fs.readFileSync(path.join(extensionDir,name),'utf8');
 const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
 const url='https://chatgpt.com/c/'+pin;
 const scope={pin,binding_id:'binding-one',document_id:'doc-one'};
@@ -890,7 +891,6 @@ async function domTests(){
   assert.equal(f.clicks,1);
   f.w.close();
 }
-
 // B-DIAG.3 C+A: the user's own send gates Bridge delivery.
 async function deliveryGateTests(){
   const sendButton=f=>f.d.querySelector('[data-testid="send-button"]');
@@ -1049,7 +1049,81 @@ async function deliveryGateTests(){
 
   console.log('PASS bdiag3 safe delivery gate (C+A): 11 scenarios');
 }
-function worker(pageUrl=url,{watch=false}={}){
+async function attachmentTests(){
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAen63NgAAAAASUVORK5CYII=','base64');
+  const sha=createHash('sha256').update(png).digest('hex');
+  const files=[{name:'check.png',mime:'image/png',sha256:sha,bytes:png.length,parts:2}];
+  for(const scenario of ['success','hash_mismatch','stop','user_draft','foreign_attachment','permit_rejected']){
+    let f,runner,assigned=0,removed=0;
+    f=browser({
+      onClick:fixture=>{
+        fixture.addTurn('new-user',payload);
+        fixture.source().value='';
+        fixture.d.querySelector('[data-testid="attachment-chip"]').remove();
+      },
+      request:async(message,send)=>{
+        if(message.kind==='return_poll'){
+          const result=await send(message);
+          if(result.offer) result.offer.attachments=files;
+          return result;
+        }
+        if(message.kind==='return_chunk'){
+          assert.equal(message.item_id,offer.item_id);
+          assert.equal(message.grant,offer.grant);
+          const middle=20;
+          const part=message.index===0?png.subarray(0,middle):Buffer.from(png.subarray(middle));
+          if(scenario==='hash_mismatch' && message.index===1) part[0]^=1;
+          return {ok:true,index:message.index,total:2,data:part.toString('base64')};
+        }
+        if(message.kind==='return_attachment_chooser'){
+          const {d,w}=f;
+          const input=d.createElement('input');
+          input.type='file';input.accept='image/png';
+          input.setAttribute('data-bridge-return-file',message.token);
+          d.body.append(input); // The chooser mounts outside the composer form.
+          let selected=[];
+          Object.defineProperty(input,'files',{get:()=>selected,set:value=>{assigned++;selected=value;}});
+          w.DataTransfer=class {
+            files=[];
+            items={add:file=>this.files.push(file)};
+          };
+          if(scenario==='stop') runner.cancel();
+          if(scenario==='user_draft') f.source().value='my draft';
+          if(scenario==='foreign_attachment'){
+            const foreign=d.createElement('div');foreign.dataset.testid='attachment-chip';
+            foreign.textContent='user.png';f.source().parentElement.append(foreign);
+          }
+          input.addEventListener('change',()=>{
+            assert.equal(input.files[0].size,png.length);
+            assert.equal(input.files[0].type,'image/png');
+            const card=d.createElement('div');card.dataset.testid='attachment-chip';
+            card.setAttribute('title',input.files[0].name);
+            const remove=d.createElement('button');remove.setAttribute('aria-label','Remove image');
+            remove.type='button';remove.onclick=()=>{removed++;card.remove();};card.append(remove);
+            f.source().parentElement.append(card);
+          });
+          return {ok:true};
+        }
+        if(message.kind==='return_commit' && scenario==='permit_rejected') return {ok:false,error:'return_disarmed'};
+        return send(message);
+      }
+    });
+    runner=f.runNew();
+    await runner.run();
+    assert.equal(f.clicks,Number(scenario==='success'),scenario);
+    assert.equal(assigned,Number(['success','permit_rejected'].includes(scenario)),scenario);
+    assert.equal(removed,Number(scenario==='permit_rejected'),scenario);
+    assert.equal(f.source().value,scenario==='user_draft'?'my draft':'',scenario);
+    assert.equal(f.d.querySelectorAll('[data-bridge-return-file]').length,0,scenario);
+    if(scenario==='foreign_attachment')
+      assert.equal(f.d.querySelector('[data-testid="attachment-chip"]').textContent,'user.png');
+    if(scenario==='hash_mismatch')
+      assert.equal(f.calls.find(msg=>msg.kind==='return_fail')?.reason,'insert_attachment_sha_mismatch');
+    f.w.close();
+  }
+}
+
+function worker(pageUrl=url,{watch=false,manifest}={}){
   const listeners={},calls=[],sent=[],ports=[];
   const data={selected:{tabId:1,pin},session:{tabId:1,pin,documentId:scope.document_id,
     bindingId:scope.binding_id,lease:'lease-one'}}, local={watch:{pin,enabled:true}};
@@ -1072,6 +1146,7 @@ function worker(pageUrl=url,{watch=false}={}){
     debugger:{attach:()=>assert.fail('Return must not attach a debugger')},
     alarms:{create:()=>{},onAlarm:{addListener:f=>listeners.alarm=f}}
   };
+  if(manifest) chrome.runtime.getManifest=()=>manifest;
   if(watch){
     chrome.runtime.connectNative=()=>{
       const callbacks={};
@@ -1091,7 +1166,7 @@ function worker(pageUrl=url,{watch=false}={}){
   const start=()=>{
     const context=vm.createContext({chrome,URL,console,AbortController,setTimeout,clearTimeout,
       crypto:webcrypto,TextEncoder});
-    context.importScripts=name=>vm.runInContext(script(name),context);
+    context.importScripts=(...names)=>names.forEach(name=>vm.runInContext(script(name),context));
     vm.runInContext(script('worker.js'),context);
   };
   const sender={id:chrome.runtime.id,tab:{id:1},frameId:0,documentId:scope.document_id,
@@ -1171,8 +1246,9 @@ async function eventDeliveryTest(hidden,busy,reconnect){
 }
 
 async function connectedDocumentTest(pageUrl){
-  const bridge=worker(pageUrl), page=browser({pageUrl}), received=deferred(), captured=deferred();
-  let committed=false;
+  const manifest=process.argv[2]?JSON.parse(script('manifest.json')):undefined;
+  const bridge=worker(pageUrl,{manifest}), page=browser({pageUrl}), received=deferred(), captured=deferred();
+  let committed=false,onMessage;
   bridge.setNative(async msg=>{
     if(msg.kind==='rebind') return {ok:true,pin:msg.chat_id};
     if(msg.kind==='hello') return {ok:true,lease:'lease-one',binding_id:scope.binding_id};
@@ -1190,7 +1266,7 @@ async function connectedDocumentTest(pageUrl){
     return {ok:true};
   });
   page.w.chrome={runtime:{id:'extension',sendMessage:msg=>bridge.send(msg),
-    onMessage:{addListener:()=>{}}}};
+    onMessage:{addListener:fn=>{onMessage=fn;}}}};
   bridge.onInject(()=>page.w.eval(script('content.js')));
   assert.equal((await bridge.send({kind:'rebind'},bridge.popup)).ok,true, pageUrl);
   let timeout;
@@ -1205,8 +1281,18 @@ async function connectedDocumentTest(pageUrl){
     const expectedBuild=createHash('sha256').update([
       page.w.BridgeHandoff.buildSource(),page.w.BridgeHandoffReturn.buildSource(),
       script('content.js').trim().slice(1,-4),
-    ].join('\0')).digest('hex');
+    ].join('\0').replace(/\r\n/g,'\n')).digest('hex');
     assert.equal(receipt.diagnostics.build,expectedBuild);
+    if(process.argv[2]){
+      const before=bridge.calls.length;
+      const ping=await new Promise(resolve=>onMessage({kind:'ping'},{id:'extension'},resolve));
+      assert.equal(ping?.ok,true);
+      assert.equal(ping?.build,expectedBuild,'ping must report the code loaded by the document');
+      assert.equal(bridge.calls.length,before,'ping must not call Native Messaging');
+      assert.equal(JSON.parse(script('build-info.json')).build,expectedBuild);
+      assert.equal(bridge.calls.find(msg=>msg.kind==='hello').extension_build.build,expectedBuild);
+      assert.equal(bridge.calls.find(msg=>msg.kind==='hello').extension_build.chooser_loaded,true);
+    }
     assert.ok(Number.isSafeInteger(bridge.calls.find(msg=>msg.kind==='return_commit').insert_at_ms));
     assert.equal(page.clicks,1);
     assert.equal(bridge.calls.filter(m=>m.kind==='candidate').length,0);
@@ -1239,6 +1325,22 @@ async function connectedDocumentTest(pageUrl){
 }
 
 async function workerTests(){
+  const chooserWorker=worker();
+  const chooserRequest={kind:'return_attachment_chooser',scope,
+    token:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',item_id:offer.item_id,
+    grant:offer.grant,payload_sha256:offer.payload_sha256};
+  assert.equal((await chooserWorker.send(chooserRequest,{...chooserWorker.sender,documentId:'old'})).error,
+    'return_source_changed');
+  assert.equal(chooserWorker.calls.length,0);
+  chooserWorker.setNative(async()=>({ok:false,error:'return_grant_invalid'}));
+  assert.equal((await chooserWorker.send(chooserRequest)).error,'return_grant_invalid');
+  assert.deepEqual(JSON.parse(JSON.stringify(chooserWorker.calls.at(-1))),{
+    kind:'return_chunk',chat_id:pin,document_id:scope.document_id,binding_id:scope.binding_id,
+    lease:'lease-one',grant:offer.grant,item_id:offer.item_id,payload_sha256:offer.payload_sha256,
+    attachment:0,index:0,
+  });
+  assert.ok(!chooserWorker.sent.some(([,message])=>message.kind==='return_attachment_control'));
+
   const watched=worker(url,{watch:true});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(watched.ports.length,1);
@@ -1319,6 +1421,7 @@ async function workerTests(){
 (async()=>{
   await domTests();
   await deliveryGateTests();
+  await attachmentTests();
   await workerTests();
   await eventDeliveryTest(false,false,false);
   await eventDeliveryTest(true,false,true);

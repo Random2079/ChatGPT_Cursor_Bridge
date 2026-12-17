@@ -1,6 +1,7 @@
 """Chrome stdio host: bounded capture and relay for the Bridge return owner."""
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import struct
@@ -12,6 +13,7 @@ from uuid import UUID, uuid4
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from native_store import NativeStore, check_deadline
+from capture_trace import save_trace
 from return_wire import MAX_FRAME, RETURN_KINDS, relay
 
 
@@ -109,8 +111,32 @@ def rebind(config, config_path, store, message, *, deadline_ms=None):
     return updated
 
 
+def _allowed_origins(config, config_path):
+    """Origins this host accepts.
+
+    Chrome already enforces `allowed_origins` from the host manifest before launching us.
+    We mirror that same list (read from the sibling manifest) so one source of truth
+    governs both layers, and the primary `extension_id` stays authoritative.
+    """
+    allowed = {'chrome-extension://' + str(config['extension_id']) + '/'}
+    if config_path is not None:
+        manifest = Path(config_path).with_name('native-host.json')
+        try:
+            listed = json.loads(manifest.read_text(encoding='utf-8')).get('allowed_origins') or []
+        except (OSError, ValueError):
+            listed = []
+        for origin in listed:
+            if isinstance(origin, str) and re.fullmatch(r'chrome-extension://[a-p]{32}/', origin):
+                allowed.add(origin)
+    else:
+        for extra in (config.get('additional_extension_ids') or []):
+            if isinstance(extra, str) and re.fullmatch(r'[a-p]{32}', extra):
+                allowed.add('chrome-extension://' + extra + '/')
+    return allowed
+
+
 def serve(config,origin,source,target,config_path=None):
-    if origin!='chrome-extension://'+config['extension_id']+'/':
+    if origin not in _allowed_origins(config, config_path):
         raise ValueError('extension_origin_mismatch')
     store=None
 
@@ -130,7 +156,11 @@ def serve(config,origin,source,target,config_path=None):
                 if set(message) != {'kind', 'chat_id', 'document_id', 'lease'}:
                     raise ValueError('invalid_return_request')
                 return watch_returns(config_path, message, source, target)
-            if isinstance(kind, str) and kind in RETURN_KINDS:
+            if kind == 'capture_trace':
+                # This channel writes metadata only. It never opens the execution inbox.
+                save_trace(config['inbox'], message.get('events'))
+                result = dict(ok=True)
+            elif isinstance(kind, str) and kind in RETURN_KINDS:
                 result = relay(config_path, message) if config_path is not None else dict(ok=False, error='return_unavailable')
             else:
                 deadline_ms=message.pop('deadline_ms',None) if kind in ('hello','rebind') else None
@@ -144,7 +174,7 @@ def serve(config,origin,source,target,config_path=None):
                 else:
                     result=store.receive(message, binding_id=config.get('binding_id'),
                                          current_binding=current_binding if config_path is not None else None,
-                                         deadline_ms=deadline_ms)
+                                         deadline_ms=deadline_ms, extension_origin=origin if kind == 'hello' else None)
                     if kind == 'hello' and config.get('binding_id'):
                         result['binding_id'] = config['binding_id']
         except sqlite3.Error as error:

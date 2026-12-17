@@ -181,6 +181,10 @@ class DesktopService:
         self.store = ProjectLoopStore(data_dir / 'project_tasks.json')
         self.sessions = SessionStore(data_dir / 'sessions.json')
         self.events = DesktopEvents(data_dir / 'desktop_events.jsonl')
+        from cli_dispatcher.delivery_notify import NotificationDispatcher
+        self._notifications = None if self.is_fixture else NotificationDispatcher(
+            data_dir, report=lambda event, task_id, result: self.events.append(
+                task_id, 'notifications', event, **result))
         self.result_apps = ResultApps(data_dir)
         from cli_dispatcher.result_promotion import ResultPromotion
         self.result_promotion = ResultPromotion(data_dir)
@@ -1435,6 +1439,12 @@ class DesktopService:
 
         def _on_lane_done(reports):
             try:
+                if self._notifications is not None:
+                    for report in reports:
+                        try:
+                            self._notifications.task(report)
+                        except Exception:
+                            pass  # The notification is independent of inbox reconciliation and GPT delivery.
                 reports = [report for report in reports if not (report.get('task') or {}).get('manual')]
                 if not reports:
                     return
@@ -1537,7 +1547,7 @@ class DesktopService:
                 return dict(status='unavailable', detail='model_catalog_unavailable')
         model = model or ModelPrefs().effective('Cursor') or 'auto'
         if should_stop():
-            return dict(status='stopped')
+            return dict(status='stopped', detail='stopped')
         provider = CursorCliProvider(workspace, model=model, timeout=getattr(task, 'budget_s', 0))
 
         def on_event(ev):
@@ -1552,13 +1562,14 @@ class DesktopService:
                 result = provider.send(task.body, session_id=task.chat_id, force=False,
                                        should_stop=should_stop, on_event=on_event)
         except host_send_gate.HostSendDenied:
-            return dict(status='stopped' if should_stop() else 'disarmed')
+            return dict(status='stopped' if should_stop() else 'disarmed',
+                        detail='stopped' if should_stop() else 'disarmed')
         selected_model = getattr(result, 'model', None) or ''
         if getattr(result, 'unconfirmed_pid', None):
             return dict(status='uncertain', detail=result.error, text=result.text,
                         model=selected_model, unconfirmed_pid=result.unconfirmed_pid)
         if result.stopped or should_stop():
-            return dict(status='stopped', model=selected_model)
+            return dict(status='stopped', detail='stopped', model=selected_model)
         if result.outcome == 'ok' and result.session_id == task.chat_id and result.text:
             return dict(status='sent', text=result.text, model=selected_model)
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
@@ -2062,10 +2073,11 @@ class DesktopService:
                     self.data_dir / 'gpt_return',
                     read_answer=self._read_cursor_answer_for_return,
                     on_answered=on_answered,
-                    extension_config=None if self.is_fixture else self._extension_config(),
+                    extension_config=None if getattr(self, 'is_fixture', True) else self._extension_config(),
                     allow_extension_return=lambda: not self.closed and not self.busy,
                     on_relay_event=lambda event, **info: self.events.append(
                         'gpt-return-relay', 'relay_lifecycle', event, **info),
+                    on_delivery=self._notifications.delivery if self._notifications is not None else None,
                 )
                 self._gpt_return_service = service
             return service
@@ -2137,8 +2149,19 @@ class DesktopService:
                 alias=task.get('alias') or '',
                 gpt_binding=origin_binding,
             )
-            if answer:
-                service.note_completed_answer(**identity, text=answer)
+            # B-IMG.7.1: OUTGOING attachments only. The agent declares files IT created with
+            # [[attach: PATH]] markers in its own answer. task['images'] are INCOMING inputs
+            # and must never be echoed back to ChatGPT.
+            attachments = []
+            try:
+                from cli_dispatcher import return_attachments
+                answer, declared = return_attachments.split_outgoing(answer)
+                if declared:
+                    attachments, _refusal = return_attachments.collect_attachments(declared)
+            except Exception:
+                attachments = []
+            if answer or attachments:
+                service.note_completed_answer(**identity, text=answer, attachments=attachments)
             else:
                 service.expect(**identity)
 
@@ -2200,6 +2223,10 @@ class DesktopService:
         view.update(self.automatic_cursor_view(refresh=False))
         return view
 
+    def get_capture_route(self, selector=''):
+        from cli_dispatcher.capture_route import capture_route
+        return capture_route(self._extension_config(), self.data_dir, selector)
+
     def copy_auto_transfer_diagnostics(self, ui_build=''):
         state = self._extension_poll()
         ext = state.get('extension') or {}
@@ -2223,6 +2250,9 @@ class DesktopService:
             '',
             'Последние возвраты GPT (время UTC в миллисекундах):',
         ]
+        build_check = ext.get('build_check')
+        if build_check:
+            lines_out.insert(-2, 'Проверка сборки расширения: ' + json.dumps(build_check, ensure_ascii=False))
         now_ms = int(time.time() * 1000)
         for item in reversed(gpt_return.queue.snapshot()['items'][-20:]):
             timings = item.get('extension_timing_ms') or {}
@@ -4180,10 +4210,35 @@ class DesktopService:
                 selected_meta=selected_row,
                 projects=project_rows,
                 preview=preview, tasks=[dict(id=r.id, title=r.title or task_title(r.goal), goal=r.goal, state=r.state, project=r.project, project_id=self._origin(r.project), archived=r.archived)
-                                       for r in reversed(self.store.list())])
+                                       for r in reversed(self.store.list())],
+                notifications=self._notification_settings())
 
     def get_events(self, after_seq=0):
         return self.events.read(after_seq)
+
+    def _notification_settings(self) -> dict:
+        """B-IMG.7: three modes, exposed read-only in the snapshot."""
+        try:
+            from cli_dispatcher import delivery_notify
+            mode = delivery_notify.load_mode(self.data_dir)
+            return dict(mode=mode, modes=list(delivery_notify.MODES))
+        except Exception:
+            return dict(mode='important', modes=['all', 'important', 'off'])
+
+    def set_notification_mode(self, mode):
+        """Change the tray-notification mode. No focus, no restart, no provider call."""
+        from cli_dispatcher import delivery_notify
+        saved = delivery_notify.save_mode(self.data_dir, str(mode))
+        self.events.append('', 'notifications', 'mode', mode=saved)
+        return dict(mode=saved, notifications=self._notification_settings())
+
+    def test_notification(self):
+        from cli_dispatcher.delivery_notify import test_notification
+        if self.is_fixture:
+            return dict(status='unconfirmed', message='Проверка Windows недоступна в тестовом пульте.')
+        result = test_notification()
+        self.events.append('', 'notifications', 'test', **result)
+        return result
 
     def export_text(self, kind, task_id=None):
         """Local text export only. No provider calls, clipboard writes or arbitrary paths."""
@@ -4324,6 +4379,7 @@ class DesktopApi:
                 result['data']['cursor_rate_limits'] = cursor_limits.view()
             if isinstance(self._service, DesktopService):
                 result['data']['cursor_acp_budget_s'] = self._service._multi_agent().registry.cursor_acp_budget_s
+                result['data']['notifications'] = self._service._notification_settings()
         return result
 
     def refresh_codex_rate_limits(self):
@@ -4483,6 +4539,12 @@ class DesktopApi:
     def set_max_parallel(self, value=2):
         return self._call('set_max_parallel', value)
 
+    def set_notification_mode(self, mode):
+        return self._call('set_notification_mode', mode)
+
+    def test_notification(self):
+        return self._call('test_notification')
+
     def send_manual_agent_task(self, alias, text, cursor_mode=None):
         return self._call('send_manual_agent_task', alias, text, cursor_mode)
 
@@ -4541,6 +4603,9 @@ class DesktopApi:
 
     def copy_auto_transfer_diagnostics(self, ui_build=''):
         return self._call('copy_auto_transfer_diagnostics', ui_build)
+
+    def get_capture_route(self, selector=''):
+        return self._call('get_capture_route', selector)
 
     def disconnect_auto_transfer_live(self):
         return self._call('disconnect_auto_transfer_live')

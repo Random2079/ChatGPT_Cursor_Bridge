@@ -1,13 +1,56 @@
 """The only auto-transfer source is the Chrome extension. GitHub Issues is not wired."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from functools import lru_cache
 from pathlib import Path
 
 from cli_dispatcher.atomic_state import write_state
 
 SOURCES = ("extension",)
+REPO = Path(__file__).resolve().parents[1]
+TEST_EXTENSION_BUILD = REPO / 'work' / 'bimg2b' / 'extension_test' / 'build-info.json'
+_EXTENSION_SOURCE = REPO / 'experiments' / 'chrome_handoff' / 'extension'
+_BUILD_SOURCE_FILES = ('core.js', 'content.js', 'return_dom.js', 'worker.js', 'return_attachment_chooser.js')
+
+
+@lru_cache(maxsize=20)
+def _file_digest(file, mtime_ns, size):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def _build_check(probe, primary_id):
+    try:
+        expected = json.loads(TEST_EXTENSION_BUILD.read_text(encoding='utf-8'))
+        if not isinstance(expected, dict) or not expected.get('version') or not expected.get('build'):
+            return None
+        sources = expected.get('source_files') or {}
+        for name in _BUILD_SOURCE_FILES:
+            if name in sources:
+                file = _EXTENSION_SOURCE / name
+                stat = file.stat()
+                if _file_digest(file, stat.st_mtime_ns, stat.st_size) != sources[name]:
+                    return dict(state='source_changed', warning='Исходники тестового расширения изменились. Пересоберите пакет B-IMG.')
+    except (OSError, ValueError, TypeError):
+        return None
+    fields = dict(expected_version=expected['version'], expected_build=expected['build'])
+    if probe:
+        fields.update(version=probe['version'], build=probe['build'], chooser_loaded=bool(probe['chooser_loaded']),
+                      build_error=probe['build_error'], checked_at_ms=probe['checked_at_ms'])
+        if probe['origin'] == f'chrome-extension://{primary_id}/' and not probe['chooser_loaded']:
+            return dict(fields, state='different_extension',
+                        warning='Закреплённый чат обслуживает основное расширение. Для B-IMG подключите тестовое.')
+        if ((probe['version'] and probe['version'] != expected['version']) or
+                (probe['build'] and probe['build'] != expected['build']) or
+                (probe['build'] and not probe['chooser_loaded'])):
+            return dict(fields, state='mismatch',
+                        warning='Загруженное расширение не совпадает с тестовой сборкой Bridge. Перезагрузите тестовое расширение и обновите закреплённый чат.')
+        if probe['version'] and probe['build'] and probe['chooser_loaded']:
+            return dict(fields, state='match', warning='')
+    return dict(fields, state='unverified',
+                warning='Закреплённый чат не подтвердил отпечаток расширения. Проверьте тестовое расширение и обновите вкладку.')
 
 
 def read_source(path) -> str:
@@ -45,10 +88,16 @@ def inbox_view(config_path) -> dict:
         return dict(empty, installed=True, pin=pin if isinstance(pin, str) else None)
     db = None
     last_issue = None
+    build_probe = None
     try:
         db = sqlite3.connect(Path(inbox).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
         source = db.execute("SELECT pin, doc, lease FROM source WHERE id=1").fetchone()
+        if source and source['pin'] == pin and source['lease'] and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_build'").fetchone():
+            build_probe = db.execute('SELECT * FROM source_build WHERE doc=? AND lease_hash=?',
+                                     (source['doc'], hashlib.sha256(source['lease'].encode()).hexdigest())).fetchone()
         counts = {row["state"]: row["n"] for row in db.execute(
             "SELECT state, COUNT(*) AS n FROM events GROUP BY state")}
         sources = "SELECT id,state,result FROM events WHERE pin=?"
@@ -80,6 +129,7 @@ def inbox_view(config_path) -> dict:
         uncertain=int(counts.get("uncertain") or 0),
         pin=pin,
         last_issue=last_issue,
+        build_check=_build_check(build_probe, config.get('extension_id')) if recording else None,
     )
 
 

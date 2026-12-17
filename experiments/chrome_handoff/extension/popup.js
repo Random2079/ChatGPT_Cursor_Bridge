@@ -47,6 +47,9 @@ async function run(kind){
 document.getElementById('select').onclick=()=>run('rebind');
 document.getElementById('stop').onclick=()=>run('stop');
 const labels={streaming:'генерация (стриминг виден)',state_pending:'ответ ещё не complete',
+  baseline_seeded:'базовая точка установлена',capture_inbox_written:'записано в inbox',
+  capture_worker_rejected:'отказ расширения до native-host',capture_native_rejected:'отказ native-host',
+  capture_native_error:'ответ native-host не подтверждён',
   stabilizing:'текст меняется',stabilizing_wait:'жду стабильности 300мс',
   no_streaming_seen:'без стриминга (старый/из истории)',is_baseline_anchor:'базовое сообщение, не команда',
   marker_missing:'нет оформленной команды Bridge',marker_incomplete:'команда ещё без завершающей строки',
@@ -60,7 +63,7 @@ function renderDiag(diag){
     const li=document.createElement('li');
     const time=new Date(d.t).toLocaleTimeString();
     li.textContent=time+' · '+(labels[d.reason]||d.reason)+
-      (d.reason==='marker_incomplete' && d.id?' · ID '+d.id:'')+(d.detail?(' · '+d.detail):'');
+      (d.id?' · ID '+d.id:'')+(d.detail?(' · '+d.detail):'');
     list.appendChild(li);
   }
 }

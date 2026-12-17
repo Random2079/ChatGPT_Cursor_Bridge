@@ -57,6 +57,9 @@ class NativeStore:
         with self.connect() as db:
             db.executescript('''
               CREATE TABLE IF NOT EXISTS source(id INTEGER PRIMARY KEY CHECK(id=1), pin TEXT, doc TEXT, lease TEXT);
+              CREATE TABLE IF NOT EXISTS source_build(id INTEGER PRIMARY KEY CHECK(id=1), doc TEXT,
+                lease_hash TEXT, origin TEXT, version TEXT, build TEXT, chooser_loaded INTEGER,
+                build_error TEXT, checked_at_ms INTEGER);
               CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, pin TEXT, response_id TEXT,
                 digest TEXT, envelope TEXT, state TEXT, result TEXT DEFAULT '',
                 UNIQUE(pin,response_id));
@@ -108,7 +111,8 @@ class NativeStore:
                         state, result, now_ms))
             db.execute('DELETE FROM events WHERE id=?', (row['id'],))
 
-    def receive(self, message, *, binding_id=None, current_binding=None, deadline_ms=None):
+    def receive(self, message, *, binding_id=None, current_binding=None, deadline_ms=None,
+                extension_origin=None):
         if not isinstance(message,dict) or message.get('chat_id')!=self.pin:
             raise ValueError('pin_mismatch')
         doc=message.get('document_id')
@@ -131,6 +135,18 @@ class NativeStore:
                 lease=secrets.token_hex(32)
                 check_deadline(deadline_ms)
                 db.execute('INSERT OR REPLACE INTO source VALUES(1,?,?,?)',(self.pin,doc,lease))
+                db.execute('DELETE FROM source_build WHERE id=1')
+                if extension_origin:
+                    info = message.get('extension_build')
+                    info = info if isinstance(info, dict) else {}
+                    version, build, error = (info.get(key) for key in ('version', 'build', 'build_error'))
+                    version = version if isinstance(version, str) and re.fullmatch(r'\d{1,5}(\.\d{1,5}){0,3}', version) else ''
+                    build = build if isinstance(build, str) and re.fullmatch(r'[0-9a-f]{64}', build) else ''
+                    error = '' if build else error if error in (
+                        'digest_failed', 'runtime_incomplete') else 'build_not_reported'
+                    db.execute('INSERT INTO source_build VALUES(1,?,?,?,?,?,?,?,?)',
+                               (doc, hashlib.sha256(lease.encode()).hexdigest(), extension_origin, version,
+                                build, int(info.get('chooser_loaded') is True), error, int(time.time()*1000)))
                 return dict(ok=True,lease=lease,delivery='disabled')
             source=db.execute('SELECT * FROM source WHERE id=1').fetchone()
             if (message.get('kind')!='candidate' or not source or source['pin']!=self.pin
@@ -138,9 +154,30 @@ class NativeStore:
                     or not secrets.compare_digest(message['lease'],source['lease'])):
                 raise ValueError('source_unverified')
             response_id=message.get('response_id');anchor=message.get('anchor_id');text=message.get('text')
-            allowed={'kind','chat_id','document_id','lease','response_id','anchor_id','text','complete',
-                     'transition','completed_at_ms','detected_at_ms','sha256'}
-            if set(message)!=allowed:raise ValueError('unexpected_fields')
+            base={'kind','chat_id','document_id','lease','response_id','anchor_id','text','complete',
+                  'transition','completed_at_ms','detected_at_ms','sha256'}
+            # Visual fields are OPTIONAL: text-only commands keep their existing shape.
+            visual_fields={'visual_path','visual_sha256'}
+            keys=set(message)
+            if not base <= keys or keys - base - visual_fields:
+                raise ValueError('unexpected_fields')
+            # B-IMG.5: the extension captures the marked block itself and passes a local path.
+            visual_path=message.get('visual_path') or ''
+            visual_sha=message.get('visual_sha256') or ''
+            if visual_path:
+                if (not isinstance(visual_path,str) or len(visual_path)>260
+                        or not re.match(r'^(?:[A-Za-z]:[\\/]|/)', visual_path)
+                        or not visual_path.lower().endswith('.png')):
+                    raise ValueError('invalid_visual_path')
+                if not isinstance(visual_sha,str) or not re.fullmatch(r'[0-9a-f]{64}', visual_sha):
+                    raise ValueError('invalid_visual_sha')
+            elif visual_sha:
+                raise ValueError('visual_sha_without_path')
+            # A command that ASKED for a visual must never be recorded without one.
+            # Enforced here, at the transport edge, so it holds regardless of which
+            # Bridge build is running.
+            if not visual_path and re.search(r'(?im)^\s*visual:\s*[A-Za-z0-9_-]{1,64}\s*$', text or ''):
+                raise ValueError('visual_required')
             if (not isinstance(response_id,str) or not ID.fullmatch(response_id)
                     or not isinstance(anchor,str) or not ID.fullmatch(anchor) or anchor==response_id
                     or message.get('complete') is not True or message.get('transition')!='streaming_to_complete'

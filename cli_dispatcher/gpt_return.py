@@ -20,6 +20,7 @@ RESULT_OPEN = '<<<BRIDGE_RESULT>>>'
 RESULT_CLOSE = '<<<END_BRIDGE_RESULT>>>'
 OWNER_MANUAL_RETURNS = 'owner-manual-returns.json'
 _READY_TO_RETURN = ('pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy')
+_MAX_DEFERRED_RETRIES = 2
 _DEFER_BEFORE_INSERT = {
     'insert_trusted_edit_changed': 'held_draft',
     'insert_composition_active': 'held_draft',
@@ -66,6 +67,13 @@ def held_status_for_uncommitted_failure(reason: str, *, has_insert_timing: bool 
     """
     text = str(reason or '')
     if not text or text in _STICKY_UNCOMMITTED:
+        return None
+    if text.startswith('insert_attachment_') and text != 'insert_attachment_present':
+        return None
+    # B-IMG.9.6: ownership of the card is a hard fact, not a transient UI state.
+    # Re-running would re-upload the same file, so never auto-retry these.
+    if text in ('preflight_attachment_ownership_unconfirmed', 'insert_attachment_ownership_unconfirmed',
+                'insert_attachment_upload_failed', 'preflight_attachment_upload_failed'):
         return None
     if text in _DEFER_BEFORE_SEND:
         return _DEFER_BEFORE_SEND[text]
@@ -115,10 +123,14 @@ def sanitize_answer(text: str) -> str:
     return body
 
 
-def format_return(*, project_id: str, chat_id: str, task_id: str, alias: str, text: str) -> str:
+def format_return(*, project_id: str, chat_id: str, task_id: str, alias: str, text: str,
+                  has_attachments: bool = False) -> str:
     body = sanitize_answer(text)
     if not body:
-        raise ValueError('пустой ответ Cursor')
+        if not has_attachments:
+            raise ValueError('пустой ответ Cursor')
+        # An agent may return ONLY an image. Keep the envelope valid without inventing text.
+        body = 'Смотри вложение.'
     return (
         f'{RESULT_OPEN}\n'
         f'project_id: {project_id}\n'
@@ -192,7 +204,7 @@ class AnswerTracker:
 class GptReturnQueue:
     """Durable expect list + result queue + sent digests."""
 
-    def __init__(self, root: Path, *, extension=False):
+    def __init__(self, root: Path, *, extension=False, on_delivery=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / 'queue.json'
@@ -200,8 +212,10 @@ class GptReturnQueue:
         self._changed = threading.Condition(self._lock)
         self._data = self._load()
         self.extension = extension
+        self._on_delivery = None
         if extension:
             self._recover_legacy_attempts()
+        self._on_delivery = on_delivery
 
     def _load(self) -> dict:
         try:
@@ -304,15 +318,18 @@ class GptReturnQueue:
             expect = expects.pop(idx)
             return self._record_answer(expect, body, expects)
 
-    def record_completed_answer(self, *, project_id, chat_id, task_id, alias, gpt_binding, text):
+    def record_completed_answer(self, *, project_id, chat_id, task_id, alias, gpt_binding, text,
+                                attachments=None):
         """Save a CLI result directly, without a durable intermediate expect."""
         body = sanitize_answer(text)
-        if not body or looks_like_bridge_result(text):
+        if not body and not attachments:
+            return None
+        if looks_like_bridge_result(text):
             return None
         with self._lock:
             expects = list(self._data['expects'])
             expect = dict(project_id=project_id, chat_id=chat_id, task_id=task_id,
-                          alias=alias, gpt_binding=gpt_binding)
+                          alias=alias, gpt_binding=gpt_binding, attachments=list(attachments or ()))
             expects = [row for row in expects if (row.get('task_id'), row.get('chat_id')) != (task_id, chat_id)]
             return self._record_answer(expect, body, expects)
 
@@ -329,7 +346,16 @@ class GptReturnQueue:
                 return dict(item, duplicate=True)
         payload = format_return(
             project_id=expect['project_id'], chat_id=expect['chat_id'],
-            task_id=expect['task_id'], alias=expect.get('alias') or '', text=body)
+            task_id=expect['task_id'], alias=expect.get('alias') or '', text=body,
+            has_attachments=bool(expect.get('attachments')))
+        # B-IMG.7: attachments are stored ON the item, so they can only ever reach the
+        # task they were produced for. B-IMG.7.1: metadata only; bytes travel in chunks.
+        attachments = []
+        for raw in (expect.get('attachments') or ()):
+            try:
+                attachments.append(raw.meta() if hasattr(raw, 'meta') else dict(raw))
+            except Exception:
+                continue
         item = dict(
             item_id=uuid.uuid4().hex,
             project_id=expect['project_id'],
@@ -345,6 +371,16 @@ class GptReturnQueue:
             created_at=time.time(),
             updated_at=time.time(),
         )
+        if attachments:
+            item['attachments'] = attachments
+            # Internal only: lets the relay serve chunks. Never sent in the offer.
+            paths = []
+            for raw in (expect.get('attachments') or ()):
+                p = getattr(raw, 'path', None) or (raw.get('path') if isinstance(raw, dict) else None)
+                if p:
+                    paths.append(str(p))
+            if paths:
+                item['attachment_paths'] = paths
         if self.extension:
             item['return_transport'] = 'extension'
         self._save_extension_changes(dict(expects=expects, items=[*self._data['items'], item]))
@@ -382,6 +418,30 @@ class GptReturnQueue:
                 self._data = previous
                 raise
             self._changed.notify_all()
+            if self._on_delivery and 'items' in updates:
+                # All relay updates replace rows in place and preserve their order.
+                for before, after in zip(previous['items'], updates['items']):
+                    if before is not after:
+                        self._delivery_transition(before, after)
+
+    def _delivery_transition(self, before, after):
+        if not self._on_delivery:
+            return
+
+        def terminal(item):
+            status = item.get('status')
+            if status == 'not_attempted' and item.get('detail') in (
+                    'insert_outcome_unreported', 'stopped', 'insert_controller_cancelled',
+                    'insert_controller_stopped'):
+                return None
+            return status if status in ('sent', 'uncertain', 'not_attempted', 'failed', 'refused') else None
+
+        outcome = terminal(after)
+        if outcome and outcome != terminal(before):
+            try:
+                self._on_delivery(outcome, after)
+            except Exception:
+                pass  # The outcome is already durable. Notification must not invalidate an ACK.
 
     def wait_for_return(self, binding, after, *, closing, timeout):
         def ready():
@@ -472,7 +532,7 @@ class GptReturnQueue:
                     return True
             return False
 
-    def note_extension_failure(self, item_id, identity, reason, timings, diagnostics=None) -> str:
+    def note_extension_failure(self, item_id, identity, reason, timings, diagnostics=None, *, allow_defer=True) -> str:
         with self._lock:
             items = list(self._data['items'])
             for index, item in enumerate(items):
@@ -481,15 +541,18 @@ class GptReturnQueue:
                     continue
                 if item.get('status') in ('not_attempted', 'sending', 'uncertain') and not (
                         item.get('extension_attempt') or {}).get('receipt'):
+                    uncommitted = item.get('status') == 'not_attempted' and not item.get('extension_attempt')
+                    if uncommitted and item.get('detail') != 'insert_outcome_unreported':
+                        return 'recorded'  # A late generic failure must not hide the first terminal reason.
                     items[index] = dict(item, detail=reason, updated_at=time.time(),
                                         **self._trace_fields(item, timings, diagnostics))
                     held = held_status_for_uncommitted_failure(
                         reason, has_insert_timing='insert' in timings)
-                    can_defer = (held and item.get('status') == 'not_attempted'
-                                 and item.get('detail') == 'insert_outcome_unreported'
-                                 and not item.get('extension_attempt'))
+                    retries = item.get('extension_deferred_retries', 0)
+                    can_defer = allow_defer and held and uncommitted and retries < _MAX_DEFERRED_RETRIES
                     if can_defer:
                         items[index]['status'] = held
+                        items[index]['extension_deferred_retries'] = retries + 1
                         items[index].pop('extension_insert')
                     self._save_extension_changes(dict(items=items))
                     return 'deferred' if can_defer else 'recorded'
@@ -558,6 +621,7 @@ class GptReturnQueue:
             for item in self._data['items']:
                 if item.get('item_id') != item_id:
                     continue
+                before = dict(item) if self._on_delivery else item
                 item['status'] = status
                 item['detail'] = detail[:240]
                 item['updated_at'] = time.time()
@@ -567,6 +631,7 @@ class GptReturnQueue:
                         self._data['sent_digests'] = ([digest] + list(self._data['sent_digests']))[:500]
                 self._save()
                 self._changed.notify_all()
+                self._delivery_transition(before, item)
                 return dict(item)
             return None
 
@@ -596,10 +661,12 @@ class GptReturnService:
         extension_config=None,
         allow_extension_return=None,
         on_relay_event=None,
+        on_delivery=None,
     ):
         self.root = Path(root)
         self.extension_config = Path(extension_config) if extension_config is not None else None
-        self.queue = GptReturnQueue(self.root, extension=self.extension_config is not None)
+        self.queue = GptReturnQueue(self.root, extension=self.extension_config is not None,
+                                    on_delivery=on_delivery)
         self.tracker = AnswerTracker()
         self.read_answer = read_answer
         self.inspect_gpt = inspect_gpt

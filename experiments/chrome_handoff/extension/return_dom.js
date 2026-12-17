@@ -1,7 +1,7 @@
 (function bridgeReturn(){
   const {pinOf,snapshot}=globalThis.BridgeHandoff;
   const lineEndings=text=>text.replace(/\r\n?/g,'\n');
-  const timing={readyMs:1500,ackMs:55000,ackMarginMs:5000,stepMs:100};
+  const timing={readyMs:1500,attachmentReadyMs:15000,ackMs:55000,ackMarginMs:5000,stepMs:100};
   const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
   const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
   function visible(node){
@@ -39,6 +39,102 @@
     return button.getAttribute('data-testid')==='send-button' || /^(send( message)?|отправить( сообщение)?)$/i.test(label);
   });
   const enabled=button=>!button.disabled && button.getAttribute('aria-disabled')!=='true';
+  const fileMarker='data-bridge-return-file';
+  const cardSelector='[class~="group/composer-attachment"],[data-testid="attachment-chip"],'+
+    '[data-testid="attachment"],[data-testid*="attachment-preview"],[data-testid*="file-pill"]';
+  const removeFile=/^(remove (file|attachment|image|photo)|удалить (файл|вложение|изображение|фото))(?:$|[\s:])/i;
+  const uploadAction=/загрузить с компьютера|upload from (?:computer|device)|добавить фото и файлы|add photos and files/i;
+  const attachmentRoot=shot=>shot.composer.closest('[class*="ComposerLayoutRoot-"]')||
+    shot.composer.closest('form')||shot.root;
+  const buttonLabel=node=>[node.getAttribute('aria-label'),node.innerText||node.textContent].filter(Boolean).join(' ').trim();
+  function attachmentCards(root){
+    const cards=[...root.querySelectorAll(cardSelector)].filter(visible);
+    return cards.filter(node=>!cards.some(parent=>parent!==node && parent.contains(node)));
+  }
+  function matchesFilename(card,name){
+    return [card,...card.querySelectorAll('[title],[alt],[aria-label],span')].some(node=>
+      ['title','alt','aria-label'].some(attr=>node.getAttribute(attr)===name) ||
+      node.textContent?.trim()===name);
+  }
+  function inspectAttachments(root,names){
+    const cards=attachmentCards(root);
+    const matched=names.map(name=>cards.filter(card=>matchesFilename(card,name)));
+    const own=matched.flatMap(group=>group.length===1?group:[]);
+    if(new Set(own).size!==own.length || cards.length>names.length)
+      return {own:[],owned:false,ready:false,uploading:false,reason:'attachment_unexpected'};
+    if(own.some(card=>card.matches('[data-state="error"],[data-status="error"]') ||
+      card.querySelector('[data-state="error"],[data-status="error"],[role="alert"]') ||
+      /upload failed|failed to upload|ошибка загрузки|не удалось загрузить/i.test(card.textContent||'')))
+      return {own,owned:false,ready:false,uploading:false,reason:'attachment_upload_failed'};
+    // B-IMG.9.6: ownership and upload progress are separate facts. Ownership is
+    // exactly one card per declared name; uploading only says the card is still
+    // processing. ChatGPT accepts Send while the image is still being processed,
+    // so `uploading` must not be reported as a readiness failure on its own.
+    const busy='[role="progressbar"],[aria-busy="true"],[class*="uploading"],[class*="animate-spin"]';
+    const uploading=own.some(card=>card.matches(busy)||card.querySelector(busy));
+    const owned=own.length===names.length;
+    return {own,owned,uploading,ready:owned&&!uploading};
+  }
+  // B-IMG.9.4: facts only, no guesses. Records what the composer actually renders so the
+  // next live attempt proves WHY readiness failed instead of inferring it.
+  function attachmentReport(root,names){
+    try {
+      if(!root) return {cards:0,names:names?.length||0,items:[]};
+      const all=[...root.querySelectorAll(cardSelector)].filter(visible);
+      const items=all.slice(0,4).map(card=>{
+        const attrs=[card,...card.querySelectorAll('[title],[alt],[aria-label],span')];
+        const pick=attr=>{
+          for(const node of attrs){
+            const value=node.getAttribute(attr);
+            if(value) return String(value).slice(0,96);
+          }
+          return '';
+        };
+        const text=(card.textContent||'').trim().slice(0,96);
+        const busy='[role="progressbar"],[aria-busy="true"],[class*="uploading"],[class*="animate-spin"]';
+        const matched=(names||[]).filter(name=>matchesFilename(card,name));
+        return {tag:card.tagName.toLowerCase(),
+          title:pick('title'),alt:pick('alt'),label:pick('aria-label'),text,
+          busy:card.matches(busy)||!!card.querySelector(busy),
+          matched:matched.length,
+          matched_index:matched.length===1?names.indexOf(matched[0]):-1};
+      });
+      return {cards:all.length,names:(names||[]).length,items};
+    } catch (_) {
+      return {cards:-1,names:names?.length||0,items:[]};
+    }
+  }
+  function imageOffers(offer){
+    if(offer.attachments===undefined) return [];
+    if(!Array.isArray(offer.attachments)||offer.attachments.length>3) return null;
+    return offer.attachments.every(item=>item && typeof item.name==='string' &&
+      /^[^\\/:*?"<>|\x00-\x1f]{1,80}$/.test(item.name) &&
+      ['image/png','image/jpeg'].includes(item.mime) && /^[a-f0-9]{64}$/.test(item.sha256) &&
+      Number.isSafeInteger(item.bytes) && item.bytes>0 && item.bytes<=10*1024*1024 &&
+      Number.isSafeInteger(item.parts) && item.parts>0 && item.parts<=4096)?offer.attachments:null;
+  }
+  async function fetchAttachment(sendChunk,slot,meta){
+    const bytes=new Uint8Array(meta.bytes);
+    let offset=0;
+    for(let index=0;index<meta.parts;index++){
+      const part=await sendChunk(slot,index);
+      if(!part?.ok || part.index!==index || part.total!==meta.parts || typeof part.data!=='string')
+        return {error:'attachment_chunk_failed'};
+      let raw;
+      try {raw=atob(part.data);} catch (_) {return {error:'attachment_chunk_decode'};}
+      if(!raw.length || offset+raw.length>bytes.length) return {error:'attachment_size_mismatch'};
+      for(let pos=0;pos<raw.length;pos++) bytes[offset++]=raw.charCodeAt(pos);
+    }
+    if(offset!==bytes.length) return {error:'attachment_size_mismatch'};
+    const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
+      .map(byte=>byte.toString(16).padStart(2,'0')).join('');
+    return hash===meta.sha256?{bytes}:{error:'attachment_sha_mismatch'};
+  }
+  const acceptsImage=(input,file)=>{
+    const allowed=input.accept.toLowerCase().split(',').map(value=>value.trim()).filter(Boolean);
+    return !allowed.length || allowed.some(value=>value==='image/*' || value===file.type ||
+      (value.startsWith('.') && file.name.toLowerCase().endsWith(value)));
+  };
   const users=rows=>rows.filter(row=>row.role==='user');
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const hashText=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))]
@@ -165,18 +261,28 @@
     op.record(stage,{metrics,reason});
     console.debug('Bridge return geometry', {itemId:op.itemId,stage,reason,atMs:Date.now(),hidden:document.hidden,metrics});
   }
-  function idleBlocker(shot){
+  function idleBlocker(shot,owned=null,ownUpload=false){
     if(shot.busy) return 'streaming';
     const last=shot.rows.at(-1);
     if(last?.role!=='assistant' || last.state!=='complete') return 'latest_assistant_not_complete';
     // Composer controls may live outside the <main> inspected by the watcher.
-    const blockers='[data-testid="stop-button"],[data-is-streaming="true"],'+
-      '[data-testid="attachment"],[data-testid*="attachment-preview"],[data-testid*="file-pill"],[aria-busy="true"]';
-    if(shot.root.matches('[aria-busy="true"]') || [...shot.root.querySelectorAll(blockers)].some(visible) ||
-       [...shot.root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length)) return 'composer_blocker';
-    const stopOrFile=/^(stop (generation|streaming)|остановить генерацию|remove (file|attachment)|удалить (файл|вложение))(?:$|[\s:])/i;
-    return [...shot.root.querySelectorAll('button[aria-label]')].some(
-      node=>visible(node) && stopOrFile.test(node.getAttribute('aria-label')||''))?'composer_blocker':'';
+    const blockers='[data-testid="stop-button"],[data-is-streaming="true"],[aria-busy="true"],'+cardSelector;
+    const root=owned?attachmentRoot(shot):shot.root;
+    // B-IMG.9.6: ownership and upload progress are separate. A busy marker that wraps
+    // or belongs to OUR OWN card is upload progress, which ChatGPT handles after Send.
+    // Stop button, foreign cards, foreign file inputs and foreign remove buttons block.
+    const ours=node=>!!owned?.some(card=>card.contains(node) || node.contains(card));
+    const uploadBusy=node=>ownUpload && node.matches('[aria-busy="true"],[role="progressbar"]') && ours(node);
+    const foreign=node=>!owned?.some(card=>card.contains(node));
+    const rootBusy=root.matches('[aria-busy="true"]') && !(ownUpload && owned?.length);
+    if(rootBusy || [...root.querySelectorAll(blockers)].some(node=>!uploadBusy(node) && foreign(node) && visible(node)) ||
+       [...root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length &&
+         [...node.files].some(file=>!owned?.some(card=>matchesFilename(card,file.name))))) return 'composer_blocker';
+    const stop=/^(stop (?:generation|generating|streaming)|остановить генерацию)(?:$|[\s:])/i;
+    return [...root.querySelectorAll('button[aria-label]')].some(node=>{
+      const label=node.getAttribute('aria-label')||'';
+      return visible(node) && (stop.test(label) || (foreign(node) && removeFile.test(label)));
+    })?'composer_blocker':'';
   }
 
   const resultHeader=payload=>payload.match(/^<<<BRIDGE_RESULT>>>\nproject_id: [^\n]+\nchat_id: [^\n]+\ntask_id: (?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|bridge-control-[0-9a-f]{32})\nalias: [^\n]*\n/)?.[0];
@@ -233,6 +339,7 @@
 
   function create(scope,{request,sleep=wait,now=Date.now,limits=timing,build=()=>''}={}){
     let active=true, revision=0, running=false, operation=null, trustedEdit=0, composing=false;
+    let attachmentTicket;
     let invalidation='',lastEdit;
     const spent=new Set();
     let waitEvents={};
@@ -311,6 +418,87 @@
     const current=token=>active && revision===token && pinOf(location.href)===scope.pin;
     const call=(kind,fields={})=>request({kind,scope,...fields});
     const sameEditor=(shot,op)=>shot?.composer===op.composer && shot.root===op.root && shot.main===op.main;
+    const sameDraft=(shot,op)=>current(op.revision) && trustedEdit===op.edits &&
+      !composing && sameEditor(shot,op) && empty(op.composer);
+    function attachmentControl(token,kind){
+      const op=attachmentTicket;
+      const shot=op && token===op.token?surface(scope):null;
+      if(!shot || !sameDraft(shot,op) || idleBlocker(shot,[]) || existingResult(shot,op.payload))
+        return {error:'attachment_draft_changed'};
+      const root=attachmentRoot(shot);
+      const enabledVisible=node=>visible(node)&&enabled(node);
+      const uploads=[...document.querySelectorAll('button,[role="menuitem"],[role="button"]')]
+        .filter(node=>enabledVisible(node)&&uploadAction.test(buttonLabel(node)));
+      const menuItems=uploads.filter(node=>!uploads.some(parent=>parent!==node && parent.contains(node)));
+      let candidates;
+      if(kind==='plus'){
+        if(menuItems.length) return {error:'attachment_menu_already_open'};
+        candidates=[...root.querySelectorAll('button')].filter(node=>enabledVisible(node) &&
+          (node.getAttribute('data-testid')==='composer-plus-btn' ||
+            /add files and more|добавить файлы и другое/i.test(buttonLabel(node))) &&
+          node.getAttribute('aria-expanded')!=='true');
+      } else if(kind==='upload'){
+        if(!menuItems.length) return {error:'attachment_menu_pending'};
+        candidates=menuItems;
+      } else return {error:'attachment_control_invalid'};
+      if(candidates.length!==1) return {error:'attachment_control_unverified'};
+      const chosen=candidates[0], box=chosen.getBoundingClientRect();
+      const x=box.x+box.width/2,y=box.y+box.height/2;
+      const hit=document.elementFromPoint(x,y);
+      return hit && chosen.contains(hit)?{x,y}:{error:'attachment_control_obscured'};
+    }
+
+    async function attachImages(op,images,sendChunk,openChooser){
+      const resolved=[];
+      for(const [slot,meta] of images.entries()){
+        const result=await fetchAttachment(sendChunk,slot,meta);
+        if(result.error) return result.error;
+        resolved.push({meta,bytes:result.bytes});
+      }
+      const shot=surface(scope);
+      if(!shot || !sameDraft(shot,op) || idleBlocker(shot,[])) return 'attachment_draft_changed';
+      const token=crypto.randomUUID();
+      const files=resolved.map(({meta,bytes},index)=>
+        new File([bytes],`bridge-${token}-${index+1}-${meta.name}`,{type:meta.mime}));
+      attachmentTicket={...op,token};
+      const inputNodes=()=>[...document.querySelectorAll('input['+fileMarker+']')]
+        .filter(node=>node.getAttribute(fileMarker)===token);
+      try {
+        const result=await openChooser(token);
+        if(!result?.ok) return result?.error||'attachment_chooser_failed';
+        const live=surface(scope);
+        if(!live || !sameDraft(live,op) || idleBlocker(live,[]) || existingResult(live,op.payload))
+          return 'attachment_draft_changed';
+        const inputs=inputNodes();
+        const input=inputs[0];
+        if(inputs.length!==1 || input.type!=='file' || input.disabled || input.files?.length ||
+           (!input.multiple && files.length>1) || files.some(file=>!acceptsImage(input,file)))
+          return 'attachment_input_unverified';
+        const transfer=new DataTransfer();
+        for(const file of files) transfer.items.add(file);
+        op.attachmentNames=files.map(file=>file.name);
+        input.files=transfer.files;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+      } finally {
+        attachmentTicket=undefined;
+        for(const input of inputNodes()) input.removeAttribute(fileMarker);
+      }
+      const deadline=now()+(limits.attachmentReadyMs??15000);
+      let settled=false,last=null;
+      do {
+        const live=surface(scope);
+        if(!live || !sameDraft(live,op)) return 'attachment_draft_changed';
+        const state=last=inspectAttachments(attachmentRoot(live),op.attachmentNames);
+        if(state.reason) return state.reason;
+        // B-IMG.9.6: stop waiting at OWNERSHIP, not at upload completion. The upload
+        // keeps running while the report text is inserted and Send is pressed.
+        if(state.owned && settled) return '';
+        settled=state.owned;
+        await sleep(limits.stepMs);
+      } while(now()<deadline);
+      return last?.reason || 'attachment_ownership_unconfirmed';
+    }
     function check(op,probe={}){
       if(!current(op.revision)) return {reason:'document_or_stop_changed'};
       if(trustedEdit!==op.edits || composing) return {reason:'user_edit_or_composition'};
@@ -331,7 +519,15 @@
         probe.user_send=pending;
         return {reason:pending,user_send:pending};
       }
-      reason=idleBlocker(shot);
+      if(op.attachmentNames){
+        const state=inspectAttachments(attachmentRoot(shot),op.attachmentNames);
+        // B-IMG.9.6: ownership must be proven before Send. Upload progress is a fact
+        // we report, not a gate: ChatGPT lets Send be pressed while the image is
+        // still processing and finishes the upload itself.
+        if(!state.owned) return {reason:state.reason||'attachment_ownership_unconfirmed',attachment_state:state};
+        probe.attachment_state=state;
+        reason=idleBlocker(shot,state.own,state.uploading);
+      } else reason=idleBlocker(shot);
       if(reason) return {reason};
       const actual=read(op.composer);
       probe.actual=actual;
@@ -356,6 +552,19 @@
       } catch (_) {
         // An unreadable or disconnected editor is left untouched.
         return false;
+      }
+    }
+    function cleanupAttachments(op){
+      if(!op?.attachmentNames || op.clicked) return;
+      const shot=surface(scope);
+      if(!sameEditor(shot,op) || trustedEdit!==op.edits || composing) return;
+      const cards=attachmentCards(attachmentRoot(shot));
+      for(const name of op.attachmentNames){
+        const matching=cards.filter(card=>matchesFilename(card,name));
+        if(matching.length!==1 || !matching[0].isConnected) continue;
+        const buttons=[...matching[0].querySelectorAll('button[aria-label]')].filter(node=>
+          visible(node) && enabled(node) && removeFile.test(node.getAttribute('aria-label')||''));
+        if(buttons.length===1) buttons[0].click();
       }
     }
     function receiptEditorState(shot,op){
@@ -386,6 +595,7 @@
             latest_node_changed:shot.latestContent!==op.latestContent}:{}),
           ...(composer?{composer_mutations:composer.count,composer_mutation_at_ms:composer.last}:{}),
           ...(thread?{thread_mutations:thread.count,thread_mutation_at_ms:thread.last}:{}),
+          ...(op.attachmentNames&&shot?{attachment_region:attachmentReport(attachmentRoot(shot),op.attachmentNames)}:{}),
           draft_changes:op.draftChanges||0});
         if(typeof actual==='string' && actual.length<=textLimit && trustedEdit===op.edits && !composing){
           row.text_length=actual.length;
@@ -407,6 +617,11 @@
       const margin=Number.isFinite(limits.ackMarginMs)?limits.ackMarginMs:5000;
       const fallback=now()+(Number.isFinite(limits.ackMs)?limits.ackMs:55000);
       const deadline=Math.max(now(), Number.isFinite(untilMs)?(untilMs-margin):fallback);
+      // B-IMG.9.6: text proof and attachment proof are separate. Once the text turn is
+      // pinned, give our own card the same existing attachment budget (bounded by the
+      // receipt deadline, no new timer) to leave the composer. A card that never
+      // leaves means the attachment is not proven: report uncertain, never re-click.
+      let attachmentGrace=null;
       do {
         if(!current(op.revision)){
           if(op.traceEnabled) op.record('receipt_observation',{reason:'document_or_stop_changed',
@@ -436,7 +651,36 @@
             if(!matched && now()+limits.stepMs<deadline) op.flushTrace();
           }
         }
-        if(matched) return {outcome:'sent',turn_id:check.turn_id};
+        if(matched){
+          // B-IMG.9.6: text delivery is proven by the pinned user turn (inspectTurn).
+          // The attachment's delivery is proven by our card leaving the composer with
+          // the message we sent. A card may still be animating out right after the
+          // click, so keep observing within the SAME deadline instead of deciding
+          // immediately; only a card that never leaves is reported as uncertain.
+          if(op.attachmentNames && shot){
+            const left=attachmentCards(attachmentRoot(shot)).filter(card=>
+              op.attachmentNames.some(name=>matchesFilename(card,name)));
+            const proof=left.length?'still_in_composer':'left_with_message';
+            if(op.traceEnabled && op.attachmentProof!==proof){
+              op.attachmentProof=proof;
+              op.record('receipt_attachment',{reason:proof,
+                attachment_region:attachmentReport(attachmentRoot(shot),op.attachmentNames)});
+            }
+            if(left.length){
+              // Bounded by the existing attachment limit AND the receipt deadline.
+              // No new timer, and never a second click.
+              if(attachmentGrace===null)
+                attachmentGrace=Math.min(now()+(limits.attachmentReadyMs??15000),deadline);
+              if(now()<attachmentGrace && current(op.revision)){
+                await sleep(limits.stepMs);
+                continue;
+              }
+              return {outcome:'uncertain',turn_id:check.turn_id,
+                reason:'send_attachment_still_in_composer'};
+            }
+          }
+          return {outcome:'sent',turn_id:check.turn_id};
+        }
         await sleep(limits.stepMs);
       } while(now()<deadline);
       return {outcome:'uncertain',turn_id:'',reason:current(op.revision)?'send_receipt_timeout':'send_document_or_stop_changed'};
@@ -618,11 +862,40 @@
         const insertBlocker=idleBlocker(confirm);
         if(insertBlocker) return await fail('insert_'+insertBlocker);
         if(!empty(confirm.composer)) return await fail('insert_draft_present');
-        phase='insert';
+        const images=imageOffers(offer);
+        if(!images) return await fail('insert_attachment_offer_invalid');
+        phase=images.length?'attachment':'insert';
         const op=operation={composer:confirm.composer,root:confirm.root,main:confirm.main,
           payload,revision:token,edits,itemId:offer.item_id,record,traceEnabled,flushTrace,
           userIds:new Set(users(confirm.rows).map(row=>row.id)),
-           initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:true,hash};
+           initialNodes:[...confirm.composer.childNodes],clicked:false,inserted:false,hash};
+        if(images.length){
+          const error=await attachImages(op,images,
+            (attachment,index)=>current(token)&&trustedEdit===edits&&!composing?
+              call('return_chunk',{...identity,attachment,index}):null,
+            token=>call('return_attachment_chooser',{...identity,token}));
+          if(error) return await fail('insert_'+(error.startsWith('attachment_')?error:'attachment_'+error));
+          // B-IMG.9.6: ownership of the card is what must be settled here. ChatGPT
+          // finishes processing a multi-MiB image after Send, so upload progress is
+          // not a precondition. The readiness window below still observes Send.
+          const ownedDeadline=now()+(limits.attachmentReadyMs??15000);
+          let live=null,state=null;
+          do {
+            if(!current(token) || trustedEdit!==edits || composing)
+              return await fail('insert_attachment_draft_changed');
+            live=surface(scope);
+            if(!live || !sameDraft(live,op)) return await fail('insert_attachment_draft_changed');
+            state=inspectAttachments(attachmentRoot(live),op.attachmentNames);
+            if(state.reason) return await fail('insert_'+state.reason);
+            if(state.owned && !idleBlocker(live,state.own,state.uploading)) break;
+            await sleep(limits.stepMs);
+          } while(now()<ownedDeadline);
+          if(!state?.owned) return await fail('insert_'+(state?.reason||'attachment_ownership_unconfirmed'));
+          const blocked=idleBlocker(live,state.own,state.uploading);
+          if(blocked) return await fail(blocked==='composer_blocker'?'insert_attachment_not_ready':'insert_'+blocked);
+          if(existingResult(live,payload)) return await fail('manual_delivery_unconfirmed');
+        }
+        phase='insert';
         if(traceEnabled){
           try {
             op.composerWatch=watchMutations(op.composer,now,{childList:true,characterData:true,subtree:true});
@@ -633,6 +906,7 @@
           captureView(op,'insert_view_before',confirm,'');
         }
         traceGeometry(op,'before_insert',geometry(confirm));
+        op.inserted=true;
         setComposer(op.composer,op.payload);
         const after=surface(scope);
         traceGeometry(op,'after_insert',geometry(after));
@@ -650,12 +924,19 @@
         phase='preflight';
         // Give the editor one turn to process input/enable its existing Send button.
         await sleep(limits.stepMs);
-        const readyUntil=now()+limits.readyMs;
         let probe={};
         let checked=check(op,probe);
         trackDraft(op,probe.actual);
+        // B-IMG.9.6: while our OWN image is still processing, Send may need longer than
+        // the normal preflight window to become usable. Bound that wait by the existing
+        // attachment limit instead of the short one; no new timer is introduced.
+        const readyMs=op.attachmentNames && probe.attachment_state?.uploading?
+          Math.max(limits.readyMs,limits.attachmentReadyMs??15000):limits.readyMs;
+        const readyUntil=now()+readyMs;
         captureView(op,'preflight_first',probe.shot,probe.actual,checked.reason);
         while(!checked.button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
+          // Waiting cannot prove ownership of a card that is not ours; fail fast.
+          if(checked.attachment_state && !checked.attachment_state.owned) break;
           await sleep(limits.stepMs);
           probe={};
           checked=check(op,probe);
@@ -721,6 +1002,7 @@
         await fail(phase+'_exception');
       } finally {
         cleanup(operation);
+        cleanupAttachments(operation);
         operation?.composerWatch?.stop();
         operation?.threadWatch?.stop();
         if(events.before_cleanup)flushTrace();
@@ -738,9 +1020,10 @@
       // Without this a gate armed in one chat could never be satisfied in another
       // (different history length), leaving delivery blocked indefinitely.
       userSend=null;
-      clearTimeout(deliveryRetry);deliveryRetry=null;probes.length=0;cleanup(operation);
+      clearTimeout(deliveryRetry);deliveryRetry=null;probes.length=0;
+      cleanup(operation);cleanupAttachments(operation);
     };
-    return {run,retryIfReady,cancel,stop:(reason='controller_stopped')=>{
+    return {run,retryIfReady,attachmentControl,cancel,stop:(reason='controller_stopped')=>{
       active=false;cancel(reason);
       watched.forEach(type=>document.removeEventListener(type,onInput,true));
       document.removeEventListener('click',onUserSend,true);

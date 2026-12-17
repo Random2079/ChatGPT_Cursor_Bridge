@@ -1,4 +1,4 @@
-importScripts('core.js');
+importScripts('core.js','return_attachment_chooser.js','capture_trace.js');
 const HOST='com.bridge.experimental_handoff';
 const ORIGIN='https://chatgpt.com/*';
 let serial=Promise.resolve();
@@ -45,6 +45,11 @@ async function native(message,signal){
     ? {...message,deadline_ms:Date.now()+NATIVE_TIMEOUT_MS} : message;
   const response=Promise.resolve().then(()=>{
     if(signal) check(signal);
+    if(message.kind==='candidate'){
+      const scope={document_id:message.document_id,response_id:message.response_id};
+      if(message.visual_path) persistCapture({stage:'visual',reason:'visual_ready',...scope});
+      persistCapture({stage:'transfer',reason:'candidate_forwarded',...scope});
+    }
     return chrome.runtime.sendNativeMessage(HOST,request);
   }).catch(error=>{
     if(signal?.aborted) throw Error('observation_stopped');
@@ -66,9 +71,28 @@ async function native(message,signal){
     throw Error('native_reply_invalid');
   return result;
 }
+const captureTrace=typeof createCaptureTrace==='function' && chrome.storage.local
+  ? createCaptureTrace(chrome.storage.local,events=>native({kind:'capture_trace',events})) : null;
+const persistCapture=event=>captureTrace?.record(event);
+const traceDocumentChange=session=>{
+  if(session) persistCapture({stage:'source',reason:'document_changed',
+    document_id:session.documentId,binding_id:session.bindingId});
+};
 const tabMessage=(tabId,message,options)=>bounded(chrome.tabs.sendMessage(tabId,message,options),
   TAB_TIMEOUT_MS,'tab_response_timeout');
 const setStatus=status=>chrome.storage.session.set({status});
+const diagnosticId=value=>typeof value==='string' && /^[A-Za-z0-9_-]{1,80}$/.test(value)?value:'';
+async function captureDiagnostic(signal,reason,id,detail=''){
+  if(signal.aborted) return;
+  const entry={t:Date.now(),reason,id:diagnosticId(id),detail};
+  console.debug('Bridge capture',entry);
+  try {
+    const {diag=[]}=await bounded(chrome.storage.session.get('diag'),TAB_TIMEOUT_MS,'capture_log_timeout',signal);
+    check(signal);
+    await bounded(chrome.storage.session.set({diag:[...diag,entry].slice(-12)}),
+      TAB_TIMEOUT_MS,'capture_log_timeout',signal);
+  } catch (_) { /* Diagnostics do not determine the reply. */ }
+}
 const hostGranted=()=>chrome.permissions.contains({origins:[ORIGIN]});
 async function activeDocument(tabId,documentId){
   // MessageSender.url can retain the original page URL across pushState.
@@ -84,7 +108,7 @@ function confirmHello(selection,signal){
   return bounded(result,NATIVE_TIMEOUT_MS+TAB_TIMEOUT_MS,'hello_unconfirmed',signal)
     .finally(()=>{if(pendingHello===pending) pendingHello=null;});
 }
-const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack','return_trace','return_probe']);
+const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack','return_trace','return_probe','return_chunk']);
 let returnRevision=0,returnPaused=0;
 const pendingReturns=new Set();
 const validReturn=pending=>!observationStopped && !returnPaused && !pending.invalid && pending.revision===returnRevision;
@@ -205,6 +229,7 @@ async function relayReturn(message,sender){
         grant:message.grant,payload_sha256:message.payload_sha256});
     }
     if(message.kind==='return_ack') Object.assign(request,{outcome:message.outcome,turn_id:message.turn_id});
+    if(message.kind==='return_chunk') Object.assign(request,{attachment:message.attachment,index:message.index});
     if(Number.isSafeInteger(message.insert_at_ms) && ['return_commit','return_fail'].includes(message.kind))
       request.insert_at_ms=message.insert_at_ms;
     if(message.reason!==undefined && ['return_fail','return_ack'].includes(message.kind)) request.reason=message.reason;
@@ -219,6 +244,41 @@ async function relayReturn(message,sender){
     return {...result,scope:returnScope(source)};
   } finally {
     pendingReturns.delete(pending);
+  }
+}
+const attachmentChoosers=new Set();
+async function prepareReturnAttachment(message,sender){
+  if(!/^[a-f0-9-]{36}$/.test(message.token||'')) return {ok:false,error:'attachment_token_invalid'};
+  const pending={revision:returnRevision,tabId:sender.tab?.id,invalid:false};
+  const tabId=pending.tabId;
+  if(attachmentChoosers.has(tabId)) return {ok:false,error:'attachment_chooser_busy'};
+  attachmentChoosers.add(tabId);
+  pendingReturns.add(pending);
+  try {
+    const source=await returnSource(sender,message.scope,pending);
+    if(!source) throw Error('return_source_changed');
+    const guard=async()=>{
+      const current=await returnSource(sender,message.scope,pending);
+      if(!current || current.lease!==source.lease) throw Error('return_source_changed');
+    };
+    const locate=kind=>tabMessage(tabId,{kind:'return_attachment_control',scope:message.scope,
+      token:message.token,control:kind},{documentId:source.documentId,frameId:0});
+    const authorize=async()=>{
+      // Reuse a read-only chunk request as a grant check before opening the chooser
+      // and again before handing the input to the content script. No file paths cross the relay.
+      const reply=await native({kind:'return_chunk',chat_id:source.pin,document_id:source.documentId,
+        lease:source.lease,binding_id:source.bindingId,grant:message.grant,item_id:message.item_id,
+        payload_sha256:message.payload_sha256,attachment:0,index:0});
+      if(!reply.ok) throw Error(reply.error);
+      await guard();
+    };
+    await authorize();
+    await openReturnFileChooser(chrome.debugger,{tabId},{token:message.token,locate,guard});
+    await authorize();
+    return {ok:true};
+  } finally {
+    pendingReturns.delete(pending);
+    attachmentChoosers.delete(tabId);
   }
 }
 function invalidateReturnTab(tabId){
@@ -318,6 +378,34 @@ async function resumeSaved(signal){
   catch(_) {if(!signal.aborted) await setStatus('Сохранённый чат открыт, но наблюдение не внедрилось');}
 }
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+  if(sender.id===chrome.runtime.id && message?.kind==='capture_notes'){
+    if(!captureTrace || !sender.tab || sender.frameId!==0 || !sender.documentId ||
+      sender.documentLifecycle!=='active' || !Array.isArray(message.notes)) return;
+    // Read the verified session without putting diagnostics in the observation/STOP queue.
+    chrome.storage.session.get(['selected','session']).then(async ({selected,session})=>{
+      if(selected?.tabId!==sender.tab.id || session?.documentId!==sender.documentId ||
+        session.pin!==message.chat_id || (session.bindingId||'')!==(message.binding_id||'')) return {ok:false};
+      const frame=await activeDocument(selected.tabId,session.documentId);
+      if(BridgeHandoff.pinOf(frame?.url)!==session.pin) return {ok:false};
+      const scope={document_id:sender.documentId,binding_id:session.bindingId};
+      const records=[];
+      for(const note of message.notes.slice(0,32)){
+        if(!note || typeof note!=='object') continue;
+        const row={...scope,response_id:note.id,at_ms:note.at};
+        if(note.id) records.push(persistCapture({stage:'decision',reason:'detected',...row}));
+        records.push(persistCapture({stage:'decision',reason:note.reason,cause:note.detail,...row}));
+      }
+      await Promise.all(records);
+      return {ok:true};
+    }).then(reply,()=>reply({ok:false}));
+    return true;
+  }
+  if(sender.id===chrome.runtime.id && message?.kind==='return_attachment_chooser'){
+    prepareReturnAttachment(message,sender).then(reply,error=>reply({ok:false,
+      error:/^(attachment_|return_|native_)[a-z0-9_]{1,70}$/.test(error.message)?
+        error.message:'attachment_debugger_failed'}));
+    return true;
+  }
   if(sender.id===chrome.runtime.id && returnKinds.has(message?.kind)){
     // Do not hold the capture/STOP queue while Native Messaging is in flight.
     relayReturn(message,sender).then(reply,error=>reply({ok:false,
@@ -331,6 +419,9 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     returnPaused++;
     sendToReturnDocument('return_cancel').catch(()=>{});
   }
+  let candidateStage='capture_worker_rejected', verifiedBinding='';
+  const audit=(stage,reason,{response_id,cause,inbox_id}={})=>persistCapture({
+    stage,reason,response_id,cause,inbox_id,document_id:sender.documentId,binding_id:verifiedBinding});
   const work=async signal=>{
     if(sender.id!==chrome.runtime.id) throw Error('foreign_extension');
     if(!sender.tab) {
@@ -348,7 +439,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         const result=await native({kind:'rebind',chat_id:pin},signal);
         const nativeMs=Date.now()-nativeStarted;
         if(!result?.ok || result.pin!==pin) throw Error(result?.error||'native_binding_unconfirmed');
-        const {selected}=await chrome.storage.session.get('selected');
+        const {selected,session}=await chrome.storage.session.get(['selected','session']);
         const current=await activeDocument(tab.id,frame.documentId);
         if(BridgeHandoff.pinOf(current?.url)!==pin)
           throw Error('source_mismatch_url_pin');
@@ -356,6 +447,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         await chrome.storage.local.set({watch:{pin,enabled:true}});
         check(signal);
         await chrome.storage.session.set({selected:null,session:null,diag:[]});
+        traceDocumentChange(session);
         if(selected?.tabId) tabMessage(selected.tabId,{kind:'stop'}).catch(()=>{});
         check(signal);
         const attachStarted=Date.now();
@@ -385,7 +477,14 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       const pending=pendingHello;
       let next;
       try {
-        const result=await native({kind:'hello',chat_id:selected.pin,tab_id:sender.tab.id,document_id:documentId},signal);
+        const version=chrome.runtime.getManifest?.().version;
+        const build=typeof message.build==='string' && /^[a-f0-9]{64}$/.test(message.build)?message.build:'';
+        const build_error=['runtime_incomplete','digest_failed'].includes(message.build_error)?
+          message.build_error:'build_not_reported';
+        const extension_build=version?{version,build,chooser_loaded:typeof openReturnFileChooser==='function' &&
+          chrome.runtime.getManifest().permissions?.includes('debugger')===true,...(build?{}:{build_error})}:null;
+        const result=await native({kind:'hello',chat_id:selected.pin,tab_id:sender.tab.id,
+          document_id:documentId,...(extension_build?{extension_build}:{})},signal);
         if(!result.ok) throw Error(result.error||'native_refused');
         if(typeof result.lease!=='string' || !result.lease) throw Error('native_reply_invalid');
         const bindingId=typeof result.binding_id==='string'?result.binding_id:'';
@@ -405,11 +504,15 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       await setStatus('Чат подтверждён · проверяю наблюдение');
       console.debug('Bridge hello native', {nativeMs:Math.round(Date.now()-nativeStarted)});
       pending?.resolve({ok:true});
+      verifiedBinding=next.bindingId;
+      audit('source','source_verified');
       return {ok:true,scope:returnScope(next)};
     }
     if(!session || session.pin!==selected.pin || session.documentId!==documentId ||
        (session.bindingId && message.binding_id!==session.bindingId)) throw Error('session_missing');
+    verifiedBinding=session.bindingId;
     if(message.kind==='blocked') {
+      audit('decision',message.reason);
       const labels={
         page_not_ready:'страница ещё загружается',
         conversation_surface_ambiguous:'на экране несколько лент выбранного чата',
@@ -445,6 +548,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     }
     if(message.kind==='note') {
       const n=message.note||{};
+      audit('decision',n.reason,{response_id:n.id,cause:n.detail});
       const labels={
         streaming:'ответ генерируется (виден стриминг)',
         state_pending:'состояние ответа ещё не «complete»',
@@ -470,12 +574,14 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       return {ok:true};
     }
     if(message.kind==='ready') {
+      audit('source','baseline_seeded',{response_id:message.anchor_id});
       void syncReturnWatch(true);
       const granted=await hostGranted();
       check(signal);
       await setStatus(granted
         ? 'Наблюдение активно · отправка и возврат управляются в пульте Bridge'
         : 'Наблюдение этой вкладки. Чтобы оно возвращалось само, разрешите chatgpt.com');
+      await captureDiagnostic(signal,'baseline_seeded',message.anchor_id);
       return {ok:true};
     }
     if(message.kind!=='candidate') throw Error('unknown_action');
@@ -488,8 +594,11 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     const prior=await chrome.storage.session.get(key); if(prior[key]) throw Error('duplicate');
     check(signal);
     await chrome.storage.session.set({[key]:sha});
+    candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
       ...event,sha256:sha,detected_at_ms:Date.now()},signal);
+    audit(result.ok?'inbox':'native',result.ok?'capture_inbox_written':'capture_native_rejected',
+      {response_id:event.response_id,cause:result.error,inbox_id:result.event_id});
     const reasons={
       experimental_inbox_full:'входящая очередь заполнена свежими командами',
       pending_or_uncertain:'предыдущая команда ещё выполняется или требует проверки',
@@ -501,12 +610,33 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     return result;
   };
   const {signal}=observation;
-  const run=switching && message.kind==='stop'?stopObservation():enqueue(work);
+  const capture=sender.id===chrome.runtime.id && message.kind==='candidate';
+  const run=switching && message.kind==='stop'?stopObservation():enqueue(capture?async signal=>{
+    let result;
+    audit('candidate','candidate_received',{response_id:message.event?.response_id});
+    try { result=await work(signal); }
+    catch(error) {
+      const code=error?.message;
+      await captureDiagnostic(signal,candidateStage,message.event?.response_id,
+        typeof code==='string' && /^[a-z0-9_:]{1,80}$/.test(code)?code:'unexpected_error');
+      throw error;
+    }
+    const code=result.error;
+    await captureDiagnostic(signal,result.ok?'capture_inbox_written':'capture_native_rejected',
+      message.event?.response_id,result.ok?(Number.isSafeInteger(result.event_id)?'inbox #'+result.event_id:''):
+      typeof code==='string' && /^[a-z0-9_:]{1,80}$/.test(code)?code:'unexpected_error');
+    return result;
+  }:work);
   // hello is itself processed by the serial queue. Only the popup reply waits
   // for it; holding the queue here would prevent hello from ever being handled.
   run.then(result=>result.confirmation||result).finally(()=>{
     if(switching){returnPaused--;void syncReturnWatch(true);}
   }).then(reply,error=>{
+    if(capture) audit(candidateStage==='capture_visual_error'?'visual':
+      candidateStage==='capture_native_error'?'native':'candidate',candidateStage,
+      {response_id:message.event?.response_id,cause:error?.message});
+    else if(sender.id===chrome.runtime.id && ['hello','note','blocked','ready','rebind','select'].includes(message.kind))
+      audit('source','source_rejected',{response_id:message.note?.id,cause:error?.message});
     if(!signal.aborted)
       setStatus(nativeFailures[error.message]||'Ошибка/неопределённость: '+error.message).catch(()=>{});
     reply({ok:false,error:error.message});
@@ -526,11 +656,13 @@ chrome.tabs.onUpdated.addListener((tabId,change)=>{
   if(change.status==='loading') {
     if(selected?.tabId!==tabId) return;
     await chrome.storage.session.set({session:null});
+    traceDocumentChange(session);
     revoke(session);
     return;
   }
   if(change.url && selected?.tabId===tabId && BridgeHandoff.pinOf(change.url)!==pin) {
     await chrome.storage.session.set({selected:null,session:null});
+    traceDocumentChange(session);
     revoke(session);
     return;
   }
@@ -558,6 +690,7 @@ chrome.tabs.onRemoved.addListener(tabId=>{
   if(selected?.tabId!==tabId) return;
   check(signal);
   await chrome.storage.session.set({selected:null,session:null});
+  traceDocumentChange(session);
   revoke(session);
  }).catch(backgroundError);
 });
@@ -578,12 +711,15 @@ chrome.runtime.onInstalled?.addListener?.(resume);
 chrome.tabs.onActivated?.addListener?.(resume);
 chrome.windows?.onFocusChanged?.addListener?.(resume);
 chrome.alarms?.onAlarm?.addListener?.(alarm=>{
-  if(alarm?.name==='bridge-resume')
+  if(alarm?.name==='bridge-resume'){
+    void captureTrace?.flush();
     return enqueue(resumeSaved).then(()=>syncReturnWatch())
       .then(()=>sendToReturnDocument('return_tick',{trigger:'alarm',worker_at_ms:Date.now()})).catch(()=>{});
+  }
 });
 if(chrome.alarms?.get) void chrome.alarms.get('bridge-resume')
   .then(alarm=>{if(!alarm) return chrome.alarms.create('bridge-resume',{periodInMinutes:1});}).catch(backgroundError);
 else chrome.alarms?.create?.('bridge-resume',{periodInMinutes:1});
 console.debug('Bridge return trace ready',chrome.runtime.getManifest?.().version);
 resume();
+if(captureTrace) void captureTrace.flush();

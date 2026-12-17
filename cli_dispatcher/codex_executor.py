@@ -165,9 +165,31 @@ class CodexAutomaticExecutor:
                 checkpoint(launching=True, session_id=session_id or '')
                 recovery.update(on_process=lambda pid: checkpoint(executor_pid=pid),
                                 on_partial=save_partial)
+            # Visual attachments are validated once at routing; re-check before launch so a
+            # deleted/changed file refuses instead of silently running text-only.
+            images = list(getattr(task, 'images', ()) or ())
+            image_meta = []
+            if images:
+                try:
+                    from cli_dispatcher.visual_attachment import resolve_for_task
+                    resolved, refusal = resolve_for_task(images, required=True)
+                except Exception:
+                    resolved, refusal = [], 'image_check_failed'
+                if refusal:
+                    refused_meta = []
+                    try:
+                        from cli_dispatcher.visual_attachment import load_image
+                        refused_meta = [load_image(p).as_meta(delivered='refused') for p in images]
+                    except Exception:
+                        refused_meta = [dict(path=p, sha256='', bytes=0, delivered='refused') for p in images]
+                    return dict(status='refused', text='', detail=refusal, images=refused_meta)
+                images = [item.path for item in resolved]
+                image_meta = [item.as_meta(delivered='attached') for item in resolved]
+
             result = provider.send(
                 task.body, session_id=session_id, workspace=Path(task.repo),
                 should_stop=should_stop, on_budget_warning=warn, on_event=on_event,
+                images=images or None,
                 **recovery, **({'model': model} if model else {}))
             pid = getattr(result, 'unconfirmed_pid', None)
             if pid is not None:
@@ -186,6 +208,8 @@ class CodexAutomaticExecutor:
                 self._running.discard(session_id)
         diagnostics = getattr(result, 'exit_diagnostics', None)
         exit_fields = {'codex_exit_diagnostics': diagnostics} if diagnostics else {}
+        if image_meta:
+            exit_fields['images'] = image_meta
         if pid is not None:
             return dict(status='uncertain', text=result.text or '', detail=result.error or 'exit_unconfirmed',
                         model=result.model or '', session_id=result.session_id or '', unconfirmed_pid=pid, **exit_fields)

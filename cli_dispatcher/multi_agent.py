@@ -34,7 +34,7 @@ _SEEN_DIGEST_CAP = 500
 _QUEUE_TASK_FIELDS = (
     'task_id', 'project_id', 'chat_id', 'alias', 'body', 'digest', 'source_id',
     'executor', 'repo', 'enqueued_at', 'cursor_mode', 'acp_session', 'gpt_binding',
-    'model', 'received_at_ms', 'budget_s', 'budget_warning', 'cursor_acp',
+    'model', 'received_at_ms', 'budget_s', 'budget_warning', 'cursor_acp', 'images', 'visual',
 )
 
 
@@ -62,6 +62,8 @@ class ParsedCommand:
     from_bridge: bool = False
     mode: str | None = None
     session: str | None = None
+    images: tuple[str, ...] = ()
+    visual: str | None = None
 
 
 def peel_target(body: str) -> tuple[str | None, str]:
@@ -387,6 +389,8 @@ class QueuedTask:
     budget_s: int = DEFAULT_BUDGET_S
     budget_warning: bool = False
     cursor_acp: bool = False
+    images: tuple[str, ...] = ()
+    visual: str = ''
 
 
 class AgentResultStore:
@@ -406,7 +410,7 @@ class AgentResultStore:
 
     def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
               request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None,
-              return_scope='', acp_diagnostics=None, codex_exit_diagnostics=None):
+              return_scope='', acp_diagnostics=None, codex_exit_diagnostics=None, images=None):
         with self._lock:
             existing = {}
             path = self._path(project_id, task_id)
@@ -434,6 +438,8 @@ class AgentResultStore:
                 payload['acp_diagnostics'] = acp_diagnostics
             if codex_exit_diagnostics is not None:
                 payload['codex_exit_diagnostics'] = codex_exit_diagnostics
+            if images is not None:
+                payload['images'] = images
             if model:
                 payload['model'] = model
             if session_id:
@@ -877,6 +883,7 @@ class MultiAgentHub:
         if task.manual_permit is not None:
             return None
         payload = {key: getattr(task, key) for key in _QUEUE_TASK_FIELDS}
+        payload['images'] = list(task.images or ())
         return payload
 
     def _task_from_dict(self, raw) -> QueuedTask | None:
@@ -902,6 +909,8 @@ class MultiAgentHub:
                 budget_s=int(raw.get('budget_s') or DEFAULT_BUDGET_S),
                 budget_warning=bool(raw.get('budget_warning')),
                 cursor_acp=bool(raw.get('cursor_acp')),
+                images=tuple(str(item) for item in (raw.get('images') or ()) if item),
+                visual=str(raw.get('visual') or ''),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -1119,12 +1128,15 @@ class MultiAgentHub:
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
     def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
-              manual_permit=None, gpt_binding=None, cursor_mode=None) -> dict:
+              manual_permit=None, gpt_binding=None, cursor_mode=None, gpt_pin: str = '',
+              visual_path: str = '', visual_sha256: str = '') -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         with self._lock:
-            return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode)
+            return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding,
+                               cursor_mode, gpt_pin, visual_path, visual_sha256)
 
-    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode=None):
+    def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode=None,
+               gpt_pin='', visual_path='', visual_sha256=''):
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
         if parsed.target is None:
@@ -1174,13 +1186,44 @@ class MultiAgentHub:
         lane = self._lane(agent)
         if lane.agent.chat_id != agent.chat_id:
             return dict(ok=False, result='chat_mismatch', reason='registry_chat_mismatch')
+        # Visual attachments: validate on disk before the task is accepted, so a task that
+        # declares an image can never run without it.
+        images: tuple[str, ...] = tuple(getattr(parsed, 'images', ()) or ())
+        requested_visual = getattr(parsed, 'visual', None)
+        if requested_visual:
+            # `visual: <id>` — the EXTENSION captured the marked block and passed a local
+            # path over Native Messaging. No CDP port, no second Chrome, no extra capture.
+            if agent.executor != 'codex':
+                return dict(ok=False, result='refused', reason='visual_requires_codex')
+            try:
+                from bridge.visual.auto_capture import plan_visual
+                captured, refusal = plan_visual(requested_visual,
+                                                visual_path=visual_path,
+                                                visual_sha256=visual_sha256)
+            except Exception:
+                captured, refusal = (), dict(reason='visual_plan_failed', detail='import')
+            if refusal:
+                return dict(ok=False, result='refused', reason=refusal.get('reason'),
+                            detail=refusal.get('detail') or '', visual=requested_visual)
+            images = tuple(captured)
+        if images:
+            if agent.executor != 'codex':
+                return dict(ok=False, result='refused', reason='images_require_codex')
+            try:
+                from cli_dispatcher.visual_attachment import resolve_for_task
+                resolved, refusal = resolve_for_task(images, required=True)
+            except Exception:
+                resolved, refusal = [], 'image_check_failed'
+            if refusal:
+                return dict(ok=False, result='refused', reason=refusal)
+            images = tuple(item.path for item in resolved)
         task = QueuedTask(
             task_id=str(uuid.uuid4()),
             project_id=agent.project_id,
             chat_id=agent.chat_id,
             alias=agent.alias,
             body=parsed.body,
-            digest=sha(agent.alias + '\0' + source_id + '\0' + parsed.body),
+            digest=sha(agent.alias + '\0' + source_id + '\0' + parsed.body + '\0' + '|'.join(images)),
             source_id=source_id,
             executor=agent.executor,
             repo=agent.repo,
@@ -1192,6 +1235,8 @@ class MultiAgentHub:
             model=model,
             received_at_ms=received_at_ms,
             budget_s=self.registry.cursor_acp_budget_s if agent.executor == 'cursor_cli' else agent.budget_s,
+            images=images,
+            visual=requested_visual or '',
         )
         outcome = lane.enqueue(task)
         if outcome == 'duplicate':
@@ -1201,7 +1246,8 @@ class MultiAgentHub:
         self._save_queues()
         self.contexts.note_task(agent.project_id, task.task_id, parsed.body[:240])
         return dict(ok=True, result='queued', alias=agent.alias, task_id=task.task_id,
-                    project_id=agent.project_id, chat_id=agent.chat_id, executor=agent.executor)
+                    project_id=agent.project_id, chat_id=agent.chat_id, executor=agent.executor,
+                    images=list(images))
 
     def drain_completions(self) -> list[dict]:
         """Take finished async lane reports without starting new work."""
@@ -1417,6 +1463,7 @@ class MultiAgentHub:
             unconfirmed_pid=details.get('unconfirmed_pid'),
             acp_diagnostics=details.get('acp_diagnostics'),
             codex_exit_diagnostics=details.get('codex_exit_diagnostics'),
+            images=details.get('images'),
             return_scope='local' if task.manual_permit is not None else 'gpt' if task.gpt_binding else '')
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:

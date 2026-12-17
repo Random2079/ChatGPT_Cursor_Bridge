@@ -456,10 +456,11 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
 }
 (async()=>{
  const data={},local={},calls=[],injected=[],listeners={};
- let granted=true;
+ let granted=true, candidateReply={ok:true,event_id:324};
  const chrome={runtime:{id:'a'.repeat(32),getURL:p=>'chrome-extension://'+'a'.repeat(32)+'/'+p,
    onMessage:{addListener:f=>listeners.message=f},onStartup:{addListener:f=>listeners.startup=f},
-   sendNativeMessage:async(host,message)=>{calls.push(message);return {ok:true,pin:message.chat_id,lease:'lease',delivery:'disabled'};}},
+   sendNativeMessage:async(host,message)=>{calls.push(message);return message.kind==='candidate'?candidateReply:
+     {ok:true,pin:message.chat_id,lease:'lease',delivery:'disabled'};}},
   permissions:{contains:async()=>granted},
   storage:{
    session:{get:async key=>typeof key==='string'?{[key]:data[key]}:data,set:async patch=>Object.assign(data,patch),clear:async()=>{for(const k of Object.keys(data))delete data[k];}},
@@ -491,6 +492,9 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(injected[0].world,'MAIN');
  assert.equal(injected[0].files[0],'return_model.js');
  assert.equal(injected[1].target.documentIds[0],'injected-doc');
+ assert.equal((await send({kind:'ready',chat_id:pin,anchor_id:'baseline-id'},sender)).ok,true);
+ assert.equal(data.diag.at(-1).reason,'baseline_seeded');
+ assert.equal(data.diag.at(-1).id,'baseline-id');
  assert.equal((await send({kind:'blocked',chat_id:pin,reason:'composer_ambiguous'},sender)).ok,true);
  assert.match(data.status,/композеров несколько/);
  assert.equal((await send({kind:'note',chat_id:pin,note:{reason:'marker_incomplete',id:'dom-turn',
@@ -503,9 +507,20 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(calls.length,1);
  const event={chat_id:pin,response_id:'response',text:'@cursor\nOffline task',complete:true,anchor_id:'old',transition:'streaming_to_complete',completed_at_ms:Date.now()-500};
  assert.equal((await send({kind:'candidate',event},sender)).ok,true);
+ assert.deepEqual([data.diag.at(-1).reason,data.diag.at(-1).id,data.diag.at(-1).detail],
+   ['capture_inbox_written','response','inbox #324']);
  assert.equal((await send({kind:'candidate',event},sender)).ok,false);
+ assert.deepEqual([data.diag.at(-1).reason,data.diag.at(-1).detail],['capture_worker_rejected','duplicate']);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,1);
  assert.match(calls.find(x=>x.kind==='candidate').sha256,/^[0-9a-f]{64}$/);
+ candidateReply={ok:false,error:'timestamp_unproven'};
+ assert.equal((await send({kind:'candidate',event:{...event,response_id:'native-refusal'}},sender)).ok,false);
+ assert.deepEqual([data.diag.at(-1).reason,data.diag.at(-1).detail],['capture_native_rejected','timestamp_unproven']);
+ candidateReply=null;
+ assert.equal((await send({kind:'candidate',event:{...event,response_id:'native-bad-ack'}},sender)).ok,false);
+ assert.deepEqual([data.diag.at(-1).reason,data.diag.at(-1).detail],['capture_native_error','native_reply_invalid']);
+ assert.equal(JSON.stringify(data.diag).includes('Offline task'),false);
+ candidateReply={ok:true,event_id:325};
  await listeners.update(1,{status:'loading'});
  assert.equal(data.session,null);
  assert.equal(local.watch.enabled,true);

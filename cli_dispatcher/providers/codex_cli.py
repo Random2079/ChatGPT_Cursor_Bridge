@@ -103,6 +103,7 @@ class CodexCliProvider:
         on_budget_warning: Callable[[], None] | None = None,
         on_process: Callable[[int], None] | None = None,
         on_partial: Callable[[str], None] | None = None,
+        images: list[str] | None = None,
     ) -> TurnResult:
         exe = find_codex_exe()
         if exe is None:
@@ -148,6 +149,10 @@ class CodexCliProvider:
             exec_opts.extend(["--sandbox", self.sandbox])
         if pass_model:
             exec_opts.extend(["-m", pass_model])
+        # Visual attachments. `--image <FILE>...` is variadic and would swallow the prompt,
+        # so every image uses the explicit `--image=<path>` form.
+        for image in (images or []):
+            exec_opts.append(f"--image={image}")
         if session_id:
             cmd = [*exec_opts, "resume", session_id, prompt]
         else:
