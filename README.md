@@ -1,3 +1,30 @@
+# Bridge — команды ChatGPT
+
+Канон формата: [BRIDGE_PROTOCOL.md](BRIDGE_PROTOCOL.md). Маркеры `@bridge` и `@endbridge` пишутся отдельными строками, без Markdown-ограждения.
+
+Управление Bridge — одна строка `bridge: …`, без `target:`:
+
+```
+@bridge
+bridge: list_agents
+@endbridge
+```
+
+Задание исполнителю — обязательный `target:` с точным alias:
+
+```
+@bridge
+target: BridgeCursor
+Исправь падающий тест в tests/test_parser.py и покажи diff.
+@endbridge
+```
+
+- `target` выбирает исполнителя по alias; неизвестный alias отклоняется.
+- `model:`, `mode:`, `session:` — опциональные заголовки задания, не команды `bridge:`.
+- Строка `bridge: list_agents` без маркеров не исполняется.
+
+---
+
 ## Bridge — работа с существующим проектом
 
 После проверки копии откройте завершённую задачу → **«Применить к основному проекту»**.

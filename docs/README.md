@@ -14,3 +14,5 @@
 | `../cli_dispatcher/README.md` | Запуск GUI и legacy Queue/Safe-task |
 
 Статус слоёв **не** дублировать здесь — только в MAP.
+
+Формат команд ChatGPT: [BRIDGE_PROTOCOL.md](../BRIDGE_PROTOCOL.md).
