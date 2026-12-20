@@ -359,6 +359,10 @@ class AgentRegistry:
         with self._lock:
             return [agent.public() for agent in sorted(self.agents.values(), key=lambda a: a.alias)]
 
+    def snapshot_bindings(self):
+        with self._lock:
+            return self.default_alias, sorted(self.agents.values(), key=lambda agent: agent.alias)
+
     def set_default(self, alias: str):
         with self._lock:
             if alias and alias not in self.agents:
@@ -565,7 +569,11 @@ class AgentContextStore:
                 data['state_files'] = ([path] + data['state_files'])[:40]
             write_state(self._path(project_id), json.dumps(data, ensure_ascii=False, indent=2))
 
-    def handoff(self, project_id: str) -> str:
+    def handoff(self, project_id: str, *, project_snapshot=None):
+        if project_snapshot is not None:
+            from cli_dispatcher.context_lifecycle import build_handoff
+
+            return build_handoff(**project_snapshot)
         data = self._load(project_id)
         tasks = ', '.join(item['task_id'] for item in data.get('tasks', [])[:5]) or 'нет'
         results = ', '.join(f"{item['task_id']}:{item['status']}" for item in data.get('results', [])[:5]) or 'нет'

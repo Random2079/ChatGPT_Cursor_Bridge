@@ -1,0 +1,36 @@
+.project-context { margin-block: 0.75rem; min-width: 0; }
+.project-context pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
+.project-context li, .project-context p { overflow-wrap: anywhere; }
+.project-context ul { max-height: 12rem; overflow: auto; }
+.context-page { color-scheme: dark; display: grid; gap: 1rem; margin: 0 auto; max-width: 62rem; padding: 1rem; border-radius: 1rem; background: #2e2e2e; color: #eee; }
+.context-page section { width: 100%; margin: 0; min-width: 0; }
+.context-page p, .context-page h1, .context-page h2, .context-page h3 { margin: 0; }
+.context-page p, .context-page small, .context-last span, .context-row-meta { color: #cdcdcd; }
+.context-page h1 { font-size: 1.5rem; }
+.context-page h2 { font-size: 1.1rem; }
+.context-page h3 { font-size: 1.35rem; }
+.context-heading, .context-identity, .context-last { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
+.context-current, .context-page section[aria-label="Контекст проекта"] { display: grid; gap: .85rem; background: transparent; padding: 1rem; border: 1px solid #575757; border-radius: .9rem; }
+.context-identity > div { min-width: 0; overflow-wrap: anywhere; }
+.context-bound { background: #204130; color: #8de6ab; padding: .2rem .55rem; border-radius: 1rem; font-size: .85rem; white-space: nowrap; }
+.context-compactions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap: .9rem; align-items: center; border-top: 1px solid #484848; padding-top: 1rem; }
+.context-count { font-size: 1.65rem; font-variant-numeric: tabular-nums; }
+.context-segments { display: grid; grid-template-columns: repeat(3,1fr); gap: .35rem; margin-bottom: .35rem; }
+.context-segments i { height: .6rem; border-radius: 1rem; background: #1d1d1d; }
+.context-segments i[data-filled="true"] { background: #39ae65; }
+.context-page button { color: inherit; background: #303030; border: 1px solid #5b5b5b; border-radius: .65rem; }
+.context-page button:not(:disabled):hover { background: #3c3c3c; }
+.context-page :focus-visible { outline: 2px solid #8de6ab; outline-offset: 3px; }
+.context-page .context-prepare { width: 100%; border-radius: 1.25rem; }
+.context-page button:disabled { opacity: .58; }
+.context-page .context-warning { color: #ffda8e; }
+.context-page .context-others { background: transparent; border: 0; padding: 0; }
+.context-page .context-others ul { max-height: none; overflow: visible; display: grid; gap: .55rem; padding: 0; margin: .65rem 0; list-style: none; }
+.context-others li button { width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .65rem .8rem; }
+.context-others li button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.context-others small { display: block; }
+.context-row-meta { white-space: nowrap; font-size: .85rem; }
+.context-page .context-details { font-size: .88rem; }
+.context-page .context-details code { overflow-wrap: anywhere; }
+.context-transfer { display: grid; gap: .75rem; }
+.context-page textarea, .context-page pre { box-sizing: border-box; width: 100%; background: #242424; color: inherit; border: 1px solid #555; }

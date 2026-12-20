@@ -9,8 +9,9 @@ import {
  ActivitySnapshot,buildCopyReport,buildHomeLanes,countDispatcherLoad,formatElapsedMs,partitionTaskAgents,
 } from './taskActivityView';
 import {TaskActivityTimeline} from './TaskActivityTimeline';
+import {ProjectContext} from './ProjectContext';
 
-type Page='home'|'tasks'|'history'|'agents'|'logs'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
+type Page='home'|'tasks'|'history'|'agents'|'logs'|'context'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
 
 type CodexLimitWindow={
  period:'primary'|'secondary';
@@ -700,6 +701,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   :page==='history'?'История'
   :page==='agents'?'Агенты'
   :page==='logs'?'Логи'
+  :page==='context'?'Контекст'
   :page==='settings'?'Настройки'
   :page==='settings-connections'?'Подключения'
   :page==='settings-automation'?'Автоматизация'
@@ -723,8 +725,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
       <span className="mini-crumb">Пульт</span>
      </div>}
    {page==='home'
-    ?<button type="button" className="mini-icon" aria-label="Настройки" disabled={pending}
-      onPointerDown={stopProp} onClick={e=>{stopProp(e);setPage('settings');}}>⚙</button>
+    ?<>
+      <button type="button" className="mini-icon mini-context-link" onPointerDown={stopProp}
+       onClick={()=>setPage('context')}>Контекст</button>
+      <button type="button" className="mini-icon" aria-label="Настройки" disabled={pending}
+       onPointerDown={stopProp} onClick={e=>{stopProp(e);setPage('settings');}}>⚙</button>
+     </>
     :<strong className="mini-page-heading">{innerTitle}</strong>}
    {page==='history'&&<button type="button" className="mini-icon" aria-label="Обновить историю" disabled={pending}
     onPointerDown={stopProp} onClick={e=>{stopProp(e);void openHistory(history?.alias||'');}}>↻</button>}
@@ -738,6 +744,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <PendingAction action={pendingAction}/>
   </div>}
 
+  {page==='context'&&<div className="mini-page mini-context-page" onPointerDown={stopProp}>
+   <ProjectContext compact call={call}/>
+  </div>}
   {page==='home'&&<><div className="mini-page mini-page-home" onPointerDown={stopProp}>
    <section className={'mini-activity'+(active?' is-run':'')} aria-label="Текущая работа">
     {homeLanes.length>0

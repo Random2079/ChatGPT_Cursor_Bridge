@@ -35,6 +35,36 @@ const state=()=>({state:'watching',transfer_source:'extension',extension:{instal
  cursor_transport:'cdp',automatic_send:{mode:'disarmed',detail:'Автоотправка выключена'},
  multi_agents:{agents:[]},mini_size:[450,560]});
 
+test('mini header opens context without a selected project and restores the inspected session on remount',async()=>{
+ let selection:string|null=null;
+ const session=(alias:string,provider:string)=>({alias,provider,session_id:alias,active:true,
+  project_id:'p',project_name:'Bridge',observation:null,compactions:null});
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='set_context_view_selection')selection=args[1];
+  if(method==='get_context_sessions')return {
+   selected_session:selection,preferred_alias:'Dev',sessions:[session('Codex','codex'),session('Dev','cursor_acp')],
+   quotas:{codex:null,cursor:null}};
+  return method==='get_transfer_window_state'?state():{items:[]};
+ });
+ const open=()=>{
+  const header=screen.getByRole('banner');
+  expect(within(header).getByRole('button',{name:'Настройки'})).toBeTruthy();
+  fireEvent.click(within(header).getByRole('button',{name:'Контекст'}));
+ };
+ const view=render(<TransferMini call={call}/>);
+ open();
+ expect(await screen.findByRole('heading',{name:'CursorCLI · Dev'})).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/Codex/}));
+ expect(await screen.findByRole('heading',{name:'Codex'})).toBeTruthy();
+ fireEvent.click(within(screen.getByRole('banner')).getByRole('button',{name:'Назад'}));
+ expect(within(screen.getByRole('banner')).getByRole('button',{name:'Контекст'})).toBeTruthy();
+ view.unmount();
+ render(<TransferMini call={call}/>);
+ open();
+ expect(await screen.findByRole('heading',{name:'Codex'})).toBeTruthy();
+ expect(call).not.toHaveBeenCalledWith('multi_agent_handoff',expect.anything());
+});
+
 test('home shows queued return and technical history uses the final return reason',async()=>{
  const rows={items:[{task_id:'reply',status:'answered',detail:'gpt_return_queued',
   gpt_return_status:'not_attempted',gpt_return_detail:'insert_trusted_edit_changed',title:'CLI answer'}]};

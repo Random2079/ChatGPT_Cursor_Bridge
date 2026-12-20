@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from cli_dispatcher.activity_protocol import codex_item_activity
+from cli_dispatcher.context_lifecycle import codex_usage
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,7 @@ class CliEvent:
     provider: str = ""
     elapsed_s: float | None = None
     activity: dict | None = field(default=None, repr=False, compare=False)
+    context_usage: dict | None = field(default=None, repr=False, compare=False)
 
     def line(self) -> str:
         ts = datetime.now().astimezone().strftime("%H:%M:%S")
@@ -43,7 +45,7 @@ def normalize_codex_event(ev: dict[str, Any], *, provider: str = "Codex") -> Cli
     event = _codex_log_event(ev, provider)
     if event is None:
         return None
-    return replace(event, activity=activity)
+    return replace(event, activity=activity, context_usage=codex_usage(ev))
 
 
 def _codex_log_event(ev: dict[str, Any], provider: str) -> CliEvent | None:

@@ -9,6 +9,7 @@ import time
 import uuid
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
 from cli_dispatcher.desktop_events import DesktopEvents
@@ -24,6 +25,7 @@ from cli_dispatcher.result_launch import ResultApps
 from cli_dispatcher.task_authorization import TaskAuthorization, scoped_readiness, infrastructure_ready
 from cli_dispatcher.task_plan import host_plan_verdict, scope_key, validate_plan
 from cli_dispatcher.connection_metrics import connection_trace, measured_lock, stage, public_trace
+from cli_dispatcher.context_lifecycle import UsageObservations, acp_usage
 
 
 def _agent_log(hypothesis_id, location, message, data):
@@ -129,6 +131,7 @@ class DesktopService:
                  readiness_probe=None, readiness_guard=None, default_goal: str | None = None,
                  supports_task_permissions=False, analysis_offline_provider=None, analysis_probe=None):
         self.data_dir = data_dir
+        self._context_usage = UsageObservations()
         self.analysis = None
         self.auto_transfer_live = None
         self.acp_live = None
@@ -1611,6 +1614,7 @@ class DesktopService:
         wanted_model = model or preferred_model
         actual_model = ''
         outcome = {}
+        context_usage = None
 
         def report(status, **fields):
             outcome.update(status=status, **fields)
@@ -1633,6 +1637,11 @@ class DesktopService:
                 return True
 
             def on_activity(update):
+                nonlocal context_usage
+                if update.get('sessionUpdate') == 'usage_update':
+                    if (values := acp_usage(update)) is not None:
+                        context_usage = (update['sessionId'], time.time(), values)
+                    return
                 try:
                     self._multi_agent().activity.record_acp(
                         task.task_id, task.alias, update, provider='CursorACP')
@@ -1691,6 +1700,7 @@ class DesktopService:
                 except Exception:
                     pass
                 return report('uncertain', detail=gap)
+            self._record_context_usage(task, 'cursor_acp', client.session_id, context_usage)
             return report('sent', text=result['text'])
         except host_send_gate.HostSendDenied:
             return report('stopped' if should_stop() else 'disarmed')
@@ -1773,6 +1783,7 @@ class DesktopService:
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
         checkpoints = {}
+        context_usage = None
         if task.gpt_binding and task.manual_permit is None:
             from cli_dispatcher.inbox_recovery import record_pending_execution
 
@@ -1789,13 +1800,19 @@ class DesktopService:
 
             checkpoints.update(checkpoint=checkpoint, save_partial=save_partial)
         def on_event(ev):
+            nonlocal context_usage
+            if context_usage is None and (values := getattr(ev, 'context_usage', None)):
+                context_usage = (None, time.time(), values)
             try:
                 hub.activity.record_cli(task.task_id, task.alias, ev)
             except Exception:
                 pass
 
         try:
-            return executor.run(task, should_stop=should_stop, on_event=on_event, **checkpoints)
+            result = executor.run(task, should_stop=should_stop, on_event=on_event, **checkpoints)
+            if result.get('status') == 'sent':
+                self._record_context_usage(task, 'codex', result.get('session_id'), context_usage)
+            return result
         finally:
             self.refresh_codex_rate_limits()
             self.refresh_cursor_rate_limits()
@@ -2943,8 +2960,184 @@ class DesktopService:
         view['max_parallel'] = parallel
         return view
 
+    def _context_bindings(self, hub):
+        from cli_dispatcher.codex_executor import CodexAutomaticExecutor
+        from cli_dispatcher.multi_agent import AgentRegistry
+
+        root = self.data_dir / 'multi_agent'
+        # A context page may open before the dispatcher starts. These readers
+        # load only the existing bindings and do not start recovery or workers.
+        registry = hub.registry if hub is not None else AgentRegistry(root / 'agents.json')
+        preferred_alias, registered = registry.snapshot_bindings()
+        executor = getattr(self, '_codex_auto_executor', None)
+        if executor is None:
+            executor = CodexAutomaticExecutor(root / 'codex_sessions.json')
+        codex_views = {}
+        for agent in registered:
+            if agent.executor == 'codex':
+                try:
+                    codex_views[agent.alias] = executor.session_view(agent.alias, agent.repo)
+                except (OSError, ValueError, TypeError):
+                    continue
+        return registered, preferred_alias, codex_views
+
+    def _context_session_rows(self, registered, codex_views, project_id=None, project=None):
+        rows = []
+        projects = getattr(self, 'projects', {})
+        for agent in registered:
+            provider = {'codex': 'codex', 'cursor_cli': 'cursor_acp'}.get(agent.executor)
+            if provider is None:
+                continue
+            same_project = project is not None and self._same_project(agent.repo, project)
+            source_project = project_id if same_project else next(
+                (key for key, path in projects.items() if self._same_project(agent.repo, path)), None)
+            if not same_project and source_project is not None:
+                try:
+                    self._project(source_project)
+                except ValueError:
+                    source_project = None
+            if provider == 'codex':
+                view = codex_views.get(agent.alias, {})
+                active, known = view.get('active'), view.get('known', ())
+            else:
+                active = agent.acp_session_id
+                known = (active,) if active else ()
+            for session in known:
+                rows.append(dict(
+                    alias=agent.alias, provider=provider, session_id=session, active=session == active,
+                    project_id=source_project, project_name=Path(agent.repo).name,
+                    observation=self._context_usage.get(self._context_key(agent, provider, session)),
+                    compactions=None,  # Active transports expose no confirmed compaction count.
+                ))
+        return rows
+
+    def _context_account_quotas(self):
+        from cli_dispatcher.context_lifecycle import account_quota
+
+        return {provider: account_quota(cache) for provider, cache in (
+            ('codex', self.codex_rate_limits), ('cursor', self.cursor_rate_limits))}
+
+    def _context_view_preferences(self):
+        try:
+            data = json.loads((self.data_dir / 'context_view.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def set_context_view_selection(self, project_id, selection):
+        from cli_dispatcher.atomic_state import write_state
+
+        if project_id:
+            self._project(project_id)
+        if not isinstance(selection, str) or not selection or len(selection) > 1024:
+            raise ValueError('Некорректный выбор карточки сессии')
+        # This is presentation state only. The UI matches it against confirmed
+        # rows on read, so a deleted binding cannot become a selected session.
+        with self.lock:
+            preferences = self._context_view_preferences()
+            preferences[project_id or ''] = selection
+            write_state(self.data_dir / 'context_view.json', json.dumps(preferences))
+        return {}
+
+    def get_context_sessions(self):
+        registered, preferred_alias, codex_views = self._context_bindings(getattr(self, '_multi_agent_hub', None))
+        return dict(sessions=self._context_session_rows(registered, codex_views),
+                    preferred_alias=preferred_alias, quotas=self._context_account_quotas(),
+                    selected_session=self._context_view_preferences().get(''))
+
     def multi_agent_handoff(self, project_id):
-        return dict(project_id=project_id, handoff=self._multi_agent().contexts.handoff(project_id))
+        from cli_dispatcher.context_lifecycle import (
+            build_handoff, read_inbox_states, read_result_rows, read_return_states,
+        )
+        from cli_dispatcher.extension_gpt_bind import read_config
+
+        project = self._project(project_id)
+        logical_id = self._logical_id(project_id, project)
+        hub = getattr(self, '_multi_agent_hub', None)
+        project_rows = []
+        for row in self.store.list():
+            if not row.archived and self._same_project(row.project, project):
+                try:
+                    updated = datetime.fromisoformat(row.updated_at).timestamp()
+                except (TypeError, ValueError, OverflowError):
+                    updated = None
+                project_rows.append(dict(id=row.id, state=row.state, updated_at=updated))
+        registered, preferred_alias, codex_views = self._context_bindings(hub)
+        agents = [agent for agent in registered if self._same_project(agent.repo, project)]
+        lanes = []
+        if hub is not None:
+            with hub._lock:
+                lanes = list(hub._lanes.values())
+        def lane_snapshot():
+            states = {}
+            for lane in lanes:
+                with lane.lock:
+                    tasks, current = list(lane.queue), lane.current
+                states.update((task.task_id, 'queued') for task in tasks
+                              if self._same_project(task.repo, project))
+                if current is not None and self._same_project(current.repo, project):
+                    states[current.task_id] = 'running'
+            return states
+
+        lane_states = lane_snapshot()
+        owners = set()
+        ambiguous = set()
+        sessions = {}
+        for agent in agents:
+            owner = (agent.project_id, agent.alias, agent.chat_id)
+            if agent.chat_id or agent.project_id == logical_id:
+                owners.add(owner)
+            else:
+                # Local aliases can be reused across workspaces. A stored Codex
+                # result needs proof from the existing per-workspace session store.
+                ambiguous.add(owner)
+            view = codex_views.get(agent.alias)
+            if agent.executor == 'codex' and view is not None:
+                sessions[agent.alias] = view['active']
+                owners.update((*owner, session) for session in view['known'])
+        known = set(lane_states) | {row['id'] for row in project_rows}
+        result_root = hub.results.root if hub is not None else self.data_dir / 'multi_agent' / 'results'
+        results, result_ok = read_result_rows(
+            result_root, owners, known, {agent.project_id for agent in agents} | {logical_id}, ambiguous)
+        known.update(row['task_id'] for row in results)
+        returns, return_ok = read_return_states(self.data_dir / 'gpt_return' / 'queue.json', owners, known)
+        known.update(returns)
+        inbox_path = read_config(self._extension_config()).get('inbox')
+        inbox, inbox_ok = read_inbox_states(Path(inbox_path) if isinstance(inbox_path, str) and inbox_path else None,
+                                            known, owners)
+        changed_lanes = lane_snapshot() != lane_states
+        inputs = dict(project_rows=project_rows, lane=lane_states, result_rows=results, inbox=inbox,
+                      returns=returns, incomplete=(changed_lanes or hub is None
+                                                  or not (result_ok and return_ok and inbox_ok)),
+                      accepted_id=self.catalog.accepted_for(self._origin(project)).get('task_id'))
+        summary = (hub.contexts.handoff(logical_id, project_snapshot=inputs) if hub is not None
+                   else build_handoff(**inputs))
+        observations = []
+        for agent in agents:
+            provider = {'codex': 'codex', 'cursor_cli': 'cursor_acp'}.get(agent.executor)
+            if provider is None:
+                continue
+            session = sessions.get(agent.alias) if provider == 'codex' else agent.acp_session_id
+            sample = self._context_usage.get(self._context_key(agent, provider, session))
+            observations.append(dict(alias=agent.alias, provider=provider, observation=sample))
+        return dict(project_id=project_id, **summary, observations=observations,
+                    sessions=self._context_session_rows(registered, codex_views, project_id, project),
+                    preferred_alias=preferred_alias, quotas=self._context_account_quotas(),
+                    selected_session=self._context_view_preferences().get(project_id))
+
+    @staticmethod
+    def _context_key(agent, provider, session):
+        return (agent.project_id, provider, agent.alias, str(agent.repo).casefold(), agent.chat_id, session)
+
+    def _record_context_usage(self, task, provider, session, observation):
+        # Observability must not affect a completed task, its return or STOP.
+        try:
+            if observation and observation[0] not in (None, session):
+                return
+            at, values = observation[1:] if observation else (time.time(), None)
+            self._context_usage.record(self._context_key(task, provider, session), task.task_id, at, values)
+        except Exception:
+            pass
 
     def set_codex_budget(self, alias, seconds):
         self._multi_agent().set_codex_budget(alias, seconds)
@@ -4550,6 +4743,12 @@ class DesktopApi:
 
     def multi_agent_handoff(self, project_id):
         return self._call('multi_agent_handoff', project_id)
+
+    def get_context_sessions(self):
+        return self._call('get_context_sessions')
+
+    def set_context_view_selection(self, project_id, selection):
+        return self._call('set_context_view_selection', project_id, selection)
 
     def set_codex_budget(self, alias, seconds):
         return self._call('set_codex_budget', alias, seconds)

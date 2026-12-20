@@ -1,3 +1,4 @@
+@import "./project-context.css";
 /* Graphite: dark minimal shell for the main Bridge window.
    Mini overlay styles live only in mini-astra.css (loaded by mini.html). */
 .transfer-error{overflow-wrap:anywhere;border-left:3px solid var(--bad);padding:6px 8px;margin:0;background:var(--surface);font-size:12.5px}
@@ -243,4 +244,3 @@ dialog.drawer .history{animation:fadein .3s var(--ease) both}
  dialog.drawer[open]{width:100vw}
 }
 .report-action{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.report-action [role=status]{font-size:.85rem}dialog .status-board p{font-size:1rem}dialog .status-board [role=status]{font-size:1.12rem}
-

@@ -5,6 +5,7 @@ import {AnalysisPanel} from './AnalysisPanel';
 import {CompactPanel} from './CompactPanel';
 import {AutoTransferLivePanel} from './AutoTransferLivePanel';
 import {copyToClipboard,rpc} from './bridgeRpc';
+import {ProjectContext} from './ProjectContext';
 export {copyToClipboard,rpc} from './bridgeRpc';
 const labels:Record<string,string>={draft:'Черновик',complete:'Работа завершена',needs_user:'Нужно решение',stopped:'Остановлено',running:'Выполняется',failed:'Ошибка',done:'Готово',pending:'Не выполнялось',active:'Выполняется',blocked:'Требует внимания'};
 const phases:Record<string,string>={awaiting_plan:'План ждёт вашего одобрения',coordinator:'Ожидание GPT',review:'GPT проверяет результат',executor:'Cursor выполняет задание',host_tests:'Проверка результата на компьютере',complete:'Работа завершена',stopped:'Остановлено',needs_user:'Нужно решение'};
@@ -163,6 +164,7 @@ export function App(){
  const [snap,setSnap]=useState<any>(null),[goal,setGoal]=useState('');
  const [events,setEvents]=useState<any[]>([]),[error,setError]=useState(''),[loadedTask,setTask]=useState<any>(null),[view,setView]=useState<string|null>(null);
  const [draftMode,setDraftMode]=useState(false);
+ const [contextOpen,setContextOpen]=useState(false);
  const [compact,setCompact]=useState(()=>{try{return localStorage.getItem('bridge.compact')==='on';}catch{return false;}});
  function changeCompact(value:boolean){setCompact(value);try{localStorage.setItem('bridge.compact',value?'on':'off');}catch{}
   if(value){setView(null);setTask(null);setHistory(false);setMenu(false);}}
@@ -287,6 +289,9 @@ export function App(){
  }
  if(!snap)return <main><h1>Bridge</h1><p>Запускаю Bridge…</p>{error&&<p role="alert">{error}</p>}</main>;
  const selected=snap.projects.find((p:any)=>p.id===snap.selected);
+ const contextProjectId=selected&&!selected.archived?selected.id:undefined;
+ const projectContext=snap.backend_ok!==false&&
+  <ProjectContext key={'project-context-'+(contextProjectId??'all')} projectId={contextProjectId}/>;
  const task=loadedTask&&(view||(loadedTask.project_id||loadedTask.project)===(selected?.project_id||selected?.path))?loadedTask:null;
  const projectTasks=snap.tasks.filter((t:any)=>(t.project_id||t.project)===(selected?.project_id||selected?.path));
  const activeProjects=snap.projects.filter((p:any)=>!p.archived&&(!snap.user_projects_only||!p.demo));
@@ -318,7 +323,7 @@ export function App(){
  <div className="actions"><button className="primary" disabled={pending||!canProceed} onClick={()=>{confirmId.current ||= crypto.randomUUID();if(scopedFlow){void act('request_plan',preview.preview_id,confirmId.current,true);}else{void act('confirm_start',preview.preview_id,confirmId.current);}}}>{scopedFlow?'Разрешить и запустить':canLaunch?'Подтвердить и запустить':!snap.live_send_armed?'Нет разрешения на отправку':'Устраните причины блокировки'}</button><button disabled={pending} onClick={()=>void act('stop_task',snap.operation_id)}>Отмена</button></div></section>}
  {snap.execution_plan&&<section className="consent" aria-label="План GPT"><h2>План GPT</h2><p><b>Проект:</b> {snap.execution_plan.project}</p><p>{snap.execution_plan.summary}</p>{snap.execution_plan.purpose&&<p><b>Зачем:</b> {snap.execution_plan.purpose}</p>}{snap.execution_plan.expected_result&&<p><b>Ожидаемый результат:</b> {snap.execution_plan.expected_result}</p>}{snap.execution_plan.risks?.length>0&&<div><b>Возможные сложности:</b><ul>{snap.execution_plan.risks.map((r:string,i:number)=><li key={i}>{r}</li>)}</ul></div>}<ol>{snap.execution_plan.steps.map((s:string,i:number)=><li key={i}>{s}</li>)}</ol><p><b>Изменяемые файлы:</b> {snap.execution_plan.files.join(', ')}</p><p><b>Проверка:</b> <code>{snap.execution_plan.test_cmd}</code></p><details><summary>Техническое задание</summary><pre>{snap.execution_plan.instruction||'Подробная инструкция отсутствует в сохранённом плане.'}</pre></details>{snap.execution_plan.owner_reason&&<p role="alert">{snap.execution_plan.owner_reason}</p>}<p>Этот план выходит за текущее разрешение. Одно решение ниже относится только к нему. Остановить отзывает разрешение целиком.</p><div className="actions"><button className="primary" disabled={pending||snap.stopping} onClick={()=>void act('approve_plan',snap.execution_plan.id,snap.operation_id,true)}>Одобрить план и запустить</button><button disabled={pending||snap.stopping} onClick={()=>void act('stop_task',snap.operation_id)}>Отклонить и остановить</button></div></section>}
 </>;
- return <><header><span className="logo" aria-hidden="true"><i/><i/></span><strong>{real?'Bridge · основной':'Bridge'}</strong><button className="view-toggle" aria-pressed={compact} onClick={()=>changeCompact(!compact)}>{compact?'Полный вид':'Компактно'}</button><span className="fixture">{modeBadge(snap)}</span><TransferReportButton/><button disabled={analysisOpen} onClick={openAutoTransfer}>Автопередача</button>{!compact&&<button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button>}</header>
+ return <><header><span className="logo" aria-hidden="true"><i/><i/></span><strong>{real?'Bridge · основной':'Bridge'}</strong><button className="view-toggle" aria-pressed={compact} onClick={()=>changeCompact(!compact)}>{compact?'Полный вид':'Компактно'}</button><span className="fixture">{modeBadge(snap)}</span><TransferReportButton/><button disabled={analysisOpen} onClick={openAutoTransfer}>Автопередача</button><button type="button" disabled={!projectContext&&!contextOpen} aria-pressed={contextOpen} onClick={()=>setContextOpen(open=>!open)}>{contextOpen?'К проекту':'Контекст'}</button>{!compact&&<button className="mobile" onClick={()=>setMenu(!menu)}>Проекты</button>}</header>
  <div className={compact?'layout compact-layout':'layout'}>{!compact&&<aside className={menu?'open':''}><h2>Мои проекты</h2>
  {snap.analysis_available&&<button onClick={()=>setAnalysisOpen(true)}>Анализ GPT</button>}
  {snap.can_add_projects&&<section className="add-project" aria-label="Добавить проект">{addButton('add-main')}
@@ -336,7 +341,7 @@ export function App(){
  {archivedProjects.length>0&&<details><summary>Архив проектов ({archivedProjects.length})</summary>{archivedProjects.map((p:any)=><div key={p.id}><p>{p.name}</p><button disabled={snap.busy||pending} onClick={()=>void act('archive_project',p.id,false)}>Восстановить проект</button></div>)}</details>}
  {demoProjects.length>0&&<details className="demo-projects"><summary>Демонстрационные тесты</summary><p className="muted">Только история. Обычные задачи здесь не запускаются.</p>{demoProjects.map((p:any)=><div key={p.id}><small>{p.name}</small>{snap.tasks.filter((t:any)=>t.project===p.path).map((t:any)=><button className="history" key={t.id} onClick={()=>setView(t.id)}>{t.title||t.goal}</button>)}</div>)}</details>}
  </aside>}
- <main>{compact?<CompactPanel snap={snap} task={task} selected={selected} projects={activeProjects} goal={goal} pending={pending}
+ <main>{contextOpen?(projectContext||<p>Для контекста выберите доступный проект.</p>):compact?<CompactPanel snap={snap} task={task} selected={selected} projects={activeProjects} goal={goal} pending={pending}
  prepareBlocked={taskBlocked} gpt={gptLabel(snap)} cursor={cursorLabel(snap)}
  activePhase={[...events].reverse().find(e=>e.operation_id===snap.operation_id&&e.kind==='phase')?.summary}
  onProject={id=>{const p=activeProjects.find((p:any)=>p.id===id);if(p)void switchProject(p);}}

@@ -623,6 +623,11 @@ class AcpCursorClient:
                 self._flush_activity_message(force=True)
                 self._emit_activity(update)
                 return
+            if kind == "usage_update" and live_activity:
+                # Passive telemetry from this prompt, never from session/load replay.
+                self._emit_activity(dict(sessionUpdate=kind, sessionId=session_id,
+                                         used=update.get('used'), size=update.get('size')))
+                return
             if kind == "agent_message_chunk":
                 text = (update.get("content") or {}).get("text") or ""
                 if text:
