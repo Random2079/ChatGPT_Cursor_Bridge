@@ -10,18 +10,18 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `64e711179bf80573b5055dd2a53533589f41cd85` |
-| HEAD origin | `34028fd` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 27 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push не выполнять. Не начинать MULTICHAT.04.3. Production не перезапускать. Не начинать M5 |
-| Blockers | Push в этом этапе запрещён. Локальные коммиты не опубликованы. Живой Bridge поколение не публикует. Диспетчер и автовозврат ещё одноканальные |
+| HEAD local | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
+| HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 0 на старте этапа |
+| WIP | правки MULTICHAT.04.3 до коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Next | После коммита сверить SHA. Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
+| Blockers | Push запрещён. Автовозврат ещё одноканальный. Production флага isolated не получает |
 
-## Текущая работа — GIT.05-FINAL: локальная фиксация оставшегося WIP
+## Текущая работа — MULTICHAT.04.3: диспетчеризация заданий двух каналов
 
-Локально зафиксированы перенос/`transfer_agent`, Codex completion, TransferMini, расширение/входящие команды, MULTICHAT до 04.2 и оставшаяся документация. Production не переключался. Полная регрессия не повторялась. Push нет.
+В режиме `gpt_channel_registry: "isolated"` inbox обоих каналов поступает в общий планировщик. Происхождение сохраняется в очереди, исполнении и результате. Автовозврат не менялся. Проверено: `tests/test_gpt_channel_dispatch.py` 10 passed; смежная регрессия 171 passed. Техника: [docs/parts/28-multichat-04.3.md](docs/parts/28-multichat-04.3.md).
 
-Не начинать MULTICHAT.04.3, M5 и живые отправки без нового разрешения владельца.
+Следующий этап, M5 и живые отправки не начинать без нового разрешения владельца.
 
 ## Ранее — MULTICHAT.04.2: независимый приём команд двух каналов
 

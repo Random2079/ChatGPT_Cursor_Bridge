@@ -1406,6 +1406,46 @@ class DesktopService:
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.events.append('', 'inbox_recovery', type(exc).__name__)
 
+    def _isolated_binding_current(self, pin, binding_id, binding_epoch):
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+
+        if not pin or not binding_id or type(binding_epoch) is not int:
+            return False
+        root = Path(self._extension_config()).resolve().parent
+        try:
+            channel = GptChannelRegistry(root / 'gpt-channels.json', generation_root=root).get(binding_id)
+        except (ChannelRegistryError, OSError, ValueError, TypeError):
+            return False
+        document = channel.get('document') or {}
+        return (channel.get('pin') == pin and channel.get('binding_epoch') == binding_epoch
+                and bool(document.get('document_id')))
+
+    def _isolated_task_origin_current(self, task):
+        return self._isolated_binding_current(
+            self._isolated_pin_for_binding(task.gpt_binding), task.gpt_binding, task.binding_epoch)
+
+    def _isolated_pin_for_binding(self, binding_id):
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+
+        root = Path(self._extension_config()).resolve().parent
+        try:
+            return GptChannelRegistry(root / 'gpt-channels.json', generation_root=root).get(binding_id).get('pin')
+        except (ChannelRegistryError, OSError, ValueError, TypeError):
+            return ''
+
+    def _isolated_event_origin_current(self, store, event_id, root):
+        from experiments.chrome_handoff.bridge_gate import _isolated_capture_current
+
+        with store.connect() as db:
+            row = db.execute('SELECT pin, envelope FROM events WHERE id=?', (event_id,)).fetchone()
+        if not row:
+            return False
+        try:
+            event = json.loads(row['envelope'] or '{}')
+        except (TypeError, ValueError):
+            return False
+        return _isolated_capture_current(root, event, row['pin'])
+
     def _extension_inbox_store(self):
         from cli_dispatcher.extension_gpt_bind import read_config
         from experiments.chrome_handoff.native_store import NativeStore
@@ -1465,7 +1505,11 @@ class DesktopService:
                     return dict(status='refused', detail=reason)
             if task.gpt_binding:
                 from cli_dispatcher.extension_gpt_bind import read_config
-                if read_config(self._extension_config()).get('binding_id') != task.gpt_binding:
+                config = read_config(self._extension_config())
+                if config.get('gpt_channel_registry') == 'isolated':
+                    if not self._isolated_task_origin_current(task):
+                        return dict(status='refused', detail='gpt_binding_changed')
+                elif config.get('binding_id') != task.gpt_binding:
                     return dict(status='refused', detail='gpt_binding_changed')
             executor = getattr(task, 'executor', 'cursor')
             if executor == 'cursor_cli':
@@ -2108,10 +2152,16 @@ class DesktopService:
         from bridge.send_journal import SendJournal
         from experiments.chrome_handoff.bridge_gate import dispatch_once
         from experiments.chrome_handoff.native_store import NativeStore
+        isolated = config.get('gpt_channel_registry') == 'isolated'
+        isolated_root = Path(config_path).resolve().parent if isolated else None
         store = NativeStore(inbox, pin)
         with store.connect() as db:
-            ids = [row['id'] for row in db.execute(
-                "SELECT id FROM events WHERE pin=? AND state='captured' ORDER BY id", (pin,))]
+            if isolated:
+                ids = [row['id'] for row in db.execute(
+                    "SELECT id FROM events WHERE state='captured' ORDER BY id")]
+            else:
+                ids = [row['id'] for row in db.execute(
+                    "SELECT id FROM events WHERE pin=? AND state='captured' ORDER BY id", (pin,))]
         cursor = self._automatic()
         journal = SendJournal(self._send_journal_path())
         ledger = self.data_dir / 'delivery_seen.json'
@@ -2120,18 +2170,32 @@ class DesktopService:
         for event_id in ids:
             if self.closed or status().get('mode') not in ('once', 'on'):
                 break
+            origin_pin, origin_binding, origin_epoch = pin, config.get('binding_id', ''), config.get('binding_epoch')
+            if isolated:
+                with store.connect() as db:
+                    row = db.execute('SELECT pin, envelope FROM events WHERE id=?', (event_id,)).fetchone()
+                if not row:
+                    continue
+                event = json.loads(row['envelope'] or '{}')
+                origin_pin = row['pin']
+                origin_binding = event.get('binding_id') or ''
+                origin_epoch = event.get('binding_epoch')
             def on_cursor_sent(task):
                 self._note_gpt_return_expects([dict(result='sent', task=task)])
 
             result = dispatch_once(
                 store, event_id, cursor, journal=journal, ledger=ledger,
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
-                on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''),
-                binding_current=lambda: read_config(config_path) == config,
-                channel=channel,
-                on_agent_control=lambda command, response_id, revision: self._run_gpt_agent_command(
-                    command, response_id, revision, pin, config.get('binding_id', ''),
-                    binding_epoch=config.get('binding_epoch')))
+                on_cursor_sent=on_cursor_sent, gpt_binding=origin_binding,
+                binding_current=(lambda root=isolated_root, event_id=event_id, store=store:
+                                 self._isolated_event_origin_current(store, event_id, root))
+                if isolated else (lambda: read_config(config_path) == config),
+                channel=None if isolated else channel,
+                isolated_root=isolated_root,
+                on_agent_control=lambda command, response_id, revision, origin_pin=origin_pin,
+                origin_binding=origin_binding, origin_epoch=origin_epoch: self._run_gpt_agent_command(
+                    command, response_id, revision, origin_pin, origin_binding,
+                    binding_epoch=origin_epoch))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
         if not self.closed and status().get('mode') in ('once', 'on'):
             reports = hub.process_ready(wait=False)
@@ -2158,9 +2222,12 @@ class DesktopService:
             if self.closed or stopped() or hub.global_stop.is_set() or automatic_revision() != revision:
                 raise PermissionError('stopped')
             config = read_config(self._extension_config())
-            if not binding_id or (config.get('pin'), config.get('binding_id')) != (pin, binding_id):
+            if config.get('gpt_channel_registry') == 'isolated':
+                if not self._isolated_binding_current(pin, binding_id, binding_epoch):
+                    raise PermissionError('gpt_binding_changed')
+            elif not binding_id or (config.get('pin'), config.get('binding_id')) != (pin, binding_id):
                 raise PermissionError('gpt_binding_changed')
-            if self.production and self._native_epoch(config)['epoch'] != binding_epoch:
+            elif self.production and self._native_epoch(config)['epoch'] != binding_epoch:
                 raise PermissionError('gpt_binding_changed')
 
         try:

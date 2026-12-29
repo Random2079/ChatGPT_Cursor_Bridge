@@ -382,6 +382,40 @@ class GptChannelRegistry:
                 binding_id, pin=pin, document_id=document_id, lease=lease, epoch=epoch)
             return self._public(channel)
 
+    def verify_document_stamp(self, binding_id: str, *, pin: str, document_id: str,
+                              tab_id: int, lease_hash: str, epoch: int) -> dict:
+        """Authorize a stored capture from the lease hash. The secret is not required."""
+        pin = _normalize_pin(pin)
+        if type(tab_id) is not int:
+            raise ChannelRegistryError('tab_invalid')
+        if not isinstance(lease_hash, str) or not lease_hash:
+            raise ChannelRegistryError('lease_stale')
+        with self._locked():
+            self._sync()
+            channel = self._require(binding_id)
+            self._assert_epoch(epoch, channel)
+            if channel['state'] == 'disconnected':
+                raise ChannelRegistryError('channel_disconnected')
+            if channel['pin'] != pin:
+                raise ChannelRegistryError('pin_mismatch')
+            document = channel.get('document')
+            if not document:
+                raise ChannelRegistryError('owner_missing')
+            if document.get('document_id') != document_id:
+                raise ChannelRegistryError('document_mismatch')
+            if document.get('tab_id') != tab_id:
+                raise ChannelRegistryError('tab_mismatch')
+            if _lease_expired(document):
+                self._drop_owner(channel, 'lease_expired')
+                self._save()
+                raise ChannelRegistryError('lease_expired')
+            self._assert_generation(document)
+            expected = document.get('lease_sha256')
+            if (not isinstance(expected, str)
+                    or not hmac.compare_digest(expected, lease_hash)):
+                raise ChannelRegistryError('lease_stale')
+            return self._public(channel)
+
     def renew_owner(self, binding_id: str, *, pin: str, document_id: str,
                     lease: str, epoch: int, ttl_s: float = _DEFAULT_LEASE_TTL_S) -> dict:
         if type(ttl_s) not in (int, float) or float(ttl_s) <= 0:

@@ -9,6 +9,7 @@ import json
 import os
 import time
 from dataclasses import replace
+from pathlib import Path
 
 from cli_dispatcher.auto_transfer import parse_addressed_command
 from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
@@ -18,9 +19,24 @@ from cli_dispatcher.process_identity import process_creation, process_identity_s
 from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, event_result, source_epoch_matches
 
 
+def _isolated_capture_current(root, event, pin):
+    from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+    from cli_dispatcher.native_channel import ChannelError
+
+    try:
+        registry = GptChannelRegistry(Path(root) / 'gpt-channels.json', generation_root=root)
+        registry.verify_document_stamp(
+            event.get('binding_id'), pin=pin, document_id=event.get('document_id'),
+            tab_id=event.get('tab_id'), lease_hash=event.get('lease_hash'),
+            epoch=event.get('binding_epoch'))
+        return True
+    except (ChannelRegistryError, ChannelError, OSError, ValueError, TypeError):
+        return False
+
+
 def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
                   approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None,
-                  on_agent_control=None, binding_current=None, channel=None):
+                  on_agent_control=None, binding_current=None, channel=None, isolated_root=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
@@ -42,7 +58,9 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         row = db.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
         if not row or row['state'] != 'captured':
             return 'duplicate_or_uncertain'
-        if row['pin'] != store.pin:
+        event_pin = row['pin']
+        isolated = isolated_root is not None
+        if not isolated and event_pin != store.pin:
             return 'pin_content_or_age_unproven'
         meta = event_result(row['result'])
 
@@ -65,7 +83,10 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             return refuse('owner_identity_unavailable')
         event = json.loads(row['envelope'])
         epoch = None
-        if channel is not None:
+        if isolated:
+            epoch = event.get('binding_epoch')
+            gpt_binding = event.get('binding_id') or gpt_binding
+        elif channel is not None:
             from cli_dispatcher.native_channel import screen_capture
             verdict = screen_capture(event, channel)
             if not verdict['allowed']:
@@ -74,17 +95,29 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             if not source_epoch_matches(db, event):
                 return refuse('refused', reason='source_epoch_unverified')
             epoch = event['binding_epoch']
-        if seen(ledger, store.pin, event['response_id']):
+        if seen(ledger, event_pin, event['response_id']):
             return refuse('already_seen_by_other_source')
-        source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
-        if (event['chat_id'] != store.pin
-                or (event.get('binding_id') and event['binding_id'] != gpt_binding)
-                or (binding_current is not None and not binding_current())
-                or not source or source['pin'] != store.pin or source['doc'] != event['document_id']
-                or hashlib.sha256(source['lease'].encode()).hexdigest() != event['lease_hash']
-                or row['digest'] != hashlib.sha256(event['text'].encode('utf-8')).hexdigest()
-                or event.get('complete') is not True
-                or event.get('transition') != 'streaming_to_complete'):
+        content_ok = (
+            row['digest'] == hashlib.sha256(event['text'].encode('utf-8')).hexdigest()
+            and event.get('complete') is True
+            and event.get('transition') == 'streaming_to_complete'
+            and (binding_current is None or binding_current())
+        )
+        if isolated:
+            origin_ok = (
+                event.get('chat_id') == event_pin
+                and (not event.get('binding_id') or event.get('binding_id') == gpt_binding)
+                and _isolated_capture_current(isolated_root, event, event_pin)
+            )
+        else:
+            source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
+            origin_ok = (
+                event['chat_id'] == store.pin
+                and (not event.get('binding_id') or event['binding_id'] == gpt_binding)
+                and source and source['pin'] == store.pin and source['doc'] == event['document_id']
+                and hashlib.sha256(source['lease'].encode()).hexdigest() == event['lease_hash']
+            )
+        if not content_ok or not origin_ok:
             return refuse('pin_content_or_age_unproven', reason='source_or_content_changed')
         if abs(time.time() * 1000 - event['native_received_at_ms']) > DISPATCH_AGE_MS:
             return refuse('pin_content_or_age_unproven', reason='event_expired')
@@ -133,7 +166,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                     return refuse('executor_busy')
             routed = multi_agent.route(parsed, source_id=event['response_id'],
                                        received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding,
-                                       gpt_pin=store.pin,
+                                       gpt_pin=event_pin,
                                        visual_path=event.get('visual_path') or '',
                                        visual_sha256=event.get('visual_sha256') or '',
                                        **({'binding_epoch': epoch, 'inbox_event_id': event_id}
@@ -153,7 +186,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
             bound_at = getattr(cursor, 'bound_at_ms', 0) or 0
             if bound_at and int(event.get('native_received_at_ms') or 0) < int(bound_at):
                 return refuse('cursor_retargeted')
-        if not remember(ledger, store.pin, event['response_id']):
+        if not remember(ledger, event_pin, event['response_id']):
             return refuse('already_seen_by_other_source')
         meta.pop('dispatch_reason', None)
         meta.update(owner_pid=owner_pid, owner_created=owner_created, gpt_binding=gpt_binding, **{
