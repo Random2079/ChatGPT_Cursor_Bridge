@@ -34,20 +34,28 @@ function liveWitness(record,scope,now=Date.now()){
 async function readWitness(session){
   const scope=witnessScope(session);
   if(!scope) return [];
-  const stored=await chrome.storage.session.get(witnessKey);
+  const stored=await chrome.storage.session.get([witnessKey,'streamWitnesses']);
+  const mapped=stored?.streamWitnesses?.[scope];
+  if(mapped) return liveWitness({scope,ids:mapped.ids||[]},scope);
   return liveWitness(stored?.[witnessKey],scope);
 }
 const verifiedKey='verifiedSource';
 async function saveVerifiedSource(session){
   const scope=witnessScope(session);
   if(!scope) return;
-  await chrome.storage.session.set({[verifiedKey]:{scope,tabId:session.tabId,
-    documentId:session.documentId,pin:session.pin,bindingId:session.bindingId,
-    bindingEpoch:Number.isSafeInteger(session.bindingEpoch)?session.bindingEpoch:null,at:Date.now()}});
+  const record={scope,tabId:session.tabId,documentId:session.documentId,pin:session.pin,
+    bindingId:session.bindingId,bindingEpoch:Number.isSafeInteger(session.bindingEpoch)?session.bindingEpoch:null,
+    at:Date.now()};
+  const stored=await chrome.storage.session.get('verifiedSources');
+  const map=stored?.verifiedSources && typeof stored.verifiedSources==='object'?stored.verifiedSources:{};
+  map[scope]=record;
+  await chrome.storage.session.set({[verifiedKey]:record,verifiedSources:map});
 }
 async function readVerifiedSource(tabId,documentId,pin){
-  const stored=await chrome.storage.session.get(verifiedKey);
-  const record=stored?.[verifiedKey];
+  const stored=await chrome.storage.session.get([verifiedKey,'verifiedSources']);
+  const mapped=Object.values(stored?.verifiedSources||{}).find(record=>
+    record && record.tabId===tabId && record.documentId===documentId && record.pin===pin);
+  const record=mapped || stored?.[verifiedKey];
   if(!record || record.tabId!==tabId || record.documentId!==documentId || record.pin!==pin) return null;
   if(!Number.isSafeInteger(record.at) || Date.now()-record.at>WITNESS_TTL_MS) return null;
   return {tabId:record.tabId,documentId:record.documentId,pin:record.pin,
@@ -56,25 +64,50 @@ async function readVerifiedSource(tabId,documentId,pin){
 async function rememberWitness(session,responseId,now=Date.now()){
   const scope=witnessScope(session);
   if(!scope || typeof responseId!=='string' || !responseId) return [];
-  const stored=await chrome.storage.session.get(witnessKey);
+  const stored=await chrome.storage.session.get([witnessKey,'streamWitnesses']);
+  const mapped=stored?.streamWitnesses?.[scope];
+  const legacy=stored?.[witnessKey];
+  const current=mapped?{scope,ids:mapped.ids||[]}:(legacy?.scope===scope?legacy:null);
   // Keep the original observation time of every id that is still alive. Only a new
   // streaming observation of this id may move its timestamp forward.
-  const kept=liveWitness(stored?.[witnessKey],scope,now)
-    .filter(item=>item.id!==responseId);
+  const kept=liveWitness(current,scope,now).filter(item=>item.id!==responseId);
   const next=[...kept,{id:responseId,at:now}].slice(-WITNESS_MAX);
-  await chrome.storage.session.set({[witnessKey]:{scope,ids:next}});
+  const map=stored?.streamWitnesses && typeof stored.streamWitnesses==='object'?{...stored.streamWitnesses}:{};
+  map[scope]={scope,ids:next};
+  await chrome.storage.session.set({[witnessKey]:{scope,ids:next},streamWitnesses:map});
   return next.map(item=>item.id);
 }
-async function forgetWitness(responseId){
-  const stored=await chrome.storage.session.get(witnessKey);
+async function forgetWitness(responseId,session){
+  const stored=await chrome.storage.session.get([witnessKey,'streamWitnesses']);
+  const scope=witnessScope(session);
+  const map=stored?.streamWitnesses && typeof stored.streamWitnesses==='object'?{...stored.streamWitnesses}:{};
+  if(scope && map[scope] && Array.isArray(map[scope].ids)){
+    map[scope]={scope,ids:map[scope].ids.filter(item=>item && item.id!==responseId)};
+  }
   const record=stored?.[witnessKey];
-  if(!record || !Array.isArray(record.ids)) return;
-  const ids=record.ids.filter(item=>item && item.id!==responseId);
-  if(ids.length===record.ids.length) return;
-  await chrome.storage.session.set({[witnessKey]:{scope:record.scope,ids}});
+  const patch={streamWitnesses:map};
+  if(record && Array.isArray(record.ids) && (!scope || record.scope===scope)){
+    const ids=record.ids.filter(item=>item && item.id!==responseId);
+    if(ids.length!==record.ids.length) patch[witnessKey]={scope:record.scope,ids};
+  }
+  await chrome.storage.session.set(patch);
 }
-async function clearWitness(){
-  try { await chrome.storage.session.set({[witnessKey]:null}); } catch (_) { /* diagnostics only */ }
+async function clearWitness(session){
+  try {
+    if(session){
+      const scope=witnessScope(session);
+      const stored=await chrome.storage.session.get([witnessKey,verifiedKey,'verifiedSources','streamWitnesses']);
+      const verified=stored?.verifiedSources && typeof stored.verifiedSources==='object'?{...stored.verifiedSources}:{};
+      const witnesses=stored?.streamWitnesses && typeof stored.streamWitnesses==='object'?{...stored.streamWitnesses}:{};
+      if(scope){ delete verified[scope]; delete witnesses[scope]; }
+      const patch={verifiedSources:verified,streamWitnesses:witnesses};
+      if(scope && stored?.[witnessKey]?.scope===scope) patch[witnessKey]=null;
+      if(scope && stored?.[verifiedKey]?.scope===scope) patch[verifiedKey]=null;
+      await chrome.storage.session.set(patch);
+      return;
+    }
+    await chrome.storage.session.set({[witnessKey]:null,[verifiedKey]:null,verifiedSources:{},streamWitnesses:{}});
+  } catch (_) { /* diagnostics only */ }
 }
 const enqueue=work=>{
   const {signal}=observation;
@@ -446,6 +479,7 @@ async function stopIsolatedChannel(pin){
   if(session) {
     delete channels[pin];
     await writeChannels(channels);
+    await clearWitness(session);
     traceDocumentChange(session);
     return revoke(session);
   }
@@ -886,7 +920,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     const prior=await chrome.storage.session.get(key); if(prior[key]) throw Error('duplicate');
     check(signal);
     await chrome.storage.session.set({[key]:sha});
-    await forgetWitness(event.response_id);
+    await forgetWitness(event.response_id,session);
     candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
       ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session),

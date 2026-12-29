@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `d9b74bb1abdab97bf809f987827694826e53c0e6` |
+| HEAD local | `b1e2b88dfbe352a3b556054bddb556fda6ecb9b7` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 11 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push на этом этапе не выполнять. Следующий технический шаг и интерфейс не начинать. Production не перезапускать. M5 не начинать |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 12 |
+| WIP | незакоммиченный этап 06.1-B: isolated приём команд worker. Stash: 3 записи. Git status сверять заново |
+| Next | Push на этом этапе не выполнять. Следующий этап, автовозврат и интерфейс не начинать. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.06.1: регистрация документов и жизненный цикл наблюдения
+## Текущая работа — MULTICHAT.06.1-B: приём команд с независимых наблюдений worker
+
+В режиме `gpt_channel_registry: "isolated"` worker передаёт candidate своего канала в native host. Inbox хранит исходные pin, документ, вкладку и `binding_id`. STOP A не закрывает приём B. Автопередача не является условием записи. Без флага путь одноканальный. Проверено: pytest 27 passed, смежные JS PASS. Техника: [docs/parts/34-multichat-06.1-b.md](docs/parts/34-multichat-06.1-b.md).
+
+Следующий этап, автовозврат, интерфейс, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.06.1: регистрация документов и жизненный цикл наблюдения
 
 В режиме `gpt_channel_registry: "isolated"` worker наблюдает несколько зарегистрированных бесед независимо. Подключение B не отключает A. Reload, SPA, закрытие, дубль вкладки и перезапуск worker подтверждаются заново; устаревший lease не восстанавливается. Без флага путь одноканальный. Проверено: native lifecycle 7 passed, worker VM PASS, смежные JS PASS, pytest вместе 56 passed, headless Chrome probe ok. Техника: [docs/parts/33-multichat-06.1.md](docs/parts/33-multichat-06.1.md).
 

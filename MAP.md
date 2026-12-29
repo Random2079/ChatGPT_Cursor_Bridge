@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-29**.
 
+### MULTICHAT.06.1-B — приём команд с независимых наблюдений worker (29 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Автовозврат, popup, Production, установленное расширение и пользовательский браузер не менялись.
+- ✅ Isolated candidate worker несёт lease, `binding_id`, эпоху, документ и `tab_id` своего канала. Native host пишет inbox по реестру. STOP канала закрывает приём только этого канала. Снятая автопередача не мешает записи проверенного candidate и не открывает автоотправку. Witness хранится по каналу.
+- 🧪 Сначала `tests/test_gpt_channel_worker_receive.py` — 2 failed / 1 passed (`channel_stopped` ещё не резал приём; ранние события уходили в archive). После правки вместе с receive и lifecycle 06.1 — 27 passed. Worker через настоящий native host: одновременные A/B, одинаковый текст, повтор реплики, отключение A, restart, SPA во время генерации. Смежные JS PASS. Исполнители не запускались.
+- ⚠️ Автовозврат и интерфейс не начинались. Production флага isolated не получает. Следующий этап не начинать.
+
 ### MULTICHAT.06.1 — регистрация документов и жизненный цикл наблюдения (29 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `d9b74bb1abdab97bf809f987827694826e53c0e6`, origin `ee8df6d9`. Push на этом этапе запрещён. Popup, мини-пульт, Production, установленное расширение и рабочие данные не менялись.

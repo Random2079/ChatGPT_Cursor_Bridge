@@ -199,6 +199,8 @@ class NativeStore:
             document = verified.get('document') or {}
             if document.get('tab_id') != tab_id:
                 raise ChannelRegistryError('tab_mismatch')
+            if channel.get('channel_stopped') or verified.get('channel_stopped'):
+                raise ChannelRegistryError('channel_stopped')
             return dict(
                 pin=channel['pin'],
                 binding_id=channel['binding_id'],
@@ -206,7 +208,7 @@ class NativeStore:
                 document_id=document_id,
                 tab_id=tab_id,
             )
-        except ChannelError as exc:
+        except (ChannelError, ChannelRegistryError) as exc:
             reason = str(exc)
             raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
 
