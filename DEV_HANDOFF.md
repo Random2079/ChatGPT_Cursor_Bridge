@@ -10,18 +10,22 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `597c443dbcc443bb76d2b4b859ef58f4ca534fd5` |
+| HEAD local | `b3e3e08400dfe8b08c01a81345bb0b161a034592` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 5 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 6 до коммита этапа |
+| WIP | тесты и документация 05.3 до коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.05.2: независимая подготовка и подтверждение доставки двух каналов
+## Текущая работа — MULTICHAT.05.3: изоляция исходящих вложений двух каналов
 
-В режиме `gpt_channel_registry: "isolated"` предложение хранится по каналу и попытке. Опрос A не вытесняет предложение B. `prepare` / `commit` / `ack` сверяют канал, результат, grant и документ. Потеря квитанции после возможного Send даёт `uncertain` без автоповтора. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return_protocol.py` 7 passed; вместе с 05.1, одноканальным протоколом, чанками и notify — 107 passed. Техника: [docs/parts/30-multichat-05.2.md](docs/parts/30-multichat-05.2.md).
+Существующий механизм возвращает файлы исполнителя в исходный чат. В режиме `gpt_channel_registry: "isolated"` оффер и `return_chunk` держатся на канале и grant. Чужие метаданные, путь и байты не выдаются. Соседняя передача не отменяется. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return_attachments.py` 8 passed; вместе с одноканальными чанками и протоколом 05.2 — 30 passed. Техника: [docs/parts/31-multichat-05.3.md](docs/parts/31-multichat-05.3.md).
 
 Следующий этап, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.05.2: независимая подготовка и подтверждение доставки двух каналов
+
+В режиме `gpt_channel_registry: "isolated"` предложение хранится по каналу и попытке. Опрос A не вытесняет предложение B. `prepare` / `commit` / `ack` сверяют канал, результат, grant и документ. Потеря квитанции после возможного Send даёт `uncertain` без автоповтора. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return_protocol.py` 7 passed; вместе с 05.1, одноканальным протоколом, чанками и notify — 107 passed. Техника: [docs/parts/30-multichat-05.2.md](docs/parts/30-multichat-05.2.md).
 
 ## Ранее — MULTICHAT.05.1: адресная очередь автовозврата результатов
 
