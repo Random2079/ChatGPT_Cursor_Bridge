@@ -4,7 +4,7 @@
 
 ### MULTICHAT.06.1 — регистрация документов и жизненный цикл наблюдения (29 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push на этом этапе запрещён. Popup, мини-пульт, Production, установленное расширение и рабочие данные не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `d9b74bb1abdab97bf809f987827694826e53c0e6`, origin `ee8df6d9`. Push на этом этапе запрещён. Popup, мини-пульт, Production, установленное расширение и рабочие данные не менялись.
 - ✅ В `gpt_channel_registry: "isolated"` worker хранит независимые наблюдения. Hello, подтверждение документа, `tabId`/`documentId` и lease идут по каналу. Подключение B не отзывает A. Reload, SPA, закрытие, повторное открытие и дубль вкладки обрабатываются отдельно. После перезапуска worker восстанавливает `watchPins` и заново делает hello; старый lease не считается разрешением. Две вкладки одного pin и неоднозначная идентичность не получают автопередачу. Без флага остаётся один `watch`/`selected`.
 - ✅ Native host отвечает на read-only `channel_registry`, изолированный `stop` отпускает только свой документ, `observe_document` снимает владельца при SPA-уходе без захвата соседа.
 - 🧪 Сначала `tests/test_gpt_channel_extension_lifecycle.py` — 5 failed / 2 passed; `test_multichat_worker.cjs` падал на `selection_missing`. После подключения native 7 passed, worker 9 сценариев PASS. Смежные JS расширения PASS. Вместе с hello, receive, origins и ownership — 56 passed. Headless Chrome 159, временный профиль: две вкладки, reload, SPA, дубль, close/reopen. ChatGPT и установленное расширение не использовались. Полная регрессия не повторялась.
