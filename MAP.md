@@ -4,9 +4,9 @@
 
 ### MULTICHAT.04.3 — независимая передача входящих заданий двух чатов (29 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, старт с HEAD `ee8df6d9db40347596e18621b29034fa5db4ff78`, дерево чистое, origin совпадал. Push на этом этапе запрещён. Автовозврат, расширение, UI, Production и рабочие данные не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `cb700735ea65ebda7e8afd7ce7d6ab4a91c705c0`, origin `ee8df6d9`. Push на этом этапе запрещён. Автовозврат, расширение, UI, Production и рабочие данные не менялись.
 - ✅ В режиме `gpt_channel_registry: "isolated"` DesktopService отдаёт `captured`-команды обоих каналов в общий планировщик. Происхождение сверяется реестром по pin, `binding_id`, эпохе, документу, вкладке и `lease_hash`. Любой чат может адресовать любого агента. Очередь, исполнение и результат хранят исходные `gpt_binding` и `binding_epoch`. Разные репозитории идут параллельно; один агент и общий репозиторий сериализуются. `uncertain` одного канала не блокирует другой. Управляющая команда сохраняет исходный канал. Без флага остаётся одноканальный путь.
-- 🧪 `tests/test_gpt_channel_dispatch.py` — 10 passed. Вместе с receive, hello, реестром, inbox gate/behavior, return integration, native channel и transfer source — 171 passed. Documentation Gate до коммита ok.
+- 🧪 `tests/test_gpt_channel_dispatch.py` — 10 passed. Вместе с receive, hello, реестром, inbox gate/behavior, return integration, native channel и transfer source — 171 passed. Documentation Gate ok.
 - ⚠️ Автовозврат ещё одноканальный. Production флага isolated не получает. Следующий этап не начинать.
 
 ### GIT.05-FINAL — локальная фиксация оставшегося проверенного WIP (29 декабря)

@@ -10,11 +10,11 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
+| HEAD local | `cb700735ea65ebda7e8afd7ce7d6ab4a91c705c0` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 0 на старте этапа |
-| WIP | правки MULTICHAT.04.3 до коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | После коммита сверить SHA. Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 1 |
+| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Автовозврат ещё одноканальный. Production флага isolated не получает |
 
 ## Текущая работа — MULTICHAT.04.3: диспетчеризация заданий двух каналов
