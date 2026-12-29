@@ -1373,7 +1373,7 @@ durable-запись `auto_transfer_cdp/state.json` со `state="uncertain"`. Т
 - 👀 Причина: CSS bleed + dock size reset + дубль Cursor. Чинится блоком parity выше.
 
 ### 🟡 Mini Astra · Галька + Матрица — 2026-11-27
-- 🎯 Гибрид по макетам: activity + DotMatrix, чипы, switches, nav, STOP; `UI_PLAN.md`; `TransferMini.tsx` + `.mini-astra`; превью PNG/HTML в `docs/design-previews/sidebar-study/`.
+- 🎯 Гибрид по макетам: activity + DotMatrix, чипы, switches, nav, STOP; `docs/archive/superseded/UI_PLAN.md`; `TransferMini.tsx` + `.mini-astra`; превью PNG/HTML в `docs/design-previews/sidebar-study/`.
 - 🚫 Транспорт не трогали (`5b5f151`). Vitest 15 PASS; build `index-Bfrc82Yd.js`. Live-приёмка **провалена** — см. блок FAIL выше.
 
 ### ✅ gpt_return: залипание streaming=true — 2026-11-27
@@ -1384,7 +1384,7 @@ durable-запись `auto_transfer_cdp/state.json` со `state="uncertain"`. Т
 
 ### 🟡 UI-рефактор мини-пульта — 2026-11-27
 - 🎯 Страницы `home` / `history` / `agents` / `settings(+subs)` вместо overlay. Макеты: home (чипы+switch+работа+nav), история (expand+copy, ID в details), агенты (карточки+Codex stub), настройки (5 разделов).
-- 📁 `UI_PLAN.md`; `TransferMini.tsx` + `style.css` (soft glow toggle, `prefers-reduced-motion`); `transfer_mode_prefs.py` — запоминание автоотправки/автовозврата между запусками без ослабления gates; history store + `request_text`/`title`/`delivery`.
+- 📁 `docs/archive/superseded/UI_PLAN.md`; `TransferMini.tsx` + `style.css` (soft glow toggle, `prefers-reduced-motion`); `transfer_mode_prefs.py` — запоминание автоотправки/автовозврата между запусками без ослабления gates; history store + `request_text`/`title`/`delivery`.
 - 🚫 Крестик с home убран; клики по `.mini-page`/карточкам не стартуют drag/autohide; привязки/extension/host/pin/транспорт не менялись. Pinterest: только мета (403), стиль из макетов + soft glow.
 - 🧪 TransferMini 14 PASS; `test_transfer_mode_prefs` + multi_agent 19 PASS; build `index-BizHfiO5.js`. Checkpoint `9827a0f`. Нужен рестарт Bridge для новой сборки.
 
@@ -2341,7 +2341,7 @@ durable-запись `auto_transfer_cdp/state.json` со `state="uncertain"`. Т
 - Tk sandbox (прежний канон GUI): `C:/Dev/DS/_ai_sandboxes/ChatGPT_Cursor_Bridge/ai-cli-chat-dispatcher` · `ai/cli-chat-dispatcher`.
 - Fixture R1: `python desktop_fixture_main.py` / `launch_react_gui.py` (AUMID R1). R2 safe: `python launch_react_r2.py` / `desktop_main.py --dry-ui` (DISARMED, AUMID R2). Tk: `python launch_gui.py`.
 - Канон техники: [docs/TZ.md](docs/TZ.md) · parts [docs/parts/INDEX.md](docs/parts/INDEX.md) · React R1 [docs/parts/04-react-desktop-r1.md](docs/parts/04-react-desktop-r1.md) · R2 [docs/parts/05-react-desktop-r2.md](docs/parts/05-react-desktop-r2.md).
-- GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [HANDOFF_CURRENT.md](HANDOFF_CURRENT.md) — не второй план.
+- GUI/legacy: [cli_dispatcher/README.md](cli_dispatcher/README.md). Снимок: [docs/archive/superseded/HANDOFF_CURRENT.md](docs/archive/superseded/HANDOFF_CURRENT.md) — не второй план.
 - Старые реализации CDP Bridge сохранены для справки. Рабочая React R2 — именно основная папка выше.
 
 ## 🎯 Цель

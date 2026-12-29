@@ -1,3 +1,5 @@
+> **Неактуально.** Это ноябрьский исторический снимок. Передача работы — [DEV_HANDOFF.md](../../../DEV_HANDOFF.md). Фактическое состояние — [MAP.md](../../../MAP.md). План — [plan.md](../../../plan.md).
+
 ## Продуктовый UI проектов — 2026-11-02
 
 Main root/branch прежние. Normal R3: user_projects_only, без выбранного hello; demos/history отдельно readonly. Catalog register больше не сбрасывает selection. New task editor чистый + begin_task, тексты сохраняются drafts перед switch/preview, project/draft/preview binding проверяется backend. Рабочие копии originals не меняют; Git WIP не копируется (warning), root/local instruction files учитываются отдельно. Нет first24 scope; bounded context/instruction priority, plan narrows actual files.
@@ -85,7 +87,7 @@ Cursor Auto один run timeout 600s, координатор завершил �
 - Task 341aa899: причина исторической задержки 2s **не доказана**. Доказан и исправлен дефект _submit: внутренний TimeoutError ошибочно маркировался внешними 3s; baseline воспроизведён offline за 0.0s с сообщением про 1s.
 - Добавлены opt-in DEBUG timing-метки без текста/JS/URL. Отмена ожидания не откатывает уже начатый JS; поздний ответ после outer timeout не считается успехом. Send budgets/ACK/insert_js/uncertain не изменялись.
 - 95 offline passed / 1 skipped. Read-only: noop 31ms; state 125ms; существующий op SHA совпал с task, submitted=false, черновик есть; uncertain fingerprint неизменён. Точный reader innerText дал 1970 символов вместо 1921 — отдельный кандидат на проблему сериализации переносов, НЕ доказанная причина тайм-аута.
-- Отчёт: [docs/reports/2026-10-29-cdp-insert-timeout.md](docs/reports/2026-10-29-cdp-insert-timeout.md). Ни Send/insert, ни повторов payload, ни нового live-цикла не было. Auto дал частичную правку до timeout; координатор завершил ревью/проверки.
+- Отчёт: [docs/reports/2026-10-29-cdp-insert-timeout.md](../../reports/2026-10-29-cdp-insert-timeout.md). Ни Send/insert, ни повторов payload, ни нового live-цикла не было. Auto дал частичную правку до timeout; координатор завершил ревью/проверки.
 
 ---
 
@@ -104,7 +106,7 @@ Cursor Auto один run timeout 600s, координатор завершил �
 
 После ручного нажатия пользователя результат проверен через настоящий UI Dispatcher (не mock):
 - На вкладке «Чат»: «Выбранный Chrome-чат проверен. Сообщения при подключении не отправлялись», «Проверено 21:57:53. Можно отправлять» и «Сейчас: Подключено — можно отправлять».
-- В «Настройки → Техническое → ChatGPT: технические действия» виден полный Conversation ID `6ad9065a-8d94-83ed-82dd-f713b472d8df`, совпадающий с выбранным Dispatcher setup readiness. Панель показывает шаг 4/4.
+- В «Настройки → Техническое → ChatGPT: технические действия» виден полный Conversation ID `0000c001-0000-4000-8000-00000000c001`, совпадающий с выбранным Dispatcher setup readiness. Панель показывает шаг 4/4.
 - Вместе с ранее увиденными списком из 3 разговоров, явным выбором тестового чата и доступной кнопкой в небольшом окне read-only сценарий принят. Исправление кода `85d7b00` уже в origin/ai/cli-chat-dispatcher.
 - В этом завершении не было Send/insert/новой попытки uncertain/изменений кода. Старые 56 offline + 51 native GUI тестов не повторялись без изменений.
 - Закрыт только этап подключения. Полный живой GPT→Cursor Auto→checks→GPT цикл НЕ подтверждён и требует отдельного согласия; старые uncertain/digests по-прежнему не повторять.
@@ -117,7 +119,7 @@ Cursor Auto один run timeout 600s, координатор завершил �
 - Исправлено: ограниченное read-only ожидание загрузки, точный created target id, проверка живого conversation ID и composer; about:blank никогда не ready, чужой ID/login/потеря target останавливают подключение. Ошибка CDP lookup не разрешает fallback.
 - Отключён обход списка по сохранённой локальной истории. До подключения поле сообщения и дублирующая подсказка скрыты, сохраняется введённый текст; список и основная кнопка помещаются в 960×620. Полные ошибки сохранены для диагностики, основной текст ограничен.
 - Cursor Auto run 20261029-163209-bce9502d завершился timeout 600s; частичный diff проверен и доведён координатором. Результаты: 56 offline passed; 51 native GUI passed на private desktop с fake providers и изолированным clipboard. Это НЕ live provider цикл.
-- Реальный UI новой версии: обычная «Подключиться» показала список из 3 разговоров вместо восстановления сохранённого чата; выбран Dispatcher setup readiness (6ad9065a-8d94-83ed-82dd-f713b472d8df). Список и «Подключить выбранный чат» видимы в обычном небольшом окне. Последнюю кнопку нажал пользователь; до наблюдения результата Computer Use остановлен физическим Escape. Финальный live статус/ID на экране НЕ подтверждены.
+- Реальный UI новой версии: обычная «Подключиться» показала список из 3 разговоров вместо восстановления сохранённого чата; выбран Dispatcher setup readiness (0000c001-0000-4000-8000-00000000c001). Список и «Подключить выбранный чат» видимы в обычном небольшом окне. Последнюю кнопку нажал пользователь; до наблюдения результата Computer Use остановлен физическим Escape. Финальный live статус/ID на экране НЕ подтверждены.
 - Send/insert не выполнялись, старые uncertain/digests не снимались и не повторялись; личные разговоры не открывались. Чужие model_prefs.py и _tmp_run_ux_tests.ps1 сохранены.
 - Пользователь явно разрешил коммит и push только в ai/cli-chat-dispatcher; merge запрещён. Следующее действие: посмотреть итоговый статус read-only подключения, не нажимая Send. Полный GPT→Cursor→GPT цикл по-прежнему не подтверждён.
 
@@ -125,7 +127,7 @@ Cursor Auto один run timeout 600s, координатор завершил �
 
 # Handoff — CLI Chat Dispatcher, 2026-10-28
 
-Это переносимый снимок. **Канон статуса и очереди — [MAP.md](MAP.md)**. Сначала MAP, затем [docs/TZ.md](docs/TZ.md) / [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md), [cli_dispatcher/README.md](cli_dispatcher/README.md), git status. Не вернуться к старому CDP Bridge по архиву MAP.
+Это переносимый снимок. План — [plan.md](../../../plan.md). Фактическое состояние — [MAP.md](../../../MAP.md). Передача работы — [DEV_HANDOFF.md](../../../DEV_HANDOFF.md). Сначала README, plan и MAP; техника — [docs/TZ.md](../../TZ.md). Не использовать этот файл как текущую передачу.
 
 Активная папка/ярлык/ветка — в MAP. Цель: `project_loop` (GPT Chrome координирует → Cursor Auto правит → мост возвращает context/tests/diff). **Stage0 закрыт:** ACK floor 0.35s проверен offline; docs/TZ/parts заведены; engine/UI цикла ещё не реализованы. Следующий этап — stage1 по MAP.
 

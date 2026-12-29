@@ -123,11 +123,11 @@ Dispatcher использует свой `providers/chrome_adapter.py`, насл
 
 ## Project loop (цель; реализация по стадиям)
 
-Согласованный цикл «один GPT в Chrome руководит → Cursor Auto правит проект → мост возвращает context/tests/diff» описан в [docs/TZ.md](../docs/TZ.md). Очередь стадий — только [MAP](../MAP.md). Legacy **Очередь** / Safe-task выше остаются рабочим путём, пока stage1/2 не закрыты. Live Send — отдельное разрешение.
+Согласованный цикл «один GPT в Chrome руководит → Cursor Auto правит проект → мост возвращает context/tests/diff» описан в [docs/TZ.md](../docs/TZ.md). Этапы и приоритеты — [plan.md](../plan.md). Фактическое состояние — [MAP.md](../MAP.md). Legacy **Очередь** / Safe-task выше остаются рабочим путём, пока stage1/2 не закрыты. Live Send — отдельное разрешение.
 
 ## Передача работы другому агенту
 
-Сначала [MAP](../MAP.md), затем [docs/PROMPT_FOR_AGENT](../docs/PROMPT_FOR_AGENT.md) / [TZ](../docs/TZ.md), затем [HANDOFF_CURRENT](../HANDOFF_CURRENT.md). MAP — канон, handoff — снимок. Обычному GPT в Chrome файл нужно прикрепить. Без push/merge и без удаления локальных сессий.
+Сначала [MAP](../MAP.md) и [plan](../plan.md), затем [DEV_HANDOFF](../DEV_HANDOFF.md) и [TZ](../docs/TZ.md). Старые `PROMPT_FOR_AGENT.md` и `HANDOFF_CURRENT.md` лежат в [docs/archive/superseded/](../docs/archive/superseded/). Обычному GPT в Chrome файл нужно прикрепить. Без push/merge и без удаления локальных сессий.
 
 ### Изолированная проверка нового цикла
 

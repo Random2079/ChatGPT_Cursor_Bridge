@@ -12,7 +12,7 @@
 
 - Макеты пользователя + PNG: `docs/design-previews/sidebar-study/astra-home-{280,338,400}.png`, `astra-inner-pages.png`
 - HTML-эталон: `docs/design-previews/sidebar-study/astra-hybrid.html`
-- План: `UI_PLAN.md` · палитра `#202320 / #303530 / #F5F2E9 / #B7BDB2 / #F3B692 / #B7D5A8 / #FFAD9F / #422F2B`
+- План: `docs/archive/superseded/UI_PLAN.md` · палитра `#202320 / #303530 / #F5F2E9 / #B7BDB2 / #F3B692 / #B7D5A8 / #FFAD9F / #422F2B`
 - Home: logo+⚙ · **карточка активности** (графит idle / персик busy + DotMatrix + elapsed) · чипы GPT/Cursor · switches label-left/track-right · последняя задача · nav **История / Агенты / Логи** · широкий STOP всегда виден
 - Ширина 280–400, без гориз. overflow, один modern sans
 

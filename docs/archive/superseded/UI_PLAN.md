@@ -1,6 +1,6 @@
 # UI_PLAN — Bridge mini (Галька + Матрица)
 
-Обновлено: **2026-11-27**. Канон статуса — MAP.md.  
+Обновлено: **2026-11-27**. План этапов — [plan.md](../../../plan.md). Фактическое состояние — [MAP.md](../../../MAP.md).\
 Транспортный якорь: **не трогать** код на/после `5b5f151` (extension, native-host, streaming, pin, gpt_return queue).
 
 ## Источники
@@ -45,7 +45,7 @@
 
 ## Motion
 
-Hover 100 ms · press 70 ms · toggle 140 ms · page 150 ms.  
+Hover 100 ms · press 70 ms · toggle 140 ms · page 150 ms.\
 Точечная анимация только при `active`. Pause при `document.hidden`. `prefers-reduced-motion`.
 
 ## Порядок

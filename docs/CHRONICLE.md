@@ -130,7 +130,7 @@ Preview не разрешает Live Send. Python проверяет разре�
 При uncertain — остановка без retry. Техника/проверки: [part 05](docs/parts/05-react-desktop-r2.md); очередь: [MAP](MAP.md).
 
 > **Актуальный продукт в этой ветке — CLI Chat Dispatcher.**
-> Начать с [MAP.md](MAP.md) (канон очереди), затем [docs/TZ.md](docs/TZ.md) / [docs/PROMPT_FOR_AGENT.md](docs/PROMPT_FOR_AGENT.md), [CLI README](cli_dispatcher/README.md), [передача](HANDOFF_CURRENT.md).
+> **Неактуальный старт.** Сейчас: [README.md](../README.md), [plan.md](../plan.md), [MAP.md](../MAP.md), [DEV_HANDOFF.md](../DEV_HANDOFF.md). Ниже — историческая запись.
 > Цель `project_loop` (GPT Chrome ↔ Cursor Auto) — в TZ/MAP; engine/UI цикла по стадиям. Ниже — справка старого CDP Bridge; не запускать его вместо Dispatcher.
 
 # ChatGPT ↔ Cursor Bridge (MVP)
