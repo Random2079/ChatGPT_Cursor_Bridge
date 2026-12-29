@@ -44,12 +44,12 @@ async function settled(promise){
   const w=worker(request=>request.kind==='rebind'?pending.promise:Promise.resolve({ok:true}));
   const rebind=w.send({kind:'rebind'});
   await tick();
-  assert.deepEqual(w.calls,['rebind']);
+  assert.deepEqual(w.calls.filter(kind=>kind!=='channel_registry'),['rebind']);
   assert.equal((await settled(w.send({kind:'stop'}))).ok,true);
   assert.equal((await settled(rebind)).error,'observation_stopped');
   pending.resolve({ok:true,pin});
   await tick();
-  assert.deepEqual(w.calls,['rebind','stop']);
+  assert.deepEqual(w.calls.filter(kind=>kind!=='channel_registry'),['rebind','stop']);
   assert.equal(w.watch.watch.enabled,false);
   assert.equal(w.state.session??null,null);
   assert.equal(w.injected.length,0);

@@ -173,6 +173,78 @@ def isolated_hello(config_path, message, *, deadline_ms=None):
         raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
 
 
+def isolated_registry_mode(config) -> dict:
+    """Read-only isolated/single switch. Does not open inbox or grant a lease."""
+    return dict(ok=True, mode='isolated' if isolated_registry_enabled(config) else 'single')
+
+
+def _isolated_registry(config_path):
+    if config_path is None:
+        raise ValueError('channel_registry_unavailable')
+    root = Path(config_path).resolve().parent
+    store_path = root / 'gpt-channels.json'
+    if not store_path.is_file():
+        raise ValueError('channel_registry_unavailable')
+    try:
+        if not read_live_bridge_generation(root):
+            raise ChannelRegistryError('generation_missing')
+        return GptChannelRegistry(store_path, generation_root=root)
+    except (ChannelError, ChannelRegistryError) as exc:
+        reason = str(exc)
+        raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
+
+
+def isolated_stop(config_path, message, *, deadline_ms=None):
+    """Release one document owner. A peer channel stays connected."""
+    check_deadline(deadline_ms)
+    pin = message.get('chat_id')
+    document_id = message.get('document_id')
+    lease = message.get('lease')
+    if not isinstance(pin, str) or not pin:
+        raise ValueError('pin_mismatch')
+    if not isinstance(document_id, str) or not document_id:
+        raise ValueError('document_missing')
+    if not isinstance(lease, str) or not lease:
+        raise ValueError('lease_stale')
+    try:
+        registry = _isolated_registry(config_path)
+        channel = registry.get_by_pin(pin)
+        presented_binding = message.get('binding_id')
+        if presented_binding is not None and presented_binding != channel['binding_id']:
+            raise ChannelRegistryError('binding_mismatch')
+        if 'binding_epoch' in message:
+            registry.require_epoch(channel['binding_id'], message.get('binding_epoch'))
+        registry.release_document(
+            channel['binding_id'], document_id=document_id, lease=lease)
+        return dict(ok=True, delivery='disabled')
+    except (ChannelError, ChannelRegistryError) as exc:
+        reason = str(exc)
+        raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
+
+
+def isolated_observe(config_path, message, *, deadline_ms=None):
+    """SPA/document move: drop the previous owner, never claim the neighbor pin."""
+    check_deadline(deadline_ms)
+    pin = message.get('chat_id')
+    document_id = message.get('document_id')
+    tab_id = message.get('tab_id')
+    if not isinstance(pin, str) or not pin:
+        raise ValueError('pin_mismatch')
+    if not isinstance(document_id, str) or not document_id:
+        raise ValueError('document_missing')
+    if type(tab_id) is not int:
+        raise ValueError('tab_invalid')
+    try:
+        registry = _isolated_registry(config_path)
+        observed = registry.observe_document(
+            pin=pin, tab_id=tab_id, document_id=document_id)
+        return dict(ok=True, released_binding_id=observed.get('released_binding_id'),
+                    claimed_binding_id=None)
+    except (ChannelError, ChannelRegistryError) as exc:
+        reason = str(exc)
+        raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
+
+
 def _allowed_origins(config, config_path):
     """Origins this host accepts.
 
@@ -217,6 +289,10 @@ def serve(config,origin,source,target,config_path=None):
             if not isinstance(message, dict):
                 raise ValueError('invalid_request')
             kind=message.get('kind')
+            if kind == 'channel_registry':
+                result = isolated_registry_mode(config)
+                write_message(target, result)
+                continue
             if kind == 'return_subscribe' and config_path is not None:
                 base = {'kind', 'chat_id', 'document_id', 'lease'}
                 if set(message) not in (base, base | {'binding_id', 'binding_epoch'}):
@@ -234,6 +310,10 @@ def serve(config,origin,source,target,config_path=None):
                 if kind == 'hello' and isolated_registry_enabled(config):
                     # Isolated ownership lives in the channel registry, not SQLite source.
                     result = isolated_hello(config_path, message, deadline_ms=deadline_ms)
+                elif kind == 'stop' and isolated_registry_enabled(config):
+                    result = isolated_stop(config_path, message, deadline_ms=deadline_ms)
+                elif kind == 'observe_document' and isolated_registry_enabled(config):
+                    result = isolated_observe(config_path, message, deadline_ms=deadline_ms)
                 elif kind == 'candidate' and isolated_registry_enabled(config):
                     if store is None:
                         store = NativeStore(config['inbox'], config['pin'])

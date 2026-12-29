@@ -504,7 +504,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(data.status.includes('PRIVATE TASK'),false);
  for(const bad of [{...sender,tab:{id:2}},{...sender,frameId:1},{...sender,documentLifecycle:'cached'},{...sender,documentId:'other'}])
   assert.equal((await send({kind:'hello',chat_id:pin},bad)).ok,false);
- assert.equal(calls.length,1);
+ assert.equal(calls.filter(x=>x.kind!=='channel_registry').length,1);
  const event={chat_id:pin,response_id:'response',text:'@cursor\nOffline task',complete:true,anchor_id:'old',transition:'streaming_to_complete',completed_at_ms:Date.now()-500};
  assert.equal((await send({kind:'candidate',event},sender)).ok,true);
  assert.deepEqual([data.diag.at(-1).reason,data.diag.at(-1).id,data.diag.at(-1).detail],

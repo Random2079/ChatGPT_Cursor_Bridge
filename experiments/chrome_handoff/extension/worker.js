@@ -4,6 +4,8 @@ const ORIGIN='https://chatgpt.com/*';
 let serial=Promise.resolve();
 let observation=new AbortController(),stopCleanup=Promise.resolve(),observationStopped=false;
 let pendingHello;
+let registryModeCache, isolatedLeasesDropped=false;
+const pendingHellos=new Map();
 const NATIVE_TIMEOUT_MS=8000;
 const TAB_TIMEOUT_MS=2000;
 const nativeFailures={
@@ -123,7 +125,8 @@ async function native(message,signal){
     if(message.kind==='hello' && ['native_timeout','observation_stopped'].includes(error.message)){
       response.then(late=>{
         if(late?.ok && late.lease)
-          revoke({pin:message.chat_id,documentId:message.document_id,lease:late.lease});
+          revoke({pin:message.chat_id,documentId:message.document_id,lease:late.lease,
+            bindingId:late.binding_id,bindingEpoch:late.binding_epoch});
       },()=>{});
     }
     throw error;
@@ -155,6 +158,70 @@ async function captureDiagnostic(signal,reason,id,detail=''){
   } catch (_) { /* Diagnostics do not determine the reply. */ }
 }
 const hostGranted=()=>chrome.permissions.contains({origins:[ORIGIN]});
+async function registryMode(signal){
+  if(registryModeCache) return registryModeCache;
+  try {
+    const result=await native({kind:'channel_registry'},signal);
+    registryModeCache=result?.ok && result.mode==='isolated'?'isolated':'single';
+  } catch (_) {
+    registryModeCache='single';
+  }
+  return registryModeCache;
+}
+const isIsolated=async signal=>(await registryMode(signal))==='isolated';
+async function isolatedActive(signal){
+  const pins=await watchPins();
+  const channels=await readChannels();
+  if(!pins.length && !Object.keys(channels).length) return false;
+  return isIsolated(signal);
+}
+async function readChannels(){
+  const stored=await chrome.storage.session.get('channels');
+  return stored?.channels && typeof stored.channels==='object'?stored.channels:{};
+}
+async function writeChannels(channels){
+  await chrome.storage.session.set({channels});
+}
+function channelForTab(channels,tabId){
+  return Object.values(channels||{}).find(row=>row && row.tabId===tabId) || null;
+}
+function channelForPin(channels,pin){
+  return pin && channels?.[pin] ? channels[pin] : null;
+}
+async function watchPins(){
+  const stored=await chrome.storage.local.get('watchPins');
+  return Array.isArray(stored?.watchPins)?stored.watchPins.filter(pin=>typeof pin==='string' && pin):[];
+}
+async function rememberWatchPin(pin){
+  const pins=await watchPins();
+  if(!pins.includes(pin)) pins.push(pin);
+  await chrome.storage.local.set({watchPins:pins});
+}
+async function uniqueTabForPin(pin){
+  const tabs=await chrome.tabs.query({url:[ORIGIN]});
+  const matches=tabs.filter(tab=>tab.status==='complete' && BridgeHandoff.pinOf(tab.url)===pin);
+  return matches.length===1?matches[0]:null;
+}
+async function dropIsolatedLeases(){
+  const channels=await readChannels();
+  const next={};
+  for(const [pin,row] of Object.entries(channels)){
+    if(!row) continue;
+    next[pin]={tabId:row.tabId,pin:row.pin,documentId:row.documentId};
+  }
+  await writeChannels(next);
+  isolatedLeasesDropped=true;
+}
+async function observationScope(sender){
+  if(!await isolatedActive()){
+    const stored=await chrome.storage.session.get(['selected','session']);
+    return {selected:stored.selected,session:stored.session,isolated:false};
+  }
+  const channels=await readChannels();
+  const selected=sender?.tab?channelForTab(channels,sender.tab.id):null;
+  const session=selected?.lease?selected:null;
+  return {selected,session,isolated:true,channels};
+}
 async function activeDocument(tabId,documentId){
   // MessageSender.url can retain the original page URL across pushState.
   const frame=await chrome.webNavigation.getFrame({tabId,frameId:0,
@@ -165,9 +232,17 @@ async function activeDocument(tabId,documentId){
 function confirmHello(selection,signal){
   const pending={...selection};
   const result=new Promise((resolve,reject)=>Object.assign(pending,{resolve,reject}));
+  if(registryModeCache==='isolated'){
+    pendingHellos.set(selection.tabId,pending);
+    return bounded(result,NATIVE_TIMEOUT_MS+TAB_TIMEOUT_MS,'hello_unconfirmed',signal)
+      .finally(()=>{if(pendingHellos.get(selection.tabId)===pending) pendingHellos.delete(selection.tabId);});
+  }
   pendingHello=pending;
   return bounded(result,NATIVE_TIMEOUT_MS+TAB_TIMEOUT_MS,'hello_unconfirmed',signal)
     .finally(()=>{if(pendingHello===pending) pendingHello=null;});
+}
+function pendingHelloFor(tabId){
+  return registryModeCache==='isolated'?pendingHellos.get(tabId):pendingHello;
 }
 const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_commit','return_ack','return_trace','return_probe','return_chunk']);
 let returnRevision=0,returnPaused=0;
@@ -359,8 +434,22 @@ function invalidateReturnTab(tabId){
 }
 async function revoke(session){
   if(!session?.lease) return {ok:true};
-  return native({kind:'stop',chat_id:session.pin,document_id:session.documentId,lease:session.lease})
+  return native({kind:'stop',chat_id:session.pin,document_id:session.documentId,lease:session.lease,
+    ...bindingStamp(session)})
     .catch(error=>({ok:false,error:error.message}));
+}
+async function stopIsolatedChannel(pin){
+  const channels=await readChannels();
+  const session=channelForPin(channels,pin);
+  if(session?.tabId) tabMessage(session.tabId,{kind:'stop'},
+    session.documentId?{documentId:session.documentId,frameId:0}:undefined).catch(()=>{});
+  if(session) {
+    delete channels[pin];
+    await writeChannels(channels);
+    traceDocumentChange(session);
+    return revoke(session);
+  }
+  return {ok:true};
 }
 async function stopObservation(){
   observationStopped=true;
@@ -368,9 +457,22 @@ async function stopObservation(){
   observation.abort();
   observation=new AbortController();
   const {signal}=observation;
+  const isolated=await isolatedActive().catch(()=>false);
   // Only local cleanup is a barrier for subsequent operations. Revoking a lease
   // is independent and qualified by the original document and token.
   const clean=stopCleanup.catch(()=>{}).then(async()=>{
+    if(isolated){
+      const channels=await readChannels();
+      for(const session of Object.values(channels)){
+        if(session?.tabId) tabMessage(session.tabId,{kind:'stop'},
+          session.documentId?{documentId:session.documentId,frameId:0}:undefined).catch(()=>{});
+      }
+      await clearWitness();
+      await chrome.storage.local.set({watch:{pin:null,enabled:false},watchPins:[]});
+      await chrome.storage.session.clear();
+      await setStatus('Наблюдение выключено · проверяю отзыв связи');
+      return Object.values(channels);
+    }
     const {selected,session}=await chrome.storage.session.get(['selected','session']);
     if(selected?.tabId) tabMessage(selected.tabId,{kind:'stop'},
       session?.documentId?{documentId:session.documentId,frameId:0}:undefined).catch(()=>{});
@@ -382,12 +484,55 @@ async function stopObservation(){
   });
   stopCleanup=clean;
   const session=await clean;
-  const result=await revoke(session);
+  const results=isolated
+    ? await Promise.all((session||[]).map(item=>revoke(item)))
+    : [await revoke(session)];
+  const failed=results.find(item=>!item.ok);
   if(!signal.aborted)
-    await setStatus(result.ok?'Наблюдение выключено':'Наблюдение выключено · отзыв связи не подтверждён');
-  return result.ok?{ok:true}:{ok:false,stopped:true,error:result.error||'native_refused'};
+    await setStatus(!failed?'Наблюдение выключено':'Наблюдение выключено · отзыв связи не подтверждён');
+  return !failed?{ok:true}:{ok:false,stopped:true,error:failed.error||'native_refused'};
+}
+async function attachIsolated(tabId,pin,signal,documentId){
+  const frame=await activeDocument(tabId,documentId);
+  if(BridgeHandoff.pinOf(frame?.url)!==pin) throw Error('source_mismatch_url_pin');
+  pendingHellos.get(tabId)?.reject(Error('binding_changed'));
+  const channels=await readChannels();
+  const owned=channelForPin(channels,pin);
+  if(owned && owned.tabId!==tabId && owned.lease) throw Error('document_owner_busy');
+  const occupant=channelForTab(channels,tabId);
+  check(signal);
+  if(occupant && occupant.pin!==pin){
+    await native({kind:'observe_document',chat_id:pin,document_id:occupant.documentId,tab_id:tabId},signal)
+      .catch(()=>{});
+    await stopIsolatedChannel(occupant.pin);
+  } else if(owned && (owned.tabId!==tabId || owned.documentId!==frame.documentId)){
+    await stopIsolatedChannel(pin);
+  }
+  check(signal);
+  const selection={tabId,pin,documentId:frame.documentId};
+  const next=await readChannels();
+  next[pin]=selection;
+  await writeChannels(next);
+  await setStatus('Проверка выбранного чата…');
+  check(signal);
+  const target={tabId,documentIds:[frame.documentId]};
+  try {
+    await bounded(chrome.scripting.executeScript({target,world:'MAIN',files:['return_model.js']}),
+      TAB_TIMEOUT_MS,'tab_response_timeout',signal);
+  } catch(error) {
+    check(signal);
+    console.debug('Bridge return model reader unavailable',String(error));
+  }
+  check(signal);
+  await bounded(chrome.scripting.executeScript({target,files:['core.js','return_dom.js','content.js']}),
+    TAB_TIMEOUT_MS,'tab_response_timeout',signal);
+  check(signal);
+  observationStopped=false;
+  return selection;
 }
 async function attach(tabId,pin,signal,documentId){
+  if(await isolatedActive(signal) || registryModeCache==='isolated')
+    return attachIsolated(tabId,pin,signal,documentId);
   const frame=await activeDocument(tabId,documentId);
   if(BridgeHandoff.pinOf(frame?.url)!==pin) throw Error('source_mismatch_url_pin');
   pendingHello?.reject(Error('binding_changed'));
@@ -423,7 +568,44 @@ async function contentAlive(tabId){
   try { return (await tabMessage(tabId,{kind:'ping'}))?.ok===true; }
   catch(_) { return false; }
 }
+async function resumeIsolated(signal){
+  if(!isolatedLeasesDropped) await dropIsolatedLeases();
+  const pins=await watchPins();
+  if(!pins.length) return;
+  if(!await hostGranted()){
+    check(signal);
+    await setStatus('Автонаблюдение ждёт доступ к chatgpt.com — откройте попап и один раз нажмите «Наблюдать»');
+    return;
+  }
+  const channels=await readChannels();
+  for(const pin of pins){
+    check(signal);
+    const live=channelForPin(channels,pin);
+    if(live?.lease && live.tabId){
+      const tab=await chrome.tabs.get(live.tabId).catch(()=>null);
+      if(tab && BridgeHandoff.pinOf(tab.url)===pin && await contentAlive(live.tabId)){
+        try {
+          const refreshed=await native({kind:'hello',chat_id:pin,tab_id:live.tabId,
+            document_id:live.documentId,...(live.bindingId?{binding_id:live.bindingId}:{}),
+            ...(Number.isSafeInteger(live.bindingEpoch)?{binding_epoch:live.bindingEpoch}:{})},signal);
+          if(refreshed?.ok && refreshed.lease){
+            const next=await readChannels();
+            next[pin]={...live,lease:refreshed.lease,bindingId:refreshed.binding_id||live.bindingId,
+              ...(refreshed.binding_epoch!==undefined?{bindingEpoch:refreshed.binding_epoch}:{})};
+            await writeChannels(next);
+          }
+        } catch (_) { /* TTL refresh failure is retried on the next alarm. */ }
+        continue;
+      }
+    }
+    const tab=await uniqueTabForPin(pin);
+    if(!tab) continue;
+    try {await attach(tab.id,pin,signal);}
+    catch(_) {if(!signal.aborted) await setStatus('Сохранённый чат открыт, но наблюдение не внедрилось');}
+  }
+}
 async function resumeSaved(signal){
+  if((await watchPins()).length && await isIsolated(signal)) return resumeIsolated(signal);
   const {watch}=await chrome.storage.local.get('watch');
   if(!watch?.enabled || !watch.pin) return;
   // Idempotent: a live leased document for this chat is already watching. Never re-inject
@@ -457,7 +639,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     if(!captureTrace || !sender.tab || sender.frameId!==0 || !sender.documentId ||
       sender.documentLifecycle!=='active' || !Array.isArray(message.notes)) return;
     // Read the verified session without putting diagnostics in the observation/STOP queue.
-    chrome.storage.session.get(['selected','session']).then(async ({selected,session})=>{
+    observationScope(sender).then(async ({selected,session})=>{
       if(selected?.tabId!==sender.tab.id || session?.documentId!==sender.documentId ||
         session.pin!==message.chat_id || (session.bindingId||'')!==(message.binding_id||'')) return {ok:false};
       const frame=await activeDocument(selected.tabId,session.documentId);
@@ -509,6 +691,14 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       const pin=BridgeHandoff.pinOf(frame?.url);
       if(!pin) throw Error(frame?'not_GPT_conversation':'source_mismatch_url_pin');
       const pinMs=Date.now()-pinStarted;
+      if(await isIsolated(signal)){
+        const tabs=await chrome.tabs.query({url:[ORIGIN]});
+        const samePin=tabs.filter(item=>item.status==='complete' && BridgeHandoff.pinOf(item.url)===pin);
+        if(samePin.length!==1 || samePin[0].id!==tab.id) throw Error('document_owner_busy');
+        await rememberWatchPin(pin);
+        const selection=await attach(tab.id,pin,signal,frame.documentId);
+        return {confirmation:confirmHello(selection,signal)};
+      }
       if(message.kind==='rebind') {
         const nativeStarted=Date.now();
         const result=await native({kind:'rebind',chat_id:pin},signal);
@@ -535,7 +725,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       const selection=await attach(tab.id,pin,signal,frame.documentId);
       return {confirmation:confirmHello(selection,signal)};
     }
-    const {selected,session}=await chrome.storage.session.get(['selected','session']);
+    const {selected,session,isolated}=await observationScope(sender);
     const documentId=selected?.documentId || session?.documentId;
     if(!selected || sender.tab.id!==selected.tabId || sender.frameId!==0 || !sender.documentId || sender.documentLifecycle!=='active' ||
         sender.documentId!==documentId) {
@@ -549,7 +739,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     if(claimedPin!==selected.pin) throw Error('pin_mismatch');
     if(message.kind==='hello') {
       const nativeStarted=Date.now();
-      const pending=pendingHello;
+      const pending=pendingHelloFor(sender.tab.id);
       let next;
       try {
         const version=chrome.runtime.getManifest?.().version;
@@ -571,7 +761,13 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         const current=await activeDocument(selected.tabId,documentId);
         if(BridgeHandoff.pinOf(current?.url)!==selected.pin) throw Error('source_mismatch:url_pin');
         check(signal);
-        await chrome.storage.session.set({session:next});
+        if(isolated){
+          const channels=await readChannels();
+          channels[selected.pin]=next;
+          await writeChannels(channels);
+        } else {
+          await chrome.storage.session.set({session:next});
+        }
       } catch(error) {
         if(next) revoke(next);
         pending?.reject(error);
@@ -693,7 +889,8 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     await forgetWitness(event.response_id);
     candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
-      ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session)},signal);
+      ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session),
+      ...(isolated?{tab_id:sender.tab.id}:{})},signal);
     audit(result.ok?'inbox':'native',result.ok?'capture_inbox_written':'capture_native_rejected',
       {response_id:event.response_id,cause:result.error,inbox_id:result.event_id});
     const reasons={
@@ -751,6 +948,44 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
 chrome.tabs.onUpdated.addListener((tabId,change)=>{
  if(change.status==='loading' || change.url) invalidateReturnTab(tabId);
  return enqueue(async signal=>{
+  if(await isolatedActive(signal)){
+    const channels=await readChannels();
+    const selected=channelForTab(channels,tabId);
+    const pins=await watchPins();
+    check(signal);
+    if(change.status==='loading'){
+      if(!selected) return;
+      await stopIsolatedChannel(selected.pin);
+      return;
+    }
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);
+    const nextPin=BridgeHandoff.pinOf(change.url||tab?.url);
+    if(selected && nextPin && nextPin!==selected.pin){
+      await native({kind:'observe_document',chat_id:nextPin,tab_id:tabId,
+        document_id:tab?.documentId||selected.documentId},signal).catch(()=>{});
+      await stopIsolatedChannel(selected.pin);
+      if(pins.includes(nextPin) && await uniqueTabForPin(nextPin)){
+        try {await attach(tabId,nextPin,signal);}
+        catch(_) {if(!signal.aborted) await setStatus('После перехода наблюдение соседней беседы не подтверждено');}
+      }
+      return;
+    }
+    const pin=selected?.pin || (pins.includes(nextPin)?nextPin:null);
+    if(!pin) return;
+    const returned=change.url && nextPin===pin && !(selected && selected.lease);
+    if(change.status!=='complete' && !returned) return;
+    if(!tab || BridgeHandoff.pinOf(tab.url)!==pin) return;
+    if(selected?.lease){
+      if(await contentAlive(tabId)) return;
+      await stopIsolatedChannel(pin);
+    }
+    if(!pins.includes(pin) || !await hostGranted()) return;
+    if(!(await uniqueTabForPin(pin))) return;
+    check(signal);
+    try {await attach(tabId,pin,signal);}
+    catch(_) {if(!signal.aborted) await setStatus('После перезагрузки наблюдение не восстановилось');}
+    return;
+  }
   const {watch}=await chrome.storage.local.get('watch');
   const stored=await chrome.storage.session.get(['selected','session']);
   const selected=stored.selected, session=stored.session;
@@ -792,6 +1027,14 @@ chrome.tabs.onUpdated.addListener((tabId,change)=>{
 chrome.tabs.onRemoved.addListener(tabId=>{
  invalidateReturnTab(tabId);
  return enqueue(async signal=>{
+  if(await isolatedActive(signal)){
+    const channels=await readChannels();
+    const selected=channelForTab(channels,tabId);
+    if(!selected) return;
+    check(signal);
+    await stopIsolatedChannel(selected.pin);
+    return;
+  }
   const {session,selected}=await chrome.storage.session.get(['session','selected']);
   if(selected?.tabId!==tabId) return;
   check(signal);
