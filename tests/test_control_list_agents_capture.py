@@ -15,7 +15,7 @@ from cli_dispatcher.desktop_service import DesktopService
 from experiments.chrome_handoff import native_host
 from experiments.chrome_handoff.command_format import parse_command
 
-PIN = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
+PIN = '0000c001-0000-4000-8000-00000000c001'
 ORIGIN = 'chrome-extension://' + 'a' * 32 + '/'
 
 

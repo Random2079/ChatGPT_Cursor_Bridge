@@ -3,7 +3,7 @@
 Причина доказана read-only на исходном неудавшемся payload, не предположение.
 Task `f7d6dc2a-6852-4ab7-9dce-705bfe0127ff` остался uncertain; journal operation
 `4af1694b0eb544998b73bf6787898bad` — inflight. Native Cursor chat ID:
-`15a1f0d2-d5a4-4471-a3f6-fce5f218a111` (Bridge Test).
+`0000c011-0000-4000-8000-00000000c011` (Bridge Test).
 
 Сохранённый результат click guard: composer_changed_before_click, clicked=false.
 В expected между первыми абзацами два LF, в got — пять. Диагностический got

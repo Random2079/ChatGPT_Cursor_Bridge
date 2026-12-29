@@ -1,6 +1,6 @@
 # Part 05 — React Desktop R2 (disposable live wiring, default DISARMED)
 
-Статус/очередь → **[MAP.md](../../MAP.md)**. R1 → [04-react-desktop-r1.md](04-react-desktop-r1.md).
+План — [plan.md](../../plan.md). Состояние — [MAP.md](../../MAP.md). R1 → [04-react-desktop-r1.md](04-react-desktop-r1.md).
 
 ## 📍 Worktree (этот слой)
 

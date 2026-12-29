@@ -8,7 +8,7 @@ launch_react_r2.py. Предыдущие panel-scope файлы записаны
 потребует переоткрытия Bridge; hot reload/инъекция в текущий процесс не выполнялись.
 
 Cursor target 610F7FBD2D4FD0580A44213335FF4403, выбранный native pin
-15a1f0d2-d5a4-4471-a3f6-fce5f218a111. На момент проверки две видимые панели,
+0000c011-0000-4000-8000-00000000c011. На момент проверки две видимые панели,
 выбранная shell/editor подтверждались. Scoped snapshot возвращал
 identity_verified=true, reason=turn_ids_missing_or_ambiguous.
 
@@ -37,7 +37,7 @@ native ID и уникальности прежние; blanket dedup/hash/title I
 
 Новый production CdpEndpoint создан отдельно только для read() на настоящих targets
 (не runner/authorize/launch/deliver и не RPC текущего GUI):
-- GPT Main 6af2fef3-3c7c-83ed-80c8-b1e374a3d37f: ok=true, 2 unique rows,
+- GPT Main 0000c002-0000-4000-8000-00000000c002: ok=true, 2 unique rows,
   draft=0, streaming=false.
 - Cursor Bridge Test: ok=true, **10 unique rows**, draft=0, streaming=false.
 

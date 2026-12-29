@@ -1,6 +1,6 @@
 # Part 06 — React Desktop R3 (local projects → disposable copies)
 
-Статус/очередь → **[MAP.md](../../MAP.md)**. R2 → [05-react-desktop-r2.md](05-react-desktop-r2.md).
+План — [plan.md](../../plan.md). Состояние — [MAP.md](../../MAP.md). R2 → [05-react-desktop-r2.md](05-react-desktop-r2.md).
 
 ## Граница этого слоя
 

@@ -9,7 +9,7 @@ import pytest
 
 from experiments.chrome_handoff.native_store import NativeStore
 
-PIN = "6b1d7070-19d0-83ed-9908-1c422fded74b"
+PIN = "0000c023-0000-4000-8000-00000000c023"
 DOC = "a0000000-0000-4000-8000-000000000001"
 
 

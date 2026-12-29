@@ -39,6 +39,17 @@ launch/_icon_*.png
 !launch/ReactR1Launcher.runtimeconfig.json
 tools/*_result.json
 tools/live_test_report.json
+# Local diagnostic artifacts: keep on disk, do not publish.
+experiments/multichat_02/chrome_probe_result.json
+docs/archive/reports-2026-12/ACP_AUTH_DIAGNOSTICS.txt
+docs/archive/reports-2026-12/BRIDGE_ARCHITECTURE_B_LIVE.txt
+docs/archive/reports-2026-12/BRIDGE_M0_3_REPORT.txt
+docs/archive/reports-2026-12/BRIDGE_M0_5B_PREP_REPORT.txt
+docs/archive/reports-2026-12/BRIDGE_M0_5B_REPORT.txt
+docs/archive/reports-2026-12/BRIDGE_M0_5B_SWITCH_REPORT.txt
+docs/archive/reports-2026-12/BRIDGE_M0_5C_RESTART_E2E_REPORT.txt
+docs/archive/reports-2026-12/BRIDGE_P0_ARCHITECTURE_AUDIT.md
+docs/archive/reports-2026-12/BRIDGE_SEND_PERMIT_LIVE.txt
 work/
 node_modules/
 desktop_ui/test-results/

@@ -17,8 +17,8 @@ from cli_dispatcher.extension_gpt_bind import (
 )
 
 
-PIN_A = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
-PIN_B = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+PIN_A = '0000c001-0000-4000-8000-00000000c001'
+PIN_B = '0000c003-0000-4000-8000-00000000c003'
 
 
 def _open(pin, title='Chat', target='T1'):

@@ -18,7 +18,7 @@ from experiments.chrome_handoff import native_host
 
 EXTENSION = 'onmcilbboaceckohhpdkmhjlhndcdjea'
 ORIGIN = 'chrome-extension://' + EXTENSION + '/'
-PIN = '6b1d7070-19d0-83ed-9908-1c422fded74b'
+PIN = '0000c023-0000-4000-8000-00000000c023'
 
 
 def frame(message) -> bytes:

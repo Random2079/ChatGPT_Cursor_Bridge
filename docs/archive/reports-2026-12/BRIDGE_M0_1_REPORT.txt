@@ -1,0 +1,377 @@
+BRIDGE.M0.1 — ОТЧЁТ: подготовка постоянного хранилища
+========================================================
+Дата: 2026-12-18 ~23:30 (UTC+5)
+Ветка: cursor/autonomous-project-loop-f69a · HEAD 5c22d69 · ahead 19
+Режим: автономный, офлайн. Реальная миграция НЕ выполнялась. Commit/push НЕ выполнялись.
+
+--------------------------------------------------------
+0. ИТОГ ОДНОЙ СТРОКОЙ
+--------------------------------------------------------
+M0.1 выполнен офлайн: постоянный каталог, backup, миграция с защитой
+uncertain, изолированный launcher, 29 тестов и сквозная пробная миграция
+на синтетических данных — PASS. Реальная миграция ждёт отдельного GO.
+
+--------------------------------------------------------
+1. ЧТО НЕ ТРОГАЛОСЬ (ограничения соблюдены)
+--------------------------------------------------------
+- Работающий Bridge НЕ останавливался и НЕ перезапускался.
+  PID 10028 (launch_react_r2.py, старт 18.12 21:32:16) — жив, не тронут.
+- Native Messaging не менялся. native_host.py — PID 16300 (18.12 23:26:31).
+- Расширение Chrome не менялось: 0.2.6 build 5273ec4a680dc34a…,
+  origin chrome-extension://ldcimgpdmdkkcdbgjhpenbedlblegieb/.
+- Реальные привязки не менялись: work/chrome-handoff-install/config.json
+  не читался на запись и не пересоздавался.
+- Второй экземпляр на рабочем канале не запускался. Все прогоны — либо
+  read-only, либо во временных каталогах с синтетическими данными.
+- Чужой WIP (6 modified + 4 untracked до начала работы) не перезаписан.
+- M1–M4 не начинались. Merge/force-push не выполнялись.
+- Два неудачных попытки подряд по одной проблеме не потребовались
+  (см. §7, попытка с dry-ui была одна и решена сменой подхода).
+
+--------------------------------------------------------
+2. ФАКТИЧЕСКОЕ СОСТОЯНИЕ (проверено перед работой)
+--------------------------------------------------------
+Ветка:        cursor/autonomous-project-loop-f69a, ahead 19
+HEAD:         5c22d69
+Runtime:      %TEMP%\Bridge-React-R2-hello, ~21 MiB, маркер BRIDGE_R2_SANDBOX на месте
+Реестр:       10 агентов (BridgeCursor, Codex, CursorCLI, Helpdesk, Portfolio,
+              SearchCodex, SubRipper, TV_Bot, WorkerAI, WorkerDirect)
+Очередь:      356 элементов — sent 282, uncertain 27, not_attempted 29,
+              cancelled 14, archived 4
+Inbox:        work/chrome-handoff-install/experimental-inbox.sqlite3 (1.9 MiB)
+ACP:          блокер 18.12 закрыт, токен до 16.02.2027 22:03
+
+ВАЖНОЕ РАСХОЖДЕНИЕ С АУДИТОМ:
+Аудит (18.12 ~23:30, снимок ранее) зафиксировал 26 uncertain и 355 элементов.
+На момент проверки в 23:30 — 27 uncertain и 356 элементов, файл очереди
+изменён в 23:27:27. То есть очередь ЖИВАЯ и продолжает меняться.
+Следствие: число uncertain нельзя считать константой. Миграция сверяет
+число до/после в пределах одного запуска, а реальная миграция требует
+остановленного Bridge — иначе счётчик «поедет» между планом и копией.
+
+--------------------------------------------------------
+3. СОГЛАСОВАННЫЕ АРХИТЕКТУРНЫЕ РЕШЕНИЯ (зафиксированы)
+--------------------------------------------------------
+Р1  Production-хранилище: %LOCALAPPDATA%\Bridge
+Р2  Production и Sandbox — независимые окружения (разные корни и маркеры)
+Р3  Старые данные копируются, не удаляются
+Р4  26 (фактически 27) uncertain сохраняются без повторного исполнения
+    или доставки
+Р5  Оригинальные папки проектов регистрируются без копирования, только
+    после явного выбора пользователя
+Р6  Проекты, исполнители, сессии и задачи — самостоятельные сущности
+Р7  Несколько исполнителей на проект, настраиваемый исполнитель по умолчанию
+Р8  Защита от конфликтующих изменений одного проекта
+Р9  Context Lifecycle — вариант B
+Р10 Лицензия, main и Helpdesk остаются без изменений
+Р11 Старый план P0–P4 по надёжности транспорта сохраняется отдельно
+
+Зафиксировано в документации:
+  docs/parts/14-production-storage.md  (новый part: решения + план M0–M4 +
+                                        техника + процедура переключения)
+  docs/parts/INDEX.md                  (ссылка на part14)
+  MAP.md §«BACKLOG — Production»       (таблица статусов M0.1–M4)
+  ARCHITECTURE.md §«Хранилище и окружения» (контракты копирования)
+  DEV_HANDOFF.md (локальный)           (состояние, WIP = начало P3)
+  C:\Dev\DEV_HANDOFF.md (общий)        (PID 10028, ACP, очередь, M0.1)
+
+--------------------------------------------------------
+4. ЧТО РЕАЛИЗОВАНО
+--------------------------------------------------------
+4.1 cli_dispatcher/storage_root.py (новый модуль, офлайн)
+    Константы: PRODUCTION_DIR_NAME=Bridge, SANDBOX_DIR_NAME=Bridge-React-R2-hello,
+    MARKER_NAME=BRIDGE_PRODUCTION, SCHEMA_VERSION=1,
+    JSON_FILES (11), JSON_DIRS=(multi_agent, gpt_return),
+    ARCHIVE_FILES=(desktop_events.jsonl), SQLITE_FILES=(experimental-inbox.sqlite3),
+    RECREATED_FILES=(config.json, return-endpoint.json).
+
+    production_root()          %LOCALAPPDATA%\Bridge; StorageError('localappdata_missing')
+                               вместо тихого фолбэка в %TEMP%
+    sandbox_root()             %TEMP%\Bridge-React-R2-hello (только чтение источника)
+    is_production / ensure_production_root
+                               маркер BRIDGE_PRODUCTION, идемпотентно
+    refuse_same_environment()  same_environment / target_inside_source /
+                               source_inside_target
+    sha256_file()              потоковый SHA-256
+    copy_json_file()           копия + сверка SHA + разбор JSON на копии
+    copy_bytes()               append-only журнал байт-в-байт (без разбора)
+    copy_sqlite()              sqlite3.Connection.backup() + PRAGMA integrity_check
+                               НА КОПИИ; отказы sqlite_missing / sqlite_integrity
+    copy_tree()                рекурсивно, имена в манифесте с префиксом
+    count_uncertain()          только чтение, без мутации
+    plan_migration()           MigrationPlan: json_files, json_dirs, archive_files,
+                               sqlite_files, recreated, uncertain_before, blockers
+    migrate()                  копия; сверка uncertain до/после; манифест;
+                               никогда не удаляет и не перемещает источник
+    backup()                   полная копия корня в НОВЫЙ каталог; отказы
+                               root_missing / destination_not_empty
+    verify_migration()         missing / sha_mismatch / uncertain_changed
+    inspect_root()             read-only снимок: маркер, агенты, очередь,
+                               SQLite integrity+tables, чего не хватает
+    recreation_plan()          команда prepare_install.py с прежним pin,
+                               binding_id НЕ переносится
+    _main()                    CLI: plan | migrate [--dry-run] | verify | backup
+                               | inspect | recreate (все печатают JSON)
+
+    Модуль НЕ импортирует desktop_service, native_host, gpt_return_protocol,
+    не вызывает subprocess/Popen/urlopen/requests. Зафиксировано тестом.
+
+4.2 launch_production.py (новый launcher)
+    --data-dir (default %LOCALAPPDATA%\Bridge), --dry-ui
+    без маркера: --dry-ui → код 3 и ничего не пишет; обычный запуск создаёт корень
+    disarm_live_send() + reset_process_state() — Live send DISARMED как в R2
+    --dry-ui печатает честный снимок и service=deferred_to_M0.4
+
+4.3 tests/test_storage_root.py (новый, 29 тестов)
+4.4 work/release3/m01_dry_migration.py (сквозная пробная миграция, 13 шагов)
+4.5 work/release3/diag_verify.py (диагностика имён манифеста — вспомогательный)
+
+--------------------------------------------------------
+5. КЛЮЧЕВЫЕ РЕШЕНИЯ И ПОЧЕМУ
+--------------------------------------------------------
+5.1 SQLite НЕ копируется файлом.
+    Активная база может иметь незавершённые страницы или WAL — файловая копия
+    даёт torn state. Используется Connection.backup(): SQLite сам читает
+    консистентный снимок, работает при открытом соединении. Целостность
+    доказывается PRAGMA integrity_check НА КОПИИ, не предполагается.
+    Тест: test_sqlite_copied_via_backup_api_while_open (соединение открыто).
+
+5.2 config.json и return-endpoint.json НЕ копируются.
+    config.json содержит абсолютные пути к inbox и живой binding_id. Копия
+    указала бы native-host на старый каталог. recreate возвращает команду
+    prepare_install.py с прежними --extension-id/--pin и новым --output;
+    binding_id не переносится (привязка после переключения создаётся заново).
+    return-endpoint.json пересоздаёт relay при старте (порт + ключ).
+
+5.3 desktop_events.jsonl копируется байт-в-байт.
+    Append-only журнал; JSON-разбор и перезапись изменили бы содержимое.
+    Тест: test_journal_copied_byte_for_byte.
+
+5.4 uncertain защищены тремя способами.
+    (а) очередь копируется как непрозрачный JSON — ни один элемент не
+        исполняется и не доставляется;
+    (б) число uncertain сверяется до и после; расхождение → StorageError
+        'uncertain_count_changed';
+    (в) verify_migration пересчитывает uncertain по манифесту.
+    Тесты: test_migration_keeps_uncertain_verbatim,
+           test_verify_migration_detects_uncertain_change,
+           test_uncertain_counted_without_mutation.
+
+5.5 Источник всегда цел.
+    migrate() и backup() не удаляют и не перемещают источник. Откат доступен
+    на любом шаге. Тест: test_migration_copies_every_entity_and_preserves_source.
+
+5.6 Production-сервис сознательно НЕ запускается в M0.1.
+    make_r3_service → make_r2_service → DesktopService(sandbox_root=…)
+    жёстко требует маркер BRIDGE_R2_SANDBOX («Disposable R2 hello sandbox
+    only — no real projects»), а _guard_project_path отвергает любой путь вне
+    sandbox. Подделка маркера в production-корне смешала бы окружения и прямо
+    нарушила бы Р2. Поэтому dry-ui только читает состояние и сообщает
+    service=deferred_to_M0.4. Это архитектурная находка, а не обход.
+
+--------------------------------------------------------
+6. РЕЗУЛЬТАТЫ ПРОВЕРОК
+--------------------------------------------------------
+6.1 Юнит-тесты
+    python -m pytest tests/test_storage_root.py -q
+    → 29 passed (6.94 s)
+
+    Покрытие: production root + LOCALAPPDATA; отказ без env; маркер и
+    идемпотентность; разделение окружений (same/inside); SQLite через backup
+    API при открытом соединении; sqlite_missing; подсчёт uncertain без
+    мутации; отсутствующая очередь; план (данные + uncertain + archive +
+    recreated + пустой источник + read-only); миграция (все сущности по категориям — реестр, настройки, история, сессии, контекст, дедуп, очередь, журнал, inbox — источник
+    цел, uncertain verbatim, маркер, dry-run, same_environment, config.json
+    НЕ скопирован); verify (tamper, uncertain_changed); журнал байт-в-байт;
+    inspect_root (read-only, отсутствующий корень); recreation_plan (pin
+    сохранён, binding_id отброшен, путь старого inbox не утекает); запрет
+    импортов доставки.
+
+6.2 Сбор тестов проекта
+    python -m pytest tests --collect-only -q → 1684 tests collected, ошибок нет.
+    (Полный прогон 1684 тестов не выполнялся: он затрагивает живые компоненты
+    и не нужен для офлайн-модуля, который ничего существующего не импортирует.)
+
+6.3 Сквозная пробная миграция (изолированные данные)
+    python work/release3/m01_dry_migration.py → PASS
+
+     1. План: json_files 7 | json_dirs [multi_agent, gpt_return] |
+        sqlite [experimental-inbox.sqlite3] | uncertain 26 | ready True
+     2. Dry-run: dst не создан; recreated = [config.json, return-endpoint.json]
+     3. Миграция: файлов 15 | uncertain 26 → 26 | source_preserved True |
+        config.json и return-endpoint.json НЕ скопированы
+     4. Verify: ok True | problems []
+     5. Источник не тронут: agents.json 6612dfba…, queue.json 36351fea…
+     6. uncertain не исполнены: очереди идентичны; статусы
+        {sent 10, uncertain 26, not_attempted 5}
+     7. Реестр: 3 агента [BridgeCursor, Codex, Helpdesk]
+     8. SQLite через backup API: events 5 | pin pin-live | integrity ok
+     9. Backup production: 17 файлов
+    10. Откат (удаление production): источник цел
+    11. Повторная миграция из того же источника: 15 файлов, uncertain 26
+    12. inspect_root: marker True | агентов 3 | очередь {sent 10, uncertain 26,
+        not_attempted 5} | sqlite ok [events, events_archive, source] |
+        требует пересоздания [config.json, return-endpoint.json]
+    13. recreation_plan: config.json — absolute paths and live binding_id;
+        return-endpoint.json — port and key are reissued by the relay on start
+
+6.4 Launcher — три реальных прогона (все на временных путях)
+    1) Неинициализированный корень → код 3, сообщение
+       «root not initialized», НИЧЕГО не создано.               PASS
+    2) Корень после миграции → код 0:
+       marker=True state_present=True agents=2 queue_total=4 queue_uncertain=2
+       sqlite_ok=True needs_recreate=['config.json','return-endpoint.json']
+       service=deferred_to_M0.4                                  PASS
+    3) Живой sandbox %TEMP%\Bridge-React-R2-hello → код 3,
+       «root not initialized». Sandbox НЕ принимается за production.  PASS
+
+6.5 Read-only проверки живого состояния (ничего не изменено)
+    python -m cli_dispatcher.storage_root plan --source %TEMP%\Bridge-React-R2-hello
+        → ready True, json_files 11, json_dirs 2, archive 1, uncertain 27
+    python -m cli_dispatcher.storage_root inspect --root %TEMP%\Bridge-React-R2-hello
+        → 10 агентов, очередь 356 (uncertain 27), recreated_missing
+          [config.json, return-endpoint.json]
+    Повторный count_uncertain после всех прогонов: 356 / 27 — без изменений.
+
+--------------------------------------------------------
+7. ОШИБКИ И РЕШЕНИЯ
+--------------------------------------------------------
+7.1 (исправлено) verify_migration падал на файлах в подкаталогах.
+    Манифест хранил только basename, а agents.json лежит в
+    state/multi_agent/. Решение: copy_json_file(name=) + copy_tree(prefix=);
+    verify ищет в target/state/<name> и target/<name>. 22/22 → PASS.
+
+7.2 (обойдено сменой подхода, попытка 1 из 2) dry-ui через make_r3_service
+    упал с RuntimeError о маркере BRIDGE_R2_SANDBOX.
+    Причина: ensure_sandbox_root требует sandbox-маркер и пишет «Disposable
+    R2 hello sandbox only». Решение: не ломать R2; dry-ui только читает
+    состояние и сообщает service=deferred_to_M0.4. Production-сервис — M0.4.
+
+7.3 (исправлено) NameError: inspect_root не определён в CLI.
+    Порядок определений: блок `if __name__ == '__main__'` оказался выше
+    inspect_root/recreation_plan. Решение: перенести точку входа в конец файла.
+
+--------------------------------------------------------
+8. ПРОЦЕДУРА РЕАЛЬНОГО ПЕРЕКЛЮЧЕНИЯ (описана, НЕ выполнялась)
+--------------------------------------------------------
+Предусловие: отдельный GO владельца; Bridge остановлен ВЛАДЕЛЬЦЕМ
+(не агентом); живых Send в процессе нет.
+
+Шаг 0  backup рабочего корня в каталог вне %TEMP%            | —
+Шаг 1  plan — сверить агентов, uncertain, блокеры             | ничего не изменено
+Шаг 2  migrate --dry-run — убедиться, что не пишет            | ничего не изменено
+Шаг 3  migrate в %LOCALAPPDATA%\Bridge                        | удалить production-корень
+Шаг 4  verify — ok:true, uncertain совпадает                  | вернуться к шагу 0
+Шаг 5  recreate → prepare_install.py на новом корне           | старый config.json из шага 0
+Шаг 6  inspect нового корня: агенты, очередь, integrity        | вернуться к шагу 0
+Шаг 7  launch_production.py (M0.4) + один безопасный сценарий | вернуть старый launcher
+
+Критерий отката: любое расхождение числа агентов, общего числа элементов
+очереди или uncertain → возврат к бэкапу шага 0. Источник не удаляется ни на
+одном шаге, поэтому откат доступен всегда.
+
+Команды (для шагов 0–6, офлайн):
+  python -m cli_dispatcher.storage_root backup --root "%TEMP%\Bridge-React-R2-hello" --destination <backup>
+  python -m cli_dispatcher.storage_root plan     --source "%TEMP%\Bridge-React-R2-hello" --target "%LOCALAPPDATA%\Bridge"
+  python -m cli_dispatcher.storage_root migrate  --source "%TEMP%\Bridge-React-R2-hello" --target "%LOCALAPPDATA%\Bridge" --dry-run
+  python -m cli_dispatcher.storage_root migrate  --source "%TEMP%\Bridge-React-R2-hello" --target "%LOCALAPPDATA%\Bridge"
+  python -m cli_dispatcher.storage_root verify   --target "%LOCALAPPDATA%\Bridge"
+  python -m cli_dispatcher.storage_root recreate --source "%TEMP%\Bridge-React-R2-hello" --target "%LOCALAPPDATA%\Bridge"
+  python -m cli_dispatcher.storage_root inspect  --root "%LOCALAPPDATA%\Bridge"
+
+ВАЖНО для реального GO: inbox SQLite и config.json физически лежат в
+work/chrome-handoff-install, а не в %TEMP%. Команда migrate берёт их из
+корня --source. Для реальной миграции потребуется либо указать --source так,
+чтобы он содержал и state/, и experimental-inbox.sqlite3 (то есть сначала
+собрать staging-корень), либо добавить отдельный флаг пути к inbox.
+Это НЕ сделано в M0.1 намеренно: без GO трогать привязку нельзя.
+Решение нужно принять до M0.2.
+
+--------------------------------------------------------
+9. РИСКИ
+--------------------------------------------------------
+R1 (средний) Очередь живая: 27 uncertain и 356 элементов на 23:30 против
+   26/355 в аудите; файл менялся в 23:27. Миграция при работающем Bridge
+   может поймать несогласованный снимок между plan и copy. Смягчение:
+   реальная миграция только при остановленном Bridge; сверка uncertain
+   до/после в одном запуске.
+
+R2 (средний) Два корня данных: state/ в %TEMP%, inbox+config.json в
+   work/chrome-handoff-install. Один --source их не покрывает. Требует
+   решения до M0.2 (staging-корень или флаг --inbox). Сейчас модуль
+   корректно копирует inbox, только если он лежит в корне источника.
+
+R3 (средний) После переключения binding_id будет новым: старые привязки
+   чатов недействительны, потребуется новая привязка через popup. Это
+   осознанно (Р3/Р4), но пользователь увидит «нужно подключить чат».
+
+R4 (низкий) Backup не проверяет свободное место и не ротирует копии.
+   Полная копия ~21 MiB — риск мал, но при росте данных нужен лимит.
+
+R5 (низкий) Production-сервис не запускается до M0.4: DesktopService
+   всё ещё привязан к sandbox-маркеру и _guard_project_path. До M0.4
+   production-корень будет только хранилищем без UI.
+
+R6 (низкий) uncertain-записи сохранены, но их судьба не решена: они
+   останутся в очереди и после миграции. Это соответствует Р4 (без
+   повторного исполнения), но требует отдельного решения владельца.
+
+R7 (низкий) 26/27 uncertain — счётчик может измениться при любом новом
+   сбое доставки. Критерий приёмки M0.2 должен фиксировать «число
+   совпадает на момент миграции», а не «равно 27».
+
+--------------------------------------------------------
+10. ГОТОВНОСТЬ К РЕАЛЬНОЙ МИГРАЦИИ
+--------------------------------------------------------
+Механизм:      ГОТОВ (план, dry-run, миграция, verify, backup, inspect,
+               recreate — всё проверено на изолированных данных)
+Данные:        НЕ ГОТОВЫ к переносу без решения по R2 (два корня)
+Привязка:      НЕ ГОТОВА — пересоздание описано, но не выполнялось
+Сервис:        НЕ ГОТОВ — M0.4
+Разрешение:    НЕТ GO
+
+Вывод: M0.1 закрыт офлайн. Реальная миграция возможна после:
+  (а) GO владельца;
+  (б) остановки Bridge владельцем;
+  (в) решения по расположению inbox/config.json (R2);
+  (г) фиксации фактического числа uncertain на момент миграции (R7).
+
+--------------------------------------------------------
+11. ФАЙЛЫ
+--------------------------------------------------------
+Новые:
+  cli_dispatcher/storage_root.py          модуль хранилища + CLI
+  launch_production.py                    production launcher (DISARMED)
+  tests/test_storage_root.py              29 тестов
+  docs/parts/14-production-storage.md     решения + план M0–M4 + процедура
+  work/release3/m01_dry_migration.py      сквозная пробная миграция (gitignored)
+  work/release3/diag_verify.py            вспомогательная диагностика (gitignored)
+  BRIDGE_M0_1_REPORT.txt                  этот отчёт
+
+Изменены (только документация):
+  MAP.md                    BACKLOG → таблица M0.1–M4 + решения
+  ARCHITECTURE.md           новый раздел «Хранилище и окружения»
+  docs/parts/INDEX.md       ссылка на part14
+  DEV_HANDOFF.md            состояние, PID 10028, ACP, WIP = начало P3, Helpdesk S-03
+  C:\Dev\DEV_HANDOFF.md     §7 Bridge актуализирован, дата снимка 23:30
+
+Не изменялись: код существующих модулей, реестр, очередь, привязки,
+расширение, native_host, runtime.
+
+--------------------------------------------------------
+12. COMMIT / PUSH
+--------------------------------------------------------
+Не выполнялись. По условию задачи commit/push требует отдельного
+согласования. Рабочее дерево содержит как прежний чужой WIP, так и
+файлы M0.1 — их нельзя смешивать в один коммит без решения владельца.
+
+Предлагаемый состав коммита этапа M0.1 (после согласования):
+  cli_dispatcher/storage_root.py
+  launch_production.py
+  tests/test_storage_root.py
+  docs/parts/14-production-storage.md
+  docs/parts/INDEX.md
+  MAP.md (только блок BACKLOG)
+  ARCHITECTURE.md (только раздел «Хранилище и окружения»)
+Отдельно: DEV_HANDOFF.md / C:\Dev\DEV_HANDOFF.md — документация передачи.
+work/release3/* — gitignored, в коммит не попадают.

@@ -1026,7 +1026,7 @@ def test_native_primary_connect_selected_reachable_at_960x620_with_picker_and_lo
     gui._chrome_flow_step = 2
     gui._chrome_detail = (
         "Не подключён · этап «открытие выбранного чата / проверка»: "
-        "ChatGPT conversation mismatch — pinned='6ad9065a-8d94-83ed-82dd-f713b472d8df' "
+        "ChatGPT conversation mismatch — pinned='0000c001-0000-4000-8000-00000000c001' "
         "current=None href='about:blank' — refuse (Bridge-only chat required). "
         "История сохранена. Дальше: исправьте причину и снова нажмите «Подключиться». "
         + ("техническая деталь · " * 24)

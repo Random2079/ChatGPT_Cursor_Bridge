@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `90305eb8eb2cdcd098a7aeb3248bde1debc4e721` |
+| HEAD local | `9017a9ab505e74bd00181bc85dd8377e0a635308` |
 | HEAD origin | `34028fd` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 20 |
-| WIP | да: прежний WIP сохранён. MULTICHAT.04.2 подключил изолированный приём команд двух каналов к реестру. Диспетчер, автовозврат, расширение, UI и Production не менялись. Commit/push запрещены. Stash: 3 записи. Git status сверять заново |
-| Next | Не начинать MULTICHAT.04.3 без нового задания. Production не перезапускать. Не начинать M5 |
-| Blockers | Commit/push запрещены. 20 локальных коммитов не опубликованы. Живой Bridge поколение не публикует. Диспетчер и автовозврат ещё одноканальные |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 26 |
+| WIP | да: осталась документация GIT.05-FINAL, `.gitignore`, обезличенные pin в тестах и публикуемые отчёты. Production не менялся. Stash: 3 записи. Git status сверять заново |
+| Next | Закрыть локальный коммит оставшейся документации. Push не выполнять. Не начинать MULTICHAT.04.3. Production не перезапускать. Не начинать M5 |
+| Blockers | Push в этом этапе запрещён. Локальные коммиты не опубликованы. Живой Bridge поколение не публикует. Диспетчер и автовозврат ещё одноканальные |
 
-## Текущая работа — MULTICHAT.04.2: независимый приём команд двух каналов
+## Текущая работа — GIT.05-FINAL: локальная фиксация оставшегося WIP
+
+Локально зафиксированы перенос/`transfer_agent`, Codex completion, TransferMini, расширение/входящие команды и MULTICHAT до 04.2. Этот этап закрывает оставшуюся документацию и согласованные исключения Git. Production не переключался. Полная регрессия не повторялась. Push нет.
+
+Не начинать MULTICHAT.04.3, M5 и живые отправки без нового разрешения владельца.
+
+## Ранее — MULTICHAT.04.2: независимый приём команд двух каналов
 
 В режиме `gpt_channel_registry: "isolated"` native host принимает candidate через `NativeStore.receive` и реестр, не через SQLite `source`. Команды A и B сохраняются с происхождением проверенного документа. Uncertain A не блокирует B. Повторная проверка владельца не даёт принять команду после отзыва. Проверено: реальные subprocess `native_host.py`, регрессия вместе 279 passed. Исполнителям команды не передавались. Техника: [docs/parts/27-multichat-04.2.md](docs/parts/27-multichat-04.2.md). Commit/push нет.
 

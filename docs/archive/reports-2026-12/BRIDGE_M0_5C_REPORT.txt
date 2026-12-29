@@ -1,0 +1,57 @@
+BRIDGE M0.5c — промежуточная приёмка после правки завершения Codex
+
+Дата: 2026-12-19 ~21:40 UTC+5
+Commit/push: не выполнялись.
+M4 не начинался.
+Sandbox, backup и живые данные не менялись.
+№504 не восстанавливалась и не повторялась.
+Таймаут cleanup 5 с не увеличивался.
+
+Итог сейчас: PARTIAL. Живой Production ещё не перезапущен на новый код.
+
+PASS на диске / офлайн
+- Успех хода Codex = turn.completed + итоговый ответ. Выход процесса — отдельный факт.
+- Подтверждённый ответ сохраняется, если cleanup дольше 5 с или stdout оборвался после подтверждения.
+- STOP, в том числе во время delayed cleanup, turn.failed, commentary, отсутствие терминала или ответа успехом не считаются.
+- Живой PID остаётся unconfirmed_pid и блокирует следующую задачу того же alias.
+- Повторная запись того же task_id в очередь возврата не создаёт второй элемент.
+- tests/test_codex_completion_split.py + tests/test_cli_dispatcher_model_disconnect.py: 46 passed.
+- Смежный набор Codex/return/Production/offline: 147 passed в одном прогоне вместе с activity; отдельно offline 11 passed.
+- №504 в архиве: state=abandoned, result=uncertain, reason owner_closed_without_retry. Активных pending/uncertain нет.
+- auto_send/auto_return=false.
+- Production PID 14100, launch_production.py, data-dir %LOCALAPPDATA%\Bridge.
+
+Кэш и CDP
+- Выбранные модели сохранены в agents.json (cursor_model).
+- cursor_models_cache.txt — каталог CursorCLI; пересоздаётся при запросе каталога.
+- cursor_acp_models.json — каталог ACP; появляется после первой загрузки ACP.
+- connection_diagnostic.json — диагностика соединения; пишется заново.
+- cursor_permission_sound.json — в текущем коде ссылок нет.
+- auto_transfer_cdp — журнал старого CDP-маршрута. Маршрут удалён в desktop_service._get_auto_transfer_live. Копировать sandbox CDP-состояние в Production не нужно.
+
+FAIL / не закрыто
+- Живой Production PID 14100 запущен до правки и всё ещё исполняет старый код завершения.
+- Новый живой E2E не запускался: нет GO.
+- tests/test_task_activity.py::test_desktop_startup_keeps_executor_still_alive_in_inbox FAIL: фикстура пишет executor_pid без executor_created; live_executor_tasks требует identity. Это не регрессия правки Codex.
+- Проверка перезапуска Production не выполнялась.
+
+Подготовленное обновление Production — только после GO владельца
+1. Автоматизация выключена, активных заданий нет.
+2. Владелец штатно закрывает окно Production. Агент сам процессы не останавливает.
+3. Запуск обычным ярлыком Bridge.lnk. Sandbox не запускать.
+4. Сверить новый PID, data-dir %LOCALAPPDATA%\Bridge, один экземпляр, автоматизация выключена, №504 остаётся abandoned.
+5. Chrome и расширение не обязательны для загрузки Python-кода Codex; для нового E2E расширение и привязка должны быть живы.
+
+Подготовленный новый E2E — только после обновления Production и отдельного GO
+1. Не восстанавливать и не повторять №504.
+2. Включить автоотправку и автовозврат только по GO.
+3. В привязанном GPT-чате один раз отправить:
+
+<<<CURSOR_TASK>>>
+target: Codex
+Ответь одной строкой: BRIDGE_M05C_CODEX_OK2
+<<<END_CURSOR_TASK>>>
+
+4. Дождаться одного ответа и одной квитанции в том же чате.
+5. Выключить автоотправку и автовозврат.
+6. Сверить новый event id, executor=codex, binding_epoch, отсутствие второго исполнения и второй отправки. №504 не должна ожить.

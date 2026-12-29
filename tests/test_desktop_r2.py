@@ -155,11 +155,11 @@ def test_live_factory_blocks_escape(sandbox, tmp_path, monkeypatch):
         'cli_dispatcher.desktop_r2.probe_r2_readiness',
         lambda **kw: ready_probe(),
     )
-    factory = live_provider_factory(pin='6ad9065a-8d94-83ed-82dd-f713b472d8df', sandbox_root=root)
+    factory = live_provider_factory(pin='0000c001-0000-4000-8000-00000000c001', sandbox_root=root)
     inside = load_or_create_hello(root)
     chrome, cursor = factory(inside)
     assert isinstance(chrome, LiveSendGuardProvider)
-    assert chrome.provider.pin.startswith('6ad9065a')
+    assert chrome.provider.pin.startswith('0000c001')
     assert cursor.provider.workspace == inside.resolve()
     outside = tmp_path / 'nope'
     outside.mkdir()

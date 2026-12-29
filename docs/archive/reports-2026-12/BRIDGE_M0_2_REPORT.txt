@@ -1,0 +1,444 @@
+BRIDGE.M0.2 — ОТЧЁТ: миграция двух источников данных
+====================================================
+Дата: 2026-12-19 ~00:15 (UTC+5)
+Ветка: cursor/autonomous-project-loop-f69a · HEAD 5c22d69 · ahead 19
+Режим: автономный, офлайн. Реальная миграция НЕ выполнялась.
+Commit/push НЕ выполнялись. M0.3+ НЕ начинались.
+
+--------------------------------------------------------
+0. ИТОГ ОДНОЙ СТРОКОЙ
+--------------------------------------------------------
+M0.2 выполнен офлайн: второй источник (`--inbox`), обязательные данные как
+блокеры, проверка идентичности сущностей, защита цели, staging с атомарной
+заменой, rollback, согласованный backup-bundle. 52 теста + сквозная миграция
+18 шагов — PASS. Реальная миграция ждёт отдельного GO.
+
+--------------------------------------------------------
+1. ЧТО НЕ ТРОГАЛОСЬ (ограничения соблюдены)
+--------------------------------------------------------
+- Работающий Bridge НЕ останавливался и НЕ перезапускался.
+  PID 10028 (launch_react_r2.py, старт 18.12 21:32:16) — жив, не тронут.
+- Native Messaging не менялся. config.json не пересоздавался, binding_id не
+  менялся. Реальные привязки не затронуты.
+- Расширение Chrome не менялось: 0.2.6 build 5273ec4a680dc34a….
+- Реальные данные не мигрировались: %LOCALAPPDATA%\Bridge НЕ создавался
+  (проверено: absent).
+- Второй экземпляр на рабочем канале не запускался.
+- Чужой WIP (6 modified + 4 untracked до начала работы) не перезаписан.
+- M0.3, M0.4, M1–M5 не начинались.
+- Очередь после всех прогонов: 357 элементов, uncertain 27 — без изменений.
+
+--------------------------------------------------------
+2. ФАКТИЧЕСКОЕ СОСТОЯНИЕ (проверено перед работой)
+--------------------------------------------------------
+Ветка:        cursor/autonomous-project-loop-f69a, ahead 19
+HEAD:         5c22d69
+Runtime:      %TEMP%\Bridge-React-R2-hello, маркер BRIDGE_R2_SANDBOX на месте
+Native host:  PID 16300 (18.12 23:26)
+Реестр:       10 агентов, default_alias = '' (пусто, default_selected_at_ms=0)
+Очередь:      357 элементов — sent 283, uncertain 27, not_attempted 29,
+              cancelled 14, archived 4. Дубликатов item_id: 0.
+Дедупликация: 10 pin-групп, 454 записи, delivery_seen.json 18138 байт
+История:      418 файлов results/, 9 contexts/, 100 записей activity
+Inbox:        work/chrome-handoff-install/experimental-inbox.sqlite3
+              таблицы: events 2, events_archive 489, source 1, source_build 1
+              integrity: ok
+Capture-trace: work/chrome-handoff-install/capture-trace.sqlite3
+              таблица trace 2190, integrity ok
+
+ДВА ИСТОЧНИКА (подтверждено фактом):
+  state/            → %TEMP%\Bridge-React-R2-hello
+  inbox + config    → work\chrome-handoff-install
+Это ровно то расхождение, которое M0.2 обязан покрыть.
+
+--------------------------------------------------------
+3. ЧТО СДЕЛАНО
+--------------------------------------------------------
+3.1 Второй источник: --inbox
+    plan_migration(source, target, *, inbox=None, strict=None)
+    migrate_bundle(source, inbox, target, *, dry_run, replace)
+    CLI: plan/migrate/backup/inspect/recreate получили --inbox
+    Без --inbox работает исторический одно-корневой режим (тесты, старые
+    раскладки). С --inbox включаются строгие требования.
+
+3.2 Обязательные данные — блокер, не молчаливый пропуск
+    REQUIRED_STATE_FILES  = multi_agent/agents.json, gpt_return/queue.json
+    REQUIRED_INBOX_FILES  = experimental-inbox.sqlite3, config.json
+    Отсутствие → 'missing_required:<путь>' в blockers, ready=False.
+    Важные, но не критичные (delivery_seen.json, lanes_queue.json,
+    project_catalog.json, cursor_cli_session.json) → 'absent_optional:<путь>'
+    в warnings и в манифест. Не прячется.
+
+3.3 Идентичность сущностей, а не только байты
+    entity_snapshot(state_root, inbox_root) снимает:
+      agents:   count, aliases, default_alias, executors
+      queue:    total, statuses, uncertain, SHA item_id, SHA uncertain-id,
+                duplicate_ids, sent_digests
+      dedup:    present, pins, entries, SHA файла
+      history:  results_files, SHA дерева results, activity_entries,
+                activity_tasks, contexts_files, SHA contexts
+      sessions: SHA cursor_cli_session.json, число acp_session_id
+      sqlite:   integrity, tables, rows по таблицам, SHA списка id
+    compare_snapshots(before, after) → список расхождений.
+    Любое расхождение → StorageError('identity_changed:...'), копия не
+    публикуется. verify_migration повторяет сверку по манифесту.
+
+3.4 Защита целевого хранилища
+    target_state: absent | empty | occupied | not_a_directory | unreadable
+    occupied        → блокер 'target_not_empty', отказ
+    --replace       → старая цель переносится в <target>.pre-migration-<время>
+                      (НЕ перезаписывается)
+    not_a_directory → 'target_not_a_directory'
+    Цель внутри источника или наоборот → same_environment / inside_*
+
+3.5 Атомарность: staging + rename
+    Данные пишутся в .<target>.migration-partial, проверяются (identity,
+    uncertain, SHA), затем os.replace в позицию. Прерывание:
+      - цель не появляется;
+      - staging удаляется;
+      - прежняя цель (при --replace) остаётся нетронутой.
+    Stale staging от прерванного запуска отбрасывается на старте.
+
+3.6 Откат
+    rollback(target):
+      - target_missing / target_not_production / manifest_missing;
+      - сверяет фактические файлы с манифестом;
+      - появление чужих файлов → 'target_modified:<файлы>', каталог остаётся;
+      - удаляет только содержимое манифеста.
+    Источники не затрагиваются никогда.
+
+3.7 Согласованный backup двух источников
+    backup_bundle(state_root, inbox_root, destination):
+      destination/state/  — копия каталога состояния
+      destination/inbox/  — копия каталога Native Messaging
+      destination/backup-manifest.json — общий манифест + entity_snapshot
+    Один манифест на оба дерева = доказательство, что половины из одного
+    прогона.
+
+3.8 Необязательная SQLite
+    OPTIONAL_SQLITE_FILES = capture-trace.sqlite3. Копируется через backup API,
+    если есть; отсутствие — предупреждение, не блокер.
+
+3.9 Пересоздаваемые файлы (не копируются)
+    config.json, return-endpoint.json, native-host.json, bridge_native.cmd,
+    register-host.reg. recreation_plan читает pin/extension_id из --inbox и
+    возвращает команду prepare_install.py БЕЗ старого binding_id и БЕЗ пути
+    старого inbox.
+
+3.10 Launcher
+    launch_production.py получил --inbox. --dry-ui печатает inbox_source,
+    missing_required, needs_recreate, staging_present.
+
+--------------------------------------------------------
+4. КЛЮЧЕВЫЕ РЕШЕНИЯ И ПОЧЕМУ
+--------------------------------------------------------
+4.1 Почему обязательные данные — блокер, а не warning.
+    Молчаливый пропуск отсутствующего agents.json или queue.json дал бы
+    «успешную» миграцию с пустым реестром или пустой очередью. Это потеря
+    истории, которую никто не заметит до первого запуска. Поэтому жёсткий
+    отказ. Необязательные файлы, наоборот, помечаются явно — чтобы их
+    отсутствие было видно, но не блокировало.
+
+4.2 Почему идентичность, а не только SHA файлов.
+    SHA доказывает, что байты совпали. Он не отвечает на вопрос «все ли
+    записи на месте», если файл пересобран. Поэтому отдельно сверяются id
+    очереди, alias реестра, pin-группы дедупликации, число строк SQLite и
+    SHA списка id. Это ловит, например, потерю элемента очереди при
+    пересборке JSON.
+
+4.3 Почему staging, а не запись в цель.
+    Запись в цель на месте означает: прерывание оставляет полу-хранилище,
+    которое выглядит как настоящее. Staging + rename даёт «всё или ничего».
+
+4.4 Почему --replace переносит, а не удаляет.
+    Занятая цель может содержать живые данные. Перенос в
+    <target>.pre-migration-<время> сохраняет их для ручного разбора и не
+    даёт потерять данные из-за флага.
+
+4.5 Почему rollback отказывает при чужих файлах.
+    Если в цели появились файлы вне манифеста, значит туда уже пишет что-то
+    ещё (или человек). Удаление такого каталога уничтожило бы данные.
+
+4.6 Число uncertain — из фактического снимка.
+    Владелец говорил «26»; в живой очереди на момент проверки 27, и оно
+    меняется. Никаких фиксированных чисел в коде: count_uncertain читает
+    файл, миграция сверяет до/после в одном запуске, verify — по манифесту.
+    Синтетика использует 7, чтобы это было видно.
+
+4.7 Обязательный тест отсутствия повторного исполнения.
+    test_m0_2_mandatory_no_replay_on_production_launch закрепляет контракт
+    для будущего запуска Production (M0.4):
+      - queue.json байт-идентичен источнику, статусы не сдвинуты;
+      - delivery_seen.json байт-идентичен (ни одна доставка не «увидена»);
+      - inbox SQLite не изменён;
+      - в манифесте нет полей sent/delivered/executed/attempts;
+      - uncertain_before == uncertain_after;
+      - rollback тоже ничего не исполняет.
+    Это тест-«замок»: если будущая реализация начнёт что-то исполнять при
+    миграции или старте, он покраснеет.
+
+--------------------------------------------------------
+5. РЕЗУЛЬТАТЫ ПРОВЕРОК
+--------------------------------------------------------
+5.1 Юнит-тесты
+    python -m pytest tests/test_storage_root.py -q
+    → 52 passed (25.84 s)
+
+    Группы: корень и окружения; SQLite через backup API при открытом
+    соединении; uncertain (подсчёт без мутации, отсутствующая очередь,
+    число по фактическому снимку); план (данные, archive, recreated, пустой
+    источник, read-only); два источника (оба корня видны; отсутствие inbox /
+    реестра / очереди = блокер; отсутствие необязательного = warning;
+    миграция копирует и state, и inbox); защита цели (занятая отвергается,
+    --replace переносит); прерывание (нет цели и staging; прежняя цель цела;
+    stale staging отброшен; повтор стабилен); откат (только манифест;
+    target_modified; чужой каталог); идентичность (дубликаты item_id, потеря
+    агента, потеря строки SQLite, потеря элемента очереди); журнал
+    байт-в-байт; inspect_root (read-only, отсутствующий корень, два
+    источника); recreation_plan (pin сохранён, binding_id отброшен, путь
+    старого inbox не утекает, чтение из --inbox); backup и backup_bundle;
+    запрет импортов доставки; обязательный тест no-replay.
+
+5.2 Сбор тестов проекта
+    python -m pytest tests --collect-only -q → 1708 collected, ошибок нет.
+    (Полный прогон не выполнялся: модуль офлайн и ничего существующего не
+    импортирует; 52 профильных теста покрывают контракт.)
+
+5.3 Сквозная миграция двух источников (изолированные данные)
+    python work/release3/m02_dry_migration.py → PASS (18/18)
+
+     1. План: inbox_source указан; json_files 8; json_dirs [multi_agent,
+        gpt_return]; sqlite [experimental-inbox.sqlite3]; recreated 5 файлов;
+        uncertain 7 (факт); warnings []; blockers []; ready True
+     2. Dry-run: цель не создана; staging не остался
+     3. Миграция: файлов 22; status complete; uncertain 7/7;
+        config.json НЕ скопирован; маркер production стоит
+     4. Verify: ok True, problems []
+     5. Источники целы: state 21 файл, inbox 6 файлов
+     6. uncertain: очереди идентичны; статусы {sent 10, uncertain 7,
+        not_attempted 4, cancelled 2}; delivery_seen идентичен
+     7. Идентификаторы: агентов 3; default_alias BridgeCursor; queue ids SHA
+        015b0c89…; дубликатов 0; dedup pins/entries 2/3; results 3;
+        contexts 3; sqlite rows {events 12, events_archive 0, source 1};
+        integrity ok; structural problems []
+     8. Защита цели: blockers [target_not_empty]; миграция отказала;
+        live.txt сохранён
+     9. --replace: старая цель перенесена в occupied.pre-migration-<время>;
+        live.txt цел; verify ok
+    10. Прерывание: цели нет, staging нет
+    11. Прерывание при существующей цели: agents.json SHA до/после совпал
+    12. Частичное копирование: stale staging отброшен, миграция ok
+    13. Повторный запуск: 22 файла, uncertain 7, verify ok
+    14. Откат: цель удалена, оба источника целы
+    15. Откат при изменённой цели: отказ target_modified:live-queue.json
+    16. backup_bundle: kind backup-bundle, части [inbox, state],
+        state 21 файл, inbox 6 файлов, uncertain в бэкапе 7
+    17. inspect двух источников: агентов 3; очередь 7 uncertain;
+        sqlite ok; missing_required []; needs_recreate []
+    18. recreation_plan: config.json (binding_dropped True) + 4
+        пересоздаваемых файла; путь старого inbox не утёк в команду
+
+5.4 Launcher — реальные прогоны
+    1) После миграции: код 0, inbox=prod, marker=True, agents=2,
+       queue_total=4, queue_uncertain=2, sqlite_ok=True,
+       missing_required=[], staging=False, service=deferred_to_M0.4   PASS
+    2) Живой sandbox %TEMP%\Bridge-React-R2-hello: код 3,
+       «root not initialized» — sandbox не принимается за production.  PASS
+
+5.5 Read-only проверки живого состояния
+    plan --source %TEMP%\Bridge-React-R2-hello --inbox work\chrome-handoff-install
+      → ready True; json_files 11; json_dirs 2; archive 1;
+        sqlite [experimental-inbox.sqlite3]; optional [capture-trace.sqlite3];
+        recreated 5; uncertain 27; warnings []; blockers []
+    inspect (оба источника)
+      → 10 агентов; очередь 357 (uncertain 27); inbox integrity ok
+        (events 2, events_archive 489, source 1, source_build 1);
+        capture-trace ok (trace 2190); missing_required [];
+        recreated_missing []; staging_present False
+    %LOCALAPPDATA%\Bridge — absent (реальная миграция не выполнялась)
+
+--------------------------------------------------------
+6. ОШИБКИ И РЕШЕНИЯ
+--------------------------------------------------------
+6.1 (исправлено, попытка 1 из 2) entity_snapshot не находил state/.
+    Симптом: 25 тестов падали с 'agents_empty'.
+    Причина: снимок ожидал каталог state/, а получал корень.
+    Решение: entity_snapshot принимает и корень, и голый state/ — если внутри
+    есть state/, используется он. inbox_root аналогично.
+    Результат: 27 passed.
+
+6.2 (исправлено, попытка 1 из 2) inspect_root считал config.json обязательным.
+    Симптом: test_inspect_root_reports_without_writing ждал missing_required [],
+    получал ['config.json'].
+    Причина: смешаны «данные, без которых корень не работает» и «файлы
+    привязки, которые пересоздаются».
+    Решение: missing_required = обязательные данные (реестр, очередь, inbox
+    SQLite). Файлы привязки отдельно в recreated_missing — их отсутствие на
+    свежем корне ожидаемо и лечится prepare_install.py.
+    Результат: 52 passed.
+
+Двух неудачных попыток подряд по одной проблеме не было.
+
+--------------------------------------------------------
+7. ПРОЦЕДУРА РЕАЛЬНОГО ПЕРЕКЛЮЧЕНИЯ (описана, НЕ выполнялась)
+--------------------------------------------------------
+Обозначения:
+  <STATE> = %TEMP%\Bridge-React-R2-hello
+  <NM>    = work\chrome-handoff-install
+  <PROD>  = %LOCALAPPDATA%\Bridge
+  <BAK>   = каталог резервных копий вне %TEMP%
+
+Предусловие: отдельный GO владельца; Bridge остановлен ВЛАДЕЛЬЦЕМ; живых
+Send нет.
+
+Шаг 0  backup --root <STATE> --inbox <NM> --destination <BAK>\pre-m0
+       согласованный снимок ОБОИХ источников
+Шаг 1  plan --source <STATE> --inbox <NM> --target <PROD>
+       сверить агентов, uncertain, warnings, blockers
+Шаг 2  migrate ... --dry-run
+       убедиться, что ничего не пишет и staging не остался
+Шаг 3  migrate --source <STATE> --inbox <NM> --target <PROD>
+       (без --replace)
+Шаг 4  verify --target <PROD>   → ok:true, uncertain совпал с шагом 1
+Шаг 5  recreate --source <STATE> --inbox <NM> --target <PROD>
+       → выполнить prepare_install.py с прежним pin
+Шаг 6  inspect --root <PROD>    → агенты, очередь, integrity,
+                                   missing_required: []
+Шаг 7  launch_production.py --data-dir <PROD> --inbox <PROD> (M0.4)
+       + один безопасный сценарий
+
+Критерии отката (любой один):
+  - число агентов или default_alias не совпало;
+  - общее число элементов очереди, набор item_id или uncertain не совпал;
+  - delivery_seen.json отличается по SHA;
+  - verify вернул ok:false;
+  - SQLite integrity_check не ok или число строк изменилось.
+
+Откат = rollback --target <PROD> (удаляет только созданное миграцией) плюс
+возврат старых config.json / native-host.json / bridge_native.cmd /
+register-host.reg из <BAK>. Источники не удаляются ни на одном шаге.
+
+Если миграция прервалась: цель не появляется, .<PROD>.migration-partial
+удаляется; повторный запуск безопасен. При --replace прежняя цель осталась
+на месте — она переносится только после успешной проверки staging.
+
+--------------------------------------------------------
+8. M5 — ARTIFACT TRANSFER (зафиксировано в backlog, не реализовано)
+--------------------------------------------------------
+Согласованный этап M5: автоматическая передача файлов от исполнителя в
+ChatGPT через Bridge.
+
+Требования (зафиксированы в docs/parts/14-production-storage.md):
+  - форматы: TXT, MD, JSON, логи и другие разрешённые (белый список);
+  - несколько вложений в одном сообщении;
+  - проверка пути (только внутри разрешённого проекта/рабочей копии);
+  - проверка размера (на файл и на сообщение);
+  - проверка содержимого (тип, кодировка, отсутствие бинарного мусора);
+  - проверка отсутствия секретов (токены, ключи, .env-подобные строки);
+  - подтверждение загрузки до отправки сообщения;
+  - дедупликация;
+  - статус доставки: подготовлен → загружен → отправлен → квитанция;
+  - восстановление после ошибки без дублей;
+  - работа без перехвата фокуса и без участия пользователя;
+  - предварительная проверка технической возможности фоновой загрузки
+    через расширение — ДО реализации.
+
+Статус: backlog. Код не писался, тесты не писались, ничего не менялось в
+расширении или транспорте.
+
+--------------------------------------------------------
+9. РИСКИ
+--------------------------------------------------------
+R1 (средний) Очередь живая: 357 элементов и 27 uncertain на момент проверки,
+    против 356/27 ранее. Снимок идентичности делается последовательно, не под
+    общей блокировкой. При РАБОТАЮЩЕМ Bridge очередь может измениться между
+    снимком и копией. Смягчение: реальная миграция только при остановленном
+    Bridge; расхождение ловится как identity_changed и останавливает
+    публикацию (цель не появляется).
+
+R2 (средний) Два источника требуют двух путей в каждой команде. Ошибка
+    оператора (забыл --inbox) в одно-корневом режиме даст warning
+    'absent_optional:experimental-inbox.sqlite3', а не тихую потерю inbox —
+    но всё равно требует внимания. В процедуре шаги явно указывают оба пути.
+
+R3 (средний) После переключения binding_id будет новым: старые привязки
+    чатов недействительны, потребуется новая привязка через popup. Осознанно.
+
+R4 (низкий) Backup не проверяет свободное место и не ротирует копии.
+    Сейчас ~21 MiB + inbox ~2.6 MiB; при росте данных нужен лимит.
+
+R5 (низкий) Production-сервис не запускается до M0.4: DesktopService всё ещё
+    привязан к sandbox-маркеру и _guard_project_path.
+
+R6 (низкий) uncertain-записи сохранены, но их судьба не решена: они останутся
+    в очереди и после миграции. Соответствует Р4 (без повторного исполнения),
+    но требует отдельного решения владельца.
+
+R7 (низкий) capture-trace.sqlite3 необязательна. Если её не окажется при
+    реальной миграции, диагностика захвата на новом корне начнётся с нуля.
+    Предупреждение попадёт в манифест.
+
+R8 (низкий) rollback отказывает при чужих файлах — это защита, но означает,
+    что после первого запуска Production (когда появятся свои файлы) откат
+    потребует ручного разбора. Так и задумано: автоматически удалять живое
+    хранилище нельзя.
+
+--------------------------------------------------------
+10. ГОТОВНОСТЬ К РЕАЛЬНОЙ МИГРАЦИИ
+--------------------------------------------------------
+Механизм:      ГОТОВ (план, dry-run, миграция двух источников, verify,
+               backup_bundle, inspect, recreate, rollback — проверено на
+               изолированных данных, 52 теста + 18 шагов сквозного прогона)
+Данные:        ГОТОВЫ к переносу (оба источника найдены и читаются;
+               обязательные файлы на месте; SQLite integrity ok)
+Привязка:      НЕ ГОТОВА — пересоздание описано, но не выполнялось (M0.3)
+Сервис:        НЕ ГОТОВ — M0.4
+Разрешение:    НЕТ GO
+
+Вывод: M0.2 закрыт офлайн. Реальная миграция возможна после:
+  (а) GO владельца;
+  (б) остановки Bridge владельцем;
+  (в) фиксации фактического числа uncertain на момент миграции;
+  (г) готовности выполнить prepare_install.py сразу после verify.
+
+--------------------------------------------------------
+11. ФАЙЛЫ
+--------------------------------------------------------
+Изменены:
+  cli_dispatcher/storage_root.py     +второй источник, идентичность,
+                                     staging, rollback, backup_bundle,
+                                     обязательные данные, CLI --inbox/rollback
+  launch_production.py               +--inbox, расширенный --dry-ui
+  tests/test_storage_root.py         52 теста (было 29)
+  docs/parts/14-production-storage.md  M0.2, два источника, идентичность,
+                                     защита цели, новая процедура, M5
+  docs/parts/INDEX.md                описание part14
+  MAP.md                             статусы M0.2 и M5
+  ARCHITECTURE.md                    раздел «Хранилище и окружения» обновлён
+  DEV_HANDOFF.md                     состояние, M0.2, M5
+  C:\Dev\DEV_HANDOFF.md              §7 Bridge, M0.2, M5
+
+Новые:
+  work/release3/m02_dry_migration.py сквозная миграция двух источников
+                                     (gitignored)
+  BRIDGE_M0_2_REPORT.txt             этот отчёт
+
+Не изменялись: код существующих модулей, реестр, очередь, привязки,
+расширение, native_host, runtime, %LOCALAPPDATA%\Bridge (не создавался).
+
+--------------------------------------------------------
+12. COMMIT / PUSH
+--------------------------------------------------------
+Не выполнялись. По условию задачи commit/push требует отдельного
+согласования.
+
+Предлагаемый состав коммита этапа M0.2 (после согласования):
+  cli_dispatcher/storage_root.py
+  launch_production.py
+  tests/test_storage_root.py
+  docs/parts/14-production-storage.md
+  docs/parts/INDEX.md
+  MAP.md (только блок BACKLOG)
+  ARCHITECTURE.md (только раздел «Хранилище и окружения»)
+Отдельно: DEV_HANDOFF.md / C:\Dev\DEV_HANDOFF.md — документация передачи.
+work/release3/* — gitignored, в коммит не попадает.

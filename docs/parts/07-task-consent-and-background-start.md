@@ -1,6 +1,6 @@
 # Task-scoped consent и фоновый старт Chrome
 
-Очередь и статус — только [MAP](../../MAP.md). Этот контракт дополняет R2/R3 и заменяет требование CLI ARM для обычного React сценария. Legacy fixture/confirm/CLI остаются совместимыми.
+План — [plan.md](../../plan.md). Состояние — [MAP.md](../../MAP.md). Этот контракт дополняет R2/R3 и заменяет требование CLI ARM для обычного React сценария. Legacy fixture/confirm/CLI остаются совместимыми.
 
 ## Разрешения
 

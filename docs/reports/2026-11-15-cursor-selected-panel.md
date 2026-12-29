@@ -4,12 +4,12 @@
 
 Read-only до исправления:
 - GPT Main target 8DB0B695455A9455782283629F9BD016, URL/pin
-  6af2fef3-3c7c-83ed-80c8-b1e374a3d37f, snapshot ok=true, streaming=false.
+  0000c002-0000-4000-8000-00000000c002, snapshot ok=true, streaming=false.
 - Cursor target 610F7FBD2D4FD0580A44213335FF4403: promptCount=3/mainCount=3,
   cursor_prompt_ambiguous. В DOM три смонтированные видимые native shells:
-  491805bd-cf9a-4ae3-8b87-ce4872eb2c79,
-  **15a1f0d2-d5a4-4471-a3f6-fce5f218a111** (выбранный Bridge Test),
-  f7f86e38-62dc-4c9a-b7d5-53bf56fe5df1. Во всех editor ID совпадал с shell ID.
+  0000c013-0000-4000-8000-00000000c013,
+  **0000c011-0000-4000-8000-00000000c011** (выбранный Bridge Test),
+  0000c012-0000-4000-8000-00000000c012. Во всех editor ID совпадал с shell ID.
 - В auto_transfer_chats.json выбран правильный Bridge Test и тот же Cursor target.
   Это не устаревший pin: глобальное требование единственного Prompt отвергало
   нормальный мультипанельный Cursor. Панели не переключались/не закрывались.

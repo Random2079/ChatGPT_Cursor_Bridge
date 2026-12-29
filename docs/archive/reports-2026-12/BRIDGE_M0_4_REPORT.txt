@@ -1,0 +1,398 @@
+BRIDGE.M0.4 — ОТЧЁТ: Production-сервис и интеграционная приёмка
+================================================================
+Дата: 2026-12-19 ~14:50 (UTC+5)
+Ветка: cursor/autonomous-project-loop-f69a · HEAD 5c22d69 · ahead 19
+Режим: автономный, офлайн. Реальная миграция и переключение НЕ выполнялись.
+Commit/push НЕ выполнялись. M0.5+ НЕ начинались.
+
+--------------------------------------------------------
+0. ИТОГ ОДНОЙ СТРОКОЙ
+--------------------------------------------------------
+M0.4 собран: Production-сервис без sandbox-маркера, эпоха привязки на всём пути,
+карантин старых заданий вместо потери. Интеграционный тест полного цикла со
+счётчиками исполнителя и транспорта доказывает отсутствие повторного исполнения
+и доставки. 5 тестов Production + 207 профильных + 8 JS-файлов — PASS.
+
+--------------------------------------------------------
+1. ИСХОДНОЕ СОСТОЯНИЕ (проверено)
+--------------------------------------------------------
+Ветка:      cursor/autonomous-project-loop-f69a, ahead 19
+HEAD:       5c22d69
+Bridge:     PID 8512, старт 19.12 13:47:35 (владелец перезапустил;
+            прежний 10028 от 18.12 21:32 завершён)
+Native host: один процесс, старт 19.12 13:58
+Расширение: загружено work/bimg2b/extension_test, build 5273ec4a…, 0.2.6
+            (НЕ трогалось; --check ожидаемо расходится с новым исходником)
+Данные:     %TEMP%\Bridge-React-R2-hello, маркер BRIDGE_R2_SANDBOX на месте
+Реестр:     10 агентов, default_alias пуст
+Очередь:    361 элемент: sent 287, uncertain 27, not_attempted 29,
+            cancelled 14, archived 4 — живая
+Inbox:      2 pending: id=469 (Helpdesk, owner_pid 12480 — DEAD, 18.12 15:59),
+            id=495 (BridgeCursor, owner_pid 8512 — это ТЕКУЩИЙ Bridge, 19.12 13:52)
+%LOCALAPPDATA%\Bridge: отсутствует
+
+WIP на входе (после ECONNRESET): 19 modified + 10 untracked, включая
+незавершённые файлы M0.4: cli_dispatcher/desktop_production.py,
+tests/test_production_runtime.py. Параллельных cursor-agent/codex-exec не было
+(два codex.exe — app-server и exec-server приложения Codex, не Bridge).
+
+--------------------------------------------------------
+2. ЧТО НЕ ТРОГАЛОСЬ
+--------------------------------------------------------
+- Работающий Bridge PID 8512 не останавливался и не перезапускался.
+- Загруженное расширение work/bimg2b/extension_test не изменялось: сборка
+  выполнялась только в отдельный временный каталог.
+- Реестр Windows не изменялся (только read-only `reg query`).
+- Реальные привязки и config.json не изменялись.
+- Реальные данные не мигрировались; %LOCALAPPDATA%\Bridge не создавался.
+- Тестовый экземпляр к рабочему браузерному каналу не подключался.
+- M0.5, M1–M5 не начинались.
+- Чужой WIP сохранён; commit/push не выполнялись.
+
+--------------------------------------------------------
+3. ЧТО СДЕЛАНО В M0.4
+--------------------------------------------------------
+3.1 cli_dispatcher/desktop_production.py — фабрика Production-сервиса
+    make_production_service(root, channel_dir=…):
+      - маркер BRIDGE_PRODUCTION, sandbox_root=None, production=True;
+      - ChannelLease на канале;
+      - runtime_epoch(config_path, config, required=True);
+      - NativeStore(..., epoch_enabled=True);
+      - archive_stale_returns() при старте;
+      - relay обязателен (production_return_endpoint_unavailable).
+    Отказы: sandbox_channel_conflict, production_root_not_initialized,
+    production_path_redirected, native_channel_inside_state,
+    native_channel_epoch_unverified, channel_owned_by_another_instance.
+    ProductionService.close() останавливает хаб и освобождает lease.
+
+3.2 Эпоха на всём пути
+    - content.js: binding_epoch в candidate;
+    - worker.js: bindingStamp() в return scope, candidate, subscribe, relay;
+      проверка binding_epoch в сессии (session_missing), в rebind
+      (native_reply_invalid), в offer;
+    - native_host.py: runtime_epoch/advance_runtime_binding, source_epoch,
+      проверка в hello/rebind;
+    - native_store.py: epoch_enabled, source_epoch, screen_capture,
+      source_epoch_matches;
+    - bridge_gate.py: screen_capture + source_epoch_matches на захвате;
+    - desktop_service.py: _native_epoch, _check_production_task в admission;
+    - gpt_return.py: binding_epoch в expect/record, archive_stale_returns.
+
+    Старым сообщениям новая эпоха НЕ присваивается: захват без штампа при
+    существующей эпохе → unstamped_after_rebind; со старой эпохой → epoch_stale.
+
+3.3 Карантин старых заданий (новое в этой сессии)
+    Обнаружено при проверке первого запуска: старая lane-задача не исполнялась,
+    но получала status=refused и ИСЧЕЗАЛА из очереди. Это нарушало требование
+    «сохранить для последующего разбора».
+
+    Исправлено в cli_dispatcher/multi_agent.py:
+      - MultiAgentHub.quarantine(task, reason) — пишет тело, идентичность,
+        gpt_binding, binding_epoch и причину в
+        state/multi_agent/quarantine.json (write_state, атомарно);
+      - MultiAgentHub.quarantined() — read-only список;
+      - статус результата 'quarantined' вместо 'refused' для отказов admission;
+      - QUARANTINE_STATUS = 'quarantined';
+      - повторная запись того же task_id не дублируется, первая причина
+        сохраняется;
+      - при перезапуске карантин не возобновляется.
+
+3.4 Сохранены существующие механизмы
+    STOP, дедупликация (delivery_seen.json + sent_digests), история
+    (results/activity/contexts), сессии (ACP/Codex), автоотправка и автовозврат
+    используют прежние модули. Добавлены только проверки эпохи.
+
+3.5 launch_production.py
+    Поднимает Production через make_production_service; --dry-ui печатает
+    «Production backend ready; Native Messaging relay ready; live send DISARMED».
+
+--------------------------------------------------------
+4. ИНТЕГРАЦИОННАЯ ПРИЁМКА
+--------------------------------------------------------
+4.1 tests/test_production_runtime.py — 5 тестов, PASS
+
+    test_production_restart_and_native_delivery
+      Реальные компоненты: make_production_service, NativeStore, native_host
+      по wire-протоколу (subprocess + frame), HTTP relay, MultiAgentHub,
+      GptReturnQueue. Изолированы: канал, проект, исполнитель, браузер.
+      Цикл: миграция → commit_recreation → старт → hello → захват →
+      исполнение → возврат → квитанция → перезапуск → переподключение →
+      STOP → смена привязки → новое задание.
+      Счётчики: executor 0→1→2, offers 0→1→3→4, transport 0→1→2.
+
+    test_production_launcher_and_sandbox_channel_conflict
+      --dry-ui поднимает backend; маркер sandbox не появляется; sandbox-канал
+      отвергается с sandbox_channel_conflict.
+
+    3 теста карантина (добавлены в этой сессии):
+      test_refused_task_is_quarantined_not_dropped
+      test_quarantine_is_durable_and_idempotent
+      test_quarantined_result_status_is_recorded
+
+4.2 work/release3/m04_first_launch.py — PASS
+    Синтетика: старая lane-задача + готовый ответ + несостоявшееся ожидание.
+    После старта Production:
+      executor calls: 0
+      transport offers: 0
+      transport sends: 0
+      quarantined: [('migrated-lane', 'unstamped_after_rebind')]
+      old answer: archived
+      expectations preserved: ['unanswered']
+      inbox: old-capture → refused (с причиной), old-uncertain → uncertain
+    Доказательство через счётчики вызовов, а не только через сравнение JSON.
+
+4.3 work/release3/m04_isolated_build.py — PASS
+    Сборка расширения в отдельный temp-каталог: assemble + verify.
+    Эпоха присутствует во всех точках: bindingStamp определён, в return scope,
+    в candidate send (с visual-веткой), в content candidate, в rebind и в
+    проверке сессии. Живая сборка не изменена (SHA до == после).
+
+4.4 work/release3/m04_channel_conflict.py — PASS
+    Один ключ реестра = один активный канал. Production отказывается от
+    sandbox-путей (и install, и temp state) с sandbox_channel_conflict.
+    Оба окружения имеют независимые config.json (pin, binding, inbox).
+
+--------------------------------------------------------
+5. РЕЗУЛЬТАТЫ ТЕСТОВ
+--------------------------------------------------------
+5.1 Профильные Python
+    tests/test_storage_root.py + test_native_channel.py + test_production_runtime.py
+      → 101 passed (33.78 s)
+    + test_multi_agent, test_extension_handoff_mvp, test_gpt_return,
+      test_extension_gpt_bind, test_native_host_origins
+      → 207 passed (97.07 s)
+    test_gpt_return_extension_integration + test_capture_trace +
+      test_multi_agent + test_gpt_agent_commands
+      → 60 passed (23.68 s)
+    Сбор: 1755 тестов, ошибок нет.
+
+5.2 Полный прогон
+    python -m pytest tests -q
+    → 1692 passed, 64 skipped, 1 error (21:14)
+
+    Единственная ошибка: test_engine_mock.py::test_missing_marker_pauses —
+    _tkinter.TclError: couldn't read file ".../tcl8.6/auto.tcl".
+    Окруженческая: файл на месте, tkinter.Tk() работает, тест изолированно
+    проходит (2 passed), к коду M0.x не обращается. Не регрессия.
+
+5.3 JS
+    test_extension.cjs                 PASS
+    test_extension_return.cjs          PASS
+    test_native_reliability.cjs        PASS
+    test_rebind_document.cjs           PASS
+    test_channel_lifecycle.cjs         PASS
+    test_extension_build.cjs           PASS
+    test_capture_trace.cjs             PASS
+    test_return_attachment_chooser.cjs PASS
+
+5.4 Чувствительность test_extension.cjs (отдельная проверка)
+    Измерено, cwd=desktop_ui, как в pytest:
+      3.33 / 2.95 / 3.28 / 4.14 / 3.14 / 3.59 с — стабильно.
+    4 параллельных запуска: 4.77 / 5.62 / 6.62 / 7.42 с — все exit 0.
+    Холодный старт после простоя: 22.74 с, затем 1.0 / 1.04 с.
+    Причина — не «нагрузка», а единичный холодный старт файловой системы/антивируса.
+    Таймаут 20 с не увеличивался.
+
+--------------------------------------------------------
+6. ОШИБКИ И РЕШЕНИЯ
+--------------------------------------------------------
+6.1 (исправлено, попытка 1 из 2) Карантин не сохранял задачу.
+    Симптом: m04_first_launch — старая lane-задача исчезала из очереди,
+    executor calls = 0.
+    Причина: admission-отказ в _execute_task ставил status=refused и не
+    сохранял тело задачи.
+    Решение: quarantine() + статус 'quarantined'.
+    Результат: задача в quarantine.json с причиной, живая очередь чиста.
+
+6.2 (исправлено, попытка 1 из 2) Неверная проверка в изолированной сборке.
+    Симптом: 'epoch in candidate send: False'.
+    Причина: сборщик вставляет visual-ветку, строка содержит ...(visual||{}).
+    Решение: проверять по подстроке после visual-ветки.
+    Результат: PASS.
+
+6.3 (исправлено, попытка 1 из 2) Неверные ожидания в m04_first_launch.
+    Симптом: 'unanswered' not in items; old-capture != captured.
+    Причина: ожидания хранятся в expects, а не items; устаревший захват
+    корректно получает refused, а не остаётся captured.
+    Решение: проверять expects и refused-с-причиной.
+    Результат: PASS.
+
+6.4 (исправлено, попытка 1 из 2) Якорь в ARCHITECTURE.md не совпал.
+    Причина: файл уже обновлён прошлой сессией, текст другой.
+    Решение: добавлен новый раздел «Production-сервис» после фактического
+    якоря, без перезаписи существующего.
+    Результат: разделы 14–17 на месте.
+
+Двух неудачных попыток подряд по одной проблеме не было.
+
+--------------------------------------------------------
+7. ОСОБЫЕ ЗАМЕЧАНИЯ ЗАДАЧИ
+--------------------------------------------------------
+7.1 detect_writers — дополнительная проверка, не гарантия.
+    Он видит удерживаемый desktop.lock, занятую write-транзакцию inbox SQLite и
+    известные процессы. Он не может доказать отсутствие любого будущего
+    писателя. Поэтому:
+      - миграция требует --check-writers И подтверждения владельцем;
+      - при невозможности подтвердить quiescent миграция блокируется
+        (инструкция M0.5, шаг 0);
+      - в отчёте это сказано прямо, а не выдаётся за гарантию.
+
+7.2 Блокировка каталога ≠ эксклюзивность браузерного канала.
+    Проверено отдельно (m04_channel_conflict.py):
+      - ChannelLease блокирует каталог канала;
+      - ключ реестра один, поэтому Chrome запускает ровно один native host;
+      - Production отказывается от sandbox-путей (sandbox_channel_conflict);
+      - два окружения не могут одновременно владеть каналом by construction.
+    Ограничение: это свойство Chrome, а не наша блокировка. Если владелец
+    вручную зарегистрирует другой манифест под тем же именем, наши проверки это
+    увидят только при следующем чтении config/epoch, не мгновенно.
+
+7.3 Проверки актуальности привязки не ослаблялись.
+    Ни один тест не получил bypass: screen_capture/screen_return вызываются на
+    живом пути, эпоха проверяется в native host, bridge_gate, admission и
+    возврате. Единственная тестовая поблажка в коде — уведомления Windows
+    (delivery_notify.py) под PYTEST_CURRENT_TEST, она была раньше и к привязке
+    отношения не имеет.
+
+7.4 test_extension.cjs — измерено, таймаут не менялся.
+
+7.5 Сбор всех тестов ≠ успешное выполнение.
+    Полный прогон дал 1692 passed / 1 error (tkinter, окружение). Профильные
+    наборы прогнаны отдельно и перечислены выше.
+
+--------------------------------------------------------
+8. M0.5 — ИНСТРУКЦИЯ ПЕРЕКЛЮЧЕНИЯ (описана, НЕ выполнялась)
+--------------------------------------------------------
+Полный текст: docs/parts/17-m05-switch-procedure.md
+
+Кратко:
+  Шаг 0  Остановить ВСЕХ писателей ДО копии: закрыть Bridge, закрыть Chrome
+         или STOP наблюдения; подтвердить writers → quiescent: true.
+         Не подтверждается — миграцию не начинать.
+  Шаг 1  Зафиксировать прежнюю регистрацию Windows (reg query + запись
+         previous в registration-before.json, копии артефактов в <BAK>).
+  Шаг 2  backup --root <STATE> --inbox <NM> (bundle, общий манифест).
+  Шаг 3  plan + migrate --dry-run (--require-inbox --check-writers).
+  Шаг 4  migrate (--require-inbox --check-writers).
+  Шаг 5  verify + inspect (ok:true, missing_required:[]).
+  Шаг 6  recreate → prepare_install.py (pin прежний, binding новый, epoch+1).
+  Шаг 7  reg delete + reg import на <PROD>, reg query.
+  Шаг 8  launch_production.py --data-dir <PROD> --inbox <PROD>.
+  Шаг 9  Перепривязка: «Наблюдать» в Chrome, проверить epoch.
+
+  Откат без потери новых данных:
+    - закрыть Production;
+    - reg delete + reg add прежнего значения (или ничего, если previous=null);
+    - восстановить <NM> и <STATE> из <BAK>, <PROD> не удалять;
+    - запустить прежний launcher;
+    - выгрузить новые данные из <PROD>; rollback откажется, если появились
+      файлы вне манифеста или изменилось содержимое — это защита.
+
+--------------------------------------------------------
+9. РИСКИ
+--------------------------------------------------------
+R1 (средний) Полный прогон даёт 1 окруженческую ошибку tkinter. Не регрессия,
+    но маскирует «зелёный» результат при автоматической приёмке.
+    Смягчение: профильные наборы гоняются отдельно; ошибка воспроизводится
+    только под длительной нагрузкой.
+
+R2 (средний) Один ключ реестра на два окружения. Одновременная работа каналов
+    невозможна; переключение — ручная операция с простоем.
+
+R3 (средний) После переключения binding_id новый: старая привязка чата
+    недействительна, нужна перепривязка через popup.
+
+R4 (средний) Старые задачи в карантине не исполняются автоматически — это
+    требование, но означает ручной разбор владельцем. Карантин растёт.
+
+R5 (низкий) detect_writers не гарантирует отсутствие писателей; окончательное
+    подтверждение — за владельцем (шаг 0 инструкции).
+
+R6 (низкий) Живая сборка расширения (work/bimg2b/extension_test) не совпадает
+    с новым исходником. Для M0.5 потребуется пересобрать и перезагрузить
+    расширение — отдельным действием, с проверкой --check.
+
+R7 (низкий) Inbox содержит 2 pending с мёртвым owner_pid (12480) и с текущим
+    PID Bridge (8512). PID может быть переиспользован ОС — это уже видно на
+    примере: старый pending ссылается на PID, который теперь принадлежит
+    другому процессу. Опираться на PID как на доказательство жизни нельзя.
+
+R8 (низкий) Карантин не имеет UI: разбор только через файл или API хаба.
+
+--------------------------------------------------------
+10. ГОТОВНОСТЬ К M0.5
+--------------------------------------------------------
+Production-сервис:  ГОТОВ офлайн (фабрика, эпоха, карантин, relay)
+Интеграционная
+приёмка:            ПРОЙДЕНА (полный цикл со счётчиками, 5 тестов)
+Sandbox:            РАБОТАЕТ по прежнему контракту (63 теста handoff/return/trace)
+Расширение:         Изолированная сборка PASS; живая НЕ пересобрана (осознанно)
+Миграция:           НЕ ВЫПОЛНЕНА — нет GO
+Переключение:       Инструкция готова (part17), не выполнялась
+Разрешение:         НЕТ GO
+
+Вывод: M0.4 закрыт офлайн. Реальное переключение возможно после GO владельца,
+остановки всех писателей, подтверждённого quiescent и пересборки расширения.
+
+--------------------------------------------------------
+11. ФАЙЛЫ
+--------------------------------------------------------
+Новые в этой сессии:
+  docs/parts/16-production-service.md        техника M0.4
+  docs/parts/17-m05-switch-procedure.md      инструкция M0.5
+  BRIDGE_M0_4_REPORT.txt                     этот отчёт
+  work/release3/m04_first_launch.py          доказательство первого запуска
+  work/release3/m04_isolated_build.py        изолированная сборка
+  work/release3/m04_channel_conflict.py      единственный владелец канала
+  work/release3/_trace_lane.py               диагностика (gitignored)
+
+Изменены в этой сессии:
+  cli_dispatcher/multi_agent.py   +quarantine()/quarantined(), QUARANTINE_STATUS,
+                                  статус 'quarantined' вместо 'refused'
+  tests/test_production_runtime.py  +3 теста карантина (стало 5)
+  MAP.md                          статус M0.4, заметка о карантине
+  ARCHITECTURE.md                 раздел «Production-сервис»
+  docs/parts/INDEX.md             part16, part17
+  DEV_HANDOFF.md                  состояние, M0.4, следующий шаг
+  C:\Dev\DEV_HANDOFF.md           §7 Bridge, M0.4, следующий шаг
+
+Изменены прошлой (прерванной) сессией, проверены и приняты:
+  cli_dispatcher/desktop_production.py, desktop_service.py, gpt_return.py,
+  gpt_return_protocol.py, native_channel.py, launch_production.py,
+  experiments/chrome_handoff/{native_host,native_store,bridge_gate,prepare_install}.py,
+  extension/{content,worker,return_dom}.js, tools/build_extension.py,
+  tests/{test_production_runtime,test_storage_root,test_native_channel}.py
+
+Не изменялись: загруженное расширение, реестр Windows, реальные привязки,
+работающий Bridge PID 8512, реальные данные, %LOCALAPPDATA%\Bridge.
+
+--------------------------------------------------------
+12. COMMIT / PUSH
+--------------------------------------------------------
+Не выполнялись. Commit/push запрещены задачей.
+
+Предлагаемый состав коммита этапа M0.4 (после согласования):
+  cli_dispatcher/desktop_production.py
+  cli_dispatcher/desktop_service.py
+  cli_dispatcher/multi_agent.py
+  cli_dispatcher/gpt_return.py
+  cli_dispatcher/gpt_return_protocol.py
+  cli_dispatcher/native_channel.py
+  cli_dispatcher/storage_root.py
+  experiments/chrome_handoff/native_host.py
+  experiments/chrome_handoff/native_store.py
+  experiments/chrome_handoff/bridge_gate.py
+  experiments/chrome_handoff/prepare_install.py
+  experiments/chrome_handoff/extension/{content,worker,return_dom}.js
+  tools/build_extension.py
+  launch_production.py
+  tests/test_production_runtime.py
+  tests/test_storage_root.py
+  tests/test_native_channel.py
+  experiments/chrome_handoff/test_channel_lifecycle.cjs
+  docs/parts/{14,15,16,17}-*.md
+  docs/parts/INDEX.md
+  MAP.md (только блок BACKLOG)
+  ARCHITECTURE.md (только разделы хранилища, канала и Production)
+Отдельно: DEV_HANDOFF.md / C:\Dev\DEV_HANDOFF.md.
+work/release3/* — gitignored.

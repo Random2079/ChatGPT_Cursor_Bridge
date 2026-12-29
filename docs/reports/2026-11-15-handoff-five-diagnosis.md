@@ -2,7 +2,7 @@
 
 ## Доказанный диагноз
 
-Read-only production CdpEndpoint.read() обнаружил исходный ответ с BRIDGE_HANDOFF_OK_5 в Main, pin `6af2fef3-3c7c-83ed-80c8-b1e374a3d37f`, target `8DB0B695455A9455782283629F9BD016`.
+Read-only production CdpEndpoint.read() обнаружил исходный ответ с BRIDGE_HANDOFF_OK_5 в Main, pin `0000c002-0000-4000-8000-00000000c002`, target `8DB0B695455A9455782283629F9BD016`.
 
 - Baseline `35e4690f-d52e-463c-9d5a-e70cd86d3516`, индекс 3, receipt от 01:24:06.980 +05:00.
 - Исходный ответ №5 `573955bd-4293-4e62-af9d-e33d1cb1aab7`, индекс 6. Не seen и не ignored; отправка не начиналась.
@@ -13,7 +13,7 @@ Read-only production CdpEndpoint.read() обнаружил исходный от
 
 GPT parser считает cancelled исторического user terminal, сохраняя блокировку настоящего busy и cancelled assistant. Observe/UI объясняют embedded @Cursor без создания preview или разрешения.
 
-У Cursor выбранный Bridge Test `15a1f0d2-d5a4-4471-a3f6-fce5f218a111` сейчас находится в data-keep-alive-hidden под другой активной панелью `491805bd-cf9a-4ae3-8b87-ce4872eb2c79`. CSS и ненулевой rect ошибочно выглядели видимыми. Snapshot, catalog, composer guard и read-only closure verifier теперь учитывают hidden ancestor; endpoint честно возвращает cursor_main_chat_missing. Это текущее наблюдение, не доказательство состояния Cursor в момент появления теста №5.
+У Cursor выбранный Bridge Test `0000c011-0000-4000-8000-00000000c011` сейчас находится в data-keep-alive-hidden под другой активной панелью `0000c013-0000-4000-8000-00000000c013`. CSS и ненулевой rect ошибочно выглядели видимыми. Snapshot, catalog, composer guard и read-only closure verifier теперь учитывают hidden ancestor; endpoint честно возвращает cursor_main_chat_missing. Это текущее наблюдение, не доказательство состояния Cursor в момент появления теста №5.
 
 Backend PID 33068 стартовал 01:12:29 из основной папки, после предыдущей правки baseline 01:09:44. Новые правки проверены отдельным read-only production endpoint process, не подменой модулей работающего GUI. UI click-through не заявляется; окно не перезапускалось.
 
