@@ -14,17 +14,20 @@ from cli_dispatcher.auto_transfer import parse_addressed_command
 from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
 from cli_dispatcher.delivery_dedupe import remember, seen
 from cli_dispatcher.gpt_agent_commands import parse_control
-from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, event_result
+from cli_dispatcher.process_identity import process_creation, process_identity_state
+from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, event_result, source_epoch_matches
 
 
 def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=False,
                   approved_event_id=None, multi_agent=None, on_cursor_sent=None, gpt_binding=None,
-                  on_agent_control=None, binding_current=None):
+                  on_agent_control=None, binding_current=None, channel=None):
     if not owner_live_go:
         return 'offline_only'
     if approved_event_id != event_id:
         return 'exact_event_approval_required'
     revision = automatic_revision()
+    owner_pid = os.getpid()
+    owner_created = process_creation(owner_pid)
     gate_reason = None
     if stopped():
         gate_reason = 'source_conflict_or_stop'
@@ -58,7 +61,19 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
 
         if gate_reason:
             return refuse(gate_reason)
+        if owner_created is None:
+            return refuse('owner_identity_unavailable')
         event = json.loads(row['envelope'])
+        epoch = None
+        if channel is not None:
+            from cli_dispatcher.native_channel import screen_capture
+            verdict = screen_capture(event, channel)
+            if not verdict['allowed']:
+                db.execute("UPDATE events SET state='refused' WHERE id=?", (event_id,))
+                return refuse('refused', reason=verdict['reason'])
+            if not source_epoch_matches(db, event):
+                return refuse('refused', reason='source_epoch_unverified')
+            epoch = event['binding_epoch']
         if seen(ledger, store.pin, event['response_id']):
             return refuse('already_seen_by_other_source')
         source = db.execute('SELECT * FROM source WHERE id=1').fetchone()
@@ -108,19 +123,26 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                 prior = event_result(active['result'])
                 if str(prior.get('target') or '').casefold() != target.casefold():
                     continue
-                if active['state'] == 'pending' and prior.get('owner_pid') == os.getpid():
+                if (active['state'] == 'pending' and prior.get('owner_pid') == owner_pid
+                        and prior.get('owner_created') == owner_created):
                     continue  # The live lane owns serialization and reports its busy state.
                 pid = prior.get('unconfirmed_pid') or prior.get('executor_pid')
-                if type(pid) is int and pid > 0 and _pid_alive(pid):
+                created = prior.get('executor_created') if pid == prior.get('executor_pid') else None
+                state = process_identity_state(pid, created)
+                if state == 'alive' or (state == 'unknown' and type(pid) is int and pid > 0 and _pid_alive(pid)):
                     return refuse('executor_busy')
             routed = multi_agent.route(parsed, source_id=event['response_id'],
                                        received_at_ms=event['native_received_at_ms'], gpt_binding=gpt_binding,
                                        gpt_pin=store.pin,
                                        visual_path=event.get('visual_path') or '',
-                                       visual_sha256=event.get('visual_sha256') or '')
+                                       visual_sha256=event.get('visual_sha256') or '',
+                                       **({'binding_epoch': epoch, 'inbox_event_id': event_id}
+                                          if epoch is not None else {}))
             if not routed.get('ok'):
                 return refuse(routed.get('result') or 'unknown_target', reason=routed.get('reason'))
             target = routed.get('alias') or target
+        elif channel is not None:
+            return refuse('refused', reason='production_target_required')
         elif parsed.model:
             return refuse('model_requires_cli_target')
         elif not cursor.verify():
@@ -134,8 +156,10 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         if not remember(ledger, store.pin, event['response_id']):
             return refuse('already_seen_by_other_source')
         meta.pop('dispatch_reason', None)
-        meta.update(owner_pid=os.getpid(), gpt_binding=gpt_binding, **{
+        meta.update(owner_pid=owner_pid, owner_created=owner_created, gpt_binding=gpt_binding, **{
             key: routed[key] for key in ('project_id', 'chat_id', 'executor') if routed and key in routed})
+        if epoch is not None:
+            meta['binding_epoch'] = epoch
         received_at = int(time.time() * 1000)
         db.execute("UPDATE events SET state='pending',result=? WHERE id=?",
                    (json.dumps(dict(meta, bridge_received_at_ms=received_at, target=target,
@@ -206,6 +230,7 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
                             alias='default',
                             status='sent',
                             gpt_binding=gpt_binding,
+                            **({'binding_epoch': epoch} if epoch is not None else {}),
                         ))
                     except Exception:
                         pass

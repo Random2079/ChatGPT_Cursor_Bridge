@@ -12,6 +12,75 @@ IMAGE_REF = re.compile(r'[A-Za-z]:[\\/][^\r\n:*?"<>|]{1,220}\.png\Z|/mnt/[^\r\n]
 # Marker id from VISUAL_BEGIN:<id> / VISUAL_END:<id>.
 VISUAL_ID = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
 
+# Bridge management actions that only read local state. They start no executor,
+# touch no queue and change no binding, so an old unresolved incoming command
+# cannot be re-executed by letting one through. Everything else stays blocked.
+READ_ONLY_ACTIONS = ('list_agents', 'list_projects', 'list_models', 'list_sessions', 'catalog',
+                     'models', 'sessions')
+_MANAGEMENT_LINE = re.compile(r'(?ai)^bridge:\s*([a-z_]+)(?=\s|$)')
+# Legacy `bridge: models <provider>` and `bridge: sessions <provider> <project> [page]`
+# are read-only only for their exact arity. `create`/`select` change state.
+_LEGACY_READ_ARITY = {'catalog': 0, 'models': 1, 'sessions': 2}
+
+
+def management_action(text):
+    """Canonical read-only classification of one incoming Bridge command.
+
+    Returns the action name for a management command that is *exactly* one of the
+    allow-listed reads, and ``None`` for everything else: a targeted task, an
+    unknown action, a malformed arity, extra lines or metadata. ``None`` means
+    "not provably a read" — callers must keep their conservative blocking.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    lines = [line for line in re.split(r'\r?\n', text.strip()) if line.strip()]
+    if len(lines) != 1:
+        return None
+    line = lines[0].strip()
+    match = _MANAGEMENT_LINE.match(line)
+    if not match:
+        return None
+    action = match.group(1).lower()
+    args = line[match.end():].split()
+    if action in _LEGACY_READ_ARITY:
+        expected = _LEGACY_READ_ARITY[action]
+        if len(args) < expected or len(args) > expected + (1 if action == 'sessions' else 0):
+            return None
+        if action in ('models', 'sessions'):
+            provider = args[0]
+            if provider not in ('Codex', 'CursorCLI') and (action, provider) != ('models', 'ACP'):
+                return None
+        if action == 'sessions' and len(args) == 3 and not re.fullmatch(r'[1-9][0-9]{0,3}', args[2]):
+            return None
+        return action
+    if action not in READ_ONLY_ACTIONS:
+        return None
+    if action == 'list_agents' or action == 'list_projects':
+        return action if not args else None
+    if action == 'list_models':
+        return action if len(args) == 1 and args[0] in ('Codex', 'CursorCLI', 'ACP') else None
+    if action == 'list_sessions':
+        return action if len(args) in (2, 3) and args[0] in ('Codex', 'CursorCLI') else None
+    return None
+
+
+def read_only_command(text):
+    """Canonical read-only classification of one whole incoming message.
+
+    Parses with the same grammar the dispatcher uses, then allows only a single
+    management line from ``READ_ONLY_ACTIONS``. A targeted task, unknown syntax,
+    extra lines or metadata all return ``None`` — callers keep blocking then.
+    """
+    try:
+        parsed = parse_command(text)
+    except (ValueError, UnicodeError):
+        return None
+    if parsed is None or parsed.protocol not in ('bridge', 'cursor_task'):
+        return None
+    if parsed.target or parsed.model or parsed.mode or parsed.session:
+        return None
+    return management_action(parsed.body)
+
 
 class CommandSyntax(NamedTuple):
     protocol: str

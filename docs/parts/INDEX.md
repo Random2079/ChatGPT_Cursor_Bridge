@@ -22,3 +22,7 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [11-auto-transfer-offline.md](11-auto-transfer-offline.md) — автопередача одной пары: CDP, выбор сохранённых GPT/Cursor чатов и сохранённый offline-прототип для регрессий.
 - [12-result-promotion.md](12-result-promotion.md) — подтверждённый перенос результата в оригинал: конфликт, backup, проверки, открытие и откат.
 - [13-multi-agent-routing.md](13-multi-agent-routing.md) — несколько Cursor-агентов по `target: <alias>`, реестр, очереди, results/handoff; без Live в этом слое.
+- [14-production-storage.md](14-production-storage.md) — согласованные решения M0–M5, два источника данных (`--inbox`), backup через SQLite backup API, идентичность сущностей, защита цели, прерывание/повтор/откат, процедура переключения.
+- [15-native-messaging-production.md](15-native-messaging-production.md) — канал Native Messaging для Production/Sandbox: независимость конфигов и привязок, эпохи binding, отсев устаревших команд и возвратов, единоличное владение, восстановление регистрации Windows.
+- [16-production-service.md](16-production-service.md) — Production-сервис: фабрика без sandbox-маркера, эпоха на всём пути, карантин старых заданий, интеграционные проверки.
+- [17-m05-switch-procedure.md](17-m05-switch-procedure.md) — инструкция реального переключения: остановка писателей до копии, фиксация регистрации, миграция, проверка, перепривязка, откат без потери новых данных.

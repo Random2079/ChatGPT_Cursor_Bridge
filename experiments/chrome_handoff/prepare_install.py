@@ -14,7 +14,13 @@ def prepare(extension_id,pin,output):
     launcher=output/'bridge_native.cmd'
     if any('"' in str(p) or '%' in str(p) or '\n' in str(p) for p in (config,host,launcher,Path(sys.executable))):
         raise ValueError('Unsupported path characters')
-    config.write_text(json.dumps(dict(extension_id=extension_id,pin=pin,inbox=str(output/'experimental-inbox.sqlite3'))),encoding='utf-8')
+    existing = json.loads(config.read_text(encoding='utf-8')) if config.is_file() else {}
+    if 'binding_epoch' in existing or (output/'native-channel.json').exists():
+        if (existing.get('extension_id'), existing.get('pin'), existing.get('inbox')) != (
+                extension_id, pin, str(output/'experimental-inbox.sqlite3')):
+            raise ValueError('Production channel must be prepared before generating registration artifacts')
+    else:
+        config.write_text(json.dumps(dict(extension_id=extension_id,pin=pin,inbox=str(output/'experimental-inbox.sqlite3'))),encoding='utf-8')
     launcher.write_text('@echo off\n"'+sys.executable+'" -I "'+str(host)+'" "'+str(config)+'" %*\n',encoding='utf-8')
     manifest=output/'native-host.json'
     manifest.write_text(json.dumps(dict(name='com.bridge.experimental_handoff',description='Bridge offline experimental capture',

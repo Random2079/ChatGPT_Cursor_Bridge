@@ -19,22 +19,29 @@ from cli_dispatcher.providers.codex_cli import DEFAULT_BUDGET_S
 
 from cli_dispatcher.atomic_state import write_state
 from cli_dispatcher.acp_cursor import DEFAULT_ACP_BUDGET_S
+from cli_dispatcher.process_identity import process_creation, process_identity_state
 
 ALIAS = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
 CHAT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 TARGET_LINE = re.compile(r'(?ai)^target:\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\s*$')
 MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._\[\]=,+-]{0,127}\Z')
 STATUSES = ('available', 'busy', 'queued', 'unavailable', 'error')
+# A task refused before any executor call is preserved, not executed.
+QUARANTINE_STATUS = 'quarantined'
 # Executors that never touch Cursor DOM / CDP send.
 CURSOR_CLI_ALIAS = 'CursorCLI'
 LOCAL_EXECUTORS = frozenset({'codex', 'worker', 'worker_ai', 'cursor_cli'})
 DEFAULT_MAX_PARALLEL = 2
 _MAX_PARALLEL_LIMIT = 32
 _SEEN_DIGEST_CAP = 500
+_TERMINAL_TASK = frozenset({
+    'sent', 'answered', 'refused', 'stopped', 'unavailable', 'error', 'duplicate',
+    'uncertain', 'quarantined', 'abandoned', 'budget_exhausted', 'disarmed',
+})
 _QUEUE_TASK_FIELDS = (
     'task_id', 'project_id', 'chat_id', 'alias', 'body', 'digest', 'source_id',
-    'executor', 'repo', 'enqueued_at', 'cursor_mode', 'acp_session', 'gpt_binding',
-    'model', 'received_at_ms', 'budget_s', 'budget_warning', 'cursor_acp', 'images', 'visual',
+    'executor', 'repo', 'enqueued_at', 'cursor_mode', 'acp_session', 'gpt_binding', 'binding_epoch',
+    'model', 'received_at_ms', 'budget_s', 'budget_warning', 'cursor_acp', 'images', 'visual', 'inbox_event_id',
 )
 
 
@@ -101,6 +108,7 @@ class AgentRecord:
     cursor_model: str = 'auto'
     cursor_acp: bool = False
     acp_session_id: str = ''
+    previous_acp_session_id: str = ''
 
     def public(self):
         result = dict(alias=self.alias, title=self.title, repo=self.repo,
@@ -109,6 +117,8 @@ class AgentRecord:
             result.update(bound_at_ms=self.bound_at_ms, cursor_mode=self.cursor_mode, cursor_model=self.cursor_model)
             if self.cursor_acp:
                 result.update(cursor_acp=True, acp_session_id=self.acp_session_id)
+                if self.previous_acp_session_id:
+                    result['previous_acp_session_id'] = self.previous_acp_session_id
         if self.executor == 'codex':
             result['budget_s'] = self.budget_s
         return result
@@ -157,6 +167,7 @@ class AgentRegistry:
                     cursor_model=raw.get('cursor_model') or 'auto',
                     cursor_acp=raw.get('cursor_acp', False),
                     acp_session_id=raw.get('acp_session_id', ''),
+                    previous_acp_session_id=raw.get('previous_acp_session_id', ''),
                 )
             except ValueError:
                 continue
@@ -179,7 +190,7 @@ class AgentRegistry:
     @staticmethod
     def _validate(*, alias, title, repo, chat_id, project_id, executor='cursor', bound_at_ms=0,
                   budget_s=DEFAULT_BUDGET_S, cursor_mode='agent', cursor_model='auto', cursor_acp=False,
-                  acp_session_id=''):
+                  acp_session_id='', previous_acp_session_id=''):
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError('Некорректный alias агента')
         if executor != 'cursor' and executor not in LOCAL_EXECUTORS:
@@ -199,7 +210,9 @@ class AgentRegistry:
                     cursor_mode not in ('agent', 'ask') or not isinstance(cursor_model, str)
                     or not MODEL_ID.fullmatch(cursor_model)
                     or not isinstance(acp_session_id, str)
-                    or (acp_session_id and not SESSION_RE.fullmatch(acp_session_id)))):
+                    or (acp_session_id and not SESSION_RE.fullmatch(acp_session_id))
+                    or not isinstance(previous_acp_session_id, str)
+                    or (previous_acp_session_id and not SESSION_RE.fullmatch(previous_acp_session_id)))):
                 raise ValueError('Неверные настройки ACP')
         elif chat_id not in ('', None):
             raise ValueError('Локальный исполнитель не использует Cursor chat ID')
@@ -217,7 +230,8 @@ class AgentRegistry:
                            project_id=project_id, executor=executor, bound_at_ms=bound_at_ms, budget_s=budget_s,
                            cursor_mode=cursor_mode if cursor_mode in ('ask', 'agent') else 'agent',
                            cursor_model=cursor_model if isinstance(cursor_model, str) and MODEL_ID.fullmatch(cursor_model) else 'auto',
-                           cursor_acp=cursor_acp, acp_session_id=acp_session_id)
+                           cursor_acp=cursor_acp, acp_session_id=acp_session_id,
+                           previous_acp_session_id=previous_acp_session_id)
 
     def upsert(self, *, alias, chat_id='', repo, title='', project_id='', executor='cursor', bound_at_ms=0,
                cursor_acp=False, cursor_mode='agent', cursor_model='auto'):
@@ -235,7 +249,8 @@ class AgentRegistry:
             if prior and prior.executor == executor == 'codex':
                 record.budget_s = prior.budget_s
             if prior and executor == 'cursor_cli':
-                record = replace(record, cursor_mode=prior.cursor_mode, cursor_model=prior.cursor_model)
+                record = replace(record, cursor_mode=prior.cursor_mode, cursor_model=prior.cursor_model,
+                                 previous_acp_session_id=prior.previous_acp_session_id)
             for other in self.agents.values():
                 if (record.executor == 'cursor' and other.executor == 'cursor'
                         and other.alias != record.alias and other.chat_id == record.chat_id):
@@ -262,7 +277,25 @@ class AgentRegistry:
                     or (replace_session is None and agent.acp_session_id and agent.acp_session_id != session_id)
                     or any(row.alias != alias and row.acp_session_id == session_id for row in self.agents.values())):
                 raise ValueError('Неверная привязка сессии ACP')
-            updated = replace(agent, acp_session_id=session_id)
+            updated = replace(agent, acp_session_id=session_id,
+                              previous_acp_session_id=agent.acp_session_id or agent.previous_acp_session_id)
+            self.agents[alias] = updated
+            try:
+                self._save()
+            except OSError:
+                self.agents[alias] = agent
+                raise
+            return updated
+
+    def restore_acp_session(self, alias, *, expected_session_id):
+        """Return to the previous ACP session without replaying any task."""
+        with self._lock:
+            agent = self.agents.get(alias)
+            previous = agent.previous_acp_session_id if agent else ''
+            if (not agent or not agent.cursor_acp or not previous
+                    or (expected_session_id is not None and agent.acp_session_id != expected_session_id)):
+                raise ValueError('Предыдущая ACP-сессия недоступна')
+            updated = replace(agent, acp_session_id=previous, previous_acp_session_id='')
             self.agents[alias] = updated
             try:
                 self._save()
@@ -388,6 +421,7 @@ class QueuedTask:
     cursor_mode: str = 'ask'
     acp_session: str | None = None
     gpt_binding: str | None = None
+    binding_epoch: int | None = None
     model: str | None = None
     received_at_ms: int = 0
     budget_s: int = DEFAULT_BUDGET_S
@@ -395,6 +429,7 @@ class QueuedTask:
     cursor_acp: bool = False
     images: tuple[str, ...] = ()
     visual: str = ''
+    inbox_event_id: int | None = None
 
 
 class AgentResultStore:
@@ -414,7 +449,9 @@ class AgentResultStore:
 
     def store(self, *, project_id, chat_id, task_id, alias, status, text='', detail='',
               request_text='', delivery='', title='', model='', session_id='', unconfirmed_pid=None,
-              return_scope='', acp_diagnostics=None, codex_exit_diagnostics=None, images=None):
+              return_scope='', acp_diagnostics=None, codex_exit_diagnostics=None, images=None,
+              gpt_binding=None, binding_epoch=None, return_intent_ns=None, executor='',
+              compactions=None):
         with self._lock:
             existing = {}
             path = self._path(project_id, task_id)
@@ -438,6 +475,10 @@ class AgentResultStore:
                 payload['delivery'] = delivery
             if return_scope:
                 payload['return_scope'] = return_scope
+            if binding_epoch is not None:
+                payload.update(binding_epoch=binding_epoch, gpt_binding=gpt_binding)
+            if return_intent_ns is not None and 'return_intent_ns' not in payload:
+                payload['return_intent_ns'] = return_intent_ns
             if acp_diagnostics is not None:
                 payload['acp_diagnostics'] = acp_diagnostics
             if codex_exit_diagnostics is not None:
@@ -448,6 +489,10 @@ class AgentResultStore:
                 payload['model'] = model
             if session_id:
                 payload['session_id'] = session_id
+            if executor:
+                payload['executor'] = executor
+            if isinstance(compactions, dict):
+                payload['compactions'] = dict(compactions)
             if unconfirmed_pid is not None:
                 payload['unconfirmed_pid'] = unconfirmed_pid
             if title:
@@ -486,6 +531,22 @@ class AgentResultStore:
                 rows.append(data)
         rows.sort(key=lambda item: float(item.get('stored_at') or 0), reverse=True)
         return rows[: max(1, min(100, int(limit)))]
+
+    def pending_returns(self):
+        pending = []
+        with self._lock:
+            for path in self.root.glob('*/*.json'):
+                item = self.get(path.parent.name, path.stem)
+                if item and type(item.get('return_intent_ns')) is int and item['return_intent_ns'] > 0:
+                    pending.append(item)
+        return pending
+
+    def finish_return_intent(self, project_id, task_id, intent_ns):
+        with self._lock:
+            item = self.get(project_id, task_id)
+            if item and item.get('return_intent_ns') == intent_ns:
+                item['return_intent_ns'] = 0
+                write_state(self._path(project_id, task_id), json.dumps(item, ensure_ascii=False, indent=2))
 
     def knows_acp_session(self, *, project_id, chat_id, session_id):
         return bool(session_id and self._acp_session_results(project_id, chat_id, session_id))
@@ -710,7 +771,7 @@ class MultiAgentHub:
     """Registry + independent lanes + result/context stores."""
 
     def __init__(self, root: Path, *, list_chats=None, deliver=None, open_chat=None,
-                 probe_executor=None, max_parallel: int | None = None):
+                 probe_executor=None, max_parallel: int | None = None, admission=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.registry = AgentRegistry(self.root / 'agents.json')
@@ -723,8 +784,11 @@ class MultiAgentHub:
         self.deliver = deliver
         self.open_chat = open_chat
         self.probe_executor = probe_executor
+        self.admission = admission
         self._lanes: dict[str, AgentLane] = {}
         self._lock = threading.RLock()
+        # Alias → operation id for an in-flight ACP transfer. Guarded by _lock.
+        self._transfers: dict[str, str] = {}
         self.global_stop = threading.Event()
         self.max_parallel = DEFAULT_MAX_PARALLEL
         # Per-executor probe/cache: Cursor CDP failure must not wipe Codex (and vice versa).
@@ -733,9 +797,15 @@ class MultiAgentHub:
         self._completion_callbacks: list = []
         self._worker_reports: list[dict] = []
         self._worker_reports_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        # Tasks refused before any executor call are kept here instead of being
+        # dropped: the owner reviews them later. Never re-executed automatically.
+        self.quarantine_path = self.root / 'quarantine.json'
+        self.transitions = self.root / 'transitions'
         for agent in self.registry.list():
             self._lane(self.registry.get(agent['alias']))
         self._load_queues()
+        self._recover_claims()
         if max_parallel is not None:
             self.set_max_parallel(max_parallel)
 
@@ -743,6 +813,31 @@ class MultiAgentHub:
         """Register inbox/result/gpt_return callback for async lane completions."""
         if callable(callback):
             self._completion_callbacks.append(callback)
+
+    def begin_transfer(self, alias, operation_id='') -> str:
+        """Mark an alias as transferring. New tasks for it are refused, not queued."""
+        with self._lock:
+            if alias in self._transfers:
+                raise ValueError('Перенос этой сессии уже выполняется')
+            self._transfers[alias] = str(operation_id or '')
+            return self._transfers[alias]
+
+    def end_transfer(self, alias) -> None:
+        with self._lock:
+            self._transfers.pop(alias, None)
+
+    def transfer_state(self, alias) -> str:
+        with self._lock:
+            return 'running' if alias in self._transfers else 'idle'
+
+    def activate_transfer(self, alias, chat_id, session_id, *, replace_session):
+        """Bind the new session at the end of an in-flight transfer. Guard-exempt."""
+        with self._lock:
+            agent = self.registry.bind_acp_session(alias, chat_id, session_id, replace_session=replace_session)
+            lane = self._lanes.get(alias)
+            if lane is not None:
+                lane.agent = agent
+            return agent
 
     def _emit_completion(self, reports: list[dict]) -> None:
         if not reports:
@@ -815,6 +910,8 @@ class MultiAgentHub:
 
     def bind_cursor_acp_session(self, alias, chat_id, session_id, *, replace_session=None):
         with self._lock:
+            if alias in self._transfers:
+                raise ValueError('Идёт перенос ACP-сессии — привязку менять нельзя')
             agent = self.registry.bind_acp_session(alias, chat_id, session_id, replace_session=replace_session)
             lane = self._lanes.get(alias)
             if lane is not None:
@@ -828,19 +925,35 @@ class MultiAgentHub:
                 lane.agent = agent
             return agent
 
+    def restore_cursor_acp_session(self, alias, *, expected_session_id=None):
+        with self._lock:
+            agent = self.registry.restore_acp_session(alias, expected_session_id=expected_session_id)
+            lane = self._lanes.get(alias)
+            if lane is not None:
+                lane.agent = agent
+            return agent
+
     def unregister(self, alias: str):
         with self._lock:
             lane = self._lanes.pop(alias, None)
             if lane:
                 lane.request_stop()
             self.registry.remove(alias)
-
     def stop_all(self):
         self.global_stop.set()
         with self._lock:
             dropped = [task for lane in self._lanes.values() for task in lane.request_stop()]
             self._save_queues()
         self._report_stopped_queue(dropped)
+
+    def stop_and_wait(self):
+        self.global_stop.set()
+        with self._lock:
+            for lane in self._lanes.values():
+                lane.stop.set()
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join()
 
     def stop_agent(self, alias: str):
         with self._lock:
@@ -912,6 +1025,7 @@ class MultiAgentHub:
                 cursor_mode=str(raw.get('cursor_mode') or 'ask'),
                 acp_session=raw.get('acp_session'),
                 gpt_binding=raw.get('gpt_binding'),
+                binding_epoch=raw.get('binding_epoch'),
                 model=raw.get('model'),
                 received_at_ms=int(raw.get('received_at_ms') or 0),
                 budget_s=int(raw.get('budget_s') or DEFAULT_BUDGET_S),
@@ -919,6 +1033,7 @@ class MultiAgentHub:
                 cursor_acp=bool(raw.get('cursor_acp')),
                 images=tuple(str(item) for item in (raw.get('images') or ()) if item),
                 visual=str(raw.get('visual') or ''),
+                inbox_event_id=raw.get('inbox_event_id'),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -942,6 +1057,46 @@ class MultiAgentHub:
         write_state(self.queue_path, json.dumps(dict(
             version=1, max_parallel=self.max_parallel, lanes=lanes,
         ), ensure_ascii=False, indent=2))
+
+    def _claim_path(self, task_id):
+        return self.transitions / f'{sha(task_id)}.json'
+
+    def _journal_claim(self, task):
+        payload = self._task_to_dict(task)
+        if payload is None:  # Manual permits never survive the process.
+            return
+        owner = os.getpid()
+        created = process_creation(owner)
+        if created is None:
+            raise RuntimeError('task_owner_identity_unavailable')
+        write_state(self._claim_path(task.task_id), json.dumps(dict(
+            owner_pid=owner, owner_created=created, task=payload), ensure_ascii=False),
+            replace=False)
+
+    def _finish_claim(self, task):
+        result = self.results.get(task.project_id, task.task_id) or {}
+        if result.get('status') in _TERMINAL_TASK:
+            self._claim_path(task.task_id).unlink(missing_ok=True)
+
+    def _recover_claims(self):
+        for path in sorted(self.transitions.glob('*.json')):
+            row = json.loads(path.read_text(encoding='utf-8'))
+            task = self._task_from_dict(row['task'])
+            if task is None or path != self._claim_path(task.task_id):
+                raise ValueError('task_transition_invalid')
+            state = process_identity_state(row.get('owner_pid'), row.get('owner_created'))
+            lane = self._lanes.get(task.alias)
+            if lane is not None:
+                lane.queue = [item for item in lane.queue
+                              if item.task_id != task.task_id and item.digest != task.digest]
+                lane.seen_digests.add(task.digest)
+            if state not in ('gone', 'reused'):
+                continue  # Still owned or unverified. Keep the durable record fenced.
+            existing = self.results.get(task.project_id, task.task_id) or {}
+            if existing.get('status') not in _TERMINAL_TASK:
+                self._quarantine_result(task, 'execution_outcome_unconfirmed')
+            self._save_queues()
+            path.unlink()
 
     def _load_queues(self):
         try:
@@ -1095,6 +1250,8 @@ class MultiAgentHub:
 
     def set_cursor_cli_preferences(self, alias, mode, model):
         with self._lock:
+            if alias in self._transfers:
+                raise ValueError('Идёт перенос ACP-сессии — настройки менять нельзя')
             agent = self.registry.set_cursor_cli_preferences(alias, mode, model)
             lane = self._lanes.get(alias)
             if lane is not None:
@@ -1135,20 +1292,35 @@ class MultiAgentHub:
         text = (body or '').strip()
         return bool(re.fullmatch(r'(?ai)bridge:\s*agents', text))
 
+    def inbox_tasks(self):
+        """Snapshot inbox identities before entering a SQLite transaction."""
+        identities = set()
+        with self._lock:
+            for lane in self._lanes.values():
+                with lane.lock:
+                    for task in (*lane.queue, lane.current):
+                        if task is not None and task.inbox_event_id is not None:
+                            identities.add((task.inbox_event_id, task.source_id, task.task_id))
+        return identities
+
     def route(self, parsed: ParsedCommand, *, source_id: str, received_at_ms: int = 0,
               manual_permit=None, gpt_binding=None, cursor_mode=None, gpt_pin: str = '',
-              visual_path: str = '', visual_sha256: str = '') -> dict:
+              visual_path: str = '', visual_sha256: str = '', binding_epoch=None, inbox_event_id=None) -> dict:
         """Enqueue a targeted command. Unknown target refuses without delivery."""
         with self._lock:
             return self._route(parsed, source_id, received_at_ms, manual_permit, gpt_binding,
-                               cursor_mode, gpt_pin, visual_path, visual_sha256)
+                               cursor_mode, gpt_pin, visual_path, visual_sha256, binding_epoch, inbox_event_id)
 
     def _route(self, parsed, source_id, received_at_ms, manual_permit, gpt_binding, cursor_mode=None,
-               gpt_pin='', visual_path='', visual_sha256=''):
+               gpt_pin='', visual_path='', visual_sha256='', binding_epoch=None, inbox_event_id=None):
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
         if parsed.target is None:
             return dict(ok=False, result='use_default', reason='no_target')
+        if inbox_event_id is not None:
+            for event_id, origin, task_id in self.inbox_tasks():
+                if (event_id, origin) == (inbox_event_id, source_id):
+                    return dict(ok=False, result='duplicate', reason='duplicate', task_id=task_id)
         try:
             target = parsed.target
             if parsed.from_bridge:
@@ -1163,6 +1335,11 @@ class MultiAgentHub:
         except KeyError:
             return dict(ok=False, result='unknown_target', reason='unknown_target', target=parsed.target)
         assert agent is not None
+        if agent.alias in self._transfers:
+            # A session transfer is preparing a new session for this alias. The
+            # task is refused, not queued: it must not land in either session.
+            return dict(ok=False, result='refused', reason='acp_transfer_in_progress',
+                        task_id=None)
         cursor_mode = parsed.mode or cursor_mode or (agent.cursor_mode if agent.executor == 'cursor_cli' else 'ask')
         if (parsed.mode is not None or parsed.session is not None or cursor_mode != 'ask') and (
                 agent.executor != 'cursor_cli'
@@ -1240,6 +1417,8 @@ class MultiAgentHub:
             cursor_acp=agent.cursor_acp,
             acp_session=session,
             gpt_binding=gpt_binding,
+            binding_epoch=binding_epoch,
+            inbox_event_id=inbox_event_id,
             model=model,
             received_at_ms=received_at_ms,
             budget_s=self.registry.cursor_acp_budget_s if agent.executor == 'cursor_cli' else agent.budget_s,
@@ -1285,6 +1464,7 @@ class MultiAgentHub:
                 # Concurrent workers must not share a worktree; sync ask turns run one-by-one.
                 if limit_parallel and not self._may_start(lane, peeked):
                     continue
+                self._journal_claim(peeked)
                 task = lane.take(manual_only=manual_only)
                 if task is None:
                     continue
@@ -1296,9 +1476,10 @@ class MultiAgentHub:
 
     def _start_ready_workers(self, *, max_tasks=8, manual_only=False) -> list[threading.Thread]:
         workers: list[threading.Thread] = []
-        for lane, task in self._claim_ready_batch(
-                max_tasks=max_tasks, manual_only=manual_only, limit_parallel=True):
-            workers.append(self._spawn_lane_worker(lane, task))
+        with self._lock:
+            for lane, task in self._claim_ready_batch(
+                    max_tasks=max_tasks, manual_only=manual_only, limit_parallel=True):
+                workers.append(self._spawn_lane_worker(lane, task))
         return workers
 
     def process_ready(self, *, max_tasks=8, wait: bool = True, join_timeout: float | None = None,
@@ -1347,19 +1528,25 @@ class MultiAgentHub:
                 self._start_ready_workers()
             except Exception:
                 pass
+            finally:
+                with self._lock:
+                    self._workers.discard(threading.current_thread())
 
         worker = threading.Thread(
             target=run,
             name=f'bridge-lane-{lane.agent.alias}',
             daemon=True,
         )
-        worker.start()
+        with self._lock:
+            self._workers.add(worker)
+            worker.start()
         return worker
 
     def _run_task(self, lane: AgentLane, task: QueuedTask) -> dict:
         report = None
         try:
             report = self._execute_task(lane, task)
+            self._finish_claim(task)
             return report
         finally:
             if task.executor in ('codex', 'cursor_cli'):
@@ -1372,7 +1559,50 @@ class MultiAgentHub:
                 except OSError:
                     pass  # Activity is optional; the result and delivery have their own stores.
 
+    # ------------------------------------------------------------------
+    # Quarantine: preserve refused work instead of dropping it
+    # ------------------------------------------------------------------
+
+    def quarantine(self, task: QueuedTask, reason: str) -> dict:
+        """Record a task that was refused before any executor call.
+
+        The task leaves the live queue (it must not be executed), but its body,
+        identity and reason are kept on disk for owner review. Nothing here
+        resumes a quarantined task: recovery is a manual, separate decision.
+        """
+        with self._lock:
+            try:
+                data = json.loads(self.quarantine_path.read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                data = {'items': []}
+            items = data['items']
+            for item in items:
+                if item.get('task_id') == task.task_id:
+                    return item
+            entry = {key: getattr(task, key) for key in _QUEUE_TASK_FIELDS}
+            entry.update(reason=reason, quarantined_at=time.time())
+            items.append(entry)
+            write_state(self.quarantine_path, json.dumps(
+                dict(version=1, items=items), ensure_ascii=False, indent=2))
+        return entry
+
+    def quarantined(self) -> list[dict]:
+        """Read-only view of quarantined tasks (newest last)."""
+        try:
+            data = json.loads(self.quarantine_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return []
+        return list((data or {}).get('items') or [])
+
     def _execute_task(self, lane: AgentLane, task: QueuedTask) -> dict:
+        reason = self.admission(task) if self.admission is not None else ''
+        if reason:
+            lane.finish(False, reason)
+            # A task refused before any executor call is not executed, but it is
+            # also not thrown away: it is quarantined with its reason so the
+            # owner can review migrated work. Quarantine is never auto-resumed.
+            payload = self._quarantine_result(task, reason)
+            return dict(ok=False, result='quarantined', reason=reason, task=payload)
         # Re-check destination before any side effect.
         if (task.chat_id != lane.agent.chat_id or task.alias != lane.agent.alias
                 or task.executor != lane.agent.executor or task.repo != lane.agent.repo):
@@ -1463,6 +1693,12 @@ class MultiAgentHub:
             return dict(ok=False, result='error', task=payload)
         ok = status == 'sent'
         lane.finish(ok, '' if ok else status)
+        intent_ns = None
+        deliverable = bool(answer.strip()) and status in ('sent', 'error')
+        if (deliverable and task.manual_permit is None and task.inbox_event_id is not None
+                and task.gpt_binding and task.binding_epoch is not None):
+            # STOP covers tasks already queued when the owner stopped returns.
+            intent_ns = int(task.enqueued_at * 1_000_000_000)
         payload = self.results.store(
             project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
             alias=task.alias, status=status, detail=result_detail if not ok else '',
@@ -1472,6 +1708,10 @@ class MultiAgentHub:
             acp_diagnostics=details.get('acp_diagnostics'),
             codex_exit_diagnostics=details.get('codex_exit_diagnostics'),
             images=details.get('images'),
+            executor=task.executor,
+            compactions=details.get('compactions'),
+            gpt_binding=task.gpt_binding, binding_epoch=task.binding_epoch,
+            return_intent_ns=intent_ns,
             return_scope='local' if task.manual_permit is not None else 'gpt' if task.gpt_binding else '')
         self.contexts.note_result(task.project_id, task.task_id, status)
         if task.manual_permit is not None:
@@ -1479,3 +1719,15 @@ class MultiAgentHub:
         if task.gpt_binding is not None:
             payload['gpt_binding'] = task.gpt_binding
         return dict(ok=ok, result=status, task=payload, answer=answer)
+
+    def _quarantine_result(self, task, reason):
+        entry = self.quarantine(task, reason)
+        existing = self.results.get(task.project_id, task.task_id) or {}
+        if existing.get('status') in _TERMINAL_TASK:
+            return existing
+        result = self.results.store(
+            project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,
+            alias=task.alias, status=QUARANTINE_STATUS, detail=entry['reason'],
+            request_text=task.body, gpt_binding=task.gpt_binding, binding_epoch=task.binding_epoch)
+        self.contexts.note_result(task.project_id, task.task_id, QUARANTINE_STATUS)
+        return result

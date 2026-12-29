@@ -124,7 +124,7 @@ def sanitize_answer(text: str) -> str:
 
 
 def format_return(*, project_id: str, chat_id: str, task_id: str, alias: str, text: str,
-                  has_attachments: bool = False) -> str:
+                  has_attachments: bool = False, compactions: dict | None = None) -> str:
     body = sanitize_answer(text)
     if not body:
         if not has_attachments:
@@ -138,10 +138,38 @@ def format_return(*, project_id: str, chat_id: str, task_id: str, alias: str, te
         f'task_id: {task_id}\n'
         f'alias: {alias}\n'
         f'---\n'
-        f'{body}\n'
+        + compaction_header(compactions)
+        + f'{body}\n'
         f'{RESULT_CLOSE}'
     )
 
+
+def _metric(value):
+    """Known count only. Missing, unproven or negative data stays 'unknown'."""
+    if type(value) is not int or value < 0:
+        return 'unknown'
+    return str(value)
+
+
+def compaction_header(compactions) -> str:
+    """Compaction counters for CursorCLI results. No fields at all when not applicable.
+
+    They follow the ``---`` divider so the receipt envelope stays byte-compatible
+    with the installed extension: its header matcher reads exactly the identity
+    lines up to ``alias`` and then requires the divider. Moving these lines above
+    the divider would break delivery receipts without an extension update.
+
+    Three lines only: how many summaries were detected, how many were detected
+    during this task, and why a field is not trustworthy. A detected zero is
+    printed as ``0`` — it is an observation, not a proof of no compaction.
+    """
+    if not isinstance(compactions, dict):
+        return ''
+    reason = compactions.get('reason')
+    reason = reason if isinstance(reason, str) and reason else ''
+    return (f'context_compactions: {_metric(compactions.get("total"))}\n'
+            f'compactions_during_task: {_metric(compactions.get("during_task"))}\n'
+            + (f'compactions_note: {reason}\n' if reason else ''))
 
 def looks_like_bridge_result(text: str) -> bool:
     sample = text or ''
@@ -272,11 +300,53 @@ class GptReturnQueue:
                     raise ValueError('owner-confirmed return still has an active attempt')
                 if item.get('status') == 'sent' or (item.get('status'), item.get('detail')) == ('archived', 'manually_delivered'):
                     continue
-                items[index] = dict(item, status='archived', detail='manually_delivered', updated_at=time.time())
+                items[index] = dict(item, status='archived', detail='manually_delivered',
+                                    previous_status=item.get('status'), previous_detail=item.get('detail', ''),
+                                    updated_at=time.time())
             if items != self._data['items']:
                 self._save_extension_changes(dict(items=items))
 
-    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
+    def confirm_owner_manual_return(self, item_id, task_id, digest):
+        """Record an owner confirmation and archive that exact queue item."""
+        item = next((row for row in self.snapshot()['items'] if row.get('item_id') == item_id), None)
+        if item is None or item.get('task_id') != task_id or item.get('digest') != digest:
+            raise ValueError('owner-confirmed return identity changed')
+        if item.get('status') == 'sending':
+            raise ValueError('owner-confirmed return still has an active attempt')
+        if item.get('status') not in (*_READY_TO_RETURN, 'not_attempted', 'archived'):
+            raise ValueError('owner-confirmed return is not waiting for delivery')
+        path = self.root / OWNER_MANUAL_RETURNS
+        try:
+            batch = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            batch = dict(version=1, items=[])
+        if not isinstance(batch, dict) or batch.get('version') != 1 or not isinstance(batch.get('items'), list):
+            raise ValueError('invalid owner return confirmations')
+        entry = dict(item_id=item_id, task_id=task_id, digest=digest)
+        if not any(row.get('item_id') == item_id for row in batch['items'] if isinstance(row, dict)):
+            batch = dict(batch, items=[*batch['items'], entry])
+            write_state(path, json.dumps(batch, ensure_ascii=False, indent=2) + '\n')
+        self.apply_owner_manual_returns()
+        closed = next(row for row in self.snapshot()['items'] if row.get('item_id') == item_id)
+        return dict(closed)
+
+    def mark_return_payload_too_large(self, item_id, frame_bytes):
+        """Leave a permanently oversized result visible and out of automatic delivery."""
+        with self._lock:
+            items = list(self._data['items'])
+            for index, item in enumerate(items):
+                if item.get('item_id') != item_id:
+                    continue
+                if item.get('status') not in _READY_TO_RETURN or item.get('extension_attempt'):
+                    return False
+                items[index] = dict(item, status='not_attempted', detail='return_payload_too_large',
+                                    previous_status=item.get('status'), previous_detail=item.get('detail', ''),
+                                    payload_frame_bytes=int(frame_bytes or 0), updated_at=time.time())
+                self._save_extension_changes(dict(items=items))
+                return True
+            return False
+
+    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='', binding_epoch=None) -> dict:
         with self._lock:
             for item in self._data['expects']:
                 if item.get('task_id') == task_id and item.get('chat_id') == chat_id:
@@ -290,20 +360,24 @@ class GptReturnQueue:
                 gpt_binding=gpt_binding,
                 at=time.time(),
             )
+            if binding_epoch is not None:
+                row['binding_epoch'] = binding_epoch
             self._data['expects'].append(row)
             self._save()
             return dict(row, duplicate=False)
 
-    def pending_chats(self) -> list[str]:
+    def pending_chats(self, *, admit=None) -> list[str]:
         with self._lock:
             seen = []
             for item in self._data['expects']:
+                if admit is not None and not admit(item):
+                    continue
                 chat = item.get('chat_id')
                 if chat and chat not in seen:
                     seen.append(chat)
             return seen
 
-    def match_answer(self, chat_id: str, text: str, *, task_id=None) -> dict | None:
+    def match_answer(self, chat_id: str, text: str, *, task_id=None, admit=None) -> dict | None:
         """FIFO expect for this chat → durable return item. Concurrent chats independent."""
         body = sanitize_answer(text)
         if not body or looks_like_bridge_result(text):
@@ -311,6 +385,7 @@ class GptReturnQueue:
         with self._lock:
             idx = next((i for i, item in enumerate(self._data['expects'])
                         if item.get('chat_id') == chat_id
+                        and (admit is None or admit(item))
                         and (task_id is None or item.get('task_id') == task_id)), None)
             if idx is None:
                 return None
@@ -319,7 +394,8 @@ class GptReturnQueue:
             return self._record_answer(expect, body, expects)
 
     def record_completed_answer(self, *, project_id, chat_id, task_id, alias, gpt_binding, text,
-                                attachments=None):
+                                attachments=None, binding_epoch=None, return_intent_ns=None,
+                                compactions=None):
         """Save a CLI result directly, without a durable intermediate expect."""
         body = sanitize_answer(text)
         if not body and not attachments:
@@ -327,9 +403,15 @@ class GptReturnQueue:
         if looks_like_bridge_result(text):
             return None
         with self._lock:
+            if return_intent_ns is not None and return_intent_ns <= self._data.get('return_stop_cutoff_ns', 0):
+                return dict(status='cancelled', detail='stopped', duplicate=True)
             expects = list(self._data['expects'])
             expect = dict(project_id=project_id, chat_id=chat_id, task_id=task_id,
                           alias=alias, gpt_binding=gpt_binding, attachments=list(attachments or ()))
+            if binding_epoch is not None:
+                expect['binding_epoch'] = binding_epoch
+            if isinstance(compactions, dict):
+                expect['compactions'] = dict(compactions)
             expects = [row for row in expects if (row.get('task_id'), row.get('chat_id')) != (task_id, chat_id)]
             return self._record_answer(expect, body, expects)
 
@@ -347,7 +429,8 @@ class GptReturnQueue:
         payload = format_return(
             project_id=expect['project_id'], chat_id=expect['chat_id'],
             task_id=expect['task_id'], alias=expect.get('alias') or '', text=body,
-            has_attachments=bool(expect.get('attachments')))
+            has_attachments=bool(expect.get('attachments')),
+            compactions=expect.get('compactions'))
         # B-IMG.7: attachments are stored ON the item, so they can only ever reach the
         # task they were produced for. B-IMG.7.1: metadata only; bytes travel in chunks.
         attachments = []
@@ -371,6 +454,8 @@ class GptReturnQueue:
             created_at=time.time(),
             updated_at=time.time(),
         )
+        if 'binding_epoch' in expect:
+            item['binding_epoch'] = expect['binding_epoch']
         if attachments:
             item['attachments'] = attachments
             # Internal only: lets the relay serve chunks. Never sent in the offer.
@@ -443,11 +528,29 @@ class GptReturnQueue:
             except Exception:
                 pass  # The outcome is already durable. Notification must not invalidate an ACK.
 
-    def wait_for_return(self, binding, after, *, closing, timeout):
+    def archive_stale_returns(self, channel):
+        from cli_dispatcher.native_channel import screen_return
+
+        with self._lock:
+            items = list(self._data['items'])
+            changed = False
+            for index, item in enumerate(items):
+                if item.get('status') not in _READY_TO_RETURN:
+                    continue
+                verdict = screen_return(item, channel)
+                if not verdict['allowed']:
+                    items[index] = dict(item, status='archived', detail=verdict['reason'],
+                                        updated_at=time.time())
+                    changed = True
+            if changed:
+                self._save_extension_changes(dict(items=items))
+
+    def wait_for_return(self, binding, after, *, closing, timeout, binding_epoch=None):
         def ready():
             if closing.is_set():
                 return True
-            items = [item for item in self._data['items'] if item.get('gpt_binding') == binding]
+            items = [item for item in self._data['items'] if item.get('gpt_binding') == binding
+                     and (binding_epoch is None or item.get('binding_epoch') == binding_epoch)]
             if any(item.get('status') == 'sending' for item in items):
                 return False
             first = next((item for item in items if item.get('status') in _READY_TO_RETURN), None)
@@ -644,6 +747,7 @@ class GptReturnQueue:
                     item['status'] = 'uncertain' if item.get('extension_attempt') else 'cancelled'
                     item['detail'] = detail
                     item['updated_at'] = time.time()
+            self._data['return_stop_cutoff_ns'] = max(self._data.get('return_stop_cutoff_ns', 0), time.time_ns())
             self._save()
 
 
@@ -659,15 +763,18 @@ class GptReturnService:
         deliver=None,
         on_answered=None,
         extension_config=None,
+        require_binding_epoch=False,
         allow_extension_return=None,
         on_relay_event=None,
         on_delivery=None,
     ):
         self.root = Path(root)
         self.extension_config = Path(extension_config) if extension_config is not None else None
+        self._require_binding_epoch = require_binding_epoch
         self.queue = GptReturnQueue(self.root, extension=self.extension_config is not None,
                                     on_delivery=on_delivery)
         self.tracker = AnswerTracker()
+        self._tracker_binding = None
         self.read_answer = read_answer
         self.inspect_gpt = inspect_gpt
         self.deliver = deliver
@@ -724,12 +831,13 @@ class GptReturnService:
             self.detail = 'Автовозврат в GPT выключен'
         return self.view()
 
-    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='') -> dict:
+    def expect(self, *, project_id, chat_id, task_id, alias='', gpt_binding='', binding_epoch=None) -> dict:
         return self.queue.expect(
-            project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias, gpt_binding=gpt_binding)
+            project_id=project_id, chat_id=chat_id, task_id=task_id, alias=alias,
+            gpt_binding=gpt_binding, binding_epoch=binding_epoch)
 
-    def note_answer(self, chat_id: str, text: str, *, task_id=None) -> dict | None:
-        return self._answer_saved(self.queue.match_answer(chat_id, text, task_id=task_id))
+    def note_answer(self, chat_id: str, text: str, *, task_id=None, admit=None) -> dict | None:
+        return self._answer_saved(self.queue.match_answer(chat_id, text, task_id=task_id, admit=admit))
 
     def note_completed_answer(self, **answer):
         with self._lock:
@@ -753,7 +861,23 @@ class GptReturnService:
         out = []
         if not callable(self.read_answer):
             return out
-        for chat_id in self.queue.pending_chats():
+        admit = None
+        if self._require_binding_epoch:
+            from cli_dispatcher.native_channel import read_config, runtime_epoch, screen_return
+
+            try:
+                channel = runtime_epoch(self.extension_config, read_config(self.extension_config), required=True)
+            except (OSError, ValueError, TypeError):
+                return out
+            stamp = (channel['binding_id'], channel['epoch'])
+            if self._tracker_binding != stamp:
+                self.tracker = AnswerTracker()
+                self._tracker_binding = stamp
+
+            def admit(item):
+                return screen_return(item, channel)['allowed']
+
+        for chat_id in self.queue.pending_chats(admit=admit):
             try:
                 snap = self.read_answer(chat_id)
             except Exception as exc:
@@ -762,7 +886,7 @@ class GptReturnService:
             text = self.tracker.observe(chat_id, snap if isinstance(snap, dict) else {})
             if not text:
                 continue
-            item = self.note_answer(chat_id, text)
+            item = self.note_answer(chat_id, text, admit=admit)
             if item:
                 out.append(item)
         return out
@@ -802,7 +926,8 @@ class GptReturnService:
                 return
             if self._extension_protocol is None:
                 self._extension_protocol = GptReturnProtocol(
-                    self.queue, self.extension_config, allow_return=self._allow_extension_return)
+                    self.queue, self.extension_config, allow_return=self._allow_extension_return,
+                    require_binding_epoch=self._require_binding_epoch)
             self._extension_protocol.reconcile()
             if not self._manual_returns_loaded:
                 try:

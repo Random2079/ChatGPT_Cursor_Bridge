@@ -20,10 +20,12 @@ from pathlib import Path
 from cli_dispatcher import gpt_return_auth
 from cli_dispatcher.atomic_state import write_state
 from cli_dispatcher.desktop_lock import InstanceLock
-from experiments.chrome_handoff.return_wire import AUTH_HEADER, MAX_FRAME, RETURN_PATH, endpoint_path
+from experiments.chrome_handoff.return_wire import (
+    AUTH_HEADER, MAX_FRAME, RETURN_PATH, encode_return_frame, endpoint_path)
 
 _SOURCE_FIELDS = frozenset(('kind', 'chat_id', 'document_id', 'lease'))
 _OFFER_FIELDS = frozenset(('item_id', 'binding_id', 'grant', 'payload_sha256'))
+_BINDING_STAMP = frozenset(('binding_id', 'binding_epoch'))
 
 _ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _TOKEN = re.compile(r'[0-9a-f]{64}')
@@ -31,10 +33,12 @@ _REASON = re.compile(r'[a-z][a-z0-9_]{0,79}')
 _VIEW_STAGES = ('insert_view_before', 'insert_view_after', 'preflight_first', 'preflight_last',
                 'send_view', 'receipt_view')
 _DIFF_STAGES = ('composer_mismatch', 'receipt_mismatch', 'composer_layout_difference')
+_COMMIT_TRACE_STAGES = ('permit_request', 'commit_durable', 'commit_http_ready', 'native_http_received',
+                        'native_frame_ready', 'worker_native_received', 'worker_reply_ready')
 _STAGES = ('payload', 'prepare_reply', 'before_insert', 'after_insert', 'before_send', 'click', 'receipt',
            'before_cleanup', 'after_cleanup', 'trusted_edit',
            'receipt_observation', 'receipt_user_turn', 'receipt_rejection', 'receipt_attachment',
-           'permit_reply', 'failure', 'turn_isolation', 'manual_candidate') + _VIEW_STAGES + _DIFF_STAGES
+           'permit_reply', 'failure', 'turn_isolation', 'manual_candidate') + _VIEW_STAGES + _DIFF_STAGES + _COMMIT_TRACE_STAGES
 _WAIT_STAGES = ('wait_dom', 'wait_poll', 'turn_isolation')
 _METRICS = ('scrollTop', 'scrollHeight', 'clientHeight', 'clientWidth', 'composerHeight', 'bottomGap',
             'viewportHeight', 'viewportWidth', 'latestBottom')
@@ -197,11 +201,13 @@ def _diagnostics(raw, stages=_STAGES):
 
 
 class GptReturnProtocol:
-    def __init__(self, queue, config_path, *, clock=time.time, allow_return=None):
+    def __init__(self, queue, config_path, *, clock=time.time, allow_return=None,
+                 require_binding_epoch=False):
         self.queue = queue
         self.config_path = Path(config_path)
         self.clock = clock
         self.allow_return = allow_return
+        self.require_binding_epoch = require_binding_epoch
         self.owner = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.offer = None
@@ -215,7 +221,8 @@ class GptReturnProtocol:
 
     def watch(self, message, closing=None):
         closing = closing if closing is not None else threading.Event()
-        if (set(message) != _SOURCE_FIELDS | {'after'}
+        fields = _SOURCE_FIELDS | {'after'}
+        if (set(message) not in (fields, fields | _BINDING_STAMP)
                 or not _matches(_ID, message.get('chat_id'))
                 or not _matches(_ID, message.get('document_id'))
                 or not _matches(_TOKEN, message.get('lease'))
@@ -226,14 +233,19 @@ class GptReturnProtocol:
                 if not binding:
                     return _denied('return_source_unverified')
             # Never keep the SQLite transaction or the request/commit lock while waiting.
-            ready = self.queue.wait_for_return(binding, message['after'], closing=closing, timeout=4)
+            epoch = message.get('binding_epoch')
+            ready = self.queue.wait_for_return(binding, message['after'], closing=closing, timeout=4,
+                                               binding_epoch=epoch)
             if closing.is_set():
                 return _denied('return_connection_lost')
             with self._bound_source(message) as current:
                 if current != binding:
                     return _denied('return_source_unverified')
-            return dict(ok=True, ready=ready, binding_id=binding,
-                        notification_at_ms=int(time.time() * 1000))
+            result = dict(ok=True, ready=ready, binding_id=binding,
+                          notification_at_ms=int(time.time() * 1000))
+            if epoch is not None:
+                result['binding_epoch'] = epoch
+            return result
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return _denied('return_state_unavailable')
 
@@ -268,6 +280,8 @@ class GptReturnProtocol:
             return _denied('invalid_return_request')
         if 'diagnostics' in message:
             fields = fields | {'diagnostics'}
+        if 'binding_epoch' in message:
+            fields = fields | _BINDING_STAMP
         diagnostics = _diagnostics(message.get('diagnostics'), _WAIT_STAGES if kind == 'return_poll' else _STAGES)
         if 'reason' in fields and not _matches(_REASON, message.get('reason')):
             return _denied('invalid_return_reason')
@@ -300,6 +314,8 @@ class GptReturnProtocol:
                     self.queue.expire_extension_attempts(self.owner, now)
                 source = dict(pin=message['chat_id'], binding_id=binding,
                               document_id=message['document_id'], lease_sha256=_digest(message['lease']))
+                if 'binding_epoch' in message:
+                    source['binding_epoch'] = message['binding_epoch']
                 if kind == 'return_ack':
                     return self._ack(message, source, now, diagnostics)
                 if kind in ('return_fail', 'return_trace'):
@@ -364,8 +380,15 @@ class GptReturnProtocol:
 
     @contextmanager
     def _bound_source(self, message):
+        from cli_dispatcher.native_channel import runtime_epoch, screen_capture
+        from experiments.chrome_handoff.native_store import source_epoch_matches
+
         initial = json.loads(self.config_path.read_text(encoding='utf-8'))
         path = Path(initial['inbox']).resolve()
+        if self.require_binding_epoch and path != (
+                self.config_path.resolve().parent / 'experimental-inbox.sqlite3'):
+            yield None
+            return
         conn = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=3)
         try:
             # Same lock as Native Messaging hello, stop and rebind. Read config
@@ -373,11 +396,15 @@ class GptReturnProtocol:
             conn.execute('BEGIN IMMEDIATE')
             config = json.loads(self.config_path.read_text(encoding='utf-8'))
             binding_id = config.get('binding_id')
+            channel = runtime_epoch(self.config_path, config, required=self.require_binding_epoch)
             lease = conn.execute('SELECT pin, doc, lease FROM source WHERE id=1').fetchone()
             if (initial['inbox'] != config['inbox'] or not _matches(_ID, binding_id)
                     or config.get('pin') != message['chat_id'] or not lease
                     or lease[:2] != (message['chat_id'], message['document_id'])
                     or not isinstance(lease[2], str) or not hmac.compare_digest(lease[2], message['lease'])
+                    or (channel.get('strict') and (not screen_capture(message, channel)['allowed']
+                                                  or not source_epoch_matches(conn, message)))
+                    or (not channel.get('strict') and 'binding_epoch' in message)
                     or ('binding_id' in message and message['binding_id'] != binding_id)):
                 yield None
             else:
@@ -450,7 +477,7 @@ class GptReturnProtocol:
             return _denied('return_chunk_unavailable')
         reply = dict(ok=True, index=index, total=meta['parts'],
                      data=base64.b64encode(raw).decode('ascii'), final=index == meta['parts'] - 1)
-        if len(json.dumps(reply).encode('utf-8')) > MAX_FRAME:
+        if len(encode_return_frame(reply)) > MAX_FRAME:
             self._end_attachment_offer('return_chunk_too_large', self.clock())
             return _denied('return_chunk_too_large')
         with gpt_return_auth.extension_authorization() as generation:
@@ -466,6 +493,9 @@ class GptReturnProtocol:
             return reply
 
     def _poll(self, source, generation, now, diagnostics):
+        epoch = source.get('binding_epoch')
+        if epoch is not None:
+            self.queue.archive_stale_returns(dict(epoch=epoch, binding_id=source['binding_id'], strict=True))
         self._expire_attachment_offer(now)
         offer = self.offer
         if offer and 'transfer_deadline' in offer and offer.get('prepared'):
@@ -476,27 +506,48 @@ class GptReturnProtocol:
         if any(item.get('status') == 'sending' and item.get('gpt_binding') == source['binding_id']
                for item in self.queue.snapshot()['items']):
             return dict(ok=True, offer=None)
-        item = next((item for item in self.queue.ready_items()
-                     if item.get('gpt_binding') == source['binding_id']), None)
+        item = None
+        result = None
+        identity = None
+        for candidate in self.queue.ready_items():
+            if candidate.get('gpt_binding') != source['binding_id']:
+                continue
+            trial_identity = dict(source, item_id=candidate['item_id'],
+                                  payload_sha256=_digest(candidate['payload']),
+                                  generation=generation)
+            trial = dict(ok=True, offer=dict(item_id=candidate['item_id'], binding_id=source['binding_id'],
+                          payload=candidate['payload'], payload_sha256=trial_identity['payload_sha256'],
+                          grant='0' * 64))
+            if epoch is not None:
+                trial['offer']['binding_epoch'] = epoch
+            if candidate.get('attachments'):
+                trial['offer']['attachments'] = candidate['attachments']
+            try:
+                frame_bytes = len(encode_return_frame(trial))
+            except ValueError:
+                self.queue.mark_return_payload_too_large(candidate['item_id'], 0)
+                continue
+            if frame_bytes > MAX_FRAME:
+                # Permanent size refusal: keep the text, leave the ready queue, offer the next fit.
+                self.queue.mark_return_payload_too_large(candidate['item_id'], frame_bytes)
+                continue
+            item = candidate
+            identity = trial_identity
+            result = trial
+            break
         if item is None:
             return dict(ok=True, offer=None)
-        identity = dict(source, item_id=item['item_id'], payload_sha256=_digest(item['payload']),
-                        generation=generation)
         if (self.offer is None or self.offer['identity'] != identity
                 or now >= self.offer['deadline']):
             self.offer = dict(identity=identity, grant=secrets.token_hex(32), deadline=now + _OFFER_SECONDS)
             if item.get('attachments'):
                 self.offer['transfer_deadline'] = now + _ATTACHMENT_TRANSFER_SECONDS
-        result = dict(ok=True, offer=dict(item_id=item['item_id'], binding_id=source['binding_id'],
-                      payload=item['payload'], payload_sha256=identity['payload_sha256'],
-                      grant=self.offer['grant']))
-        # B-IMG.7: attachments travel with the offer, bound to this item_id only.
-        if item.get('attachments'):
-            result['offer']['attachments'] = item['attachments']
-        if len(json.dumps(result).encode('utf-8')) > MAX_FRAME:
-            return _denied('return_payload_too_large')
-        if len(json.dumps(dict(result, diagnostics_v1=True)).encode('utf-8')) <= MAX_FRAME:
-            result['diagnostics_v1'] = True
+        result['offer']['grant'] = self.offer['grant']
+        try:
+            if len(encode_return_frame(dict(result, diagnostics_v1=True))) <= MAX_FRAME:
+                result['diagnostics_v1'] = True
+        except ValueError:
+            return _denied('return_frame_unserializable')
         self.offer['poll_at_ms'] = int(now * 1000)
         if 'first_poll' not in item.get('extension_timing_ms', {}):
             created = int(item['created_at'] * 1000)
@@ -518,9 +569,12 @@ class GptReturnProtocol:
         if not self.queue.begin_extension_attempt(message['item_id'], attempt, timings, diagnostics):
             return _denied('return_attempt_already_committed_or_unavailable')
         self.offer = None
-        return dict(ok=True, committed=True, item_id=message['item_id'],
-                    send_before_ms=int(deadline * 1000),
-                    receipt_before_ms=int(receipt_deadline * 1000))
+        reply = dict(ok=True, committed=True, item_id=message['item_id'],
+                     send_before_ms=int(deadline * 1000),
+                     receipt_before_ms=int(receipt_deadline * 1000))
+        if diagnostics:
+            reply['commit_trace_ms'] = dict(commit_durable=int(self.clock() * 1000))
+        return reply
 
     def _ack(self, message, source, now, diagnostics):
         identity = dict(source, grant=message['grant'], payload_sha256=message['payload_sha256'])
@@ -539,6 +593,78 @@ def _read_discovery(discovery):
     return value
 
 
+def _pid_listed(pid):
+    """Whether Windows currently lists this PID. OpenProcess can deny a dead PID."""
+    if os.name != 'nt' or type(pid) is not int or pid <= 0:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD),
+            ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD),
+            ('th32DefaultHeapID', ctypes.c_size_t),
+            ('th32ModuleID', wintypes.DWORD),
+            ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD),
+            ('pcPriClassBase', ctypes.c_long),
+            ('dwFlags', wintypes.DWORD),
+            ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == wintypes.HANDLE(-1).value or not snapshot:
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return None
+        while True:
+            if entry.th32ProcessID == pid:
+                return True
+            if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                return False
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+def _port_listening(port, timeout=0.5):
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=timeout):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError:
+        return None
+
+
+def _previous_owner_alive(previous):
+    """A leftover descriptor must not block restart after reboot or PID reuse."""
+    pid = previous.get('pid')
+    port = previous.get('port')
+    listed = _pid_listed(pid) if type(pid) is int else None
+    if listed is False:
+        return False
+    if type(pid) is int:
+        from bridge.send_journal.store import _pid_alive
+        alive = _pid_alive(pid)
+        if alive and type(port) is int and _port_listening(port) is False:
+            return False
+        return alive
+    try:
+        # A closed Windows loopback port can take about two seconds to refuse.
+        with socket.create_connection(('127.0.0.1', port), timeout=3):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError:
+        return True  # If ownership cannot be ruled out, leave it alone.
+
+
 @contextmanager
 def _relay_owner(discovery, report):
     try:
@@ -554,25 +680,9 @@ def _relay_owner(discovery, report):
         except (OSError, ValueError) as exc:
             report('discovery_unreadable')
             raise OSError('discovery_unreadable') from exc
-        if previous is not None:
-            pid = previous.get('pid')
-            port = previous.get('port')
-            if type(pid) is int:
-                from bridge.send_journal.store import _pid_alive
-                alive = _pid_alive(pid)
-            else:
-                # Legacy instances have no PID in the descriptor and do not hold this lock.
-                try:
-                    # A closed Windows loopback port can take about two seconds to refuse.
-                    with socket.create_connection(('127.0.0.1', port), timeout=3):
-                        alive = True
-                except ConnectionRefusedError:
-                    alive = False
-                except OSError:
-                    alive = True  # If ownership cannot be ruled out, leave it alone.
-            if alive:
-                report('owner_conflict')
-                raise OSError('owner_conflict')
+        if previous is not None and _previous_owner_alive(previous):
+            report('owner_conflict')
+            raise OSError('owner_conflict')
         yield previous is not None
 
 
@@ -627,7 +737,15 @@ def extension_return_endpoint(protocol, *, on_event=None):
                 self._reply(reply)
 
         def _reply(self, reply):
-            result = json.dumps(reply).encode('utf-8')
+            trace = reply.get('commit_trace_ms')
+            if trace is not None:
+                trace['commit_http_ready'] = int(protocol.clock() * 1000)
+            try:
+                result = encode_return_frame(reply)
+            except ValueError:
+                result = encode_return_frame(dict(ok=False, error='return_frame_unserializable'))
+            if len(result) > MAX_FRAME:
+                result = encode_return_frame(dict(ok=False, error='return_payload_too_large'))
             try:
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')

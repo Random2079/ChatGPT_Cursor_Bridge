@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -124,14 +125,18 @@ def _read_gpt_status(gpt, timeout):
 
 
 class DesktopService:
+    production = False
     def __init__(self, data_dir: Path, projects: list[Path], provider_factory, test_cmd: str,
                  *, prepare=prepare_project, runner_factory=ProjectLoopRunner,
                  chrome_session_id: str | None = None, sandbox_root: Path | None = None,
                  is_fixture: bool = True, allowed_paths: list[str] | None = None,
                  readiness_probe=None, readiness_guard=None, default_goal: str | None = None,
-                 supports_task_permissions=False, analysis_offline_provider=None, analysis_probe=None):
+                 supports_task_permissions=False, analysis_offline_provider=None, analysis_probe=None,
+                 extension_config_dir: Path | None = None):
         self.data_dir = data_dir
         self._context_usage = UsageObservations()
+        self._context_acp_root = Path.home() / '.cursor' / 'acp-sessions'
+        self._context_projects_root = Path.home() / '.cursor' / 'projects'
         self.analysis = None
         self.auto_transfer_live = None
         self.acp_live = None
@@ -164,6 +169,8 @@ class DesktopService:
         self.command = test_cmd
         self.is_fixture = bool(is_fixture)
         self.sandbox_root = sandbox_root.resolve() if sandbox_root is not None else None
+        self.extension_config_dir = (Path(extension_config_dir).resolve()
+                                     if extension_config_dir is not None else None)
         self.chrome_session_id = (chrome_session_id or '').strip() or None
         self.allowed_paths = list(allowed_paths) if allowed_paths else ['result.txt']
         self.readiness_probe = readiness_probe
@@ -480,9 +487,10 @@ class DesktopService:
         p = path.resolve()
         if p.is_symlink() or path.is_symlink() or not p.is_dir():
             raise ValueError('Путь проекта изменился')
-        if self.sandbox_root is not None:
+        sandbox = getattr(self, 'sandbox_root', None)
+        if sandbox is not None:
             try:
-                p.relative_to(self.sandbox_root)
+                p.relative_to(sandbox)
             except ValueError as exc:
                 raise ValueError(f'Проект вне disposable sandbox: {p}') from exc
         return p
@@ -493,14 +501,15 @@ class DesktopService:
         return 'fixture-' + project_id
 
     def _project(self, project_id):
-        if project_id not in self.projects:
-            matches = [(k,p) for k,p in self.projects.items()
+        projects = getattr(self, 'projects', {})
+        if project_id not in projects:
+            matches = [(k,p) for k,p in projects.items()
                        if self._logical_id(k,p) == project_id]
             if matches:
                 project_id = next((k for k,p in matches if str(p)==self.catalog.selected), matches[0][0])
-        if project_id not in self.projects:
+        if project_id not in projects:
             raise ValueError('Неизвестный проект')
-        p = self.projects[project_id]
+        p = projects[project_id]
         binding = self.catalog.binding_for(str(p))
         if binding.archived:
             raise ValueError('Сначала восстановите проект из архива')
@@ -1284,8 +1293,8 @@ class DesktopService:
                 saved={}
             if saved.get('state') not in (None, 'idle', 'complete', 'stopped'):
                 raise ValueError('Незавершённая передача не переносится в новый чат')
-        from bridge.send_journal import SendJournal, get_journal_path
-        if SendJournal(get_journal_path()).find_blocking_operation():
+        from bridge.send_journal import SendJournal
+        if SendJournal(self._send_journal_path()).find_blocking_operation():
             raise ValueError('Незавершённая операция не переносится в новый чат')
 
     def _halt_auto_send_for_rebind(self):
@@ -1343,10 +1352,48 @@ class DesktopService:
         return read_source(self.data_dir / 'transfer_source.json')
 
     def _extension_config(self):
-        return Path(__file__).resolve().parents[1] / 'work' / 'chrome-handoff-install' / 'config.json'
+        """Native-host ``config.json`` for this environment.
+
+        Default is the Sandbox install directory. A Production instance sets
+        ``extension_config_dir`` explicitly, so the two environments never read
+        or write each other's pin, inbox or binding.
+        """
+        if self.extension_config_dir is not None:
+            return Path(self.extension_config_dir) / 'config.json'
+        return (Path(__file__).resolve().parents[1] / 'work'
+                / 'chrome-handoff-install' / 'config.json')
+
+    def _send_journal_path(self):
+        from bridge.send_journal import get_journal_path
+        return self.data_dir / 'send_journal.sqlite3' if self.production else get_journal_path()
+
+    def _native_epoch(self, config=None):
+        from cli_dispatcher.native_channel import read_config, runtime_epoch
+
+        path = self._extension_config()
+        return runtime_epoch(path, read_config(path) if config is None else config, required=True)
+
+    def _check_production_task(self, task):
+        from cli_dispatcher.native_channel import screen_capture
+
+        if self.closed:
+            return 'service_closed'
+        if task.manual_permit is not None:
+            return ''
+        try:
+            verdict = screen_capture(dict(binding_id=task.gpt_binding,
+                                          binding_epoch=task.binding_epoch), self._native_epoch())
+        except (OSError, ValueError, TypeError):
+            return 'native_channel_epoch_unverified'
+        return '' if verdict['allowed'] else verdict['reason']
 
     def _extension_poll(self):
         from cli_dispatcher.transfer_source import extension_poll, inbox_view
+        if self.production:
+            try:
+                self._native_epoch()
+            except (OSError, ValueError, TypeError):
+                return extension_poll({})
         self._recover_extension_pending_if_due()
         return extension_poll(inbox_view(self._extension_config()))
 
@@ -1364,6 +1411,8 @@ class DesktopService:
         from experiments.chrome_handoff.native_store import NativeStore
 
         config = read_config(self._extension_config())
+        if self.production:
+            self._native_epoch(config)
         pin, inbox = config.get('pin'), config.get('inbox')
         if isinstance(pin, str) and isinstance(inbox, str) and Path(inbox).is_file():
             return NativeStore(inbox, pin)
@@ -1374,7 +1423,9 @@ class DesktopService:
 
         store = self._extension_inbox_store()
         if store is not None:
-            for event_id in recover_pending(store, self._multi_agent(), self.data_dir / 'delivery_seen.json'):
+            hub = self._multi_agent()
+            for event_id in recover_pending(store, hub, self.data_dir / 'delivery_seen.json',
+                                            queued=hub.inbox_tasks() if self.production else ()):
                 self.events.append('', 'inbox_recovery', 'reconciled', event_id=event_id)
 
     def select_transfer_source(self, source):
@@ -1396,7 +1447,7 @@ class DesktopService:
         from cli_dispatcher.automatic_cursor import open_cursor_chat
         from cli_dispatcher.multi_agent import MultiAgentHub
         from cli_dispatcher.codex_executor import CodexAutomaticExecutor
-        from cli_dispatcher.inbox_recovery import live_executor_tasks
+        from cli_dispatcher.inbox_recovery import admit_queued_capture, legacy_pending_tasks, live_executor_tasks
         from cli_dispatcher.worker_executor import WorkerAutomaticExecutor
 
         codex = CodexAutomaticExecutor(self.data_dir / 'multi_agent' / 'codex_sessions.json')
@@ -1408,6 +1459,10 @@ class DesktopService:
             return self._automatic().refresh_list()
 
         def deliver(task):
+            if self.production:
+                reason = self._check_production_task(task)
+                if reason:
+                    return dict(status='refused', detail=reason)
             if task.gpt_binding:
                 from cli_dispatcher.extension_gpt_bind import read_config
                 if read_config(self._extension_config()).get('binding_id') != task.gpt_binding:
@@ -1428,12 +1483,36 @@ class DesktopService:
                 return worker.probe(agent)
             return codex.probe(agent)
 
+        try:
+            legacy_pending = legacy_pending_tasks(self._extension_config())
+        except (OSError, sqlite3.Error) as exc:
+            legacy_pending = None
+            self.events.append('', 'activity_recovery', type(exc).__name__)
+
+        def admission(task):
+            if legacy_pending is None:
+                if task.gpt_binding:
+                    return 'inbox_owner_unverified'
+            elif task.task_id in legacy_pending:
+                return 'inbox_owner_unverified'
+            if not self.production:
+                return ''
+            reason = self._check_production_task(task)
+            if reason or task.inbox_event_id is None:
+                return reason
+            store = self._extension_inbox_store()
+            if store is None:
+                return 'inbox_capture_unavailable'
+            return admit_queued_capture(store, self._extension_config(),
+                                        self.data_dir / 'delivery_seen.json', task)
+
         hub = MultiAgentHub(
             self.data_dir / 'multi_agent',
             list_chats=list_chats,
             deliver=deliver,
             open_chat=lambda row: open_cursor_chat(row, open_client=self._automatic().open_client),
             probe_executor=probe_executor,
+            admission=admission,
         )
         try:
             hub.activity.recover_interrupted(live_task_ids=live_executor_tasks(self._extension_config()))
@@ -1527,7 +1606,12 @@ class DesktopService:
                     or agent.project_id != task.project_id
                     or (task.acp_session and task.acp_session != agent.acp_session_id)):
                 return dict(status='refused', detail='cursor_acp_session_not_known_for_binding')
-            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, standalone=agent)
+            # Baseline is measured after the effective session is known, not before.
+            target = self._acp_session_target(task, standalone=agent)
+            compaction_base = self._compaction_snapshot(target['session_id'],
+                                                        new_session=target['new_session'])
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, standalone=agent,
+                                                 compaction_base=compaction_base)
         if getattr(task, 'cursor_mode', 'ask') != 'ask':
             session_id = getattr(task, 'acp_session', None)
             if session_id and not hub.results.knows_acp_session(
@@ -1539,7 +1623,16 @@ class DesktopService:
                     project_id=task.project_id, chat_id=task.chat_id, session_id=session_id or task.chat_id)
             if task.manual_permit is None and not (model or preferred):
                 return dict(status='refused', detail='cursor_cli_model_required')
-            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, preferred_model=preferred)
+            target = self._acp_session_target(task)
+            compaction_base = self._compaction_snapshot(target['session_id'],
+                                                        new_session=target['new_session'])
+            return self._develop_with_cursor_acp(task, workspace, revision, should_stop, preferred_model=preferred,
+                                                 compaction_base=compaction_base)
+        # Ask without an explicit session: the prompt runs in task.chat_id, so the
+        # baseline must be taken for that same id instead of an empty one.
+        target = self._acp_session_target(task)
+        compaction_base = self._compaction_snapshot(target['session_id'],
+                                                    new_session=target['new_session'])
         if task.manual_permit is None and not model:
             return dict(status='refused', detail='cursor_cli_model_required')
         if model and model != 'auto':
@@ -1578,12 +1671,13 @@ class DesktopService:
         return dict(status='error' if result.outcome == 'error' else 'uncertain',
                     detail=result.error or 'cursor_cli_result_unconfirmed', model=selected_model, text=result.text)
 
-    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model='', standalone=None):
+    def _develop_with_cursor_acp(self, task, workspace, revision, should_stop, *, preferred_model='', standalone=None,
+                                 compaction_base=None):
         from contextlib import ExitStack, contextmanager
         from bridge import host_send_gate
         from cli_dispatcher.acp_cursor import (
             DEFAULT_ACP_BUDGET_S, AcpActiveClock, AcpBudgetExhausted, AcpCursorClient,
-            AcpError, hidden_agent_acp_command, isolated_acp_model, protocol_gap,
+            AcpError, acp_assistant_error, hidden_agent_acp_command, isolated_acp_model, protocol_gap,
         )
         from cli_dispatcher.automatic_send_auth import ManualPermit, cursor_cli_action
         origin = getattr(task, 'gpt_binding', None)
@@ -1613,8 +1707,10 @@ class DesktopService:
         model = getattr(task, 'model', None)
         wanted_model = model or preferred_model
         actual_model = ''
+        assignment = None
         outcome = {}
         context_usage = None
+        usage_seen = dict(updates=0, numeric=0, used=0, size=0)
 
         def report(status, **fields):
             outcome.update(status=status, **fields)
@@ -1639,7 +1735,14 @@ class DesktopService:
             def on_activity(update):
                 nonlocal context_usage
                 if update.get('sessionUpdate') == 'usage_update':
+                    # Passive telemetry only: presence of fields, never their text.
+                    usage_seen['updates'] += 1
+                    if 'used' in update:
+                        usage_seen['used'] += 1
+                    if 'size' in update:
+                        usage_seen['size'] += 1
                     if (values := acp_usage(update)) is not None:
+                        usage_seen['numeric'] += 1
                         context_usage = (update['sessionId'], time.time(), values)
                     return
                 try:
@@ -1679,7 +1782,11 @@ class DesktopService:
                 client.enter_mode(session, 'ask')
             else:
                 client.enter_agent_mode(session)
-            actual_model = client.select_model(session, wanted_model)
+            if wanted_model:
+                assignment = client.assign_model(session, wanted_model)
+                actual_model = assignment['confirmed']
+            else:
+                actual_model = client.select_model(session, wanted_model)
             if should_stop():
                 return report('stopped')
             if standalone is not None and new_session:
@@ -1699,8 +1806,12 @@ class DesktopService:
                         summary='protocol gap', detail=str(gap), provider='CursorACP')
                 except Exception:
                     pass
-                return report('uncertain', detail=gap)
+                return report('uncertain', detail=gap,
+                              text=str(result.get('text') or '') or client.partial_text())
             self._record_context_usage(task, 'cursor_acp', client.session_id, context_usage)
+            error = acp_assistant_error(result.get('text'))
+            if error:
+                return report('error', detail=error, text=result['text'])
             return report('sent', text=result['text'])
         except host_send_gate.HostSendDenied:
             return report('stopped' if should_stop() else 'disarmed')
@@ -1738,9 +1849,19 @@ class DesktopService:
                     outcome['session_id'] = client.session_id
                 if actual_model:
                     outcome['model'] = actual_model
+                outcome['compactions'] = self._task_compactions(
+                    compaction_base, client.session_id or '', new_session=new_session,
+                    interrupted=outcome.get('status') not in ('sent', 'error'))
                 outcome['acp_diagnostics'] = dict(
                     budget_s=budget_s, requested_model=model, expected_model=wanted_model or None,
                     selected_model=actual_model or None,
+                    assignment_method=(assignment or {}).get('method') or None,
+                    assignment_confirmed=(assignment or {}).get('confirmed') or None,
+                    # Passive usage telemetry: counts and presence flags only.
+                    usage=dict(usage_seen, baseline_session=(compaction_base or {}).get('session_id') or '',
+                               baseline_available=bool((compaction_base or {}).get('record')),
+                               new_session=bool(new_session),
+                               compactions_reason=(outcome.get('compactions') or {}).get('reason') or ''),
                     prompt=dict(client.prompt_trace), process=dict(client.process_exit))
                 if cleanup_error:
                     outcome['acp_diagnostics']['profile_cleanup_error'] = cleanup_error
@@ -1766,6 +1887,58 @@ class DesktopService:
             pass
         raise ValueError('Каталог ACP появится после первой загрузки или создания сессии ACP в Bridge')
 
+    def _acp_session_target(self, task, standalone=None):
+        """Effective ACP session of a task, identical for measurement and execution.
+
+        Ask without an explicit session used to be measured against an empty id
+        while the prompt ran in the saved session, so the baseline was missing.
+        One resolver now feeds both paths.
+        """
+        selected = standalone.acp_session_id if standalone is not None else getattr(task, 'acp_session', None)
+        read_only = standalone is not None and task.cursor_mode == 'ask'
+        new_session = task.cursor_mode == 'agent_new' or (read_only and not selected)
+        return dict(session_id=selected or '', new_session=bool(new_session),
+                    read_only=read_only)
+
+    def _compaction_snapshot(self, session_id, *, new_session=False):
+        """Local compaction record before a task. Never raises, never blocks the task."""
+        if new_session or not session_id:
+            return dict(session_id='', record=None, reason='baseline_missing', new_session=True)
+        try:
+            record = self._context_compacted_record(session_id, include_summary=False)
+        except Exception:
+            record = None
+        return dict(session_id=session_id, record=record if isinstance(record, dict) else None,
+                    reason='', new_session=False)
+
+    def _task_compactions(self, before, session_id='', *, new_session=False, interrupted=False):
+        """Counters for the BRIDGE_RESULT header. A metrics failure is not a task failure."""
+        from cli_dispatcher.cursor_acp_store import compaction_metrics
+
+        session_id = session_id or (before or {}).get('session_id') or ''
+        try:
+            after = self._context_compacted_record(session_id, include_summary=False)
+        except Exception:
+            after = None
+        base_session = (before or {}).get('session_id') or ''
+        replaced = bool(base_session and session_id and session_id != base_session)
+        try:
+            metrics = compaction_metrics((before or {}).get('record'), after,
+                                         same_session=bool(session_id) and session_id == base_session,
+                                         session_replaced=replaced)
+        except Exception:
+            return dict(total=None, during_task=None, reason='store_unavailable',
+                        total_state='unknown', during_state='unknown')
+        if metrics.get('during_task') is not None and not metrics.get('reason') and interrupted:
+            # The turn did not complete: a zero delta does not prove that the
+            # store was flushed, so the per-task number stays unknown.
+            metrics['during_task'] = None
+            metrics['during_state'] = 'unknown'
+            metrics['reason'] = 'run_interrupted'
+        if metrics.get('during_task') is None and not metrics.get('reason'):
+            metrics['reason'] = (before or {}).get('reason') or 'baseline_missing'
+        return metrics
+
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
         from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
@@ -1778,7 +1951,8 @@ class DesktopService:
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
         should_stop = lambda: (
-            stopped() or automatic_revision() != revision or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
+            stopped() or automatic_revision() != revision or hub.global_stop.is_set() or lane is None or lane.stop.is_set()
+            or (self.production and bool(self._check_production_task(task))))
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='codex_executor_missing')
@@ -1828,7 +2002,8 @@ class DesktopService:
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
         should_stop = lambda: (
-            stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set())
+            stopped() or hub.global_stop.is_set() or lane is None or lane.stop.is_set()
+            or (self.production and bool(self._check_production_task(task))))
         executor = getattr(self, '_worker_auto_executor', None)
         if executor is None:
             return dict(status='error', text='', detail='worker_executor_missing')
@@ -1872,7 +2047,13 @@ class DesktopService:
         return scratch.last_result if scratch.last_result else 'uncertain'
 
     def _reconcile_multi_agent_pending(self, store, reports):
+        from cli_dispatcher.process_identity import process_creation
+
         if not reports:
+            return
+        owner_pid = os.getpid()
+        owner_created = process_creation(owner_pid)
+        if owner_created is None:
             return
         by_task = {
             item['task']['task_id']: item
@@ -1887,6 +2068,8 @@ class DesktopService:
                 try:
                     meta = json.loads(row['result'] or '{}')
                 except (TypeError, ValueError):
+                    continue
+                if (meta.get('owner_pid'), meta.get('owner_created')) != (owner_pid, owner_created):
                     continue
                 task_id = meta.get('route_task_id')
                 item = by_task.get(task_id)
@@ -1915,10 +2098,14 @@ class DesktopService:
             return 'no_inbox'
         import json
         config = json.loads(config_path.read_text(encoding='utf-8'))
+        try:
+            channel = self._native_epoch(config) if self.production else None
+        except (OSError, ValueError, TypeError):
+            return 'native_channel_epoch_unverified'
         pin, inbox = config.get('pin'), config.get('inbox')
         if not isinstance(pin, str) or not isinstance(inbox, str) or not Path(inbox).is_file():
             return 'no_inbox'
-        from bridge.send_journal import SendJournal, get_journal_path
+        from bridge.send_journal import SendJournal
         from experiments.chrome_handoff.bridge_gate import dispatch_once
         from experiments.chrome_handoff.native_store import NativeStore
         store = NativeStore(inbox, pin)
@@ -1926,7 +2113,7 @@ class DesktopService:
             ids = [row['id'] for row in db.execute(
                 "SELECT id FROM events WHERE pin=? AND state='captured' ORDER BY id", (pin,))]
         cursor = self._automatic()
-        journal = SendJournal(get_journal_path())
+        journal = SendJournal(self._send_journal_path())
         ledger = self.data_dir / 'delivery_seen.json'
         hub = self._multi_agent()
         result = 'idle'
@@ -1941,8 +2128,10 @@ class DesktopService:
                 owner_live_go=True, approved_event_id=event_id, multi_agent=hub,
                 on_cursor_sent=on_cursor_sent, gpt_binding=config.get('binding_id', ''),
                 binding_current=lambda: read_config(config_path) == config,
+                channel=channel,
                 on_agent_control=lambda command, response_id, revision: self._run_gpt_agent_command(
-                    command, response_id, revision, pin, config.get('binding_id', '')))
+                    command, response_id, revision, pin, config.get('binding_id', ''),
+                    binding_epoch=config.get('binding_epoch')))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
         if not self.closed and status().get('mode') in ('once', 'on'):
             reports = hub.process_ready(wait=False)
@@ -1958,7 +2147,7 @@ class DesktopService:
                     break
         return result
 
-    def _run_gpt_agent_command(self, command, response_id, revision, pin, binding_id):
+    def _run_gpt_agent_command(self, command, response_id, revision, pin, binding_id, *, binding_epoch=None):
         from cli_dispatcher import gpt_agent_commands
         from cli_dispatcher.automatic_send_auth import automatic_revision, stopped
         from cli_dispatcher.extension_gpt_bind import read_config
@@ -1971,21 +2160,36 @@ class DesktopService:
             config = read_config(self._extension_config())
             if not binding_id or (config.get('pin'), config.get('binding_id')) != (pin, binding_id):
                 raise PermissionError('gpt_binding_changed')
+            if self.production and self._native_epoch(config)['epoch'] != binding_epoch:
+                raise PermissionError('gpt_binding_changed')
 
         try:
             try:
-                outcome = dict(ok=True, **gpt_agent_commands.execute(self, command, guard))
+                # Some handlers (transfer/rollback) already carry their own `ok`.
+                outcome = dict(gpt_agent_commands.execute(self, command, guard))
+                outcome.setdefault('ok', True)
             except ValueError as exc:
                 outcome = dict(ok=False, error=str(exc))
+            except PermissionError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a control command must never vanish
+                # Any other failure is an unexpected control error, not 'uncertain'.
+                # The reason keeps only the type and the stage, never payload or secrets.
+                outcome = dict(ok=False, error='control_failed:' + type(exc).__name__,
+                               stage=str(getattr(command, 'action', '') or 'control'))
             with self.lock:
                 guard()
-                text = gpt_agent_commands.format_result(dict(action=command.action, **outcome))
+                body = dict(outcome)
+                body.setdefault('action', command.action)
+                text = gpt_agent_commands.format_result(body)
                 task_id = 'bridge-control-' + hashlib.sha256((pin+'\0'+response_id).encode()).hexdigest()[:32]
                 task = hub.results.store(project_id='bridge', chat_id='bridge-local', task_id=task_id,
                                          alias='bridge', title='GPT · '+command.action,
-                                         status='sent', text=text, detail='')
-                self._note_gpt_return_expects([dict(result='sent', task=dict(task, gpt_binding=binding_id))])
-            return 'sent', 'bridge_agent_control' if outcome['ok'] else 'bridge_agent_control_refused'
+                                         status='sent', text=text, detail='', gpt_binding=binding_id,
+                                         binding_epoch=binding_epoch)
+                self._note_gpt_return_expects([dict(result='sent', task=dict(
+                    task, gpt_binding=binding_id, binding_epoch=binding_epoch))])
+            return 'sent', 'bridge_agent_control' if outcome.get('ok') else 'bridge_agent_control_refused'
         except PermissionError as exc:
             return 'stopped' if str(exc) == 'stopped' else 'refused', str(exc)
 
@@ -2071,14 +2275,22 @@ class DesktopService:
         def on_answered(item):
             try:
                 hub = self._multi_agent()
+                project_id = item.get('project_id') or ''
+                task_id = item.get('task_id') or ''
+                existing = hub.results.get(project_id, task_id) or {}
+                status = existing.get('status')
+                if status not in ('error', 'uncertain', 'stopped', 'unavailable', 'refused',
+                                  'budget_exhausted'):
+                    status = 'answered'
                 hub.results.store(
-                    project_id=item.get('project_id') or '',
-                    chat_id=item.get('chat_id') or '',
-                    task_id=item.get('task_id') or '',
-                    alias=item.get('alias') or '',
-                    status='answered',
-                    text=item.get('text') or '',
-                    detail='gpt_return_queued',
+                    project_id=project_id,
+                    chat_id=item.get('chat_id') or existing.get('chat_id') or '',
+                    task_id=task_id,
+                    alias=item.get('alias') or existing.get('alias') or '',
+                    status=status,
+                    text=item.get('text') or existing.get('text') or '',
+                    detail=('gpt_return_queued' if status == 'answered'
+                            else str(existing.get('detail') or status)),
                 )
             except Exception:
                 pass
@@ -2091,6 +2303,7 @@ class DesktopService:
                     read_answer=self._read_cursor_answer_for_return,
                     on_answered=on_answered,
                     extension_config=None if getattr(self, 'is_fixture', True) else self._extension_config(),
+                    require_binding_epoch=self.production,
                     allow_extension_return=lambda: not self.closed and not self.busy,
                     on_relay_event=lambda event, **info: self.events.append(
                         'gpt-return-relay', 'relay_lifecycle', event, **info),
@@ -2147,40 +2360,70 @@ class DesktopService:
     def _note_gpt_return_expects(self, reports, *, gpt_binding=''):
         if not reports or self.closed:
             return
-        service = self._gpt_return()
         for report in reports:
             task = report.get('task') if isinstance(report, dict) else None
             if not isinstance(task, dict) or task.get('manual'):
                 continue
-            if report.get('result') != 'sent' and task.get('status') != 'sent':
+            status = report.get('result') or task.get('status')
+            if status not in ('sent', 'error') and task.get('status') not in ('sent', 'error'):
                 continue
             answer = str(report.get('answer') or task.get('text') or '').strip()
-            chat_id = task.get('chat_id') or ('codex-' + str(task.get('alias') or 'executor'))
             origin_binding = task.get('gpt_binding', gpt_binding or None)
             if origin_binding is None or not task.get('task_id'):
                 continue
-            identity = dict(
-                project_id=task.get('project_id') or '',
-                chat_id=chat_id,
-                task_id=task.get('task_id') or '',
-                alias=task.get('alias') or '',
-                gpt_binding=origin_binding,
-            )
-            # B-IMG.7.1: OUTGOING attachments only. The agent declares files IT created with
-            # [[attach: PATH]] markers in its own answer. task['images'] are INCOMING inputs
-            # and must never be echoed back to ChatGPT.
-            attachments = []
+            self._publish_gpt_return(task, answer, origin_binding)
+
+    def _recover_saved_returns(self):
+        for task in self._multi_agent().results.pending_returns():
+            self._publish_gpt_return(task, task.get('text') or '', task.get('gpt_binding'))
+
+    def _publish_gpt_return(self, task, answer, origin_binding):
+        if self.closed or not task.get('task_id'):
+            return
+        intent_ns = task.get('return_intent_ns')
+        project_id = task.get('project_id') or ''
+        task_id = task['task_id']
+        identity = dict(project_id=project_id, task_id=task_id,
+                        chat_id=task.get('chat_id') or ('codex-' + str(task.get('alias') or 'executor')),
+                        alias=task.get('alias') or '', gpt_binding=origin_binding)
+        if task.get('binding_epoch') is not None:
+            identity['binding_epoch'] = task['binding_epoch']
+        if 'return_intent_ns' in task:
+            if (not self.production or type(intent_ns) is not int or intent_ns <= 0
+                    or task.get('status') not in ('sent', 'answered', 'error')):
+                return
+            from cli_dispatcher.native_channel import screen_return
+
             try:
-                from cli_dispatcher import return_attachments
-                answer, declared = return_attachments.split_outgoing(answer)
-                if declared:
-                    attachments, _refusal = return_attachments.collect_attachments(declared)
-            except Exception:
-                attachments = []
-            if answer or attachments:
-                service.note_completed_answer(**identity, text=answer, attachments=attachments)
-            else:
-                service.expect(**identity)
+                allowed = screen_return(identity, self._native_epoch())['allowed']
+            except (OSError, ValueError, TypeError):
+                return
+            if not allowed:
+                self._multi_agent().results.finish_return_intent(project_id, task_id, intent_ns)
+                return
+        # Outgoing markers come from the answer, never from the task's incoming images.
+        attachments = []
+        try:
+            from cli_dispatcher import return_attachments
+            answer, declared = return_attachments.split_outgoing(answer)
+            if declared:
+                attachments, _refusal = return_attachments.collect_attachments(declared)
+        except Exception:
+            attachments = []
+        service = self._gpt_return()
+        if answer or attachments:
+            if intent_ns is not None:
+                identity['return_intent_ns'] = intent_ns
+            # Compaction counters belong to CursorCLI results only. Other executors
+            # keep the envelope exactly as before.
+            if task.get('executor') == 'cursor_cli':
+                identity['compactions'] = task.get('compactions') or dict(
+                    total=None, during_task=None, reason='baseline_missing')
+            item = service.note_completed_answer(**identity, text=answer, attachments=attachments)
+            if item and intent_ns is not None:
+                self._multi_agent().results.finish_return_intent(project_id, task_id, intent_ns)
+        elif intent_ns is None:
+            service.expect(**identity)
 
     def set_answer_auto_copy(self, enabled):
         """Toggle auto-copy of completed Cursor answers. Does not change auto-send."""
@@ -2840,10 +3083,7 @@ class DesktopService:
                 raise ValueError('ACP не подтвердил новую сессию')
             # Ask seed keeps tools off and forces Cursor to persist the session ID.
             client.enter_mode(session, 'ask')
-            try:
-                client.select_model(session, model)
-            except (AcpError, ValueError):
-                pass
+            client.assign_model(session, model)
             seeded = client.prompt(ACP_SESSION_SEED_PROMPT, timeout=90)
             if not (seeded.get('text') or '').strip():
                 raise ValueError('ACP не закрепил сессию seed-промптом')
@@ -2870,6 +3110,341 @@ class DesktopService:
                 pass
             finally:
                 resources.close()
+
+    def _transfer_session_results(self, agent, session_id):
+        """Read-only last results of the session being transferred. Texts stay off the M4 summary."""
+        from cli_dispatcher.context_lifecycle import read_result_rows
+
+        hub = self._multi_agent()
+        root = getattr(getattr(hub, 'results', None), 'root', None)
+        if root is None:
+            root = self.data_dir / 'multi_agent' / 'results'
+        owners = {(getattr(agent, 'project_id', '') or '', getattr(agent, 'alias', '') or '',
+                   getattr(agent, 'chat_id', '') or '')}
+        project_id = getattr(agent, 'project_id', '') or ''
+        rows, _complete = read_result_rows(root, owners, set(), {project_id} if project_id else set(), set())
+        if session_id:
+            rows = [row for row in rows
+                    if not row.get('session_id') or row.get('session_id') == session_id]
+        return rows
+
+    def transfer_cursor_cli_acp_session(self, alias, notes='', *, expected_session_id=None):
+        """Move the alias to a freshly prepared ACP session. Backend only.
+
+        The active binding is untouched until the new session answers with the
+        unique operation token. Any failure leaves the previous session working.
+        No queue, result or inbox record is replayed or rewritten. Pass
+        ``expected_session_id`` to reject a stale card before anything starts.
+        """
+        import secrets
+        from contextlib import ExitStack
+        from bridge import host_send_gate
+        from cli_dispatcher.acp_cursor import (
+            AcpCursorClient, AcpError, hidden_agent_acp_command, isolated_acp_model,
+        )
+        from cli_dispatcher.automatic_send_auth import authorize_internal, stopped
+        from cli_dispatcher.cursor_cli_sessions import SESSION_RE
+        from cli_dispatcher.handoff_recovery import prepare_session_transfer
+
+        def result(status, *, reason='', agent=None, previous='', created='', confirmed=False,
+                   operation_id='', model='', mode=''):
+            return dict(status=status, reason=reason, alias=alias,
+                        project_id=getattr(agent, 'project_id', '') or '',
+                        previous_session_id=previous, new_session_id=created,
+                        model=model or getattr(agent, 'cursor_model', '') or '',
+                        mode=mode or getattr(agent, 'cursor_mode', '') or '',
+                        confirmed=confirmed, operation_id=operation_id)
+
+        hub = self._multi_agent()
+        if not isinstance(alias, str) or not alias.strip():
+            return result('refused', reason='Не указан исполнитель')
+        operation_id = secrets.token_hex(8)
+        with self.lock, hub._lock:
+            if getattr(self, 'closed', False):
+                return result('refused', reason='Bridge закрыт')
+            try:
+                agent = hub.registry.get(alias)
+            except (KeyError, ValueError):
+                return result('refused', reason='Исполнитель не найден')
+            if agent.executor != 'cursor_cli' or not agent.cursor_acp:
+                return result('refused', reason='ACP-сессия доступна только для CursorCLI', agent=agent)
+            lane = hub._lanes.get(alias)
+            if (getattr(self, 'busy', False) or (lane and (lane.busy or lane.queue or lane.current))
+                    or (lane and lane.stop.is_set()) or stopped()):
+                return result('refused', reason='Дождитесь завершения текущей задачи', agent=agent)
+            previous = agent.acp_session_id or ''
+            if not previous or not SESSION_RE.fullmatch(previous):
+                return result('refused', reason='У исполнителя нет действующей ACP-сессии', agent=agent)
+            if expected_session_id and str(expected_session_id) != previous:
+                return result('refused', agent=agent, previous=previous, operation_id=operation_id,
+                              reason='Выбор устарел: активная сессия уже другая. Обновите контекст')
+            if not Path(agent.repo).is_dir():
+                return result('refused', reason='Рабочая папка исполнителя недоступна', agent=agent)
+            try:
+                hub.begin_transfer(alias, operation_id)
+            except ValueError:
+                return result('busy', reason='Перенос этой сессии уже выполняется',
+                              operation_id=operation_id)
+            project_id, chat_id = agent.project_id, agent.chat_id
+            workspace, model = Path(agent.repo), agent.cursor_model or 'auto'
+            mode = agent.cursor_mode
+        try:
+            # The handoff must describe the folder this agent actually works in.
+            # A project id that resolves elsewhere would mix two projects' docs.
+            registered, _, _ = self._context_bindings(hub)
+            resolved = self._context_resolve_project(project_id, registered)
+            if resolved.resolve() != workspace.resolve():
+                return result('refused', agent=agent, previous=previous, operation_id=operation_id,
+                              reason='Проект исполнителя не совпадает с рабочей папкой: перенос отменён')
+            handoff = self.multi_agent_handoff(project_id, notes)
+            sources = handoff.get('sources') or []
+            unavailable = [item for item in sources if not item.get('available')]
+            if handoff.get('incomplete') or any(item.get('ref') == 'D6' for item in unavailable):
+                return result('refused', agent=agent, previous=previous, operation_id=operation_id,
+                              reason='Контекст переноса неполный: переключение не выполнялось')
+            result_rows = self._transfer_session_results(agent, previous)
+            session_summary = ''
+            try:
+                record = self._context_compacted_record(previous, include_summary=True)
+                session_summary = record.get('summary') or ''
+            except Exception:
+                session_summary = ''
+            prepared = prepare_session_transfer(
+                workspace, inputs=dict(project_rows=[], lane={}, result_rows=result_rows, inbox={}, returns={},
+                                       incomplete=handoff.get('incomplete', False), accepted_id=None),
+                agent=alias, project_id=project_id, session_id=previous, model=model, mode=mode,
+                notes=handoff.get('notes') or '', handoff=handoff, session_summary=session_summary)
+            if prepared.get('incomplete') or not prepared.get('transfer'):
+                return result('refused', agent=agent, previous=previous, operation_id=operation_id,
+                              reason=prepared.get('detail') or 'Контекст переноса неполный')
+            confirmation = f'BRIDGE_ACP_TRANSFER_OK {operation_id}'
+            prompt_text = (prepared['transfer'].rstrip() + '\n\n'
+                           'Ответь ровно одной строкой, без пояснений: ' + confirmation)
+            if stopped():
+                return result('refused', agent=agent, previous=previous, operation_id=operation_id,
+                              reason='Остановлено до создания сессии')
+            client = None
+            resources = ExitStack()
+            setup_failed = False
+            try:
+                try:
+                    client = AcpCursorClient(hidden_agent_acp_command(), workspace,
+                                             permission_handler=lambda _tool: False,
+                                             stop_check=stopped)
+                except AcpError as exc:
+                    return result('failed', agent=agent, previous=previous, operation_id=operation_id,
+                                  reason=str(exc))
+                seed = 'default[]' if model == 'auto' else model
+                try:
+                    seed = client.resolve_model(model, self.cursor_acp_model_catalog()['models'])
+                except (ValueError, AcpError):
+                    pass
+                config_dir = resources.enter_context(isolated_acp_model(seed))
+                # Internal action, already authorized by the owner's transfer command.
+                # Must not clear STOP pressed while the context was being prepared.
+                permit = authorize_internal()
+                with host_send_gate.bound_automatic_cursor_cli(
+                        'bridge: transfer_session', workspace, chat_id, manual_permit=permit):
+                    launch = host_send_gate.cursor_process_launch(
+                        'bridge: transfer_session', workspace, chat_id)
+                    client.start(launch=launch, timeout=20, config_dir=config_dir)
+                client.new_session()
+                session = client.session_setup
+                created = client.session_id or ''
+                if not created:
+                    raise AcpError('ACP не подтвердил новую сессию')
+                client.enter_mode(session, 'ask')
+                client.assign_model(session, model)
+                if stopped():
+                    return result('refused', agent=agent, previous=previous, created=created,
+                                  operation_id=operation_id, reason='Остановлено до передачи контекста')
+                answer = client.prompt(prompt_text, timeout=120, should_stop=stopped)
+                text = str((answer or {}).get('text') or '').strip()
+                if not self._transfer_confirmed(text, operation_id):
+                    return result('failed', agent=agent, previous=previous, created=created,
+                                  operation_id=operation_id,
+                                  reason='Новая сессия не подтвердила получение контекста')
+                with self.lock, hub._lock:
+                    try:
+                        current = hub.registry.get(alias)
+                    except (KeyError, ValueError):
+                        return result('failed', agent=agent, previous=previous, created=created,
+                                      operation_id=operation_id,
+                                      reason='Исполнитель удалён во время переноса')
+                    lane = hub._lanes.get(alias)
+                    if (stopped() or (lane and (lane.busy or lane.queue or lane.current or lane.stop.is_set()))
+                            or current.chat_id != chat_id or Path(current.repo) != workspace
+                            or current.acp_session_id != previous):
+                        return result('failed', agent=agent, previous=previous, created=created,
+                                      operation_id=operation_id,
+                                      reason='Исходная привязка изменилась во время переноса')
+                    if (current.cursor_model or 'auto') != model or current.cursor_mode != mode:
+                        return result('failed', agent=agent, previous=previous, created=created,
+                                      operation_id=operation_id,
+                                      reason='Настройки исполнителя изменились во время переноса')
+                    try:
+                        hub.activate_transfer(alias, chat_id, created, replace_session=previous)
+                    except (ValueError, OSError) as exc:
+                        return result('failed', agent=agent, previous=previous, created=created,
+                                      operation_id=operation_id,
+                                      reason='Не удалось активировать сессию: ' + str(exc))
+                return result('activated', agent=agent, previous=previous, created=created,
+                              confirmed=True, operation_id=operation_id)
+            except AcpError as exc:
+                setup_failed = True
+                return result('failed', agent=agent, previous=previous, operation_id=operation_id,
+                              reason=str(exc))
+            except OSError as exc:
+                setup_failed = True
+                return result('failed', agent=agent, previous=previous, operation_id=operation_id,
+                              reason='Ошибка ACP: ' + type(exc).__name__)
+            finally:
+                try:
+                    if client is not None:
+                        client.close()
+                        if setup_failed and getattr(self, 'events', None) is not None:
+                            self.events.append('', 'acp_session', 'transfer_failed', alias=alias,
+                                               process=getattr(client, 'process_exit', {}))
+                except OSError:
+                    pass
+                finally:
+                    resources.close()
+        finally:
+            with self.lock, hub._lock:
+                hub.end_transfer(alias)
+
+    @staticmethod
+    def _transfer_confirmed(text, operation_id):
+        lines = [line.strip() for line in str(text or '').splitlines() if line.strip()]
+        if not lines:
+            return False
+        parts = lines[-1].split()
+        return len(parts) == 2 and parts[0] == 'BRIDGE_ACP_TRANSFER_OK' and parts[1] == operation_id
+
+    def rollback_cursor_acp_session(self, alias, *, expected_session_id=None):
+        """Return the alias to its previous ACP session. Never replays a task."""
+        hub = self._multi_agent()
+        with self.lock, hub._lock:
+            agent = hub.registry.get(alias) if isinstance(alias, str) and alias else None
+            if agent is None or not agent.previous_acp_session_id:
+                return dict(status='already', alias=alias, session_id=getattr(agent, 'acp_session_id', ''),
+                            reason='Предыдущая сессия не сохранена')
+            if expected_session_id and str(expected_session_id) != (agent.acp_session_id or ''):
+                return dict(status='refused', alias=alias, session_id=agent.acp_session_id,
+                            reason='Выбор устарел: активная сессия уже другая. Обновите контекст')
+            lane = hub._lanes.get(alias)
+            if (getattr(self, 'busy', False) or hub.transfer_state(alias) != 'idle'
+                    or (lane and (lane.busy or lane.queue or lane.current))):
+                return dict(status='refused', alias=alias, session_id=agent.acp_session_id,
+                            reason='Дождитесь завершения текущей задачи')
+            try:
+                updated = hub.restore_cursor_acp_session(alias, expected_session_id=agent.acp_session_id)
+            except (ValueError, OSError) as exc:
+                return dict(status='failed', alias=alias, session_id=agent.acp_session_id, reason=str(exc))
+            return dict(status='rolled_back', alias=alias, session_id=updated.acp_session_id, reason='')
+
+    def transfer_from_ui(self, alias, expected_session_id=None, notes=''):
+        """UI entry point: transfer, then optionally queue one ChatGPT notice.
+
+        The destination binding is captured before the operation and re-read
+        before delivery. A changed binding, a missing binding or a disarmed
+        auto-return keeps the local result and sends nothing.
+        """
+        from cli_dispatcher.extension_gpt_bind import read_config
+
+        def current_binding():
+            try:
+                config = read_config(self._extension_config())
+            except (OSError, ValueError, TypeError):
+                return ''
+            value = config.get('binding_id')
+            return value if isinstance(value, str) and value.strip() else ''
+
+        captured = current_binding()
+        outcome = self.transfer_cursor_cli_acp_session(
+            alias, notes, expected_session_id=expected_session_id)
+        outcome = dict(outcome)
+        if outcome.get('status') != 'activated' or not outcome.get('confirmed'):
+            outcome['return_delivery'] = 'not_successful'
+            return outcome
+        if not captured:
+            outcome['return_delivery'] = 'no_binding'
+            return outcome
+        if current_binding() != captured:
+            outcome['return_delivery'] = 'binding_changed'
+            return outcome
+        outcome.update(self.notify_acp_transfer(outcome, gpt_binding=captured))
+        return outcome
+
+    def rollback_from_ui(self, alias, expected_session_id=None):
+        outcome = self.rollback_cursor_acp_session(alias, expected_session_id=expected_session_id)
+        hub = self._multi_agent()
+        agent = hub.registry.get(alias) if isinstance(alias, str) and alias else None
+        return dict(outcome, alias=alias,
+                    project_id=getattr(agent, 'project_id', '') or '',
+                    previous_session_id=getattr(agent, 'previous_acp_session_id', '') or '',
+                    active_session_id=getattr(agent, 'acp_session_id', '') or '',
+                    model=getattr(agent, 'cursor_model', '') or '',
+                    mode=getattr(agent, 'cursor_mode', '') or '')
+
+    def previous_cursor_acp_session(self, alias):
+        hub = self._multi_agent()
+        with hub._lock:
+            agent = hub.registry.get(alias)
+            return agent.previous_acp_session_id if agent else ''
+
+    def notify_acp_transfer(self, outcome, *, gpt_binding=''):
+        """Queue one ChatGPT notice about a successful transfer. Never reverts it.
+
+        Delivery is opt-in: it needs a confirmed outcome, a known binding and an
+        armed auto-return. A delivery failure is reported and changes nothing.
+        """
+        import hashlib
+        from cli_dispatcher import gpt_return_auth
+
+        if not isinstance(outcome, dict) or outcome.get('status') != 'activated' or not outcome.get('confirmed'):
+            return dict(return_delivery='not_successful', reason='Перенос не подтверждён')
+        binding = str(gpt_binding or '').strip()
+        if not binding:
+            return dict(return_delivery='no_binding', reason='Нет подтверждённой привязки ChatGPT')
+        if not gpt_return_auth.status().get('armed'):
+            return dict(return_delivery='auto_return_off', reason='Автовозврат выключен')
+        operation_id = str(outcome.get('operation_id') or '')
+        if not operation_id:
+            return dict(return_delivery='no_operation', reason='Нет идентификатора операции')
+        alias = str(outcome.get('alias') or '')
+        hub = self._multi_agent()
+        task_id = 'bridge-transfer-' + hashlib.sha256(operation_id.encode()).hexdigest()[:32]
+        with self.lock:
+            try:
+                existing = hub.results.get('bridge', task_id)
+            except Exception:
+                existing = None
+            if existing:
+                return dict(return_delivery='duplicate', reason='Уведомление уже поставлено')
+            lines = [
+                'BRIDGE_ACP_TRANSFER',
+                f'action: transfer_agent',
+                f'alias: {alias}',
+                f'project_id: {outcome.get("project_id") or ""}',
+                f'previous_session_id: {outcome.get("previous_session_id") or ""}',
+                f'active_session_id: {outcome.get("new_session_id") or ""}',
+                f'model: {outcome.get("model") or ""}',
+                f'mode: {outcome.get("mode") or ""}',
+                f'operation_id: {operation_id}',
+                'status: activated',
+            ]
+            text = '\n'.join(lines)
+            try:
+                task = hub.results.store(project_id='bridge', chat_id='bridge-local', task_id=task_id,
+                                         alias='bridge', title='Перенос ACP-сессии · ' + alias,
+                                         status='sent', text=text, detail='',
+                                         gpt_binding=binding)
+                self._note_gpt_return_expects([dict(result='sent', task=dict(
+                    task, gpt_binding=binding))])
+            except Exception as exc:  # noqa: BLE001 - delivery never undoes the switch
+                return dict(return_delivery='failed', reason=type(exc).__name__)
+            return dict(return_delivery='queued', reason='', task_id=task_id)
 
     def register_worker_agent(self, alias, repo, title='', project_id='', mode='direct'):
         """Register a local Worker lane. mode=direct|ai. Never touches real Cursor DOM."""
@@ -2981,14 +3556,73 @@ class DesktopService:
                     continue
         return registered, preferred_alias, codex_views
 
+    def _context_project_key(self, path):
+        return hashlib.sha256(self._origin(path).encode()).hexdigest()[:16]
+
+    def _context_registered_projects(self, registered):
+        mapping = {}
+        for agent in registered:
+            repo = Path(agent.repo)
+            try:
+                resolved = self._guard_project_path(repo)
+            except (OSError, ValueError):
+                continue
+            mapping.setdefault(self._context_project_key(resolved), resolved)
+        return mapping
+
+    def _context_resolve_project(self, project_id, registered=None, *, alias=''):
+        """Resolve the project of one agent. A wrong folder is never a fallback.
+
+        The registered ``agent.repo`` of a named alias is authoritative: it is
+        what the executor actually works in. A bare project id is resolved only
+        when the registry maps it to exactly one repository; anything else is
+        refused instead of picking the first registered folder.
+        """
+        if alias and registered:
+            matches = [agent for agent in registered if agent.alias == alias]
+            if len(matches) == 1:
+                repo = Path(matches[0].repo)
+                try:
+                    return self._guard_project_path(repo)
+                except (OSError, ValueError):
+                    raise ValueError('Рабочая папка исполнителя недоступна')
+            if len(matches) > 1:
+                raise ValueError('Неоднозначный исполнитель')
+        try:
+            return self._project(project_id)
+        except ValueError:
+            pass
+        if registered is None:
+            registered, _, _ = self._context_bindings(getattr(self, '_multi_agent_hub', None))
+        repos = {}
+        for agent in registered:
+            if agent.project_id != project_id:
+                continue
+            try:
+                repos[str(self._guard_project_path(Path(agent.repo))).casefold()] = Path(agent.repo)
+            except (OSError, ValueError):
+                continue
+        if len(repos) > 1:
+            raise ValueError('Неоднозначный проект: исполнители указывают на разные папки')
+        if repos:
+            return self._guard_project_path(next(iter(repos.values())))
+        matches = [repo for repo in self._context_registered_projects(registered).values()
+                   if self._context_project_key(repo) == project_id]
+        if len(matches) == 1:
+            return matches[0]
+        raise ValueError('Неизвестный проект')
+
     def _context_session_rows(self, registered, codex_views, project_id=None, project=None):
         rows = []
         projects = getattr(self, 'projects', {})
+        registered_projects = self._context_registered_projects(registered)
         for agent in registered:
             provider = {'codex': 'codex', 'cursor_cli': 'cursor_acp'}.get(agent.executor)
             if provider is None:
                 continue
             same_project = project is not None and self._same_project(agent.repo, project)
+            if project is not None and not same_project:
+                continue
             source_project = project_id if same_project else next(
                 (key for key, path in projects.items() if self._same_project(agent.repo, path)), None)
             if not same_project and source_project is not None:
@@ -2996,20 +3630,79 @@ class DesktopService:
                     self._project(source_project)
                 except ValueError:
                     source_project = None
+            if source_project is None:
+                try:
+                    resolved = self._guard_project_path(Path(agent.repo))
+                except (OSError, ValueError):
+                    resolved = None
+                if resolved is not None:
+                    source_project = next(
+                        (key for key, path in registered_projects.items() if self._same_project(resolved, path)),
+                        None)
             if provider == 'codex':
                 view = codex_views.get(agent.alias, {})
                 active, known = view.get('active'), view.get('known', ())
             else:
                 active = agent.acp_session_id
                 known = (active,) if active else ()
+            transfer_state = 'idle'
+            if provider == 'cursor_acp':
+                hub = getattr(self, '_multi_agent_hub', None)
+                if hub is not None and hasattr(hub, 'transfer_state'):
+                    transfer_state = hub.transfer_state(agent.alias)
             for session in known:
                 rows.append(dict(
                     alias=agent.alias, provider=provider, session_id=session, active=session == active,
                     project_id=source_project, project_name=Path(agent.repo).name,
                     observation=self._context_usage.get(self._context_key(agent, provider, session)),
-                    compactions=None,  # Active transports expose no confirmed compaction count.
+                    # Protocol compaction events are still unavailable. Cursor
+                    # counts come from the local ACP store when it can be read.
+                    compactions=self._context_compactions(provider, session),
+                    model=getattr(agent, 'cursor_model', '') or '',
+                    mode=getattr(agent, 'cursor_mode', '') or '',
+                    transfer_state=transfer_state,
+                    transfer_available=bool(provider == 'cursor_acp' and session == active
+                                            and transfer_state == 'idle'),
+                    previous_session_id=getattr(agent, 'previous_acp_session_id', '') or '',
+                    rollback_available=bool(provider == 'cursor_acp' and session == active
+                                            and getattr(agent, 'previous_acp_session_id', '')
+                                            and transfer_state == 'idle'),
                 ))
         return rows
+
+    def _context_store_roots(self):
+        acp = getattr(self, '_context_acp_root', None) or Path.home() / '.cursor' / 'acp-sessions'
+        projects = getattr(self, '_context_projects_root', None) or Path.home() / '.cursor' / 'projects'
+        return Path(acp), Path(projects)
+
+    def _context_compacted_record(self, session_id, *, include_summary):
+        from cli_dispatcher.cursor_acp_store import read_compacted_context
+
+        acp_root, projects_root = self._context_store_roots()
+        return read_compacted_context(
+            session_id, acp_root=acp_root, projects_root=projects_root, include_summary=include_summary)
+
+    def _context_compactions(self, provider, session_id):
+        from cli_dispatcher.cursor_acp_store import public_compaction
+
+        if provider != 'cursor_acp':
+            return None
+        try:
+            return public_compaction(self._context_compacted_record(session_id, include_summary=False))
+        except Exception:
+            return None
+
+    def cursor_summary_history(self, project_id, alias, session_id):
+        from cli_dispatcher.cursor_acp_store import read_summary_history
+
+        registered, _, _ = self._context_bindings(getattr(self, '_multi_agent_hub', None))
+        project = self._context_resolve_project(project_id, registered)
+        if not any(agent.alias == alias and agent.executor == 'cursor_cli'
+                   and getattr(agent, 'cursor_acp', False) and agent.acp_session_id == session_id
+                   and self._same_project(agent.repo, project) for agent in registered):
+            raise ValueError('Сессия Cursor не привязана к этому проекту')
+        acp_root, projects_root = self._context_store_roots()
+        return read_summary_history(session_id, acp_root=acp_root, projects_root=projects_root)
 
     def _context_account_quotas(self):
         from cli_dispatcher.context_lifecycle import account_quota
@@ -3039,19 +3732,26 @@ class DesktopService:
             write_state(self.data_dir / 'context_view.json', json.dumps(preferences))
         return {}
 
-    def get_context_sessions(self):
+    def get_context_sessions(self, project_id=None):
         registered, preferred_alias, codex_views = self._context_bindings(getattr(self, '_multi_agent_hub', None))
-        return dict(sessions=self._context_session_rows(registered, codex_views),
+        project = self._context_resolve_project(project_id, registered) if project_id else None
+        return dict(sessions=self._context_session_rows(registered, codex_views, project_id, project),
                     preferred_alias=preferred_alias, quotas=self._context_account_quotas(),
-                    selected_session=self._context_view_preferences().get(''))
+                    selected_session=self._context_view_preferences().get(project_id or ''))
 
-    def multi_agent_handoff(self, project_id):
+    def multi_agent_handoff(self, project_id, notes=""):
         from cli_dispatcher.context_lifecycle import (
-            build_handoff, read_inbox_states, read_result_rows, read_return_states,
+            read_archive_closures, read_inbox_states, read_result_rows, read_return_states,
         )
         from cli_dispatcher.extension_gpt_bind import read_config
+        from cli_dispatcher.handoff_recovery import prepare_project_handoff
 
-        project = self._project(project_id)
+        if not isinstance(notes, str) or len(notes) > 4000:
+            raise ValueError('Решения и прогресс должны занимать до 4000 символов')
+        registered, preferred_alias, codex_views = self._context_bindings(getattr(self, '_multi_agent_hub', None))
+        # The project of the id must be the one the registry actually works in:
+        # a project id never resolves to another project's folder.
+        project = self._context_resolve_project(project_id, registered)
         logical_id = self._logical_id(project_id, project)
         hub = getattr(self, '_multi_agent_hub', None)
         project_rows = []
@@ -3062,7 +3762,6 @@ class DesktopService:
                 except (TypeError, ValueError, OverflowError):
                     updated = None
                 project_rows.append(dict(id=row.id, state=row.state, updated_at=updated))
-        registered, preferred_alias, codex_views = self._context_bindings(hub)
         agents = [agent for agent in registered if self._same_project(agent.repo, project)]
         lanes = []
         if hub is not None:
@@ -3097,21 +3796,72 @@ class DesktopService:
                 owners.update((*owner, session) for session in view['known'])
         known = set(lane_states) | {row['id'] for row in project_rows}
         result_root = hub.results.root if hub is not None else self.data_dir / 'multi_agent' / 'results'
+        inbox_path = read_config(self._extension_config()).get('inbox')
+        inbox_path = Path(inbox_path) if isinstance(inbox_path, str) and inbox_path else None
+        closures, archive_ok = read_archive_closures(inbox_path)
+        report = {}
+        # "Current work" is the project being transferred, not every executor that
+        # happens to share its folder: five executors share one repo in Production.
         results, result_ok = read_result_rows(
-            result_root, owners, known, {agent.project_id for agent in agents} | {logical_id}, ambiguous)
+            result_root, owners, known, {agent.project_id for agent in agents} | {logical_id}, ambiguous,
+            closures=closures, current_project=logical_id,
+            current_aliases={agent.alias for agent in agents if agent.project_id == logical_id},
+            report=report)
         known.update(row['task_id'] for row in results)
         returns, return_ok = read_return_states(self.data_dir / 'gpt_return' / 'queue.json', owners, known)
         known.update(returns)
-        inbox_path = read_config(self._extension_config()).get('inbox')
-        inbox, inbox_ok = read_inbox_states(Path(inbox_path) if isinstance(inbox_path, str) and inbox_path else None,
-                                            known, owners)
+        inbox, inbox_ok = read_inbox_states(inbox_path, known, owners)
         changed_lanes = lane_snapshot() != lane_states
+        observed_at = datetime.now().astimezone().isoformat()
+        reasons = []
+        if changed_lanes:
+            reasons.append(dict(code='lanes_changed', count=1,
+                                detail='Очередь исполнителя изменилась во время чтения'))
+        if hub is None:
+            reasons.append(dict(code='hub_unavailable', count=1,
+                                detail='Диспетчер не запущен: живые очереди не подтверждены'))
+        if not result_ok:
+            unproven = report.get('unproven_ambiguous') or []
+            if unproven:
+                reasons.append(dict(code='unproven_ambiguous_results', count=len(unproven),
+                                    detail='Исторические результаты без проверяемой архивной связи'))
+            unreadable = report.get('unreadable_result_files') or 0
+            if unreadable:
+                reasons.append(dict(code='unreadable_result_files', count=unreadable,
+                                    detail='Файлы результатов не прочитаны'))
+            if not unproven and not unreadable:
+                reasons.append(dict(code='results_unavailable', count=1,
+                                    detail='Источник результатов недоступен'))
+        if not return_ok:
+            reasons.append(dict(code='returns_unavailable', count=1,
+                                detail='Очередь возврата не прочитана'))
+        if not inbox_ok:
+            reasons.append(dict(code='inbox_unavailable', count=1,
+                                detail='Inbox не прочитан: закрытие исторических записей не подтверждено'))
+        elif not archive_ok:
+            reasons.append(dict(code='archive_unavailable', count=1,
+                                detail='Архив inbox не прочитан: закрытие исторических записей не подтверждено'))
+        closed = report.get('closed_historical') or []
+        warnings = []
+        if closed:
+            safe = [row for row in closed if not row['risky']]
+            risky = [row for row in closed if row['risky']]
+            if safe:
+                warnings.append(dict(
+                    code='closed_historical_unattributed', count=len(safe),
+                    detail='Закрытые исторические результаты другого исполнителя без session_id: '
+                           'архивная запись inbox подтверждает завершение. В контекст не включены.'))
+            if risky:
+                warnings.append(dict(
+                    code='closed_historical_risk', count=len(risky), risk=True,
+                    detail='Закрыты вручную (uncertain/abandoned): завершение команды подтверждено, '
+                           'побочные действия не доказаны. Автоматический повтор запрещён.'))
+        diagnostics = dict(incomplete_reasons=reasons, warnings=warnings,
+                           archive_checked=archive_ok, closed_historical=len(closed))
         inputs = dict(project_rows=project_rows, lane=lane_states, result_rows=results, inbox=inbox,
-                      returns=returns, incomplete=(changed_lanes or hub is None
-                                                  or not (result_ok and return_ok and inbox_ok)),
-                      accepted_id=self.catalog.accepted_for(self._origin(project)).get('task_id'))
-        summary = (hub.contexts.handoff(logical_id, project_snapshot=inputs) if hub is not None
-                   else build_handoff(**inputs))
+                      returns=returns, incomplete=bool(reasons),
+                      accepted_id=self.catalog.accepted_for(self._origin(project)).get('task_id'),
+                      diagnostics=diagnostics)
         observations = []
         for agent in agents:
             provider = {'codex': 'codex', 'cursor_cli': 'cursor_acp'}.get(agent.executor)
@@ -3120,10 +3870,19 @@ class DesktopService:
             session = sessions.get(agent.alias) if provider == 'codex' else agent.acp_session_id
             sample = self._context_usage.get(self._context_key(agent, provider, session))
             observations.append(dict(alias=agent.alias, provider=provider, observation=sample))
-        return dict(project_id=project_id, **summary, observations=observations,
-                    sessions=self._context_session_rows(registered, codex_views, project_id, project),
+        session_rows = self._context_session_rows(registered, codex_views, project_id, project)
+        summary = prepare_project_handoff(
+            project, inputs=inputs, observed_at=observed_at, production_pid=self._context_production_pid(),
+            cursor_sources=[(row['alias'], row['compactions']) for row in session_rows
+                            if row['provider'] == 'cursor_acp'],
+            notes=notes, source_health={'tasks': result_ok and inbox_ok, 'returns': return_ok},
+        )
+        return dict(project_id=project_id, **summary, observations=observations, sessions=session_rows,
                     preferred_alias=preferred_alias, quotas=self._context_account_quotas(),
                     selected_session=self._context_view_preferences().get(project_id))
+
+    def _context_production_pid(self):
+        return os.getpid() if self.production and not getattr(self, 'closed', True) else None
 
     @staticmethod
     def _context_key(agent, provider, session):
@@ -3181,6 +3940,17 @@ class DesktopService:
                             event_id, response_id, verify_inactive=verify_inactive)
         return {}
 
+    def close_pending_inbox_event(self, event_id, response_id, reason):
+        from cli_dispatcher.inbox_recovery import close_pending, pending_verify_inactive
+
+        hub = self._multi_agent()
+        with self.lock, hub._lock:
+            if self.closed or self.busy or any(row['busy'] for row in hub.activity_snapshot()['agents']):
+                raise ValueError('Дождитесь завершения текущих задач')
+            close_pending(self._extension_config(), self.data_dir/'delivery_seen.json',
+                          event_id, response_id, reason=reason, verify_inactive=pending_verify_inactive)
+        return {}
+
     def list_task_activity(self, alias='', task_id='', limit=50):
         """Tasks-page API: per-executor activity stream (no UI side effects)."""
         view = self._multi_agent().activity.list(
@@ -3195,25 +3965,69 @@ class DesktopService:
         from cli_dispatcher.extension_gpt_bind import read_config
         binding = read_config(self._extension_config()).get('binding_id')
         returns = {}
-        for row in self._gpt_return().queue.snapshot()['items']:
+        ready = []
+        snapshot_items = self._gpt_return().queue.snapshot()['items']
+        for row in snapshot_items:
             status = row['status']
             if status in ('pending', 'held_busy', 'held_draft', 'held_streaming') and row.get('gpt_binding') != binding:
                 status = 'held_pin'
             detail = 'gpt_binding_changed' if status != row['status'] else row.get('detail', '')
-            returns[row['task_id']] = (status, detail)
+            returns[row['task_id']] = dict(status=status, detail=detail, row=row)
+            if row.get('status') in ('pending', 'held_draft', 'held_streaming', 'held_pin', 'held_busy'):
+                ready.append(row)
+        now = time.time()
         for item in history['items']:
             completed = item.get('status') in ('answered', 'done') or (
                 item.get('status') == 'sent' and bool(item.get('text')))
+            if item.get('status') == 'error':
+                completed = False
             item['execution_status'] = 'completed' if completed else item.get('status', '')
             if item.get('task_id') in closed:
                 item['inbox_resolution'] = 'abandoned'
-            if item.get('task_id') in returns:
-                item['gpt_return_status'], item['gpt_return_detail'] = returns[item['task_id']]
+            found = returns.get(item.get('task_id'))
+            if found:
+                row = found['row']
+                item['gpt_return_status'], item['gpt_return_detail'] = found['status'], found['detail']
+                created = row.get('created_at')
+                if isinstance(created, (int, float)):
+                    item['gpt_return_wait_s'] = max(0, int(now - created))
+                if row.get('payload_frame_bytes'):
+                    item['gpt_return_frame_bytes'] = row['payload_frame_bytes']
+                probes = ((row.get('extension_diagnostics') or {}).get('probes') or [])
+                if probes:
+                    last = probes[-1]
+                    item['gpt_return_last_attempt'] = dict(
+                        reason=last.get('reason') or '',
+                        trigger=last.get('trigger') or '',
+                        at_ms=last.get('recorded_at_ms') or last.get('at_ms'))
+                elif row.get('updated_at') and row.get('status') not in ('pending',):
+                    item['gpt_return_last_attempt'] = dict(
+                        reason=row.get('detail') or '', at_ms=int(float(row['updated_at']) * 1000))
+                same = [entry for entry in ready if entry.get('gpt_binding') == row.get('gpt_binding')
+                        and entry.get('binding_epoch') == row.get('binding_epoch')]
+                if row in same:
+                    item['gpt_return_queue_position'] = same.index(row) + 1
+                    item['gpt_return_queue_size'] = len(same)
+                    if same[0] is not row:
+                        item['gpt_return_blocked_by'] = same[0].get('task_id')
+                item['gpt_return_item_id'] = row.get('item_id')
+                item['gpt_return_digest'] = row.get('digest')
             elif completed:
                 local = item.get('return_scope') == 'local'
                 item['gpt_return_status'] = 'local' if local else 'not_queued'
                 item['gpt_return_detail'] = 'manual_task_no_gpt_origin' if local else 'no_return_queue_entry'
         return history
+
+    def confirm_manual_gpt_return(self, task_id, confirm=False):
+        """Archive one owner-confirmed manual GPT return without sending it again."""
+        if confirm is not True:
+            raise ValueError('Нужно подтверждение ручного переноса')
+        queue = self._gpt_return().queue
+        item = next((row for row in queue.snapshot()['items'] if row.get('task_id') == task_id), None)
+        if item is None:
+            raise ValueError('Запись возврата не найдена')
+        closed = queue.confirm_owner_manual_return(item['item_id'], item['task_id'], item['digest'])
+        return dict(ok=True, task_id=task_id, status=closed.get('status'), detail=closed.get('detail'))
 
     def _cursor_cli_store(self):
         store = getattr(self, '_cursor_cli_session_store', None)
@@ -4004,15 +4818,14 @@ class DesktopService:
             self.auto_unsent_close=None
         if self.auto_unsent_close is None:
             from cli_dispatcher.auto_transfer_close import UnsentClosure, inspect_cursor_unsent
-            from bridge.send_journal import get_journal_path
             def selected():
                 path=self.data_dir / 'auto_transfer_chats.json'
                 return json.loads(path.read_text(encoding='utf-8')).get('selection',{})
-            journal_path=self.auto_transfer_live.journal.path if self.auto_transfer_live else get_journal_path()
+            journal_path=self.auto_transfer_live.journal.path if self.auto_transfer_live else self._send_journal_path()
             if (acp_attempt_id is not None or gpt_return_attempt_id is not None) and self.acp_pair:
                 journal_path=self.acp_pair.journal.path
             elif gpt_return_attempt_id is not None:
-                journal_path=get_journal_path()
+                journal_path=self._send_journal_path()
             self.auto_unsent_close=UnsentClosure(self.data_dir/'auto_transfer_cdp'/'state.json',journal_path,
                 selected,inspect_cursor_unsent,self._unsent_close_guard,acp_attempt_id=acp_attempt_id,
                 gpt_return_attempt_id=gpt_return_attempt_id)
@@ -4548,12 +5361,24 @@ class DesktopApi:
         return self._call('open_promoted_app',task_id)
 
     """Only this facade is exposed to JavaScript, never service internals."""
-    def __init__(self, service, on_ui_ready=None, on_choose_folder=None, on_choose_analysis_file=None, window_host=None):
+    def __init__(self, service, on_ui_ready=None, on_choose_folder=None,
+                 on_choose_analysis_file=None, window_host=None, *, startup_log=None):
         self._service = service
         self._on_ui_ready = on_ui_ready
         self._on_choose_folder = on_choose_folder
         self._on_choose_analysis_file = on_choose_analysis_file
         self._window_host = window_host
+        self._startup_log = startup_log
+        self._startup_snapshot_lock = threading.Lock()
+        self._startup_snapshot_started = False
+
+    def trace_ui_startup(self, event):
+        if self._startup_log is not None and event in (
+            'get_snapshot.begin', 'get_snapshot.end', 'get_snapshot.error',
+            'ui_ready.begin', 'ui_ready.end', 'ui_ready.error',
+        ):
+            self._startup_log(f'react.{event}')
+        return {'ok': True, 'data': {}}
 
     def open_transfer_window(self):
         return self._window_call('open')
@@ -4741,11 +5566,20 @@ class DesktopApi:
     def send_manual_agent_task(self, alias, text, cursor_mode=None):
         return self._call('send_manual_agent_task', alias, text, cursor_mode)
 
-    def multi_agent_handoff(self, project_id):
-        return self._call('multi_agent_handoff', project_id)
+    def multi_agent_handoff(self, project_id, notes=""):
+        return self._call('multi_agent_handoff', project_id, notes)
 
-    def get_context_sessions(self):
-        return self._call('get_context_sessions')
+    def transfer_cursor_cli_acp_session(self, alias, expected_session_id='', notes=''):
+        return self._call('transfer_from_ui', alias, expected_session_id or None, notes)
+
+    def rollback_cursor_cli_acp_session(self, alias, expected_session_id=''):
+        return self._call('rollback_from_ui', alias, expected_session_id or None)
+
+    def get_context_sessions(self, project_id=None):
+        return self._call('get_context_sessions', project_id)
+
+    def cursor_summary_history(self, project_id, alias, session_id):
+        return self._call('cursor_summary_history', project_id, alias, session_id)
 
     def set_context_view_selection(self, project_id, selection):
         return self._call('set_context_view_selection', project_id, selection)
@@ -4762,11 +5596,17 @@ class DesktopApi:
     def close_uncertain_inbox_event(self, event_id, response_id):
         return self._call('close_uncertain_inbox_event', event_id, response_id)
 
+    def close_pending_inbox_event(self, event_id, response_id, reason):
+        return self._call('close_pending_inbox_event', event_id, response_id, reason)
+
     def list_task_activity(self, alias='', task_id='', limit=50):
         return self._call('list_task_activity', alias, task_id, limit)
 
     def list_multi_agent_history(self, alias='', limit=30):
         return self._call('list_multi_agent_history', alias, limit)
+
+    def confirm_manual_gpt_return(self, task_id, confirm=False):
+        return self._call('confirm_manual_gpt_return', task_id, confirm)
 
     def copy_multi_agent_roster(self):
         return self._call('copy_multi_agent_roster')
@@ -4930,27 +5770,50 @@ class DesktopApi:
     def begin_task(self, project_id):
         return self._call('begin_task', project_id)
 
-    def _call(self, method, *args):
+    def _call(self, method, *args, startup_log=None):
         try:
             return {'ok': True, 'data': getattr(self._service, method)(*args)}
         except Exception as exc:
+            if startup_log is not None:
+                startup_log(f'host.get_snapshot.error {type(exc).__name__}')
             return {'ok': False, 'error': {'code': 'REQUEST_BLOCKED', 'message': str(exc),
                                           'safe_next_action': 'Проверьте состояние задачи'}}
 
     def ui_ready(self):
         """Reveal the host window only; never authorizes or starts a task."""
+        if self._startup_log is not None:
+            self._startup_log('host.ui_ready.begin')
         try:
             if self._on_ui_ready:
                 self._on_ui_ready()
+            if self._startup_log is not None:
+                self._startup_log('host.ui_ready.end')
             return {'ok': True, 'data': {}}
         except Exception as exc:
+            if self._startup_log is not None:
+                self._startup_log(f'host.ui_ready.error {type(exc).__name__}')
             return {'ok': False, 'error': {'code': 'WINDOW_NOT_READY', 'message': str(exc)}}
 
     def get_snapshot(self):
-        result = self._call('get_snapshot')
-        if result.get('ok'):
-            result['data']['mini_window_available'] = self._window_host is not None and not self._service.is_fixture
-            result['data']['transfer_selector_request'] = self._window_host.selector_request if self._window_host else 0
+        startup_log = None
+        if self._startup_log is not None:
+            with self._startup_snapshot_lock:
+                if not self._startup_snapshot_started:
+                    self._startup_snapshot_started = True
+                    startup_log = self._startup_log
+        if startup_log is not None:
+            startup_log('host.get_snapshot.begin')
+        try:
+            result = self._call('get_snapshot', startup_log=startup_log)
+            if result.get('ok'):
+                result['data']['mini_window_available'] = self._window_host is not None and not self._service.is_fixture
+                result['data']['transfer_selector_request'] = self._window_host.selector_request if self._window_host else 0
+                if startup_log is not None:
+                    startup_log('host.get_snapshot.end')
+        except Exception as exc:
+            if startup_log is not None:
+                startup_log(f'host.get_snapshot.error {type(exc).__name__}')
+            raise
         return result
 
     def ensure_connection(self):
