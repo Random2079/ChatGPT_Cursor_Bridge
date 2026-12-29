@@ -1,12 +1,14 @@
 # Multi-agent routing V1
 
-Канон статуса — MAP.md. Этот part — техника вертикального среза.
+План — [plan.md](../../plan.md). Состояние — [MAP.md](../../MAP.md). Этот part — техника вертикального среза.
 
 ## Цель
 
-GPT обращается к нескольким агентам Cursor по `target: <alias>` внутри
-`<<<CURSOR_TASK>>>…<<<END_CURSOR_TASK>>>`. Без `target` поведение прежнее:
-дефолтный `AutomaticCursor`.
+Канон формата для ChatGPT — [BRIDGE_PROTOCOL.md](../../BRIDGE_PROTOCOL.md).
+Новые задания идут блоком `@bridge` с обязательной строкой `target: <alias>`.
+Совместимый блок `<<<CURSOR_TASK>>>` без `target:` по-прежнему уходит
+дефолтному исполнителю. Блок `@bridge` без `target:` и без однострочной
+`bridge: …` отклоняется.
 
 Зарегистрированный исполнитель может быть `cursor`, `codex`, `worker` или `worker_ai`.
 Codex запускается официальным `codex exec --approve-for-me` через текущий ChatGPT login,
@@ -33,17 +35,18 @@ RPC: `list_multi_agents`, `register_multi_agent`, `unregister_multi_agent`,
 
 ## Маршрутизация
 
-`parse_addressed_command` / `peel_target`:
+`parse_addressed_command` / `parse_command`:
 
 ```
-<<<CURSOR_TASK>>>
+@bridge
 target: alpha
 тело задания
-<<<END_CURSOR_TASK>>>
+@endbridge
 ```
 
+- Для `@bridge` строка `target:` обязательна, если это не управляющая `bridge: …`
 - Неизвестный `target` → `unknown_target`, без отправки в другой чат
-- Тело без строки `target:` уходит в Cursor
+- Совместимый `<<<CURSOR_TASK>>>` без `target:` уходит дефолтному исполнителю
 - Legacy `@Cursor` target не поддерживает
 
 ## Очереди и доставка
@@ -51,7 +54,7 @@ target: alpha
 `MultiAgentHub`: независимые `AgentLane` (busy / queue / stop).
 Занятый агент не блокирует process_ready других. Очереди пишутся в
 `multi_agent/lanes_queue.json` и переживают перезапуск Bridge; in-flight
-`uncertain` автоматически не перезапускается. Одновременно не больше
+`uncertain` автоматически не перезапускается. Для Codex успех хода не равен выходу процесса: после `turn.completed` и итогового ответа результат можно сохранить и вернуть, даже если cleanup занял больше 5 с или stdout оборвался после этих подтверждений. STOP во время delayed cleanup успехом не считается. Живой PID блокирует следующий запуск того же alias. Одновременно не больше
 `max_parallel` (по умолчанию 2) async-задач; один `repo` / worktree —
 не больше одного running lane. `cancel_task` снимает элемент из очереди.
 Дубликаты по `alias+source_id+body` отбрасываются. Перед Send повторно
@@ -100,7 +103,7 @@ target: alpha
 Ответ уходит в автовозврат как `BRIDGE_AGENT_CONTROL` JSON. Нужны привязка GPT,
 автоотправка и автовозврат. Повтор того же `response_id` не исполняется.
 
-Допустимы оба блока (без `target:` у управляющих команд):
+Канон — `@bridge`. Совместимый `<<<CURSOR_TASK>>>` с той же однострочной командой тоже принимается. Без `target:` у управляющих команд:
 
 ```text
 <<<CURSOR_TASK>>>
@@ -129,23 +132,42 @@ bridge: list_agents
 Пустой ID без seed после выхода ACP-процесса не загружается (`Session not found`).
 Задание не создаёт сессию автоматически. Ошибка `session/load` остаётся видимой.
 
-Примеры:
+Примеры. Каждая команда — отдельный завершённый ответ, маркеры на отдельных строках:
 
 ```text
+@bridge
 bridge: list_projects
+@endbridge
+```
+
+```text
+@bridge
 bridge: create_agent CursorCLI SubRipper SubRipper model=auto mode=agent session=new
+@endbridge
+```
+
+```text
+@bridge
 bridge: update_agent SubRipper session=new
+@endbridge
+```
+
+```text
+@bridge
 bridge: select_agent SubRipper
+@endbridge
 ```
 
 Задание после создания:
 
 ```text
-<<<CURSOR_TASK>>>
+@bridge
 target: SubRipper
 Ответь одной строкой: BRIDGE_OK
-<<<END_CURSOR_TASK>>>
+@endbridge
 ```
+
+Строки `bridge: …` без `@bridge` / `@endbridge` парсер не принимает.
 
 Cursor IDE через Desktop CDP (`:9226`) в `create_agent` не создаётся: на актуальных
 сборках Cursor Desktop CDP обычно недоступен; рабочий путь — CursorCLI/ACP.

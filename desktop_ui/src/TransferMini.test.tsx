@@ -12,7 +12,7 @@ test('shows why return is unavailable and distinguishes owner-confirmed manual d
    gpt_return:{armed:true,pending:1,relay_health:'discovery_restore_failed'}}:{});
  render(<TransferMini call={call}/>);
  expect(await screen.findByText(/Автовозврат недоступен.*не удалось восстановить файл/)).toBeTruthy();
- expect(await screen.findByText('Перенесено вручную')).toBeTruthy();
+ expect(await screen.findByText('Результат перенесён вручную')).toBeTruthy();
  expect(screen.queryByText('Ответ доставлен')).toBeNull();
 });
 
@@ -56,6 +56,8 @@ test('mini header opens context without a selected project and restores the insp
  expect(await screen.findByRole('heading',{name:'CursorCLI · Dev'})).toBeTruthy();
  fireEvent.click(screen.getByRole('button',{name:/Codex/}));
  expect(await screen.findByRole('heading',{name:'Codex'})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/STOP/})).toBeTruthy();
+ expect(document.querySelector('.mini-context-page')).toBeTruthy();
  fireEvent.click(within(screen.getByRole('banner')).getByRole('button',{name:'Назад'}));
  expect(within(screen.getByRole('banner')).getByRole('button',{name:'Контекст'})).toBeTruthy();
  view.unmount();
@@ -63,6 +65,24 @@ test('mini header opens context without a selected project and restores the insp
  open();
  expect(await screen.findByRole('heading',{name:'Codex'})).toBeTruthy();
  expect(call).not.toHaveBeenCalledWith('multi_agent_handoff',expect.anything());
+});
+
+test('mini context prepares a handoff from the registered session project without a selected window project',async()=>{
+ const session={alias:'BridgeCursor',provider:'cursor_acp',session_id:'live',active:true,
+  project_id:'bridge-repo',project_name:'ChatGPT_Cursor_Bridge',observation:null,compactions:null};
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='get_context_sessions')return {preferred_alias:'BridgeCursor',sessions:[session],quotas:{codex:null,cursor:null}};
+  if(method==='multi_agent_handoff')return {project_id:args[0],handoff:'Локальная сводка BridgeCursor',
+   unfinished_ids:[],incomplete:false,observations:[],sessions:[session],quotas:{codex:null,cursor:null}};
+  return method==='get_transfer_window_state'?state():{items:[]};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(within(screen.getByRole('banner')).getByRole('button',{name:'Контекст'}));
+ expect(await screen.findByRole('heading',{name:'CursorCLI · BridgeCursor'})).toBeTruthy();
+ expect(screen.queryByText('Сводка доступна для проектов, открытых в Bridge.')).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:'Подготовить перенос'}));
+ expect(await screen.findByText(/Локальная сводка BridgeCursor/)).toBeTruthy();
+ expect(call).toHaveBeenCalledWith('multi_agent_handoff','bridge-repo');
 });
 
 test('home shows queued return and technical history uses the final return reason',async()=>{
@@ -314,7 +334,7 @@ test('Rate limits request refresh when panel opens with stale Codex or Cursor da
 });
 
 test.each([
- ['pending','Ожидает возврата в GPT'],
+ ['pending','Ожидает возврата в GPT · причина не подтверждена'],
  ['not_attempted','Возврат не отправлен'],
 ])('a %s GPT return is not shown as delivered',async(returnStatus,label)=>{
  const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'
@@ -325,6 +345,22 @@ test.each([
  expect(screen.queryByText(/Ответ доставлен/)).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:'История'}));
  await screen.findByText('Ответ получен · '+label);
+});
+
+test('history shows oversize refusal and can confirm a manual return',async()=>{
+ const item={task_id:'huge',status:'answered',title:'Большой ответ',text:'полный текст',
+  gpt_return_status:'not_attempted',gpt_return_detail:'return_payload_too_large',
+  gpt_return_frame_bytes:140000,gpt_return_wait_s:12};
+ const call=vi.fn(async(method:string)=>method==='list_multi_agent_history'?{items:[item]}
+  :method==='confirm_manual_gpt_return'?{ok:true,status:'archived',detail:'manually_delivered'}:state());
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'История'}));
+ fireEvent.click(await screen.findByRole('button',{name:/Большой ответ/}));
+ expect(await screen.findByText('Ответ превышает допустимый размер')).toBeTruthy();
+ expect(screen.getByText('Размер кадра: 140000 байт')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Отметить перенесённым вручную'}));
+ fireEvent.click(screen.getByRole('button',{name:'Подтвердить ручной перенос'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('confirm_manual_gpt_return','huge',true));
 });
 
 test('manual send uses the selected agent and clears only an accepted draft',async()=>{
@@ -588,7 +624,7 @@ test('default cursor chat controls live in settings connections',async()=>{
 
 test('settings directs GPT chat selection to the extension',async()=>{
  const call=vi.fn(async(method:string)=>{
-  if(method==='get_transfer_window_state')return {...state(),extension:{recording:true,pin_match:true,pin:'6afdc505-8cb4-83eb-9181-3e14a23f63c8'}};
+  if(method==='get_transfer_window_state')return {...state(),extension:{recording:true,pin_match:true,pin:'0000c003-0000-4000-8000-00000000c003'}};
   return {};
  });
  render(<TransferMini call={call}/>);
@@ -596,7 +632,7 @@ test('settings directs GPT chat selection to the extension',async()=>{
  fireEvent.click(await screen.findByRole('button',{name:/Подключения/}));
  expect(screen.getByText(/Подключить этот чат/)).toBeTruthy();
  expect(screen.queryByRole('button',{name:'Показать GPT-чаты'})).toBeNull();
- expect(screen.getByText(/6afdc505/)).toBeTruthy();
+ expect(screen.getByText(/0000c003/)).toBeTruthy();
 });
 
 test('missing default chat refresh stays in settings',async()=>{

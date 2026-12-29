@@ -397,10 +397,10 @@ def test_codex_observes_exit_even_if_stdout_is_still_open(tmp_path: Path) -> Non
     stop_proc.assert_not_called()
 
 
-@pytest.mark.parametrize(('exit_at', 'outcome'), [
-    (0.02, 'ok'), (4.75, 'ok'), (6.0, 'uncertain'), (None, 'uncertain'),
+@pytest.mark.parametrize(('exit_at', 'cleanup'), [
+    (0.02, False), (4.75, False), (6.0, True), (None, True),
 ], ids=['quick-exit', 'delayed-exit', 'after-grace-period', 'hung'])
-def test_codex_exit_after_terminal_event(tmp_path: Path, exit_at, outcome) -> None:
+def test_codex_exit_after_terminal_event(tmp_path: Path, exit_at, cleanup) -> None:
     provider = CodexCliProvider(tmp_path)
     elapsed = 0.0
     proc = MagicMock(pid=12345, stdout=io.StringIO(
@@ -425,20 +425,21 @@ def test_codex_exit_after_terminal_event(tmp_path: Path, exit_at, outcome) -> No
     ):
         result = provider.send('test', session_id='existing')
 
-    assert (result.outcome, result.text, result.session_id) == (outcome, 'saved answer', 'existing')
+    assert (result.outcome, result.text, result.session_id) == ('ok', 'saved answer', 'existing')
     trace = result.exit_diagnostics
     assert trace['terminal_event'] == 'turn.completed'
+    assert trace['final_answer'] == 'yes'
     assert trace['terminal_ms'] == trace['stdout_eof_ms'] == 0
     assert trace.get('exit_observed_ms') == (round(exit_at * 1000) if exit_at is not None else None)
     assert trace.get('exit_code') == (0 if exit_at is not None else None)
-    assert trace.get('cleanup_started_ms') == (5000 if outcome == 'uncertain' else None)
+    assert trace.get('cleanup_started_ms') == (5000 if cleanup else None)
     launch.assert_called_once()
-    if outcome == 'ok':
+    if not cleanup:
         assert result.exit_code == 0
         assert elapsed == exit_at
         stop_proc.assert_not_called()
+        assert result.unconfirmed_pid is None
     else:
-        assert 'did not exit' in result.error and 'no auto-retry' in result.error
         stop_proc.assert_called_once()
         if exit_at is None:
             assert result.unconfirmed_pid == proc.pid

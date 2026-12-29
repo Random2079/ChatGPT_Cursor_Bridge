@@ -163,6 +163,7 @@ class CodexCliProvider:
 
         events: list[dict] = []
         parts: list[str] = []
+        final_parts: list[str] = []
         partial_messages: dict[str, str] = {}
         thread_id = session_id
         stopped = False
@@ -170,12 +171,25 @@ class CodexCliProvider:
         outcome = "ok"
         turn_started = False
         exit_deadline = None
+        saw_phase = False
+        saw_final_answer = False
+        saw_unphased_answer = False
+        failed_turn = False
+        confirmed_success = False
         deadline = t0 + self.timeout if self.timeout else float('inf')
         warning_sent = False
         interrupted_process = False
         unconfirmed_pid = None
         exit_code = None
         exit_diagnostics: dict[str, int | str] = {}
+
+        def turn_confirmed() -> bool:
+            has_final = saw_final_answer if saw_phase else saw_unphased_answer
+            return (
+                exit_diagnostics.get('terminal_event') == 'turn.completed'
+                and has_final
+                and not failed_turn
+            )
 
         def mark_exit_event(name: str) -> None:
             exit_diagnostics.setdefault(name, round((time.monotonic() - t0) * 1000))
@@ -302,11 +316,20 @@ class CodexCliProvider:
                         item_id = item.get("id")
                         item_id = item_id if isinstance(item_id, str) else ''
                         text = str(item.get("text") or '')
+                        phase = item.get("phase")
+                        phase = phase.strip() if isinstance(phase, str) else ''
+                        if phase:
+                            saw_phase = True
                         if et == "item.completed":
                             text = text or partial_messages.get(item_id, '')
                             partial_messages.pop(item_id, None)
                             if text:
                                 parts.append(text)
+                                if phase == "final_answer":
+                                    saw_final_answer = True
+                                    final_parts.append(text)
+                                elif not phase:
+                                    saw_unphased_answer = True
                                 if on_delta:
                                     on_delta(text if len(parts) == 1 else "\n" + text)
                         elif item_id and text:
@@ -314,6 +337,7 @@ class CodexCliProvider:
                         if on_partial and text:
                             on_partial("\n".join(parts + list(partial_messages.values())))
                 elif et == "error" or et == "turn.failed":
+                    failed_turn = True
                     err = str(ev.get("message") or ev.get("error") or ev)
                     outcome = "error"
             exit_deadline = exit_deadline or (time.monotonic() + _EXIT_GRACE_S)
@@ -331,25 +355,46 @@ class CodexCliProvider:
                     err = err or ("".join(list(stderr_lines)).strip() or f"codex exit {code}")
                     outcome = "error"
                 break
+            has_final_answer = saw_final_answer if saw_phase else saw_unphased_answer
+            confirmed_success = turn_confirmed() and outcome != 'error'
+            if has_final_answer:
+                exit_diagnostics['final_answer'] = 'yes'
             if should_stop and should_stop():
                 stopped = True
                 outcome = "stopped"
+                confirmed_success = False
                 interrupt_process()
             elif not exited:
-                outcome = "uncertain"
-                reason = (f"Codex exceeded the {self.timeout:g}s execution budget; completion unconfirmed."
-                          if deadline <= exit_deadline else "Codex did not exit after the turn ended or stdout closed.")
-                err = f"{reason} Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
-                interrupt_process()
+                if confirmed_success and outcome == 'ok':
+                    # Cleanup stays bounded; a confirmed answer is not an uncertain turn.
+                    interrupt_process()
+                else:
+                    outcome = "uncertain"
+                    reason = (f"Codex exceeded the {self.timeout:g}s execution budget; completion unconfirmed."
+                              if deadline <= exit_deadline else "Codex did not exit after the turn ended or stdout closed.")
+                    err = f"{reason} Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
+                    interrupt_process()
+            elif outcome == 'ok' and saw_phase and not has_final_answer:
+                outcome = 'uncertain'
+                err = 'Codex finished without a final_answer. Manual Resume only — no auto-retry.'
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            outcome = "disconnect"
-            err = (
-                f"Connection broken: {exc}. "
-                f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
-            )
-            if on_event:
-                on_event(CliEvent("error", "disconnect", err, provider=self.name))
-            interrupt_process()
+            if turn_confirmed() and outcome != 'error' and not (should_stop and should_stop()):
+                # Pipe failure after a confirmed turn is process completion, not answer loss.
+                confirmed_success = True
+                outcome = "ok"
+                exit_diagnostics['stdout_disconnect'] = 'yes'
+                if saw_final_answer or (not saw_phase and saw_unphased_answer):
+                    exit_diagnostics['final_answer'] = 'yes'
+                interrupt_process()
+            else:
+                outcome = "disconnect"
+                err = (
+                    f"Connection broken: {exc}. "
+                    f"Session kept ({thread_id or 'none'}). Manual Resume only — no auto-retry."
+                )
+                if on_event:
+                    on_event(CliEvent("error", "disconnect", err, provider=self.name))
+                interrupt_process()
         except Exception as exc:  # noqa: BLE001
             outcome = "uncertain"
             err = str(exc)
@@ -361,14 +406,19 @@ class CodexCliProvider:
                     observe_exit(exit_code)
                 except (OSError, subprocess.TimeoutExpired):
                     unconfirmed_pid = proc.pid
-                    outcome = "uncertain"
-                    err = f"{err or 'Codex interrupted.'} Process exit unconfirmed."
+                    if should_stop and should_stop():
+                        stopped = True
+                        outcome = "stopped"
+                    elif not (confirmed_success and outcome == 'ok' and not stopped):
+                        outcome = "uncertain"
+                        err = f"{err or 'Codex interrupted.'} Process exit unconfirmed."
             with self._lock:
                 self._proc = None
 
-        text = "\n".join(parts + (list(partial_messages.values()) if outcome != 'ok' else [])).strip()
+        answer_parts = final_parts if saw_phase and final_parts else parts
+        text = "\n".join(answer_parts + (list(partial_messages.values()) if outcome != 'ok' else [])).strip()
         elapsed = time.monotonic() - t0
-        if stopped and unconfirmed_pid is None:
+        if stopped:
             outcome = "stopped"
         elif outcome == "ok" and err and not text:
             outcome = "error"

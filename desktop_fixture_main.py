@@ -34,7 +34,7 @@ def make_service(root: Path, *, delay=1.0):
 
 def launch(service, root, *, ready_callback=None,
            title='Bridge R1 — тестовые агенты, без отправки',
-           taskbar_apply=None, show_when_ready=False):
+           taskbar_apply=None, show_when_ready=False, startup_log=None):
     import webview
     dist = Path(__file__).parent / 'desktop_ui' / 'dist' / 'index.html'
     if not dist.is_file():
@@ -46,13 +46,29 @@ def launch(service, root, *, ready_callback=None,
     startup_failed = threading.Event()
     reveal_lock = threading.Lock()
 
+    def trace_startup(event):
+        if startup_log is not None:
+            startup_log(event)
+
     def reveal():
         if not show_when_ready:
             return
         with reveal_lock:
             if not shown.is_set() and not host_closed.is_set():
-                window.show()
-                shown.set()
+                trace_startup('host.window.show.begin')
+                try:
+                    window.show()
+                except Exception as exc:
+                    trace_startup(f'host.window.show.error {type(exc).__name__}')
+                    raise
+                trace_startup('host.window.show.end')
+                trace_startup('host.shown.set.begin')
+                try:
+                    shown.set()
+                except Exception as exc:
+                    trace_startup(f'host.shown.set.error {type(exc).__name__}')
+                    raise
+                trace_startup('host.shown.set.end')
                 service.events.append('ui-startup', 'status', 'Интерфейс готов')
 
     def choose_folder():
@@ -92,7 +108,8 @@ def launch(service, root, *, ready_callback=None,
         preferences=preferences/'mini_window_prefs.json' if preferences else None,
         background_chrome=service.ensure_transfer_chrome_background if isinstance(service,DesktopService) else None)
     api=DesktopApi(service,on_ui_ready=reveal,on_choose_folder=choose_folder,
-        on_choose_analysis_file=choose_analysis_file,window_host=window_host)
+        on_choose_analysis_file=choose_analysis_file,window_host=window_host,
+        startup_log=startup_log)
     window = webview.create_window(title,
         str(dist), js_api=api, width=1100, height=780,
         min_size=(600, 450), text_select=True, zoomable=True, hidden=show_when_ready)
@@ -102,6 +119,7 @@ def launch(service, root, *, ready_callback=None,
 
     def startup_watch():
         if not shown.wait(30) and not host_closed.is_set():
+            trace_startup('host.startup_watch.timeout')
             startup_failed.set()
             lifetime.finish_exit()
 

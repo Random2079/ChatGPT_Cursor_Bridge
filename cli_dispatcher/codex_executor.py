@@ -210,14 +210,21 @@ class CodexAutomaticExecutor:
         exit_fields = {'codex_exit_diagnostics': diagnostics} if diagnostics else {}
         if image_meta:
             exit_fields['images'] = image_meta
+        if result.stopped or should_stop():
+            payload = dict(status='stopped', text=result.text or '', detail='stopped',
+                           model=result.model or '', **exit_fields)
+            if pid is not None:
+                payload['unconfirmed_pid'] = pid
+            return payload
+        if result.outcome == 'ok' and result.text.strip():
+            payload = dict(status='sent', text=result.text.strip(), session_id=result.session_id or '',
+                           model=result.model or '', **exit_fields)
+            if pid is not None:
+                payload['unconfirmed_pid'] = pid
+            return payload
         if pid is not None:
             return dict(status='uncertain', text=result.text or '', detail=result.error or 'exit_unconfirmed',
                         model=result.model or '', session_id=result.session_id or '', unconfirmed_pid=pid, **exit_fields)
-        if result.stopped or should_stop():
-            return dict(status='stopped', text=result.text or '', detail='stopped', model=result.model or '', **exit_fields)
-        if result.outcome == 'ok' and result.text.strip():
-            return dict(status='sent', text=result.text.strip(), session_id=result.session_id or '',
-                        model=result.model or '', **exit_fields)
         return dict(
             status='error' if result.outcome in ('error', 'disconnect', 'stalled') else 'uncertain',
             text=result.text or '', detail=result.error or result.outcome, model=result.model or '',

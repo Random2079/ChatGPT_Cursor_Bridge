@@ -11,7 +11,7 @@ from cli_dispatcher.cursor_cli_sessions import SESSION_RE
 _ACTIONS = (
     'catalog', 'sessions', 'models', 'create', 'select',
     'list_agents', 'list_projects', 'list_models', 'list_sessions',
-    'create_agent', 'update_agent', 'select_agent',
+    'create_agent', 'update_agent', 'select_agent', 'transfer_agent', 'rollback_agent',
 )
 _CONTROL = re.compile(r'(?ai)^bridge:\s*(' + '|'.join(_ACTIONS) + r')(?=\s|$)')
 _PROJECT = re.compile(r'[A-Za-z0-9_.-]{1,128}\Z')
@@ -26,6 +26,8 @@ CONTROL_HELP = (
     'bridge: create_agent <CursorCLI|Codex> <alias> <project-id-or-path> [model=auto] [mode=agent|ask] [session=new|<id>]',
     'bridge: update_agent <alias> [model=...] [mode=ask|agent] [session=<id>]',
     'bridge: select_agent <alias>',
+    'bridge: transfer_agent <alias>',
+    'bridge: rollback_agent <alias>',
     'bridge: catalog',
     'bridge: sessions <Codex|CursorCLI> <project-id> [page]',
     'bridge: models <Codex|CursorCLI>',
@@ -114,6 +116,11 @@ def parse_control(parsed):
     if action == 'select_agent':
         if len(args) != 1 or not _ALIAS.fullmatch(args[0]):
             raise ValueError('Формат: bridge: select_agent <alias>')
+        return AgentCommand(action, alias=args[0])
+
+    if action in ('transfer_agent', 'rollback_agent'):
+        if len(args) != 1 or not _ALIAS.fullmatch(args[0]):
+            raise ValueError(f'Формат: bridge: {action} <alias>')
         return AgentCommand(action, alias=args[0])
 
     if action == 'update_agent':
@@ -238,6 +245,9 @@ def _agent_rows(service):
     for agent in hub.registry.list():
         alias = agent['alias']
         live = dict(snapshot.get(alias) or {}, **(activity.get(alias) or {}))
+        transfer_state = hub.transfer_state(alias)
+        previous = agent.get('previous_acp_session_id') or ''
+        cursor_acp = bool(agent.get('cursor_acp'))
         rows.append(dict(
             id=alias,
             alias=alias,
@@ -251,7 +261,11 @@ def _agent_rows(service):
             availability=live.get('availability') or live.get('status') or 'unknown',
             busy=bool(live.get('busy')),
             selected=alias == default,
-            cursor_acp=bool(agent.get('cursor_acp')),
+            cursor_acp=cursor_acp,
+            transfer_available=bool(cursor_acp and transfer_state == 'idle'),
+            transfer_state=transfer_state,
+            previous_session_id=previous,
+            rollback_available=bool(cursor_acp and previous and transfer_state == 'idle'),
         ))
     return rows
 
@@ -292,6 +306,8 @@ def execute(service, command, guard):
         return dict(alias=command.alias, selected=True)
     if action == 'update_agent':
         return _update_agent(service, command, guard)
+    if action in ('transfer_agent', 'rollback_agent'):
+        return _transfer_agent(service, command)
     if action == 'create_agent':
         return _create_agent(service, command, guard)
     if action in ('sessions', 'list_sessions', 'create', 'select'):
@@ -375,6 +391,44 @@ def _create_agent(service, command, guard):
         session_id = command.session
     return dict(alias=command.alias, id=command.alias, executor='codex', project=str(path),
                 session_id=session_id or '', registered=(view or {}).get('registered'))
+
+
+def _transfer_agent(service, command):
+    """Transfer or roll back an ACP session. Reuses the M9.09 backend."""
+    hub = service._multi_agent()
+    alias = command.alias
+    try:
+        agent = hub.registry.get(alias)
+    except (KeyError, ValueError):
+        return dict(action=command.action, ok=False, operation_id='', alias=alias, project_id='',
+                    previous_session_id='', active_session_id='', model='', mode='',
+                    confirmed=False, reason='Исполнитель не найден')
+    base = dict(action=command.action, alias=alias, project_id=agent.project_id or '',
+                model=agent.cursor_model or '', mode=agent.cursor_mode or '',
+                active_session_id=agent.acp_session_id or '')
+    if agent.executor != 'cursor_cli' or not agent.cursor_acp:
+        return dict(base, ok=False, operation_id='', previous_session_id=agent.previous_acp_session_id or '',
+                    confirmed=False, reason='ACP-сессия доступна только для CursorCLI')
+    if command.action == 'rollback_agent':
+        outcome = service.rollback_cursor_acp_session(alias)
+        status = outcome.get('status')
+        updated = hub.registry.get(alias)
+        return dict(action=command.action, ok=status in ('rolled_back', 'already'),
+                    operation_id='', alias=alias, project_id=updated.project_id or '',
+                    previous_session_id=updated.previous_acp_session_id or '',
+                    active_session_id=updated.acp_session_id or '',
+                    model=updated.cursor_model or '', mode=updated.cursor_mode or '',
+                    confirmed=status == 'rolled_back', reason=outcome.get('reason') or '')
+    outcome = service.transfer_cursor_cli_acp_session(alias)
+    updated = hub.registry.get(alias)
+    confirmed = outcome.get('status') == 'activated' and bool(outcome.get('confirmed'))
+    return dict(action=command.action, ok=confirmed, operation_id=outcome.get('operation_id') or '',
+                alias=alias, project_id=outcome.get('project_id') or updated.project_id or '',
+                previous_session_id=outcome.get('previous_session_id') or '',
+                active_session_id=updated.acp_session_id or outcome.get('new_session_id') or '',
+                model=outcome.get('model') or updated.cursor_model or '',
+                mode=outcome.get('mode') or updated.cursor_mode or '',
+                confirmed=confirmed, reason=outcome.get('reason') or '')
 
 
 def _legacy_session_command(service, command, guard):

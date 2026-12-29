@@ -19,7 +19,7 @@ from cli_dispatcher.react_win_taskbar_r2 import set_process_aumid as set_r2_aumi
 from desktop_fixture_main import launch
 
 
-def main():
+def main(*, startup_log=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         '--data-dir',
@@ -70,6 +70,7 @@ def main():
         title='Bridge — проекты и задачи',
         taskbar_apply=apply_r2_taskbar,
         show_when_ready=True,
+        startup_log=startup_log,
     )
 
 

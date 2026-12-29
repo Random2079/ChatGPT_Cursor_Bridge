@@ -252,6 +252,8 @@ const INBOX_ISSUE_LABEL:Record<string,string>={
  cursor_retargeted:'чат Cursor изменился после захвата',
  already_seen_by_other_source:'эта команда уже учтена',
  model_requires_cli_target:'для выбора модели укажите CLI-исполнителя',
+ pending_or_uncertain:'предыдущая команда ещё выполняется или требует проверки',
+ execution_outcome_unconfirmed:'результат выполнения не подтверждён',
 };
 
 function statusClass(status:string){
@@ -297,8 +299,22 @@ function gptDeliveryKey(item:any){
 
 function deliveryStatus(item:any){
  if(gptDeliveryKey(item)==='archived'&&item?.gpt_return_detail==='manually_delivered')
-  return 'Перенесено вручную';
+  return 'Результат перенесён вручную';
+ const detail=String(item?.gpt_return_detail||'');
+ if(detail==='return_payload_too_large')return 'Ответ превышает допустимый размер';
+ if(gptDeliveryKey(item)==='uncertain')return 'Отправка не подтверждена, автоматический повтор запрещён';
+ if(gptDeliveryKey(item)==='held_streaming')return 'Ожидает завершения ответа ChatGPT';
+ if(gptDeliveryKey(item)==='held_draft')return 'Ожидает освобождения поля ввода';
+ if(detail==='return_connection_lost'||detail==='native_timeout')return 'Ожидает подключения расширения';
+ if(item?.gpt_return_blocked_by)return 'Ожидает предыдущий результат';
+ if(gptDeliveryKey(item)==='pending'&&!detail&&!item?.gpt_return_last_attempt?.reason)
+  return 'Ожидает возврата в GPT · причина не подтверждена';
  return GPT_RETURN_LABEL[gptDeliveryKey(item)]||'';
+}
+
+function canConfirmManualReturn(item:any){
+ const status=gptDeliveryKey(item);
+ return ['pending','held_draft','held_streaming','held_pin','held_busy','not_attempted'].includes(status);
 }
 
 function technicalHistory(item:any){
@@ -412,6 +428,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [captureEvents,setCaptureEvents]=useState<any[]>([]);
  const [captureSelector,setCaptureSelector]=useState('');
  const [confirmInbox,setConfirmInbox]=useState('');
+ const [confirmManual,setConfirmManual]=useState('');
  const [expanded,setExpanded]=useState('');
  const [rebindAlias,setRebindAlias]=useState('');
  const [elapsedMs,setElapsedMs]=useState(0);
@@ -595,6 +612,8 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  // Desktop CDP / IDE catalog — connections + diagnostics only.
  const cursorOk=data?.automatic_cursor?.reason==='same_chat'||data?.automatic_cursor?.available===true;
  const inboxIssue=data?.extension?.last_issue;
+ const inboxBlockers:Array<{id:number;target?:string;at_ms?:number|null;reason?:string}>=
+  Array.isArray(data?.extension?.blockers)?data.extension.blockers:[];
  const desktopCdpRaw=String(data?.automatic_cursor?.status||data?.automatic_cursor?.detail||data?.cursor_recovery?.message||'не проверен');
  const desktopCdpState=cursorOk?'доступен':desktopCdpRaw.replace(/^Cursor\s+/i,'').trim()||'недоступен';
  const desktopCdpDetail=String(data?.cursor_recovery?.message||data?.automatic_cursor?.detail||data?.automatic_cursor?.pin||desktopCdpRaw);
@@ -607,6 +626,13 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const activityWhere='BRIDGE';
  const homeLanes=buildHomeLanes(agents,taskActivity,nowMs);
 
+ async function confirmManualReturn(taskId:string){
+  try{
+   await call('confirm_manual_gpt_return',taskId,true);
+   const result=await call('list_multi_agent_history','',30);
+   setHistory(result);setConfirmManual('');
+  }catch(e){setError(String(e));}
+ }
  async function openHistory(alias=''){
   try{
    const result=await call('list_multi_agent_history',alias,30);
@@ -737,8 +763,14 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    {page==='agents'&&<button type="button" className="mini-icon" aria-label="Добавить агента" disabled={pending}
     onPointerDown={stopProp} onClick={e=>{stopProp(e);setAdding(true);setRebindAlias('');}}>＋</button>}
   </header>
-  {(hardError||feedback||(page==='home'&&inboxIssue))&&<div className="mini-notices" onPointerDown={stopProp}>
-   {page==='home'&&inboxIssue&&<p role="status">Команда №{inboxIssue.id} · {INBOX_ISSUE_LABEL[inboxIssue.reason]||`не выполнена (${inboxIssue.reason})`}</p>}
+  {(hardError||feedback||(page==='home'&&(inboxIssue||inboxBlockers.length>0)))&&<div className="mini-notices" onPointerDown={stopProp}>
+   {page==='home'&&inboxBlockers.length>0&&inboxBlockers.slice(0,3).map(blocker=>
+    <p role="status" key={'blocker:'+blocker.id}>
+     Команда №{blocker.id}{blocker.target?' для '+blocker.target:''} имеет неподтверждённый результат выполнения
+     {blocker.at_ms?` · ${new Date(Number(blocker.at_ms)).toLocaleTimeString()}`:''}. Откройте историю и проверьте запись. Автоматический повтор не выполняется.
+     {inboxBlockers.length>1?` Блокируют записей: ${inboxBlockers.length}.`:''}
+    </p>)}
+   {page==='home'&&inboxBlockers.length===0&&inboxIssue&&<p role="status">Команда №{inboxIssue.id} · {INBOX_ISSUE_LABEL[inboxIssue.reason]||`не выполнена (${inboxIssue.reason})`}</p>}
    {hardError&&<p role="alert">{hardError}</p>}
    {feedback&&<p role="status">{feedback}</p>}
    <PendingAction action={pendingAction}/>
@@ -1005,6 +1037,19 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
         {item.gpt_return_detail&&<p><code>gpt_return_detail</code> {String(item.gpt_return_detail)}</p>}
         {item.acp_diagnostics&&<pre>{JSON.stringify(item.acp_diagnostics,null,2)}</pre>}
        </details>
+       {del&&<p>{del}</p>}
+       {typeof item.gpt_return_wait_s==='number'&&<p>В очереди: {item.gpt_return_wait_s} с</p>}
+       {item.gpt_return_queue_position&&<p>Позиция: {item.gpt_return_queue_position} из {item.gpt_return_queue_size}</p>}
+       {item.gpt_return_blocked_by&&<p>Ожидает предыдущий результат: {String(item.gpt_return_blocked_by)}</p>}
+       {item.gpt_return_frame_bytes&&<p>Размер кадра: {item.gpt_return_frame_bytes} байт</p>}
+       {item.gpt_return_last_attempt?.reason&&<p>Последняя попытка: {String(item.gpt_return_last_attempt.reason)}</p>}
+       {canConfirmManualReturn(item)&&(confirmManual===id
+        ?<div className="mini-block">
+          <p>Результат уже перенесён в ChatGPT вручную? Автоматическая доставка будет запрещена, текст останется в истории.</p>
+          <button type="button" disabled={pending} onClick={()=>void confirmManualReturn(id)}>Подтвердить ручной перенос</button>
+          <button type="button" onClick={()=>setConfirmManual('')}>Отмена</button>
+         </div>
+        :<button type="button" disabled={pending} onClick={()=>setConfirmManual(id)}>Отметить перенесённым вручную</button>)}
       </div>}
      </li>;
     })}

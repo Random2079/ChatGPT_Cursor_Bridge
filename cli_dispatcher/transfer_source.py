@@ -74,7 +74,8 @@ def write_source(path, source: str) -> str:
 
 def inbox_view(config_path) -> dict:
     """Read the experimental inbox. Never creates it and never sends."""
-    empty = dict(installed=False, recording=False, pin_match=False, captured=0, pending=0, uncertain=0, pin=None)
+    empty = dict(installed=False, recording=False, pin_match=False, captured=0, pending=0, uncertain=0,
+                 pin=None, blockers=[])
     file = Path(config_path) if config_path else None
     if file is None or not file.is_file():
         return empty
@@ -114,6 +115,24 @@ def inbox_view(config_path) -> dict:
                 reason = ''
             if reason:
                 last_issue = dict(id=latest['id'], reason=reason, state=latest['state'])
+        blockers = []
+        uncertain_sql = "SELECT id,state,result FROM events WHERE pin=? AND state='uncertain'"
+        uncertain_args = (pin,)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive'").fetchone():
+            uncertain_sql += (" UNION ALL SELECT id,state,result FROM events_archive "
+                              "WHERE pin=? AND state='uncertain'")
+            uncertain_args += (pin,)
+        for row in db.execute(uncertain_sql + " ORDER BY id", uncertain_args):
+            try:
+                meta = json.loads(row['result'] or '{}')
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            at_ms = meta.get('bridge_received_at_ms') or meta.get('native_received_at_ms')
+            blockers.append(dict(id=row['id'], target=str(meta.get('target') or '')[:64],
+                                 at_ms=at_ms if type(at_ms) is int else None,
+                                 reason=str(meta.get('reason') or 'execution_outcome_unconfirmed')[:64]))
     except sqlite3.Error:
         return dict(empty, installed=True)
     finally:
@@ -129,6 +148,7 @@ def inbox_view(config_path) -> dict:
         uncertain=int(counts.get("uncertain") or 0),
         pin=pin,
         last_issue=last_issue,
+        blockers=blockers,
         build_check=_build_check(build_probe, config.get('extension_id')) if recording else None,
     )
 

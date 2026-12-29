@@ -53,7 +53,10 @@ body{-webkit-font-smoothing:antialiased}
  transition:background-color var(--a-hover),transform var(--a-press)}
 .transfer-mini.mini-astra .mini-icon:hover:not(:disabled),.transfer-mini.mini-astra .mini-back:hover:not(:disabled){background:#3a403a}
 .transfer-mini.mini-astra .mini-context-link{padding-inline:10px;white-space:nowrap}
-.transfer-mini.mini-astra .mini-context-page .context-page{width:100%;padding:10px;gap:12px}
+.transfer-mini.mini-astra .mini-context-page{
+ padding-bottom:12px;scroll-padding-bottom:12px;
+}
+.transfer-mini.mini-astra .mini-context-page .context-page{width:100%;padding:10px 10px 16px;gap:12px}
 .transfer-mini.mini-astra .context-page .context-current,
 .transfer-mini.mini-astra .context-page section[aria-label="Контекст проекта"]{
  padding:12px;border:1px solid #575757;border-radius:12px;

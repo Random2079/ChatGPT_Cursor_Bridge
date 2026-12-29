@@ -13,12 +13,26 @@ import subprocess
 import sys
 import traceback
 import winreg
+from datetime import datetime
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent
 _LOG = _ROOT / "_react_r2_launch_error.log"
 _TITLE = "Bridge"
 _WEBVIEW2_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+
+def _append_launch_log(line: str) -> None:
+    try:
+        with _LOG.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _startup_log(event: str) -> None:
+    timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    _append_launch_log(f"{timestamp} pid={os.getpid()} {event}")
 
 
 def _message(text: str, *, error: bool = True) -> None:
@@ -183,7 +197,8 @@ def main() -> int:
         _preflight()
         from desktop_main import main as r2_main
 
-        r2_main()
+        _startup_log("launch.begin")
+        r2_main(startup_log=_startup_log)
         return 0
     except Exception as exc:
         if str(exc) == 'Эти данные уже открыты другим окном Bridge.':
@@ -192,11 +207,8 @@ def main() -> int:
                          'закройте только её и откройте Bridge ярлыком с рабочего стола. '
                          'История и данные сохранятся.', error=False)
             return 0
-        detail = traceback.format_exc()
-        try:
-            _LOG.write_text(detail, encoding="utf-8")
-        except OSError:
-            pass
+        _startup_log("launch.error")
+        _append_launch_log(traceback.format_exc())
         _message(
             f"Не удалось запустить Bridge React R2 (DISARMED).\n\n"
             f"{exc}\n\n"
