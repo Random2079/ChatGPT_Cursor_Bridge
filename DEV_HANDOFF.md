@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `cb700735ea65ebda7e8afd7ce7d6ab4a91c705c0` |
+| HEAD local | `b1ce2f76b773283e03156f05c9031550145a9330` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 1 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 2 |
+| WIP | этап MULTICHAT.05.1 на диске, коммит ещё не создан. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
-| Blockers | Push запрещён. Автовозврат ещё одноканальный. Production флага isolated не получает |
+| Blockers | Push запрещён. Production флага isolated не получает. Протокол подтверждения, расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.04.3: диспетчеризация заданий двух каналов
+## Текущая работа — MULTICHAT.05.1: адресная очередь автовозврата результатов
+
+В режиме `gpt_channel_registry: "isolated"` результат сохраняется с исходной привязкой задания. Опрос A не выдаёт и не архивирует ожидающий результат B. Закрытый документ оставляет очередь. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return.py` 10 passed; вместе с dispatch, return protocol и native channel — 109 passed. Техника: [docs/parts/29-multichat-05.1.md](docs/parts/29-multichat-05.1.md). Тесты 04.3 не покрывают одну ACP-сессию под двумя alias.
+
+Следующий этап, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.04.3: диспетчеризация заданий двух каналов
 
 В режиме `gpt_channel_registry: "isolated"` inbox обоих каналов поступает в общий планировщик. Происхождение сохраняется в очереди, исполнении и результате. Автовозврат не менялся. Проверено: `tests/test_gpt_channel_dispatch.py` 10 passed; смежная регрессия 171 passed. Техника: [docs/parts/28-multichat-04.3.md](docs/parts/28-multichat-04.3.md).
 

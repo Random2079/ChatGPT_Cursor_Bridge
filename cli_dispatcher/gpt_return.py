@@ -534,9 +534,17 @@ class GptReturnQueue:
         with self._lock:
             items = list(self._data['items'])
             changed = False
+            isolated = channel.get('isolated') is True
+            poll_binding = str(channel.get('binding_id') or '')
             for index, item in enumerate(items):
                 if item.get('status') not in _READY_TO_RETURN:
                     continue
+                item_binding = str(item.get('gpt_binding') or '')
+                if isolated:
+                    # Other channels keep their waiting results. Unknown origin is
+                    # not auto-delivered and is not archived by a foreign poll.
+                    if not item_binding or (poll_binding and item_binding != poll_binding):
+                        continue
                 verdict = screen_return(item, channel)
                 if not verdict['allowed']:
                     items[index] = dict(item, status='archived', detail=verdict['reason'],

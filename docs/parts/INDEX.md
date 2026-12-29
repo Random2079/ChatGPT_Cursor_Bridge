@@ -37,3 +37,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [26-multichat-04.1-r4.md](26-multichat-04.1-r4.md) — изолированный `hello` подтверждает документы через реестр каналов.
 - [27-multichat-04.2.md](27-multichat-04.2.md) — изолированный приём команд двух каналов в inbox.
 - [28-multichat-04.3.md](28-multichat-04.3.md) — изолированная диспетчеризация заданий двух каналов.
+- [29-multichat-05.1.md](29-multichat-05.1.md) — изолированная адресная очередь автовозврата результатов двух каналов.

@@ -384,6 +384,9 @@ class GptReturnProtocol:
         from experiments.chrome_handoff.native_store import source_epoch_matches
 
         initial = json.loads(self.config_path.read_text(encoding='utf-8'))
+        if initial.get('gpt_channel_registry') == 'isolated':
+            yield self._isolated_bound_source(message)
+            return
         path = Path(initial['inbox']).resolve()
         if self.require_binding_epoch and path != (
                 self.config_path.resolve().parent / 'experimental-inbox.sqlite3'):
@@ -411,6 +414,25 @@ class GptReturnProtocol:
                 yield binding_id
         finally:
             conn.close()
+
+    def _isolated_bound_source(self, message):
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+
+        if ('binding_id' not in message or 'binding_epoch' not in message
+                or type(message.get('binding_epoch')) is not int):
+            return None
+        root = self.config_path.resolve().parent
+        try:
+            registry = GptChannelRegistry(root / 'gpt-channels.json', generation_root=root)
+            channel = registry.get_by_pin(message['chat_id'])
+            if channel.get('binding_id') != message['binding_id']:
+                return None
+            registry.verify_owner(
+                channel['binding_id'], pin=message['chat_id'], document_id=message['document_id'],
+                lease=message['lease'], epoch=message['binding_epoch'])
+        except (ChannelRegistryError, OSError, ValueError, TypeError, KeyError):
+            return None
+        return channel['binding_id']
 
     def _probe(self, binding, raw):
         clocks = ('at_ms', 'started_at_ms', 'notification_at_ms', 'worker_at_ms', 'document_at_ms')
@@ -494,7 +516,17 @@ class GptReturnProtocol:
 
     def _poll(self, source, generation, now, diagnostics):
         epoch = source.get('binding_epoch')
-        if epoch is not None:
+        isolated = False
+        try:
+            isolated = json.loads(self.config_path.read_text(encoding='utf-8')).get(
+                'gpt_channel_registry') == 'isolated'
+        except (OSError, ValueError, TypeError, AttributeError):
+            isolated = False
+        if isolated:
+            self.queue.archive_stale_returns(dict(
+                epoch=epoch if epoch is not None else 0, binding_id=source['binding_id'],
+                strict=True, isolated=True))
+        elif epoch is not None:
             self.queue.archive_stale_returns(dict(epoch=epoch, binding_id=source['binding_id'], strict=True))
         self._expire_attachment_offer(now)
         offer = self.offer
@@ -510,7 +542,9 @@ class GptReturnProtocol:
         result = None
         identity = None
         for candidate in self.queue.ready_items():
-            if candidate.get('gpt_binding') != source['binding_id']:
+            if not candidate.get('gpt_binding') or candidate.get('gpt_binding') != source['binding_id']:
+                continue
+            if epoch is not None and candidate.get('binding_epoch') != epoch:
                 continue
             trial_identity = dict(source, item_id=candidate['item_id'],
                                   payload_sha256=_digest(candidate['payload']),

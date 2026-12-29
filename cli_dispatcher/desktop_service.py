@@ -1406,6 +1406,27 @@ class DesktopService:
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.events.append('', 'inbox_recovery', type(exc).__name__)
 
+    def _gpt_channel_registry_isolated(self):
+        try:
+            config = json.loads(self._extension_config().read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return False
+        return config.get('gpt_channel_registry') == 'isolated'
+
+    def _isolated_return_origin_restorable(self, binding_id, binding_epoch):
+        """Restore a saved result by its original channel, even if the document is gone."""
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+
+        if not binding_id or type(binding_epoch) is not int:
+            return False
+        root = Path(self._extension_config()).resolve().parent
+        try:
+            channel = GptChannelRegistry(root / 'gpt-channels.json', generation_root=root).get(binding_id)
+        except (ChannelRegistryError, OSError, ValueError, TypeError):
+            return False
+        return (channel.get('state') != 'disconnected'
+                and channel.get('binding_epoch') == binding_epoch)
+
     def _isolated_binding_current(self, pin, binding_id, binding_epoch):
         from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
 
@@ -2455,19 +2476,30 @@ class DesktopService:
                         alias=task.get('alias') or '', gpt_binding=origin_binding)
         if task.get('binding_epoch') is not None:
             identity['binding_epoch'] = task['binding_epoch']
+        isolated = self._gpt_channel_registry_isolated()
         if 'return_intent_ns' in task:
-            if (not self.production or type(intent_ns) is not int or intent_ns <= 0
+            if (type(intent_ns) is not int or intent_ns <= 0
                     or task.get('status') not in ('sent', 'answered', 'error')):
                 return
-            from cli_dispatcher.native_channel import screen_return
+            if isolated:
+                if not self._isolated_return_origin_restorable(origin_binding, task.get('binding_epoch')):
+                    self._multi_agent().results.finish_return_intent(project_id, task_id, intent_ns)
+                    return
+            elif not self.production:
+                return
+            else:
+                from cli_dispatcher.native_channel import screen_return
 
-            try:
-                allowed = screen_return(identity, self._native_epoch())['allowed']
-            except (OSError, ValueError, TypeError):
-                return
-            if not allowed:
-                self._multi_agent().results.finish_return_intent(project_id, task_id, intent_ns)
-                return
+                try:
+                    allowed = screen_return(identity, self._native_epoch())['allowed']
+                except (OSError, ValueError, TypeError):
+                    return
+                if not allowed:
+                    self._multi_agent().results.finish_return_intent(project_id, task_id, intent_ns)
+                    return
+        elif isolated and not self._isolated_return_origin_restorable(
+                origin_binding, task.get('binding_epoch')):
+            return
         # Outgoing markers come from the answer, never from the task's incoming images.
         attachments = []
         try:
