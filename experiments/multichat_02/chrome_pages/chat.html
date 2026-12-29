@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MULTICHAT.02 local conversation</title>
+</head>
+<body>
+  <h1 id="pin"></h1>
+  <p>Local fixture. Not ChatGPT. No cookies, no login.</p>
+  <button id="spa" type="button">SPA</button>
+  <script>
+    document.getElementById('pin').textContent = location.pathname;
+    document.getElementById('spa').onclick = () => {
+      const next = document.body.dataset.next;
+      if (next && window.__multichatSpa) window.__multichatSpa(next);
+    };
+  </script>
+</body>
+</html>
