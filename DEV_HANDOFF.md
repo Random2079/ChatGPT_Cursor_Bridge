@@ -10,10 +10,10 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | WIP MULTICHAT.05.4, SHA записать после локального коммита |
+| HEAD local | `31085e3b1b07bdf13e309da86991817e222f7630` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 8 до коммита 05.4 |
-| WIP | прикладной WIP 05.4 до локального коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 9 |
+| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Этап 06 не начинать. Интерфейс согласовать отдельно. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Расширение и UI не переключались |
 
