@@ -10,18 +10,22 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `be7db19dc0ac16c8deda418b13a84ec1e8913ae0` |
+| HEAD local | `c8b9a3fd8cff7005c52ae5d4daae6bbccad56854` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 3 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 4 до коммита этапа |
+| WIP | прикладной WIP этапа 05.2 до коммита: `cli_dispatcher/gpt_return_protocol.py`, `cli_dispatcher/gpt_return.py`, `tests/test_gpt_channel_return_protocol.py`. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
-| Blockers | Push запрещён. Production флага isolated не получает. Протокол подтверждения, расширение и UI не переключались |
+| Blockers | Push запрещён. Production флага isolated не получает. Расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.05.1: адресная очередь автовозврата результатов
+## Текущая работа — MULTICHAT.05.2: независимая подготовка и подтверждение доставки двух каналов
 
-В режиме `gpt_channel_registry: "isolated"` результат сохраняется с исходной привязкой задания. Опрос A не выдаёт и не архивирует ожидающий результат B. Закрытый документ оставляет очередь. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return.py` 10 passed; вместе с dispatch, return protocol и native channel — 109 passed. Техника: [docs/parts/29-multichat-05.1.md](docs/parts/29-multichat-05.1.md). Тесты 04.3 не покрывают одну ACP-сессию под двумя alias.
+В режиме `gpt_channel_registry: "isolated"` предложение хранится по каналу и попытке. Опрос A не вытесняет предложение B. `prepare` / `commit` / `ack` сверяют канал, результат, grant и документ. Потеря квитанции после возможного Send даёт `uncertain` без автоповтора. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return_protocol.py` 7 passed; вместе с 05.1, одноканальным протоколом, чанками и notify — 107 passed. Техника: [docs/parts/30-multichat-05.2.md](docs/parts/30-multichat-05.2.md).
 
 Следующий этап, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.05.1: адресная очередь автовозврата результатов
+
+В режиме `gpt_channel_registry: "isolated"` результат сохраняется с исходной привязкой задания. Опрос A не выдаёт и не архивирует ожидающий результат B. Закрытый документ оставляет очередь. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return.py` 10 passed; вместе с dispatch, return protocol и native channel — 109 passed. Техника: [docs/parts/29-multichat-05.1.md](docs/parts/29-multichat-05.1.md). Тесты 04.3 не покрывают одну ACP-сессию под двумя alias.
 
 ## Ранее — MULTICHAT.04.3: диспетчеризация заданий двух каналов
 

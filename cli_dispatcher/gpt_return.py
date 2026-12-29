@@ -669,11 +669,16 @@ class GptReturnQueue:
                     return 'deferred' if can_defer else 'recorded'
             return ''
 
-    def begin_extension_attempt(self, item_id, attempt, timings, diagnostics=None) -> bool:
+    def begin_extension_attempt(self, item_id, attempt, timings, diagnostics=None, *, isolated=False) -> bool:
         """Persist the sole possible submit for this result before granting Send."""
         with self._lock:
             items = list(self._data['items'])
-            if any(item.get('status') == 'sending' for item in items):
+            binding = attempt.get('binding_id')
+            if isolated:
+                if any(item.get('status') == 'sending' and item.get('gpt_binding') == binding
+                       for item in items):
+                    return False
+            elif any(item.get('status') == 'sending' for item in items):
                 return False
             for index, item in enumerate(items):
                 insert = item.get('extension_insert')

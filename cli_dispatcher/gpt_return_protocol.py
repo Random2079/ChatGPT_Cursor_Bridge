@@ -211,7 +211,58 @@ class GptReturnProtocol:
         self.owner = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.offer = None
+        self._offers = {}
         self.reconcile()
+
+    def _isolated_mode(self):
+        try:
+            return json.loads(self.config_path.read_text(encoding='utf-8')).get(
+                'gpt_channel_registry') == 'isolated'
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
+    def _current_offer(self, binding, item_id=None):
+        if not self._isolated_mode():
+            return self.offer
+        if item_id is not None:
+            return self._offers.get((binding, item_id))
+        for key, offer in self._offers.items():
+            if key[0] == binding:
+                return offer
+        return None
+
+    def _store_offer(self, binding, offer):
+        if not self._isolated_mode():
+            self.offer = offer
+            return offer
+        item_id = offer['identity']['item_id']
+        stale = [key for key in self._offers if key[0] == binding and key[1] != item_id]
+        for key in stale:
+            del self._offers[key]
+        self._offers[(binding, item_id)] = offer
+        return offer
+
+    def _clear_offer(self, binding, grant=None, item_id=None):
+        if not self._isolated_mode():
+            if grant is None or (self.offer is not None and self.offer.get('grant') == grant):
+                self.offer = None
+            return
+        drop = []
+        for key, offer in self._offers.items():
+            if key[0] != binding:
+                continue
+            if item_id is not None and key[1] != item_id:
+                continue
+            if grant is not None and offer.get('grant') != grant:
+                continue
+            drop.append(key)
+        for key in drop:
+            del self._offers[key]
+
+    def _iter_offers(self):
+        if self._isolated_mode():
+            return list(self._offers.values())
+        return [self.offer] if self.offer is not None else []
 
     def reconcile(self):
         with self.lock:
@@ -304,6 +355,8 @@ class GptReturnProtocol:
             with self.lock, self._bound_source(message) as binding:
                 if not binding:
                     return _denied('return_source_unverified')
+                if 'binding_id' in message and message['binding_id'] != binding:
+                    return _denied('return_grant_invalid')
                 now = self.clock()
                 if kind == 'return_probe':
                     return self._probe(binding, message['probe'])
@@ -326,7 +379,7 @@ class GptReturnProtocol:
                     else:
                         timings['return_fail'] = int(now * 1000)
                         with gpt_return_auth.extension_authorization() as generation:
-                            offer = self.offer
+                            offer = self._current_offer(binding, message['item_id'])
                             allow_defer = bool(offer and generation is not None
                                                and offer['identity']['generation'] == generation
                                                and now < offer['deadline']
@@ -335,7 +388,7 @@ class GptReturnProtocol:
                                 message['item_id'], identity, message['reason'], timings, diagnostics,
                                 allow_defer=allow_defer)
                         if outcome and offer and offer['grant'] == identity['grant']:
-                            self.offer = None
+                            self._clear_offer(binding, grant=identity['grant'], item_id=message['item_id'])
                         if outcome == 'deferred':
                             return dict(ok=True, recorded=True, deferred=True)
                         recorded = bool(outcome)
@@ -351,14 +404,14 @@ class GptReturnProtocol:
                         return _denied('return_bridge_busy')
                     if kind == 'return_poll':
                         return self._poll(source, generation, now, diagnostics)
-                    offer = self.offer
+                    offer = self._current_offer(binding, message['item_id'])
                     identity = dict(source, item_id=message['item_id'], payload_sha256=message['payload_sha256'],
                                     generation=generation, grant=message['grant'])
                     if (offer is None or offer['identity'] != {k: v for k, v in identity.items() if k != 'grant'}
                             or not hmac.compare_digest(offer['grant'], message['grant'])):
                         return _denied('return_grant_invalid')
                     if now >= offer['deadline']:
-                        self._expire_attachment_offer(now)
+                        self._expire_attachment_offer(now, offer=offer)
                         return _denied('return_grant_expired')
                     if kind == 'return_prepare':
                         timings = dict(poll=offer['poll_at_ms'], return_prepare=int(now * 1000))
@@ -452,17 +505,20 @@ class GptReturnProtocol:
             pass
         return dict(ok=True)
 
-    def _end_attachment_offer(self, reason, now):
-        offer = self.offer
+    def _end_attachment_offer(self, offer, reason, now):
         identity = dict(offer['identity'], grant=offer['grant'])
         self.queue.note_extension_failure(identity['item_id'], identity, reason,
                                           {'return_fail': int(now * 1000)}, allow_defer=False)
-        self.offer = None
+        self._clear_offer(identity['binding_id'], grant=offer['grant'], item_id=identity['item_id'])
 
-    def _expire_attachment_offer(self, now):
-        offer = self.offer
-        if offer and 'transfer_deadline' in offer and now >= offer['deadline']:
-            self._end_attachment_offer('return_attachment_offer_expired', now)
+    def _expire_attachment_offer(self, now, offer=None, *, scoped=False):
+        if scoped:
+            offers = [offer] if offer is not None else []
+        else:
+            offers = [offer] if offer is not None else self._iter_offers()
+        for current in offers:
+            if current and 'transfer_deadline' in current and now >= current['deadline']:
+                self._end_attachment_offer(current, 'return_attachment_offer_expired', now)
 
     def _chunk(self, message, offer):
         from cli_dispatcher.return_attachments import CHUNK_BYTES
@@ -492,15 +548,15 @@ class GptReturnProtocol:
             if not raw or len(raw) != min(CHUNK_BYTES, size - offset):
                 raise ValueError('short attachment read')
         except FileNotFoundError:
-            self._end_attachment_offer('return_chunk_file_missing', self.clock())
+            self._end_attachment_offer(offer, 'return_chunk_file_missing', self.clock())
             return _denied('return_chunk_file_missing')
         except (OSError, ValueError, TypeError):
-            self._end_attachment_offer('return_chunk_unavailable', self.clock())
+            self._end_attachment_offer(offer, 'return_chunk_unavailable', self.clock())
             return _denied('return_chunk_unavailable')
         reply = dict(ok=True, index=index, total=meta['parts'],
                      data=base64.b64encode(raw).decode('ascii'), final=index == meta['parts'] - 1)
         if len(encode_return_frame(reply)) > MAX_FRAME:
-            self._end_attachment_offer('return_chunk_too_large', self.clock())
+            self._end_attachment_offer(offer, 'return_chunk_too_large', self.clock())
             return _denied('return_chunk_too_large')
         with gpt_return_auth.extension_authorization() as generation:
             if generation is None:
@@ -509,32 +565,28 @@ class GptReturnProtocol:
                 return _denied('return_grant_invalid')
             now = self.clock()
             if now >= offer['deadline']:
-                self._expire_attachment_offer(now)
+                self._expire_attachment_offer(now, offer=offer)
                 return _denied('return_grant_expired')
             offer['deadline'] = min(now + _OFFER_SECONDS, offer['transfer_deadline'])
             return reply
 
     def _poll(self, source, generation, now, diagnostics):
         epoch = source.get('binding_epoch')
-        isolated = False
-        try:
-            isolated = json.loads(self.config_path.read_text(encoding='utf-8')).get(
-                'gpt_channel_registry') == 'isolated'
-        except (OSError, ValueError, TypeError, AttributeError):
-            isolated = False
+        isolated = self._isolated_mode()
         if isolated:
             self.queue.archive_stale_returns(dict(
                 epoch=epoch if epoch is not None else 0, binding_id=source['binding_id'],
                 strict=True, isolated=True))
         elif epoch is not None:
             self.queue.archive_stale_returns(dict(epoch=epoch, binding_id=source['binding_id'], strict=True))
-        self._expire_attachment_offer(now)
-        offer = self.offer
+        offer = self._current_offer(source['binding_id'])
+        self._expire_attachment_offer(now, offer=offer, scoped=isolated)
+        offer = self._current_offer(source['binding_id'])
         if offer and 'transfer_deadline' in offer and offer.get('prepared'):
             identity = offer['identity']
             if identity['generation'] == generation and all(identity[key] == value for key, value in source.items()):
                 return dict(ok=True, offer=None)
-            self._end_attachment_offer('return_attachment_source_changed', now)
+            self._end_attachment_offer(offer, 'return_attachment_source_changed', now)
         if any(item.get('status') == 'sending' and item.get('gpt_binding') == source['binding_id']
                for item in self.queue.snapshot()['items']):
             return dict(ok=True, offer=None)
@@ -571,25 +623,28 @@ class GptReturnProtocol:
             break
         if item is None:
             return dict(ok=True, offer=None)
-        if (self.offer is None or self.offer['identity'] != identity
-                or now >= self.offer['deadline']):
-            self.offer = dict(identity=identity, grant=secrets.token_hex(32), deadline=now + _OFFER_SECONDS)
+        current = self._current_offer(source['binding_id'], item['item_id'])
+        if (current is None or current['identity'] != identity
+                or now >= current['deadline']):
+            current = dict(identity=identity, grant=secrets.token_hex(32), deadline=now + _OFFER_SECONDS)
             if item.get('attachments'):
-                self.offer['transfer_deadline'] = now + _ATTACHMENT_TRANSFER_SECONDS
-        result['offer']['grant'] = self.offer['grant']
+                current['transfer_deadline'] = now + _ATTACHMENT_TRANSFER_SECONDS
+            self._store_offer(source['binding_id'], current)
+        current = self._current_offer(source['binding_id'], item['item_id'])
+        result['offer']['grant'] = current['grant']
         try:
             if len(encode_return_frame(dict(result, diagnostics_v1=True))) <= MAX_FRAME:
                 result['diagnostics_v1'] = True
         except ValueError:
             return _denied('return_frame_unserializable')
-        self.offer['poll_at_ms'] = int(now * 1000)
+        current['poll_at_ms'] = int(now * 1000)
         if 'first_poll' not in item.get('extension_timing_ms', {}):
             created = int(item['created_at'] * 1000)
             events = {stage: event for stage, event in diagnostics.get('events', {}).items()
-                      if created <= event['at_ms'] <= self.offer['poll_at_ms']}
+                      if created <= event['at_ms'] <= current['poll_at_ms']}
             try:
                 self.queue.record_extension_trace(
-                    item['item_id'], timings={'first_poll': self.offer['poll_at_ms']},
+                    item['item_id'], timings={'first_poll': current['poll_at_ms']},
                     diagnostics=dict(build=diagnostics.get('build', ''), events=events) if events else None)
             except OSError:
                 pass  # Diagnostic disk failure does not change an offer.
@@ -600,9 +655,10 @@ class GptReturnProtocol:
         receipt_deadline = now + _RECEIPT_SECONDS
         attempt = dict(identity, owner=self.owner, receipt_deadline=receipt_deadline)
         timings = dict(timings, return_commit=int(now * 1000))
-        if not self.queue.begin_extension_attempt(message['item_id'], attempt, timings, diagnostics):
+        if not self.queue.begin_extension_attempt(
+                message['item_id'], attempt, timings, diagnostics, isolated=self._isolated_mode()):
             return _denied('return_attempt_already_committed_or_unavailable')
-        self.offer = None
+        self._clear_offer(identity['binding_id'], grant=identity['grant'], item_id=message['item_id'])
         reply = dict(ok=True, committed=True, item_id=message['item_id'],
                      send_before_ms=int(deadline * 1000),
                      receipt_before_ms=int(receipt_deadline * 1000))
