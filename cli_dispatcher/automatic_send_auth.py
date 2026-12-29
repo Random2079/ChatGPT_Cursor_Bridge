@@ -92,6 +92,13 @@ def stopped() -> bool:
         return _stopped
 
 
+def clear_stop_latch() -> None:
+    """Drop the global STOP latch without changing the single-channel mode."""
+    global _stopped
+    with _LOCK:
+        _stopped = False
+
+
 def automatic_revision() -> tuple[int, int]:
     with _LOCK:
         return _stop_epoch, _disarm_epoch

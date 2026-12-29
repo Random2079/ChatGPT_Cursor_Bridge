@@ -141,6 +141,19 @@ class IsolatedRig:
         assert hello_a['ok'] is True and hello_b['ok'] is True
         return hello_a, hello_b
 
+    def arm_channels(self, svc=None):
+        """Arm isolated send/return on both channels. Single-channel tests do not call this."""
+        from cli_dispatcher import gpt_channel_auth
+        if svc is not None:
+            for channel in (self.channel_a, self.channel_b):
+                svc.arm_channel_automatic_send(channel['binding_id'])
+                svc.arm_channel_gpt_return(channel['binding_id'])
+            return
+        gpt_channel_auth.load_from_registry(self.root)
+        for channel in (self.channel_a, self.channel_b):
+            gpt_channel_auth.arm_send(self.root, channel['binding_id'])
+            gpt_channel_auth.arm_return(self.root, channel['binding_id'])
+
 
 @pytest.fixture
 def rig(tmp_path):

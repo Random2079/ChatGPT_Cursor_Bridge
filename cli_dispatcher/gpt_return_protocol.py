@@ -300,6 +300,14 @@ class GptReturnProtocol:
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             return _denied('return_state_unavailable')
 
+    def _extension_authorization(self, binding):
+        if self._isolated_mode():
+            from contextlib import nullcontext
+            from cli_dispatcher import gpt_channel_auth
+            return nullcontext(gpt_channel_auth.return_generation(
+                self.config_path.resolve().parent, binding))
+        return gpt_return_auth.extension_authorization()
+
     def handle(self, message, *, release_commit=None):
         if not isinstance(message, dict):
             return _denied('invalid_return_request')
@@ -378,7 +386,7 @@ class GptReturnProtocol:
                             message['item_id'], identity=identity, diagnostics=diagnostics)
                     else:
                         timings['return_fail'] = int(now * 1000)
-                        with gpt_return_auth.extension_authorization() as generation:
+                        with self._extension_authorization(binding) as generation:
                             offer = self._current_offer(binding, message['item_id'])
                             allow_defer = bool(offer and generation is not None
                                                and offer['identity']['generation'] == generation
@@ -397,7 +405,7 @@ class GptReturnProtocol:
                     return _denied('return_insert_conflict')
                 # The auth lock covers the durable commit, so STOP can revoke all
                 # uncommitted grants and re-arming cannot revive an old offer.
-                with gpt_return_auth.extension_authorization() as generation:
+                with self._extension_authorization(binding) as generation:
                     if generation is None:
                         return _denied('return_disarmed')
                     if self.allow_return is not None and not self.allow_return():
@@ -558,7 +566,7 @@ class GptReturnProtocol:
         if len(encode_return_frame(reply)) > MAX_FRAME:
             self._end_attachment_offer(offer, 'return_chunk_too_large', self.clock())
             return _denied('return_chunk_too_large')
-        with gpt_return_auth.extension_authorization() as generation:
+        with self._extension_authorization(offer['identity']['binding_id']) as generation:
             if generation is None:
                 return _denied('return_disarmed')
             if generation != offer['identity']['generation']:

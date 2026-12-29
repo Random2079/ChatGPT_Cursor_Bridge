@@ -790,6 +790,7 @@ class MultiAgentHub:
         # Alias → operation id for an in-flight ACP transfer. Guarded by _lock.
         self._transfers: dict[str, str] = {}
         self.global_stop = threading.Event()
+        self._stopped_bindings: set[str] = set()
         self.max_parallel = DEFAULT_MAX_PARALLEL
         # Per-executor probe/cache: Cursor CDP failure must not wipe Codex (and vice versa).
         self._probe_cache: dict[str, dict] = {}
@@ -963,6 +964,31 @@ class MultiAgentHub:
             dropped = lane.request_stop()
             self._save_queues()
         self._report_stopped_queue(dropped)
+
+    def stop_binding(self, binding_id: str):
+        """Drop queued work of one GPT channel without stopping a shared agent lane."""
+        if not isinstance(binding_id, str) or not binding_id:
+            return
+        dropped = []
+        with self._lock:
+            self._stopped_bindings.add(binding_id)
+            for lane in self._lanes.values():
+                with lane.lock:
+                    keep = []
+                    for task in lane.queue:
+                        if task.gpt_binding == binding_id:
+                            dropped.append(task)
+                        else:
+                            keep.append(task)
+                    lane.queue = keep
+            self._save_queues()
+        self._report_stopped_queue(dropped)
+
+    def clear_binding_stop(self, binding_id: str):
+        if not isinstance(binding_id, str) or not binding_id:
+            return
+        with self._lock:
+            self._stopped_bindings.discard(binding_id)
 
     def cancel_task(self, task_id: str) -> bool:
         """Drop one queued task by id. Running turns stay with stop_agent / STOP."""
@@ -1140,14 +1166,20 @@ class MultiAgentHub:
     def _may_start(self, lane: AgentLane, task: QueuedTask) -> bool:
         if self.global_stop.is_set() or lane.stop.is_set():
             return False
+        if task.gpt_binding and task.gpt_binding in self._stopped_bindings:
+            return False
         key = repo_key(task.repo)
-        if not key:
-            return True
+        session = task.acp_session or lane.agent.acp_session_id or ''
         for other in self._lanes.values():
             if other is lane or not other.busy:
                 continue
             current = other.current
-            if current is not None and repo_key(current.repo) == key:
+            if current is None:
+                continue
+            if key and repo_key(current.repo) == key:
+                return False
+            other_session = current.acp_session or other.agent.acp_session_id or ''
+            if session and other_session and session == other_session:
                 return False
         return True
 
@@ -1315,6 +1347,8 @@ class MultiAgentHub:
                gpt_pin='', visual_path='', visual_sha256='', binding_epoch=None, inbox_event_id=None):
         if self.global_stop.is_set():
             return dict(ok=False, result='stopped', reason='global_stop')
+        if gpt_binding and gpt_binding in self._stopped_bindings:
+            return dict(ok=False, result='stopped', reason='channel_stopped')
         if parsed.target is None:
             return dict(ok=False, result='use_default', reason='no_target')
         if inbox_event_id is not None:
@@ -1460,6 +1494,12 @@ class MultiAgentHub:
                     continue
                 peeked = lane.peek(manual_only=manual_only)
                 if peeked is None:
+                    continue
+                if peeked.gpt_binding and peeked.gpt_binding in self._stopped_bindings:
+                    dropped = lane.take(manual_only=manual_only)
+                    if dropped is not None:
+                        lane.finish(False, 'stopped')
+                        self._report_stopped_queue([dropped])
                     continue
                 # Concurrent workers must not share a worktree; sync ask turns run one-by-one.
                 if limit_parallel and not self._may_start(lane, peeked):
@@ -1613,7 +1653,8 @@ class MultiAgentHub:
                 request_text=task.body)
             self.contexts.note_result(task.project_id, task.task_id, 'refused')
             return dict(ok=False, result='chat_mismatch', task=payload)
-        if self.global_stop.is_set() or lane.stop.is_set():
+        if (self.global_stop.is_set() or lane.stop.is_set()
+                or (task.gpt_binding and task.gpt_binding in self._stopped_bindings)):
             lane.finish(False, 'stopped')
             payload = self.results.store(
                 project_id=task.project_id, chat_id=task.chat_id, task_id=task.task_id,

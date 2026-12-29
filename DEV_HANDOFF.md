@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `fde98835013ddd37038b19de05298862a846fbe9` |
+| HEAD local | WIP MULTICHAT.05.4, SHA записать после локального коммита |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 7 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. M5 не начинать |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 8 до коммита 05.4 |
+| WIP | прикладной WIP 05.4 до локального коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Next | Push на этом этапе не выполнять. Этап 06 не начинать. Интерфейс согласовать отдельно. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.05.3: изоляция исходящих вложений двух каналов
+## Текущая работа — MULTICHAT.05.4: независимые разрешения автоматизации и STOP канала
+
+В режиме `gpt_channel_registry: "isolated"` автопередача и автовозврат хранятся на канале. STOP одного канала не отменяет другой, включая общий агент. Глобальный STOP гасит все каналы. После перезапуска prefs канала восстанавливаются, lease документа — нет. Одна ACP-сессия не исполняется двумя alias сразу. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_automation.py` 7 passed; вместе со смежными 118 passed. Техника: [docs/parts/32-multichat-05.4.md](docs/parts/32-multichat-05.4.md).
+
+Этап 06, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.05.3: изоляция исходящих вложений двух каналов
 
 Существующий механизм возвращает файлы исполнителя в исходный чат. В режиме `gpt_channel_registry: "isolated"` оффер и `return_chunk` держатся на канале и grant. Чужие метаданные, путь и байты не выдаются. Соседняя передача не отменяется. Без флага путь одноканальный. Проверено: `tests/test_gpt_channel_return_attachments.py` 8 passed; вместе с одноканальными чанками и протоколом 05.2 — 30 passed. Техника: [docs/parts/31-multichat-05.3.md](docs/parts/31-multichat-05.3.md).
 

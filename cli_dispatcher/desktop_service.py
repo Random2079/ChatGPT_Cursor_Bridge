@@ -1652,10 +1652,19 @@ class DesktopService:
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
         revision = automatic_revision()
+        if self._gpt_channel_registry_isolated() and task.gpt_binding and task.manual_permit is None:
+            permit, kind = self._isolated_task_send(task)
+            if permit is None:
+                return dict(status='stopped' if kind == 'stopped' else 'disarmed',
+                            detail=kind)
+
+        from cli_dispatcher import gpt_channel_auth
 
         def should_stop():
             return (self.closed or stopped() or automatic_revision() != revision or hub.global_stop.is_set()
-                    or lane is None or lane.stop.is_set())
+                    or lane is None or lane.stop.is_set()
+                    or (self._gpt_channel_registry_isolated() and task.gpt_binding
+                        and gpt_channel_auth.channel_stopped(self._isolated_root(), task.gpt_binding)))
 
         probe = self._probe_cursor_cli_task(task)
         if not probe['available']:
@@ -2004,19 +2013,42 @@ class DesktopService:
             metrics['reason'] = (before or {}).get('reason') or 'baseline_missing'
         return metrics
 
+    def _isolated_task_send(self, task):
+        """Claim a channel send ticket. Single-channel tasks keep process gates."""
+        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
+        if task.manual_permit is not None:
+            return task.manual_permit, 'manual'
+        if self._gpt_channel_registry_isolated() and task.gpt_binding:
+            from cli_dispatcher import gpt_channel_auth
+            root = self._isolated_root()
+            if gpt_channel_auth.channel_stopped(root, task.gpt_binding) or not gpt_channel_auth.send_ready(
+                    root, task.gpt_binding):
+                return None, 'stopped'
+            ticket = gpt_channel_auth.claim_send(root, task.gpt_binding)
+            if ticket is None or not gpt_channel_auth.redeem_send(root, task.gpt_binding, ticket):
+                return None, 'disarmed'
+            return ticket, 'channel'
+        if stopped() or status().get('mode') not in ('once', 'on'):
+            return None, 'stopped'
+        permit = claim()
+        if permit is None or not redeem(permit):
+            return None, 'disarmed'
+        return permit, 'global'
+
     def _deliver_codex_task(self, task):
         """Run one targeted task through the official Codex CLI and ChatGPT login."""
-        from cli_dispatcher.automatic_send_auth import claim, redeem, status, automatic_revision, stopped
+        from cli_dispatcher.automatic_send_auth import automatic_revision, stopped
         revision = automatic_revision()
-        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
-            return dict(status='stopped', text='')
-        permit = task.manual_permit or claim()
-        if permit is None or not redeem(permit):
-            return dict(status='disarmed', text='')
+        permit, kind = self._isolated_task_send(task)
+        if permit is None:
+            return dict(status='stopped' if kind == 'stopped' else 'disarmed', text='')
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
+        from cli_dispatcher import gpt_channel_auth
         should_stop = lambda: (
             stopped() or automatic_revision() != revision or hub.global_stop.is_set() or lane is None or lane.stop.is_set()
+            or (self._gpt_channel_registry_isolated() and task.gpt_binding
+                and gpt_channel_auth.channel_stopped(self._isolated_root(), task.gpt_binding))
             or (self.production and bool(self._check_production_task(task))))
         executor = getattr(self, '_codex_auto_executor', None)
         if executor is None:
@@ -2058,12 +2090,10 @@ class DesktopService:
 
     def _deliver_worker_task(self, task):
         """Run one targeted task through local Direct Worker or Ollama Worker AI."""
-        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
-        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
-            return dict(status='stopped', text='')
-        permit = task.manual_permit or claim()
-        if permit is None or not redeem(permit):
-            return dict(status='disarmed', text='')
+        from cli_dispatcher.automatic_send_auth import stopped
+        permit, kind = self._isolated_task_send(task)
+        if permit is None:
+            return dict(status='stopped' if kind == 'stopped' else 'disarmed', text='')
         hub = self._multi_agent()
         lane = hub._lanes.get(task.alias)
         should_stop = lambda: (
@@ -2077,12 +2107,18 @@ class DesktopService:
     def _deliver_multi_agent_task(self, task):
         """Send to the routed chat_id only. Does not replace the default AutomaticCursor pin."""
         from cli_dispatcher.automatic_cursor import AutomaticCursor
-        from cli_dispatcher.automatic_send_auth import claim, redeem, status, stopped
-        if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
-            return 'stopped'
-        permit = task.manual_permit or claim()
-        if permit is None:
-            return 'disarmed'
+        from cli_dispatcher.automatic_send_auth import authorize_internal, claim, redeem, status, stopped
+        if self._gpt_channel_registry_isolated() and task.gpt_binding and task.manual_permit is None:
+            permit, kind = self._isolated_task_send(task)
+            if permit is None:
+                return 'stopped' if kind == 'stopped' else 'disarmed'
+            permit = authorize_internal()
+        else:
+            if stopped() or (task.manual_permit is None and status().get('mode') not in ('once', 'on')):
+                return 'stopped'
+            permit = task.manual_permit or claim()
+            if permit is None:
+                return 'disarmed'
         cursor = self._automatic()
         scratch = AutomaticCursor(
             self.data_dir / 'multi_agent' / '.deliver_scratch.json',
@@ -2156,9 +2192,22 @@ class DesktopService:
         from cli_dispatcher.automatic_send_auth import status
         from cli_dispatcher.extension_gpt_bind import read_config
         self._recover_extension_pending_if_due()
-        if self.closed or status().get('mode') not in ('once', 'on'):
-            return 'disarmed'
         config_path = self._extension_config()
+        isolated_ready = False
+        try:
+            isolated_ready = read_config(config_path).get(
+                'gpt_channel_registry') == 'isolated'
+        except (OSError, ValueError, TypeError, AttributeError):
+            isolated_ready = False
+        if isolated_ready:
+            from cli_dispatcher import gpt_channel_auth
+            from cli_dispatcher.automatic_send_auth import stopped as send_stopped
+            if self.closed or send_stopped():
+                return 'stopped' if not self.closed else 'disarmed'
+            if not gpt_channel_auth.any_send_ready(Path(config_path).resolve().parent):
+                return 'disarmed'
+        elif self.closed or status().get('mode') not in ('once', 'on'):
+            return 'disarmed'
         if not config_path.is_file():
             return 'no_inbox'
         import json
@@ -2189,7 +2238,9 @@ class DesktopService:
         hub = self._multi_agent()
         result = 'idle'
         for event_id in ids:
-            if self.closed or status().get('mode') not in ('once', 'on'):
+            if self.closed:
+                break
+            if not isolated and status().get('mode') not in ('once', 'on'):
                 break
             origin_pin, origin_binding, origin_epoch = pin, config.get('binding_id', ''), config.get('binding_epoch')
             if isolated:
@@ -2201,6 +2252,9 @@ class DesktopService:
                 origin_pin = row['pin']
                 origin_binding = event.get('binding_id') or ''
                 origin_epoch = event.get('binding_epoch')
+                from cli_dispatcher import gpt_channel_auth
+                if not gpt_channel_auth.send_ready(isolated_root, origin_binding):
+                    continue
             def on_cursor_sent(task):
                 self._note_gpt_return_expects([dict(result='sent', task=task)])
 
@@ -2218,7 +2272,12 @@ class DesktopService:
                     command, response_id, revision, origin_pin, origin_binding,
                     binding_epoch=origin_epoch))
         # Drain ready lanes without HOL-blocking other executors on a slow CLI/CDP turn.
-        if not self.closed and status().get('mode') in ('once', 'on'):
+        if isolated:
+            from cli_dispatcher import gpt_channel_auth
+        drain = (not self.closed and (
+            gpt_channel_auth.any_send_ready(isolated_root) if isolated else
+            status().get('mode') in ('once', 'on')))
+        if drain:
             reports = hub.process_ready(wait=False)
             # Also collect turns that finished since the previous poll.
             reports = list(reports) + hub.drain_completions()
@@ -2240,12 +2299,18 @@ class DesktopService:
         hub = self._multi_agent()
 
         def guard():
-            if self.closed or stopped() or hub.global_stop.is_set() or automatic_revision() != revision:
-                raise PermissionError('stopped')
             config = read_config(self._extension_config())
-            if config.get('gpt_channel_registry') == 'isolated':
+            isolated = config.get('gpt_channel_registry') == 'isolated'
+            if isolated:
+                from cli_dispatcher import gpt_channel_auth
+                if (self.closed or hub.global_stop.is_set()
+                        or gpt_channel_auth.channel_stopped(self._isolated_root(), binding_id)
+                        or gpt_channel_auth.send_revision(self._isolated_root(), binding_id) != revision):
+                    raise PermissionError('stopped')
                 if not self._isolated_binding_current(pin, binding_id, binding_epoch):
                     raise PermissionError('gpt_binding_changed')
+            elif self.closed or stopped() or hub.global_stop.is_set() or automatic_revision() != revision:
+                raise PermissionError('stopped')
             elif not binding_id or (config.get('pin'), config.get('binding_id')) != (pin, binding_id):
                 raise PermissionError('gpt_binding_changed')
             elif self.production and self._native_epoch(config)['epoch'] != binding_epoch:
@@ -2541,6 +2606,13 @@ class DesktopService:
         self._transfer_modes_restored = True
         if self.busy:
             return
+        if self._gpt_channel_registry_isolated():
+            from cli_dispatcher import gpt_channel_auth
+            try:
+                gpt_channel_auth.load_from_registry(self._isolated_root())
+            except Exception:
+                pass
+            return
         from cli_dispatcher import transfer_mode_prefs as mode_prefs
         from cli_dispatcher.automatic_send_auth import arm_on as arm_send
         from cli_dispatcher.gpt_return_auth import arm_on as arm_return
@@ -2559,6 +2631,52 @@ class DesktopService:
 
         mode_prefs.apply_on_startup(
             self._transfer_mode_prefs_path(), arm_send=safe_send, arm_return=safe_return)
+
+    def _isolated_root(self):
+        return Path(self._extension_config()).resolve().parent
+
+    def arm_channel_automatic_send(self, binding_id, mode='on'):
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.arm_send(self._isolated_root(), binding_id, mode=mode)
+        try:
+            hub = self._multi_agent()
+            hub.clear_binding_stop(binding_id)
+            hub.clear_global_stop()
+        except Exception:
+            pass
+        return dict(ok=True, binding_id=binding_id, auto_send=mode)
+
+    def disarm_channel_automatic_send(self, binding_id):
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.disarm_send(self._isolated_root(), binding_id)
+        return dict(ok=True, binding_id=binding_id, auto_send='disarmed')
+
+    def arm_channel_gpt_return(self, binding_id):
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.arm_return(self._isolated_root(), binding_id)
+        try:
+            self._multi_agent().clear_binding_stop(binding_id)
+        except Exception:
+            pass
+        self._gpt_return().poll()
+        return dict(ok=True, binding_id=binding_id, auto_return='on')
+
+    def stop_gpt_channel(self, binding_id):
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.stop_channel(self._isolated_root(), binding_id)
+        try:
+            self._multi_agent().stop_binding(binding_id)
+        except Exception:
+            pass
+        return dict(ok=True, binding_id=binding_id, stopped=True)
 
     def arm_gpt_return(self):
         """Turn auto-return on until Stop. Preference survives ordinary restarts; gates do not weaken."""
@@ -4313,6 +4431,9 @@ class DesktopService:
                 self._multi_agent().stop_all()
             except Exception:
                 pass
+        if self._gpt_channel_registry_isolated():
+            from cli_dispatcher import gpt_channel_auth
+            gpt_channel_auth.note_global_stop()
         from cli_dispatcher import transfer_mode_prefs as mode_prefs
         mode_prefs.save(self._transfer_mode_prefs_path(), auto_send=False, auto_return=False)
         try:

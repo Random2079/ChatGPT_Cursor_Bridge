@@ -295,8 +295,26 @@ class GptChannelRegistry:
                 created_at=_now(),
                 updated_at=_now(),
                 history=[dict(at=_now(), event='register')],
+                auto_send='disarmed',
+                auto_return='disarmed',
+                channel_stopped=False,
             )
             self._data['channels'].append(channel)
+            self._save()
+            return self._public(channel)
+
+    def set_automation(self, binding_id: str, *, auto_send=None, auto_return=None,
+                       channel_stopped=None) -> dict:
+        with self._locked():
+            self._sync()
+            channel = self._require(binding_id)
+            if auto_send is not None:
+                channel['auto_send'] = 'on' if auto_send in (True, 'on') else 'disarmed'
+            if auto_return is not None:
+                channel['auto_return'] = 'on' if auto_return in (True, 'on') else 'disarmed'
+            if channel_stopped is not None:
+                channel['channel_stopped'] = bool(channel_stopped)
+            self._touch(channel, 'automation')
             self._save()
             return self._public(channel)
 
@@ -856,6 +874,9 @@ class GptChannelRegistry:
             created_at=raw.get('created_at') or _now(),
             updated_at=raw.get('updated_at') or _now(),
             history=history[-32:],
+            auto_send='on' if raw.get('auto_send') in (True, 'on') else 'disarmed',
+            auto_return='on' if raw.get('auto_return') in (True, 'on') else 'disarmed',
+            channel_stopped=bool(raw.get('channel_stopped')),
         )
 
     def _save(self) -> None:

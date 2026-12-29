@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from bridge.send_journal import set_journal_path
-from cli_dispatcher import automatic_send_auth, gpt_return_auth
+from cli_dispatcher import automatic_send_auth, gpt_channel_auth, gpt_return_auth
 from cli_dispatcher.desktop_service import DesktopService
 from cli_dispatcher.multi_agent import MultiAgentHub
 from tests.test_gpt_channel_receive import (
@@ -49,6 +49,7 @@ def _settle(svc, *, timeout=6.0):
 def dispatch_rig(tmp_path, monkeypatch):
     automatic_send_auth.reset_process_state()
     gpt_return_auth.reset_process_state()
+    gpt_channel_auth.reset_process_state()
     set_journal_path(tmp_path / 'journal.sqlite3')
     channel_root = tmp_path / 'channel'
     channel_root.mkdir()
@@ -71,6 +72,7 @@ def dispatch_rig(tmp_path, monkeypatch):
         hub.register(alias='Gamma', repo=str(repo_shared), executor='codex')
         hub.probe_executor = lambda _agent: {'available': True}
         automatic_send_auth.arm_on()
+        env.arm_channels(svc)
         return svc
 
     try:
@@ -83,6 +85,7 @@ def dispatch_rig(tmp_path, monkeypatch):
         set_journal_path(None)
         automatic_send_auth.reset_process_state()
         gpt_return_auth.reset_process_state()
+        gpt_channel_auth.reset_process_state()
 
 
 def _capture(env, hello, pin, document, tab, channel, response_id, text):

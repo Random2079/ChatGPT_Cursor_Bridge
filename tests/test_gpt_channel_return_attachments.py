@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cli_dispatcher import gpt_return_auth
+from cli_dispatcher import gpt_channel_auth, gpt_return_auth
 from cli_dispatcher.gpt_return import GptReturnService
 from cli_dispatcher import return_attachments as ra
 from tests.test_gpt_channel_receive import PIN_A, PIN_B, IsolatedRig, _hello, _host
@@ -57,6 +57,7 @@ def _assemble(env, source, offer):
 @pytest.fixture
 def attach_rig(tmp_path):
     gpt_return_auth.reset_process_state()
+    gpt_channel_auth.reset_process_state()
     channel_root = tmp_path / 'channel'
     channel_root.mkdir()
     env = IsolatedRig(channel_root)
@@ -70,6 +71,7 @@ def attach_rig(tmp_path):
         service = GptReturnService(tmp_path / 'return', extension_config=env.config)
         services.append(service)
         gpt_return_auth.arm_on()
+        env.arm_channels()
         service.poll()
         return service
 
@@ -80,6 +82,7 @@ def attach_rig(tmp_path):
             service.close()
         env.close()
         gpt_return_auth.reset_process_state()
+        gpt_channel_auth.reset_process_state()
 
 
 def _queue_two(rig, service):

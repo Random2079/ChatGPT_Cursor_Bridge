@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from bridge.send_journal import set_journal_path
-from cli_dispatcher import automatic_send_auth, gpt_return_auth
+from cli_dispatcher import automatic_send_auth, gpt_channel_auth, gpt_return_auth
 from cli_dispatcher.desktop_service import DesktopService
 from cli_dispatcher.gpt_return import GptReturnQueue
 from tests.test_gpt_channel_dispatch import READ_B, TASK_A_ALPHA, TASK_B_BETA, _capture, _settle
@@ -22,6 +22,7 @@ SECRET_B = 'secret-result-beta-only'
 def return_rig(tmp_path):
     automatic_send_auth.reset_process_state()
     gpt_return_auth.reset_process_state()
+    gpt_channel_auth.reset_process_state()
     set_journal_path(tmp_path / 'journal.sqlite3')
     channel_root = tmp_path / 'channel'
     channel_root.mkdir()
@@ -43,6 +44,7 @@ def return_rig(tmp_path):
         hub.probe_executor = lambda _agent: {'available': True}
         automatic_send_auth.arm_on()
         gpt_return_auth.arm_on()
+        env.arm_channels(svc)
         svc._gpt_return().poll()
         return svc
 
@@ -56,6 +58,7 @@ def return_rig(tmp_path):
         set_journal_path(None)
         automatic_send_auth.reset_process_state()
         gpt_return_auth.reset_process_state()
+        gpt_channel_auth.reset_process_state()
 
 
 def _poll(env, hello, pin, document, channel, *, epoch=None, binding_id=None, lease=None):

@@ -54,6 +54,13 @@ def stopped() -> bool:
         return _stopped
 
 
+def clear_stop_latch() -> None:
+    """Drop the global return STOP latch without changing the single-channel mode."""
+    global _stopped
+    with _LOCK:
+        _stopped = False
+
+
 def arm_on() -> None:
     global _mode, _ticket, _stopped, _generation
     with _LOCK:

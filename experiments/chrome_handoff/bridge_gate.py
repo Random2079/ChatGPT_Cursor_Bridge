@@ -44,10 +44,11 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     revision = automatic_revision()
     owner_pid = os.getpid()
     owner_created = process_creation(owner_pid)
+    isolated = isolated_root is not None
     gate_reason = None
     if stopped():
         gate_reason = 'source_conflict_or_stop'
-    elif status()['mode'] not in ('once', 'on'):
+    elif not isolated and status()['mode'] not in ('once', 'on'):
         gate_reason = 'one_shot_required'
     elif journal is None:
         gate_reason = 'journal_unavailable'
@@ -84,8 +85,12 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
         event = json.loads(row['envelope'])
         epoch = None
         if isolated:
+            from cli_dispatcher import gpt_channel_auth
             epoch = event.get('binding_epoch')
             gpt_binding = event.get('binding_id') or gpt_binding
+            if not gpt_channel_auth.send_ready(isolated_root, gpt_binding):
+                return refuse('one_shot_required')
+            revision = gpt_channel_auth.send_revision(isolated_root, gpt_binding)
         elif channel is not None:
             from cli_dispatcher.native_channel import screen_capture
             verdict = screen_capture(event, channel)
@@ -203,8 +208,17 @@ def dispatch_once(store, event_id, cursor, *, journal, ledger, owner_live_go=Fal
     execution = {}
     try:
         if control is not None:
-            permit = claim() if automatic_revision() == revision else None
-            if permit is None or not redeem(permit):
+            if isolated_root is not None:
+                from cli_dispatcher import gpt_channel_auth
+                permit = (gpt_channel_auth.claim_send(isolated_root, gpt_binding)
+                          if gpt_channel_auth.send_revision(isolated_root, gpt_binding) == revision
+                          else None)
+                redeemed = permit is not None and gpt_channel_auth.redeem_send(
+                    isolated_root, gpt_binding, permit)
+            else:
+                permit = claim() if automatic_revision() == revision else None
+                redeemed = permit is not None and redeem(permit)
+            if not redeemed:
                 result = 'stopped'
             else:
                 result, reason = on_agent_control(control, event['response_id'], revision)
