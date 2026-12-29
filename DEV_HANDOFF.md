@@ -10,10 +10,10 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `b1e2b88dfbe352a3b556054bddb556fda6ecb9b7` |
+| HEAD local | `7859400e3426bb4f12335b48809c0af74354a4a1` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 12 |
-| WIP | незакоммиченный этап 06.1-B: isolated приём команд worker. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 13 |
+| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Следующий этап, автовозврат и интерфейс не начинать. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и UI не переключались |
 
