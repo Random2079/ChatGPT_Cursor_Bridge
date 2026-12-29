@@ -31,6 +31,16 @@ def authorize_manual() -> ManualPermit:
         _stopped = False
         return ManualPermit(_stop_epoch)
 
+
+def authorize_internal() -> ManualPermit:
+    """A permit for a Bridge-internal action that is already authorized.
+
+    Unlike an explicit owner permit this must NOT clear STOP: the owner may have
+    pressed Stop while the action was still being prepared.
+    """
+    with _LOCK:
+        return ManualPermit(_stop_epoch)
+
 _DETAILS = {
     'disarmed': 'Автоотправка выключена',
     'once': 'Разрешена одна попытка — после неё снова выключено',

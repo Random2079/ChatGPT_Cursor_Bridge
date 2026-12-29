@@ -236,6 +236,11 @@ def test_create_cursor_cli_acp_session_seeds_before_bind(tmp_path, monkeypatch):
         def select_model(self, session, model):
             return model
 
+        def assign_model(self, session, model):
+            return dict(requested=model, chosen='default[]' if model == 'auto' else model,
+                        confirmed='default[]' if model == 'auto' else model,
+                        method='session/set_config_option')
+
         def prompt(self, text, **k):
             prompts.append(text)
             return dict(text='BRIDGE_ACP_SESSION_READY', stopReason='end_turn')

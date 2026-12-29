@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from cli_dispatcher import acp_cursor, automatic_send_auth as auth
+from cli_dispatcher.cursor_cli_sessions import SESSION_RE
 from cli_dispatcher.desktop_service import DesktopService
 
 
@@ -73,6 +74,22 @@ if mode == 'budget':
         'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'saved partial'}}})
     sys.stdin.readline()
     sys.exit(0)
+if mode == 'large':
+    send(method='session/update', params={'sessionId': session, 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'я' * 14000}}})
+    respond({'stopReason': 'end_turn'})
+    sys.exit(0)
+if mode == 'gap':
+    send(method='session/update', params={'sessionId': session, 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'kept completed answer'}}})
+    respond({'stopReason': 'cancelled'})
+    sys.exit(0)
+if mode == 'retriable':
+    send(method='session/update', params={'sessionId': session, 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'text':
+        'Сверяю документы.\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)'}}})
+    respond({'stopReason': 'end_turn'})
+    sys.exit(0)
 
 def permission(number, tool):
     params = {'sessionId': session, 'toolCall': tool, 'options': [
@@ -117,11 +134,46 @@ respond({'stopReason': 'end_turn'})
 """
 
 
+def _bind_real_compactions(host, tmp_path):
+    """Use DesktopService compaction readers against isolated empty stores.
+
+    These ACP hosts never snapshot a baseline, so a missing store must stay
+    unknown rather than a fake zero. Live Cursor stores are not read.
+    """
+    host._context_acp_root = tmp_path / 'acp-sessions'
+    host._context_projects_root = tmp_path / 'cursor-projects'
+    host._context_store_roots = lambda: DesktopService._context_store_roots(host)
+    host._context_compacted_record = (
+        lambda session_id, *, include_summary:
+        DesktopService._context_compacted_record(host, session_id, include_summary=include_summary)
+    )
+    host._task_compactions = (
+        lambda before, session_id='', *, new_session=False, interrupted=False:
+        DesktopService._task_compactions(
+            host, before, session_id, new_session=new_session, interrupted=interrupted)
+    )
+
+
+def _assert_missing_store_compactions(outcome):
+    metrics = outcome['compactions']
+    session_id = outcome.get('session_id') or ''
+    expected_reason = 'store_missing' if SESSION_RE.fullmatch(session_id) else 'invalid_session_id'
+    assert metrics['total'] is None
+    assert metrics['during_task'] is None
+    assert metrics['total_state'] == 'unknown'
+    assert metrics['during_state'] == 'unknown'
+    assert metrics['reason'] == expected_reason
+    assert outcome['acp_diagnostics']['usage']['compactions_reason'] == expected_reason
+    assert outcome['acp_diagnostics']['usage']['baseline_available'] is False
+
+
 @pytest.fixture
 def run_acp(monkeypatch, tmp_path):
     auth.reset_process_state()
     host = SimpleNamespace(lock=threading.RLock(), data_dir=tmp_path)
     host._record_cursor_acp_model_catalog = lambda *args: DesktopService._record_cursor_acp_model_catalog(host, *args)
+    host._record_context_usage = lambda *args: None
+    _bind_real_compactions(host, tmp_path)
 
     def run(mode, active_limit=None):
         if active_limit is not None:
@@ -134,8 +186,10 @@ def run_acp(monkeypatch, tmp_path):
         task = SimpleNamespace(task_id='test-task', chat_id=SESSION, body='test only',
                                manual_permit=auth.authorize_manual(), acp_session=None if mode == 'new' else SESSION,
                                cursor_mode='agent_new' if mode == 'new' else 'agent')
-        return DesktopService._develop_with_cursor_acp(
+        outcome = DesktopService._develop_with_cursor_acp(
             host, task, tmp_path, auth.automatic_revision(), auth.stopped)
+        _assert_missing_store_compactions(outcome)
+        return outcome
 
     yield run
     auth.reset_process_state()
@@ -191,6 +245,29 @@ def test_explicit_new_session_returns_its_own_id(run_acp):
     outcome = run_acp('new')
     assert (outcome['status'], outcome['text'], outcome['session_id'], outcome['model']) == (
         'sent', 'new session', NEW_SESSION, 'test-model')
+
+
+def test_completed_28kb_answer_is_kept(run_acp):
+    outcome = run_acp('large')
+    text = 'я' * 14000
+    assert len(text.encode('utf-8')) == 28000
+    assert (outcome['status'], outcome['text']) == ('sent', text)
+
+
+def test_retriable_acp_error_is_not_classified_as_success(run_acp):
+    outcome = run_acp('retriable')
+    text = ('Сверяю документы.\n\n'
+            'Error: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)')
+    assert outcome['status'] == 'error'
+    assert outcome['text'] == text
+    assert 'RetriableError' in outcome['detail']
+
+
+def test_protocol_gap_keeps_the_completed_answer_text(run_acp):
+    outcome = run_acp('gap')
+    assert outcome['status'] == 'uncertain'
+    assert outcome['detail'] == 'ACP не завершил ход end_turn'
+    assert outcome['text'] == 'kept completed answer'
 
 
 def test_budget_exhaustion_saves_partial_response_and_exit_confirmation(run_acp):

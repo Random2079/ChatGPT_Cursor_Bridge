@@ -64,6 +64,11 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
             events.append(('model', model))
             return model
 
+        def assign_model(self, session, model):
+            events.append(('assign', model))
+            return dict(requested=model, chosen=model, confirmed=model,
+                        method='session/set_config_option')
+
         def prompt(self, text, **k):
             events.append(('prompt', text))
             assert 'BRIDGE_ACP_SESSION_READY' in text
@@ -99,7 +104,10 @@ def test_create_cursor_cli_acp_session_prompts_before_close(tmp_path, monkeypatc
     assert 'new' in events
     assert any(item[0] == 'prompt' for item in events if isinstance(item, tuple))
     assert events.index('new') < next(i for i, item in enumerate(events)
-                                      if isinstance(item, tuple) and item[0] == 'prompt')
+                                      if isinstance(item, tuple) and item[0] == 'assign')
+    assert next(i for i, item in enumerate(events)
+                if isinstance(item, tuple) and item[0] == 'assign') < next(
+                    i for i, item in enumerate(events) if isinstance(item, tuple) and item[0] == 'prompt')
     assert events.index(next(item for item in events if isinstance(item, tuple) and item[0] == 'prompt')) < events.index('close')
 
 

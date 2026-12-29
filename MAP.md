@@ -1,6 +1,15 @@
 # MAP — ChatGPT_Cursor_Bridge: контекст агентов и история
 
-Обновлено: **2026-12-17**.
+Обновлено: **2026-12-29**.
+
+### GIT.05-C3 — хранилище ACP и счётчики сжатий (29 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, предыдущий коммит `7480ea7c3fb6abdd8b6d8d68f2afd4083a33dbc9`. Push в этом этапе запрещён. Production и рабочие данные не менялись.
+- ✅ Снимок C2 не содержал модулей, которые уже вызывает зафиксированный `desktop_service.py`: `cursor_acp_store`, `handoff_recovery`, обновлённый `context_lifecycle`, `AcpCursorClient.assign_model`, `acp_assistant_error` и `authorize_internal`. C3 закрывает эти пропуски без переписывания истории.
+- ✅ Локальное чтение ACP store копирует `store.db` / WAL / SHM и открывает копию `mode=ro`. Счётчик — обнаруженные `<conversation_summary>`. `reliability`: `confirmed` / `observed` / `partial` / `unavailable`. Нет baseline и нет store → `unknown`, не ноль. Ask и Agent измеряют ту же сессию, в которой идёт prompt.
+- 🧪 Профильные тесты store, baseline, счётчиков, FIX1-фикстур ACP, handoff и переноса сессии; TypeScript и UI «Контекст». Полная регрессия не повторялась.
+- ⏭️ Следующий локальный этап — отдельно. MULTICHAT.04, команды `transfer_agent` и правки расширения в этот коммит не входят.
+
 
 ### M4 — страница сессий по согласованному макету (20 декабря)
 

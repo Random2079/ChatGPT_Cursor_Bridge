@@ -84,8 +84,18 @@ def protocol_gap(result: dict, *, read_only=True) -> str:
     text = str(result.get("text") or "")
     if not text.strip():
         return "Пустой ответ ACP"
-    if len(text.encode("utf-8")) > 20000:
-        return "Слишком большой ответ ACP"
+    return ""
+
+
+def acp_assistant_error(text: str) -> str:
+    """CursorCLI may emit a transport failure as the last assistant line."""
+    for line in reversed(str(text or "").splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Error: RetriableError:"):
+            return stripped
+        return ""
     return ""
 
 
@@ -313,6 +323,37 @@ class AcpCursorClient:
             raise AcpError('ACP не подтвердил выбранную модель ' + chosen +
                            ' (сообщил ' + (current or 'неизвестно') + ')')
         return chosen
+
+    def assign_model(self, session, requested):
+        """Set the session model through ACP. The session/load snapshot is not proof."""
+        current, _, catalog = self.model_catalog(session)
+        if not requested:
+            return dict(requested='', chosen=current, confirmed=current, method='')
+        chosen = self.resolve_model(requested, catalog)
+        if not self.session_id:
+            raise AcpError('Нет сессии ACP')
+        try:
+            result = self.request('session/set_config_option', {
+                'sessionId': self.session_id,
+                'configId': 'model',
+                'value': chosen,
+            })
+        except AcpError as exc:
+            detail = str(exc)
+            lowered = detail.lower()
+            if 'method not found' in lowered or 'methodnotfound' in lowered:
+                raise AcpError(
+                    'ACP не поддерживает назначение модели session/set_config_option'
+                ) from exc
+            raise AcpError('ACP не назначил модель ' + chosen + ': ' + detail) from exc
+        if not isinstance(result, dict) or not result.get('configOptions'):
+            raise AcpError('ACP не подтвердил назначение модели ' + chosen)
+        confirmed, _, _ = self.model_catalog(result)
+        if confirmed != chosen:
+            raise AcpError('ACP не подтвердил выбранную модель ' + chosen +
+                           ' (сообщил ' + (confirmed or 'неизвестно') + ')')
+        return dict(requested=requested, chosen=chosen, confirmed=confirmed,
+                    method='session/set_config_option')
 
     def prompt(self, text: str, *, timeout: float = DEFAULT_ACP_BUDGET_S, should_stop=None) -> dict:
         if not self.session_id:

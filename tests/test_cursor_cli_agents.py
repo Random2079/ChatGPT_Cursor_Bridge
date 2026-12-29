@@ -115,6 +115,11 @@ def test_first_turn_creates_then_resumes_each_acp_session(tmp_path, monkeypatch)
             events.append((self.cwd, 'model', model))
             return model
 
+        def assign_model(self, _, model):
+            events.append((self.cwd, 'assign', model))
+            return dict(requested=model, chosen=model, confirmed=model,
+                        method='session/set_config_option')
+
         def prompt(self, *_args, **_kwargs):
             return dict(bound=True, session_id=self.session_id, expected_session_id=self.session_id,
                         prompt_request_id=5, completed_request_id=5, stopReason='end_turn', text='fixture')
@@ -156,7 +161,7 @@ def test_first_turn_creates_then_resumes_each_acp_session(tmp_path, monkeypatch)
         ]
         assert {event for event in events if event[1] == 'mode'} == {
             (workspace_a, 'mode', 'agent'), (workspace_b, 'mode', 'ask')}
-        assert {event for event in events if event[1] == 'model'} == {
-            (workspace_a, 'model', 'fast[]'), (workspace_b, 'model', 'quick[]')}
+        assert {event for event in events if event[1] == 'assign'} == {
+            (workspace_a, 'assign', 'fast[]'), (workspace_b, 'assign', 'quick[]')}
     finally:
         auth.reset_process_state()
