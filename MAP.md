@@ -4,8 +4,8 @@
 
 ### GIT.05-FINAL — локальная фиксация оставшегося проверенного WIP (29 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, предыдущий коммит `9017a9ab505e74bd00181bc85dd8377e0a635308`. Push в этом этапе запрещён. Production и рабочие данные не менялись. Полная регрессия не повторялась.
-- ✅ Локально зафиксированы оставшиеся проверенные слои: `b3b04f41a78d2d67cdb1ebc25da607a806d4f2a9` — управление агентами, перенос сессий, Codex completion и TransferMini; `ed17cab4bd1e49243273573a72684a7a4f1782a3` — расширение и входящие команды; `9017a9ab505e74bd00181bc85dd8377e0a635308` — MULTICHAT до 04.2. Этот коммит закрывает оставшуюся документацию, `.gitignore` диагностических артефактов, обезличенные pin в тестах и публикуемые отчёты `docs/archive/reports-2026-12/`.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, локальный HEAD документации `64e711179bf80573b5055dd2a53533589f41cd85`, origin `34028fd`, ahead 27. Push в этом этапе запрещён. Production и рабочие данные не менялись. Полная регрессия не повторялась.
+- ✅ Локально зафиксированы оставшиеся проверенные слои: `b3b04f41a78d2d67cdb1ebc25da607a806d4f2a9` — управление агентами, перенос сессий, Codex completion и TransferMini; `ed17cab4bd1e49243273573a72684a7a4f1782a3` — расширение и входящие команды; `9017a9ab505e74bd00181bc85dd8377e0a635308` — MULTICHAT до 04.2; `64e711179bf80573b5055dd2a53533589f41cd85` — оставшаяся документация, `.gitignore` диагностических артефактов, обезличенные pin в тестах и публикуемые отчёты `docs/archive/reports-2026-12/`.
 - 🧪 Профильные проверки изолированных снимков: C4 pytest 109 passed, tsc, TransferMini/ProjectContext 72 passed; C5 JS witness/extension PASS и pytest 251 passed; C6 pytest 104 passed и channel lifecycle PASS. Снимок без `.git` и без `desktop_ui/node_modules` давал ложные отказы handoff/jsdom; после git init и junction проверки прошли.
 - ⚠️ Живые диагностические оригиналы остаются на диске и в `.gitignore`. `DEFAULT_PIN_HINT` в `desktop_r2.py` не заменялся. История до GIT.05 по-прежнему содержит прежние conversation ID; её не переписывали.
 - ⏭️ Push не выполнялся. MULTICHAT.04.3 и M5 не начинать.

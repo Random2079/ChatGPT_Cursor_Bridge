@@ -10,16 +10,16 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `9017a9ab505e74bd00181bc85dd8377e0a635308` |
+| HEAD local | `64e711179bf80573b5055dd2a53533589f41cd85` |
 | HEAD origin | `34028fd` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 26 |
-| WIP | да: осталась документация GIT.05-FINAL, `.gitignore`, обезличенные pin в тестах и публикуемые отчёты. Production не менялся. Stash: 3 записи. Git status сверять заново |
-| Next | Закрыть локальный коммит оставшейся документации. Push не выполнять. Не начинать MULTICHAT.04.3. Production не перезапускать. Не начинать M5 |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 27 |
+| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Next | Push не выполнять. Не начинать MULTICHAT.04.3. Production не перезапускать. Не начинать M5 |
 | Blockers | Push в этом этапе запрещён. Локальные коммиты не опубликованы. Живой Bridge поколение не публикует. Диспетчер и автовозврат ещё одноканальные |
 
 ## Текущая работа — GIT.05-FINAL: локальная фиксация оставшегося WIP
 
-Локально зафиксированы перенос/`transfer_agent`, Codex completion, TransferMini, расширение/входящие команды и MULTICHAT до 04.2. Этот этап закрывает оставшуюся документацию и согласованные исключения Git. Production не переключался. Полная регрессия не повторялась. Push нет.
+Локально зафиксированы перенос/`transfer_agent`, Codex completion, TransferMini, расширение/входящие команды, MULTICHAT до 04.2 и оставшаяся документация. Production не переключался. Полная регрессия не повторялась. Push нет.
 
 Не начинать MULTICHAT.04.3, M5 и живые отправки без нового разрешения владельца.
 
