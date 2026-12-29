@@ -32,7 +32,7 @@ assert.equal(addressedBody('@cursor prose\n<<<CURSOR_TASK>>>\nreal task\n<<<END_
 assert.equal(addressedBody('<<<CURSOR_TASK>>>\ntarget: CursorCLI\nmodel: fixture[fast]\nreal task\n<<<END_CURSOR_TASK>>>'),'real task');
 assert.equal(addressedBody('<<<CURSOR_TASK>>>\ntarget: Codex\nmodel: fixture\n<<<END_CURSOR_TASK>>>'),null);
 assert.equal(addressedBody('<<<CURSOR_TASK>>>\nmodel: --invalid\nreal task\n<<<END_CURSOR_TASK>>>'),null);
-const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
+const pin='0000c003-0000-4000-8000-00000000c003';
 const row=(id,state='complete',text='@cursor\nOffline task')=>({id,role:'assistant',state,text});
 const old=row('old'),snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
 {
@@ -359,7 +359,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  
 // Early complete without END must not tombstone; later END still emits once.
 {
-  const pin='6b0a920f-2028-83ed-9bb6-f030da887f6e';
+  const pin='0000c024-0000-4000-8000-00000000c024';
   const tracker=new (require('./extension/core.js').Tracker)(pin);
   const row=(id,state,text)=>({id,role:'assistant',state,text});
   const snap=rows=>({ok:true,pin,rows,busy:false,atLatest:true});
@@ -571,7 +571,7 @@ assert.equal(pinOf('https://user:pass@chatgpt.com/c/'+pin),null);
  assert.equal(calls.filter(x=>x.kind==='candidate').length,deadCandidates);
  assert.equal(calls.at(-1).kind,'stop');
  delete data.selected; delete data.session;
- const newPin='6ad9065a-8d94-83ed-82dd-f713b472d8df';
+ const newPin='0000c001-0000-4000-8000-00000000c001';
  const newUrl='https://chatgpt.com/c/'+newPin;
  chrome.tabs.query=async()=>[{id:2,url:newUrl}];
  chrome.tabs.get=async()=>({url:newUrl});

@@ -8,7 +8,8 @@
   const uniqueTail=(rows,previous,last)=>rows.filter((row,i)=>
     sameTurnContent(row,previous) && sameTurnContent(rows[i+1],last)).length===1;
   const timing={readyMs:1500,attachmentReadyMs:15000,ackMs:55000,ackMarginMs:5000,stepMs:100};
-  const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
+  const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id &&
+    a.document_id===b.document_id && a.binding_epoch===b.binding_epoch;
   const trace=(stage,reason)=>console.debug('Bridge return DOM',stage,reason);
   function visible(node){
     if(!node.isConnected || !node.getClientRects().length || node.closest('[aria-hidden="true"],[inert]')) return false;
@@ -829,6 +830,7 @@
         phase='prepare';
         traceEnabled=reply.diagnostics_v1===true;
         if(!sameScope(reply.scope,scope) || offer.binding_id!==scope.binding_id ||
+           offer.binding_epoch!==scope.binding_epoch ||
            typeof offer.payload!=='string' || !offer.payload ||
            typeof offer.item_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(offer.item_id) ||
            typeof offer.grant!=='string' || !/^[0-9a-f]{64}$/.test(offer.grant) ||
@@ -975,9 +977,17 @@
           return await fail(reason);
         }
         phase='permit';
+        if(traceEnabled) record('permit_request');
         const permit=await send('return_commit',insertTiming);
         trace('return_commit',permit?.committed===true?'committed':permit?.error||'reply_missing');
-        if(traceEnabled) record('permit_reply',{reason:permit?.committed===true?'committed':permit?.error||'reply_missing'});
+        if(traceEnabled){
+          record('permit_reply',{reason:permit?.committed===true?'committed':permit?.error||'reply_missing'});
+          for(const boundary of ['commit_durable','commit_http_ready','native_http_received',
+            'native_frame_ready','worker_native_received','worker_reply_ready']){
+            const at=permit?.commit_trace_ms?.[boundary];
+            if(Number.isSafeInteger(at) && at>0) events[boundary]={at_ms:at};
+          }
+        }
         if(!permit?.ok || permit.committed!==true || permit.item_id!==offer.item_id ||
            !sameScope(permit.scope,scope)) return await fail('permit_'+(permit?.error||'reply_unusable'));
         phase='send';

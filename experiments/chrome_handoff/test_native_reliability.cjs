@@ -4,7 +4,7 @@ const path=require('node:path');
 const vm=require('node:vm');
 
 const script=name=>fs.readFileSync(path.join(__dirname,'extension',name),'utf8');
-const pin='6b0d6e39-05e4-83ed-991c-0522b4507552';
+const pin='0000c021-0000-4000-8000-00000000c021';
 const event=()=>({addListener(fn){this.invoke=fn;}});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};

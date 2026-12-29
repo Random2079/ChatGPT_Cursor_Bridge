@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const {JSDOM}=require('../../desktop_ui/node_modules/jsdom');
 const extensionDir=process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname,'extension');
 const script=name=>fs.readFileSync(path.join(extensionDir,name),'utf8');
-const pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8';
+const pin='0000c003-0000-4000-8000-00000000c003';
 const url='https://chatgpt.com/c/'+pin;
 const scope={pin,binding_id:'binding-one',document_id:'doc-one'};
 const payload='<<<BRIDGE_RESULT>>>\nanswer\n<<<END_BRIDGE_RESULT>>>';
@@ -749,7 +749,7 @@ async function domTests(){
     const attempt=runner.run();
     await waiting.promise;
     if(mutation==='stop') runner.cancel();
-    if(mutation==='document') f.w.history.pushState({},'', '/c/6ad9065a-8d94-83ed-82dd-f713b472d8df');
+    if(mutation==='document') f.w.history.pushState({},'', '/c/0000c001-0000-4000-8000-00000000c001');
     if(mutation==='composer') f.source().replaceWith(f.source().cloneNode());
     if(mutation==='generation') f.d.querySelector('form').setAttribute('aria-busy','true');
     if(mutation==='button') f.d.querySelector('button').replaceWith(f.d.querySelector('button').cloneNode());
@@ -762,6 +762,31 @@ async function domTests(){
     if(['stop','generation','button','expired'].includes(mutation)) assert.equal(f.source().value,'');
     f.w.close();
   }
+
+  f=browser({diagnostics:true,request:async (msg,send)=>{
+    const reply=await send(msg);
+    if(msg.kind!=='return_commit') return reply;
+    const issued=reply.send_before_ms-20; // Replace only the test fixture's short window.
+    f.clock(3397);
+    return {...reply,send_before_ms:issued+2000,commit_trace_ms:{
+      commit_durable:issued+37,commit_http_ready:issued+40,native_http_received:issued+45,
+      native_frame_ready:issued+48,worker_native_received:issued+52,worker_reply_ready:issued+3396,
+      other_field:'not part of the trace',
+    }};
+  }});
+  runner=f.runNew(); await runner.run();
+  const lateAck=f.calls.find(message=>message.kind==='return_ack');
+  assert.equal(f.clicks,0);
+  assert.equal(lateAck.outcome,'not_attempted');
+  assert.equal(lateAck.reason,'send_permit_expired');
+  const permitMarks=lateAck.diagnostics.events;
+  assert.equal(permitMarks.permit_reply.at_ms-permitMarks.permit_request.at_ms,3397);
+  assert.equal(permitMarks.worker_reply_ready.at_ms-permitMarks.worker_native_received.at_ms,3344);
+  assert.equal(permitMarks.other_field,undefined);
+  await runner.run();
+  assert.equal(f.calls.filter(message=>message.kind==='return_commit').length,1);
+  assert.equal(f.clicks,0);
+  f.w.close();
 
   for(const lost of ['return_prepare','return_commit','return_ack']){
     f=browser({request:async (msg,send)=>{
@@ -1455,7 +1480,7 @@ async function connectedDocumentTest(pageUrl){
 async function workerTests(){
   const chooserWorker=worker();
   const chooserRequest={kind:'return_attachment_chooser',scope,
-    token:'6afdc505-8cb4-83eb-9181-3e14a23f63c8',item_id:offer.item_id,
+    token:'0000c003-0000-4000-8000-00000000c003',item_id:offer.item_id,
     grant:offer.grant,payload_sha256:offer.payload_sha256};
   assert.equal((await chooserWorker.send(chooserRequest,{...chooserWorker.sender,documentId:'old'})).error,
     'return_source_changed');
@@ -1520,6 +1545,14 @@ async function workerTests(){
   assert.equal((await w.send(request)).offer.item_id,offer.item_id);
   w.setNative(async()=>({ok:true,offer:{...offer,binding_id:'old'}}));
   assert.equal((await w.send(request)).ok,false);
+  w.setNative(async message=>message.kind==='return_commit'
+    ?{ok:true,committed:true,item_id:offer.item_id,send_before_ms:Date.now()+1000,
+      commit_trace_ms:{native_frame_ready:Date.now()}}:{ok:true});
+  const permit=await w.send({kind:'return_commit',scope,item_id:offer.item_id,grant:offer.grant,
+    payload_sha256:offer.payload_sha256});
+  assert.equal(permit.committed,true);
+  assert.ok(permit.commit_trace_ms.worker_native_received>=permit.commit_trace_ms.native_frame_ready);
+  assert.ok(permit.commit_trace_ms.worker_reply_ready>=permit.commit_trace_ms.worker_native_received);
   w.setNative(async()=>{throw Error('native host disconnected');});
   assert.equal((await w.send(request)).error,'return_connection_lost');
 

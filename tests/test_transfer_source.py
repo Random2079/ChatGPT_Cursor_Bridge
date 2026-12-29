@@ -16,7 +16,7 @@ from cli_dispatcher.delivery_dedupe import remember, seen
 from cli_dispatcher.transfer_source import extension_poll, inbox_view, read_source, write_source
 from experiments.chrome_handoff.native_store import NativeStore
 
-PIN = "6afdc505-8cb4-83eb-9181-3e14a23f63c8"
+PIN = "0000c003-0000-4000-8000-00000000c003"
 
 
 def test_missing_choice_is_the_extension(tmp_path):

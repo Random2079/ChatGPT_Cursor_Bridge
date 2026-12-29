@@ -22,7 +22,7 @@ Native Messaging host и отдельно тестируемая граница 
    файлы Native Messaging (команда ничего не устанавливает и не запускает):
 
    ```powershell
-   python experiments/chrome_handoff/prepare_install.py --extension-id ID_РАСШИРЕНИЯ --pin 6afdc505-8cb4-83eb-9181-3e14a23f63c8 --output work/chrome-handoff-install
+   python experiments/chrome_handoff/prepare_install.py --extension-id ID_РАСШИРЕНИЯ --pin 0000c003-0000-4000-8000-00000000c003 --output work/chrome-handoff-install
    ```
 
 3. Проверьте `work/chrome-handoff-install/native-host.json`: в allowed_origins

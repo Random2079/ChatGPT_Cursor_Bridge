@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const read=name=>fs.readFileSync(path.join(__dirname,'extension',name),'utf8');
-const m3='6b0d6e39-05e4-83ed-991c-0522b4507552',m4='6b0dcae1-a238-83ed-b822-8c97937102e6';
+const m3='0000c021-0000-4000-8000-00000000c021',m4='0000c025-0000-4000-8000-00000000c025';
 const url3='https://chatgpt.com/c/'+m3,url4='https://chatgpt.com/g/g-p-example/c/'+m4;
 const event=()=>({addListener(fn){this.handler=fn;}});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));

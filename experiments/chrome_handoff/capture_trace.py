@@ -27,6 +27,7 @@ REASONS = frozenset('''
     native_config_unavailable native_binding_unconfirmed observation_stopped inbox_busy
     inbox_unavailable experimental_inbox_full pending_or_uncertain duplicate_response_id
     duplicate invalid_event session_missing document_missing binding_changed source_unverified
+    witness_recovered
     source_mismatch:selection_missing source_mismatch:tab_id source_mismatch:frame_id
     source_mismatch:document_lifecycle source_mismatch:document_id source_mismatch:url_pin
     source_mismatch_url_pin not_GPT_conversation tab_response_timeout unknown_action

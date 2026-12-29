@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 
+import pytest
+
 from cli_dispatcher.cli_events import CliEvent, normalize_codex_event
 from cli_dispatcher.multi_agent import MultiAgentHub
 from cli_dispatcher.task_activity import (
@@ -210,8 +212,10 @@ def test_restart_trims_stale_operations_but_keeps_live_tasks(tmp_path):
     assert len(list((tmp_path / 'tasks').glob('*.json'))) == 2
 
 
-def test_desktop_startup_keeps_executor_still_alive_in_inbox(tmp_path, monkeypatch):
+@pytest.mark.parametrize('identity', ['matching', 'missing', 'reused'])
+def test_desktop_startup_keeps_executor_still_alive_in_inbox(tmp_path, monkeypatch, identity):
     from cli_dispatcher.desktop_service import DesktopService
+    from cli_dispatcher.process_identity import process_creation
 
     state = tmp_path / 'state'
     store = TaskActivityStore(state / 'multi_agent' / 'activity')
@@ -219,17 +223,23 @@ def test_desktop_startup_keeps_executor_still_alive_in_inbox(tmp_path, monkeypat
         store.record_acp(task, 'Cursor', dict(sessionUpdate='tool_call', toolCallId='tool',
                                              title='Shell', status='in_progress'))
     inbox = tmp_path / 'inbox.sqlite3'
+    pid = os.getpid()
+    created = process_creation(pid)
+    assert created
+    metadata = dict(route_task_id='live', executor_pid=pid)
+    if identity != 'missing':
+        metadata['executor_created'] = created if identity == 'matching' else 'different-' + created
     with sqlite3.connect(inbox) as db:
         db.execute('CREATE TABLE events(state TEXT, result TEXT)')
-        db.execute('INSERT INTO events VALUES (?, ?)', ('pending', json.dumps(
-            dict(route_task_id='live', executor_pid=os.getpid()))))
+        db.execute('INSERT INTO events VALUES (?, ?)', ('pending', json.dumps(metadata)))
     config = tmp_path / 'extension.json'
     config.write_text(json.dumps(dict(inbox=str(inbox), pin='chat')), encoding='utf-8')
     monkeypatch.setattr(DesktopService, '_extension_config', lambda _: config)
     service = DesktopService(state, [], lambda *_: None, '', is_fixture=True)
     try:
         view = service.list_task_activity()
-        assert [row['task_id'] for row in view['active_operations']] == ['live']
+        expected = ['live'] if identity == 'matching' else []
+        assert [row['task_id'] for row in view['active_operations']] == expected
         assert next(row for row in view['items'] if row['task_id'] == 'stale')['state'] == 'unconfirmed'
     finally:
         service.close()

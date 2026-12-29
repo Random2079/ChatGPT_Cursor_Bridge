@@ -81,14 +81,37 @@
     } catch (_) { return null; }
   };
   class Tracker {
-    constructor(pin) { this.pin=pin; this.seen=new Set(); this.started=new Set(); this.pending=new Map(); this.awaitingMarkup=null; this.anchor=null; this.blocked=false; this.lastNote=null; }
-    seed(s) {
+    // Matches the worker's witness window. A proof older than this is not a proof.
+    static WITNESS_TTL_MS = 10*60*1000;
+    constructor(pin) { this.pin=pin; this.seen=new Set(); this.started=new Set(); this.pending=new Map(); this.awaitingMarkup=null; this.anchor=null; this.blocked=false; this.lastNote=null; this.witnessed=new Map(); }
+    // Witness entries are {id, at}. A bare id list keeps the previous behaviour and is
+    // treated as freshly observed at seed time.
+    seed(s, witnessed, now) {
       if (!s || s.ok!==true) throw Error((s && s.reason) || 'baseline_or_DOM_unproven');
       if (s.pin!==this.pin) throw Error('pin_mismatch');
       if (!s.rows.length) throw Error('no_turns');
       // Everything already on screen is baseline, including a reply that is still streaming
       // and rows mounted while the reader is away from the bottom. None of them is a command.
-      this.seen=new Set(s.rows.map(r=>r.id)); this.anchor=s.rows.at(-1).id; this.blocked=false;
+      // Exception: a response this observer already saw streaming before it was re-injected.
+      // That proof is scoped by the worker to tab/document/chat/binding/epoch, so a carried
+      // id is trusted here without looking at row order.
+      const stamp=Number.isFinite(now)?now:Date.now();
+      const carried=new Map();
+      for(const item of Array.isArray(witnessed)?witnessed:[]){
+        if(typeof item==='string' && item) carried.set(item,stamp);
+        else if(item && typeof item.id==='string' && item.id)
+          carried.set(item.id,Number.isFinite(item.at)?item.at:stamp);
+      }
+      this.seen=new Set(s.rows.map(r=>r.id).filter(id=>!carried.has(id)));
+      this.started=new Set(s.rows.map(r=>r.id).filter(id=>carried.has(id)));
+      this.witnessed=carried;
+      this.anchor=s.rows.at(-1).id; this.blocked=false;
+    }
+    // A witness stays usable only inside the window the worker also enforces.
+    witnessedAt(id, now) {
+      const at=this.witnessed.get(id);
+      if(!Number.isFinite(at)) return null;
+      return now-at<=Tracker.WITNESS_TTL_MS?at:null;
     }
     update(s, now, trace) {
       // A virtualized thread unmounts the anchor, and layout moves the scroll gap.
@@ -96,8 +119,7 @@
       // Decision traces contain IDs and structural details only.
       const note=(reason,extra)=>{
         this.lastNote={reason,at:now,...extra};
-        trace?.push(this.lastNote);
-      };
+        trace?.push(this.lastNote);      };
       if (!s || s.ok!==true || s.pin!==this.pin) { note('snapshot_unproven',{detail:s&&s.reason}); return []; }
       const events=[];
       const latestAssistant=s.rows.findLast(r=>r.role==='assistant')?.id;
@@ -131,7 +153,9 @@
         }
         // Per-turn complete is the source of truth. A lingering "Stop …" tip elsewhere on
         // the page must not keep busy=true and block capture after generation ends.
-        if(!this.started.has(r.id)) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id}); continue; }
+        const witnessedAt=this.witnessedAt(r.id,now);
+        if(!this.started.has(r.id) && witnessedAt===null) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id}); continue; }
+        if(witnessedAt!==null && !this.started.has(r.id)) this.started.add(r.id);
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }
@@ -152,7 +176,11 @@
         }
         if(this.awaitingMarkup===r.id) this.awaitingMarkup=null;
         this.seen.add(r.id); this.started.delete(r.id); this.pending.delete(r.id);
-        if(this.anchor && this.anchor!==r.id && markerOk) {
+        // A witnessed row can legitimately be the anchor: it was already on screen when the
+        // observer was re-injected, but this observer saw it stream before that.
+        const witnessedHere=this.witnessedAt(r.id,now)!==null;
+        this.witnessed.delete(r.id);
+        if(this.anchor && markerOk && (this.anchor!==r.id || witnessedHere)) {
           note('emitted',{id:r.id});
           events.push({chat_id:this.pin,response_id:r.id,text:r.text,complete:true,
             anchor_id:this.anchor,transition:'streaming_to_complete',completed_at_ms:prior.at});

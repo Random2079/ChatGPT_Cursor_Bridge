@@ -4,7 +4,7 @@
   const {pinOf,Tracker,snapshot}=core;
   const pin=pinOf(location.href); if(!pin) return;
   let observer,timer,doubt,seeded=false,closed=false,lastNoteKey='';
-  let returner,returnScope;
+  let returner,returnScope,witness=[];
   const tracker=new Tracker(pin);
   const recentDecisions=new Set();
   const activeBinding=()=>returnScope?.binding_id || '';
@@ -36,8 +36,7 @@
     if(message.kind==='stop') {
       stop('controller_stopped');
       reply({ok:true});
-      return;
-    }
+      return;    }
     const canReturn=!closed && returner && returnApi.sameScope(message.scope,returnScope);
     if(message.kind==='return_tick' && (!canReturn || !seeded)){
       console.debug('Bridge return document','return_tick',closed?'observer_closed':
@@ -75,16 +74,21 @@
     }
     clearTimeout(doubt); doubt=null;
     if(!seeded) {
-      try { tracker.seed(shot); seeded=true; }
+      try {
+        tracker.seed(shot,Array.isArray(witness)?witness:[],Date.now());
+        seeded=true;
+      }
       catch(error) {
         const reason=/^[a-z0-9_]+$/.test(error?.message||'')?error.message:'baseline_or_DOM_unproven';
         if(!globalThis.BridgeHandoff.snapshotRetryable(reason)) block(reason);
         else if(!doubt) doubt=setTimeout(()=>{ doubt=null; if(!closed) scan(); },1000);
         return;
       }
+      const recovered=[...tracker.witnessed.keys()];
       chrome.runtime.sendMessage({kind:'ready',chat_id:pin,binding_id:activeBinding(),
-        anchor_id:tracker.anchor}).catch(()=>{});
+        anchor_id:tracker.anchor,recovered_ids:recovered}).catch(()=>{});
       returner?.run({trigger:'document_ready',document_at_ms:Date.now()});
+      return;
     }
     const decisions=[];
     const events=tracker.update(shot,Date.now(),decisions);
@@ -94,7 +98,9 @@
       chrome.runtime.sendMessage({kind:'note',chat_id:pin,binding_id:activeBinding(),note:n}).catch(()=>{}); } }
     for(const event of events) {
       // No retries. Worker persists a dedupe tombstone BEFORE native delivery.
-      chrome.runtime.sendMessage({kind:'candidate',binding_id:activeBinding(),event}).catch(()=>stop());
+      chrome.runtime.sendMessage({kind:'candidate',binding_id:activeBinding(),
+        ...(returnScope?.binding_epoch!==undefined?{binding_epoch:returnScope.binding_epoch}:{}),event})
+        .catch(()=>stop());
     }
     // Trace supplementary decisions after the normal capture messages have been posted.
     void Promise.resolve().then(async()=>{
@@ -118,6 +124,10 @@
       const hello=await chrome.runtime.sendMessage({kind:'hello',chat_id:pin,...info});
       if(closed) return;
       if(!hello?.ok) throw Error(hello?.error || 'not_selected');
+      // The worker returns only ids it observed streaming under this exact
+      // tab/document/chat/binding/epoch, each with its own original time.
+      witness=Array.isArray(hello.witness)?hello.witness.filter(item=>
+        item && typeof item.id==='string' && Number.isFinite(item.at)):[];
       if(hello.scope?.pin===pin && hello.scope.binding_id && hello.scope.document_id && returnApi){
         returnScope=hello.scope;
         returner=returnApi.create(returnScope,{

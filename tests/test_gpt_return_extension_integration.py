@@ -17,7 +17,7 @@ from cli_dispatcher.gpt_return import GptReturnQueue
 from cli_dispatcher.transfer_window import TransferWindowHost
 from experiments.chrome_handoff import native_host, return_wire
 
-PIN = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
+PIN = '0000c001-0000-4000-8000-00000000c001'
 ORIGIN = 'chrome-extension://' + 'a' * 32 + '/'
 SESSION = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
@@ -134,6 +134,31 @@ def test_manual_cli_history_has_no_gpt_receipt(rig, monkeypatch):
     assert row['gpt_return_status'] == 'local'
     assert row['gpt_return_detail'] == 'manual_task_no_gpt_origin'
     assert service._gpt_return().queue.snapshot()['items'] == []
+
+
+def test_sandbox_never_runs_legacy_pending_task_on_restart(rig, monkeypatch):
+    from cli_dispatcher.auto_transfer import parse_addressed_command
+    from cli_dispatcher.multi_agent import MultiAgentHub
+    from experiments.chrome_handoff.native_store import NativeStore
+
+    svc = rig.start()
+    original = MultiAgentHub(svc.data_dir / 'multi_agent')
+    original.register(alias='Codex', repo=str(rig.tmp), executor='codex')
+    parsed = parse_addressed_command('<<<CURSOR_TASK>>>\ntarget: Codex\nLegacy task\n<<<END_CURSOR_TASK>>>')
+    accepted = original.route(parsed, source_id='legacy', gpt_binding='original')
+    task_id = accepted['task_id']
+    store = NativeStore(rig.tmp / 'inbox.sqlite3', PIN)
+    meta = json.dumps(dict(route_task_id=task_id, target='Codex', owner_pid=15))
+    with store.connect() as db:
+        db.execute("INSERT INTO events VALUES(469,?,'legacy','digest','{}','pending',?)", (PIN, meta))
+
+    monkeypatch.setattr(svc, '_deliver_codex_task', lambda _: pytest.fail('Legacy task replayed'))
+    hub = svc._multi_agent()
+    assert hub.process_ready()[0]['reason'] == 'inbox_owner_unverified'
+    assert hub.quarantined()[0]['task_id'] == task_id
+    assert hub.route(parsed, source_id='legacy', gpt_binding='original')['result'] == 'duplicate'
+    with store.connect() as db:
+        assert tuple(db.execute('SELECT state,result FROM events WHERE id=469').fetchone()) == ('pending', meta)
 
 
 @pytest.mark.parametrize('alias', ['CursorCLI', 'Codex'])

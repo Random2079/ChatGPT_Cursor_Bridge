@@ -18,7 +18,7 @@ from experiments.chrome_handoff.bridge_gate import dispatch_once
 from experiments.chrome_handoff.prepare_install import prepare
 from cli_dispatcher.automatic_send_auth import arm_once, reset_process_state, status, stop
 
-PIN='6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+PIN='0000c003-0000-4000-8000-00000000c003'
 EXTENSION='a'*32
 ROOT=Path(__file__).resolve().parents[1]
 EXT=ROOT/'experiments/chrome_handoff/extension'

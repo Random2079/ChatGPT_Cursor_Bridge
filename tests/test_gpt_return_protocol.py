@@ -89,6 +89,44 @@ def test_second_owner_cannot_take_over_missing_discovery(rig):
     assert not discovery.exists()
 
 
+def test_stale_descriptor_is_replaced_when_dead_pid_looks_alive(tmp_path, monkeypatch):
+    """After reboot Windows may report ACCESS_DENIED for a PID that no longer exists."""
+    import os
+    import socket
+
+    config = tmp_path / 'config.json'
+    discovery = config.with_name('return-endpoint.json')
+    protocol = GptReturnProtocol(GptReturnQueue(tmp_path / 'return'), config)
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        dead_port = probe.getsockname()[1]
+    stale_pid = 1168
+    discovery.write_text(json.dumps(dict(port=dead_port, key='a' * 64, pid=stale_pid)))
+    monkeypatch.setattr('bridge.send_journal.store._pid_alive', lambda pid: True)
+    monkeypatch.setattr('cli_dispatcher.gpt_return_protocol._pid_listed', lambda pid: False)
+    with extension_return_endpoint(protocol):
+        published = json.loads(discovery.read_text())
+        assert published['pid'] == os.getpid()
+        assert published['key'] != 'a' * 64
+
+
+def test_live_listed_owner_is_not_replaced(tmp_path, monkeypatch):
+    import os
+
+    config = tmp_path / 'config.json'
+    discovery = config.with_name('return-endpoint.json')
+    protocol = GptReturnProtocol(GptReturnQueue(tmp_path / 'return'), config)
+    published = json.dumps(dict(port=1, key='a' * 64, pid=os.getpid()))
+    discovery.write_text(published)
+    monkeypatch.setattr('cli_dispatcher.gpt_return_protocol._pid_listed', lambda pid: True)
+    monkeypatch.setattr('bridge.send_journal.store._pid_alive', lambda pid: True)
+    monkeypatch.setattr('cli_dispatcher.gpt_return_protocol._port_listening', lambda port: True)
+    with pytest.raises(OSError, match='owner_conflict'):
+        with extension_return_endpoint(protocol):
+            pytest.fail('A listed live owner must keep its descriptor')
+    assert discovery.read_text() == published
+
+
 def test_active_legacy_owner_is_not_replaced(tmp_path):
     import socket
 
@@ -424,6 +462,33 @@ def test_expired_receipt_never_requeues_and_pre_click_decline_is_terminal(rig):
     assert state(rig)['status'] == 'not_attempted'
     assert state(rig)['detail'] == 'send_permit_expired'
     assert poll(rig)['offer'] is None
+
+
+def test_commit_trace_localizes_slow_durable_write_without_extending_permit(rig, monkeypatch):
+    gpt_return_auth.arm_on()
+    commit = commit_request(rig, poll(rig)['offer'])
+    assert prepare(rig, commit)['prepared']
+    begin = rig.queue.begin_extension_attempt
+
+    def delayed_write(*args, **kwargs):
+        stored = begin(*args, **kwargs)
+        rig.clock.now += 3.397
+        return stored
+
+    monkeypatch.setattr(rig.queue, 'begin_extension_attempt', delayed_write)
+    reply = native(rig.config, dict(commit, diagnostics={'events': {'permit_request': {'at_ms': 100000}}}))
+    assert reply['committed'] and reply['send_before_ms'] == 102000
+    trace = reply['commit_trace_ms']
+    assert trace['commit_durable'] == trace['commit_http_ready'] == pytest.approx(103397, abs=1)
+    assert trace['native_frame_ready'] >= trace['native_http_received']
+    diagnostics = {'events': {key: {'at_ms': at} for key, at in trace.items()}}
+    ack = dict(commit, kind='return_ack', outcome='not_attempted', turn_id='',
+               reason='send_permit_expired', diagnostics=diagnostics)
+    assert native(rig.config, ack)['recorded']
+    assert state(rig)['status'] == 'not_attempted'
+    assert state(rig)['extension_diagnostics']['events']['commit_durable']['at_ms'] == trace['commit_durable']
+    assert poll(rig)['offer'] is None
+    assert not native(rig.config, commit)['ok']
 
 
 def test_expired_offer_can_be_replaced_before_any_attempt(rig):

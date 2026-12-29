@@ -13,6 +13,67 @@ const nativeFailures={
   inbox_unavailable:'Входящая очередь Bridge недоступна.',
 };
 const check=signal=>{if(signal.aborted) throw Error('observation_stopped');};
+// Streaming witness: response ids this observer actually saw in_progress, before the
+// content script was re-injected. Scoped to tab+document+chat+binding+epoch and time
+// bounded. Only ids are kept, never message text.
+const WITNESS_TTL_MS=10*60*1000;
+const WITNESS_MAX=32;
+const witnessScope=session=>session && session.bindingId && session.documentId &&
+  session.pin && Number.isSafeInteger(session.tabId)
+  ? [session.tabId,session.documentId,session.pin,session.bindingId,
+     Number.isSafeInteger(session.bindingEpoch)?session.bindingEpoch:'-'].join('|') : '';
+const witnessKey='streamWitness';
+function liveWitness(record,scope,now=Date.now()){
+  if(!record || record.scope!==scope || !Array.isArray(record.ids)) return [];
+  const fresh=record.ids.filter(item=>item && typeof item.id==='string' &&
+    Number.isSafeInteger(item.at) && now-item.at<=WITNESS_TTL_MS);
+  return fresh.slice(-WITNESS_MAX).map(item=>({id:item.id,at:item.at}));
+}
+async function readWitness(session){
+  const scope=witnessScope(session);
+  if(!scope) return [];
+  const stored=await chrome.storage.session.get(witnessKey);
+  return liveWitness(stored?.[witnessKey],scope);
+}
+const verifiedKey='verifiedSource';
+async function saveVerifiedSource(session){
+  const scope=witnessScope(session);
+  if(!scope) return;
+  await chrome.storage.session.set({[verifiedKey]:{scope,tabId:session.tabId,
+    documentId:session.documentId,pin:session.pin,bindingId:session.bindingId,
+    bindingEpoch:Number.isSafeInteger(session.bindingEpoch)?session.bindingEpoch:null,at:Date.now()}});
+}
+async function readVerifiedSource(tabId,documentId,pin){
+  const stored=await chrome.storage.session.get(verifiedKey);
+  const record=stored?.[verifiedKey];
+  if(!record || record.tabId!==tabId || record.documentId!==documentId || record.pin!==pin) return null;
+  if(!Number.isSafeInteger(record.at) || Date.now()-record.at>WITNESS_TTL_MS) return null;
+  return {tabId:record.tabId,documentId:record.documentId,pin:record.pin,
+    bindingId:record.bindingId,bindingEpoch:record.bindingEpoch};
+}
+async function rememberWitness(session,responseId,now=Date.now()){
+  const scope=witnessScope(session);
+  if(!scope || typeof responseId!=='string' || !responseId) return [];
+  const stored=await chrome.storage.session.get(witnessKey);
+  // Keep the original observation time of every id that is still alive. Only a new
+  // streaming observation of this id may move its timestamp forward.
+  const kept=liveWitness(stored?.[witnessKey],scope,now)
+    .filter(item=>item.id!==responseId);
+  const next=[...kept,{id:responseId,at:now}].slice(-WITNESS_MAX);
+  await chrome.storage.session.set({[witnessKey]:{scope,ids:next}});
+  return next.map(item=>item.id);
+}
+async function forgetWitness(responseId){
+  const stored=await chrome.storage.session.get(witnessKey);
+  const record=stored?.[witnessKey];
+  if(!record || !Array.isArray(record.ids)) return;
+  const ids=record.ids.filter(item=>item && item.id!==responseId);
+  if(ids.length===record.ids.length) return;
+  await chrome.storage.session.set({[witnessKey]:{scope:record.scope,ids}});
+}
+async function clearWitness(){
+  try { await chrome.storage.session.set({[witnessKey]:null}); } catch (_) { /* diagnostics only */ }
+}
 const enqueue=work=>{
   const {signal}=observation;
   const run=serial.then(async()=>{
@@ -112,8 +173,12 @@ const returnKinds=new Set(['return_poll','return_prepare','return_fail','return_
 let returnRevision=0,returnPaused=0;
 const pendingReturns=new Set();
 const validReturn=pending=>!observationStopped && !returnPaused && !pending.invalid && pending.revision===returnRevision;
-const returnScope=session=>({pin:session.pin,binding_id:session.bindingId,document_id:session.documentId});
-const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id && a.document_id===b.document_id;
+const bindingStamp=session=>Number.isSafeInteger(session.bindingEpoch)
+  ? {binding_id:session.bindingId,binding_epoch:session.bindingEpoch} : {};
+const returnScope=session=>({pin:session.pin,binding_id:session.bindingId,
+  document_id:session.documentId,...bindingStamp(session)});
+const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id &&
+  a.document_id===b.document_id && a.binding_epoch===b.binding_epoch;
 async function sendToReturnDocument(kind, hint, expected){
   const {session}=await chrome.storage.session.get('session');
   if(kind==='return_tick' && (observationStopped || returnPaused ||
@@ -176,7 +241,7 @@ async function syncReturnWatch(replay=false){
         reconnectReturnWatch();
         return;
       }
-      if(message.binding_id!==session.bindingId) return;
+      if(message.binding_id!==session.bindingId || message.binding_epoch!==session.bindingEpoch) return;
       if(message.kind==='return_watch_open') watchDelay=500;
       if(message.kind!=='return_ready' || !/^[a-zA-Z0-9_-]{1,80}$/.test(message.item_id) ||
          !Number.isSafeInteger(message.queued_at_ms) || !Number.isSafeInteger(message.notification_at_ms) ||
@@ -186,7 +251,8 @@ async function syncReturnWatch(replay=false){
       watch.accepted=false;
       void forwardReturnHint(watch);
     });
-    port.postMessage({kind:'return_subscribe',chat_id:session.pin,document_id:session.documentId,lease:session.lease});
+    port.postMessage({kind:'return_subscribe',chat_id:session.pin,document_id:session.documentId,lease:session.lease,
+      ...bindingStamp(session)});
   } catch(error) {
     closeReturnWatch();
     console.debug('Bridge return subscription','connect_failed',error?.message);
@@ -221,7 +287,8 @@ async function relayReturn(message,sender){
       console.debug('Bridge return worker',message.kind,'return_source_changed');
       return {ok:false,error:'return_source_changed'};
     }
-    const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease};
+    const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease,
+      ...bindingStamp(source)};
     if(message.kind==='return_poll') request.insert_guard=message.insert_guard;
     else if(message.kind==='return_probe') request.probe=message.probe;
     else {
@@ -235,12 +302,18 @@ async function relayReturn(message,sender){
     if(message.reason!==undefined && ['return_fail','return_ack'].includes(message.kind)) request.reason=message.reason;
     if(message.diagnostics) request.diagnostics=message.diagnostics;
     const result=await native(request);
+    const commitTrace=message.kind==='return_commit' && result?.committed &&
+      result.commit_trace_ms && typeof result.commit_trace_ms==='object' && !Array.isArray(result.commit_trace_ms)
+      ?result.commit_trace_ms:null;
+    if(commitTrace) commitTrace.worker_native_received=Date.now();
     console.debug('Bridge return native',message.kind,result?.ok?'ok':result?.error||'reply_missing');
     if(!result?.ok || ['return_fail','return_ack','return_trace','return_probe'].includes(message.kind)) return result;
     const current=await returnSource(sender,message.scope,pending);
     if(!current || !validReturn(pending) || current.lease!==source.lease ||
-       (result.offer && result.offer.binding_id!==source.bindingId))
+       (result.offer && (result.offer.binding_id!==source.bindingId ||
+         result.offer.binding_epoch!==source.bindingEpoch)))
       return {ok:false,error:'return_source_changed'};
+    if(commitTrace) commitTrace.worker_reply_ready=Date.now();
     return {...result,scope:returnScope(source)};
   } finally {
     pendingReturns.delete(pending);
@@ -268,7 +341,7 @@ async function prepareReturnAttachment(message,sender){
       // and again before handing the input to the content script. No file paths cross the relay.
       const reply=await native({kind:'return_chunk',chat_id:source.pin,document_id:source.documentId,
         lease:source.lease,binding_id:source.bindingId,grant:message.grant,item_id:message.item_id,
-        payload_sha256:message.payload_sha256,attachment:0,index:0});
+        payload_sha256:message.payload_sha256,attachment:0,index:0,...bindingStamp(source)});
       if(!reply.ok) throw Error(reply.error);
       await guard();
     };
@@ -301,6 +374,7 @@ async function stopObservation(){
     const {selected,session}=await chrome.storage.session.get(['selected','session']);
     if(selected?.tabId) tabMessage(selected.tabId,{kind:'stop'},
       session?.documentId?{documentId:session.documentId,frameId:0}:undefined).catch(()=>{});
+    await clearWitness();
     await chrome.storage.local.set({watch:{pin:null,enabled:false}});
     await chrome.storage.session.clear();
     await setStatus('Наблюдение выключено · проверяю отзыв связи');
@@ -323,6 +397,7 @@ async function attach(tabId,pin,signal,documentId){
     tabMessage(selected.tabId,{kind:'stop'}).catch(()=>{});
   if(session && (session.pin!==pin || selected?.tabId!==tabId)){
     await chrome.storage.session.set({session:null});
+    await clearWitness();
     revoke(session);
   }
   check(signal);
@@ -488,7 +563,11 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         if(!result.ok) throw Error(result.error||'native_refused');
         if(typeof result.lease!=='string' || !result.lease) throw Error('native_reply_invalid');
         const bindingId=typeof result.binding_id==='string'?result.binding_id:'';
-        next={...selected,documentId,lease:result.lease,bindingId};
+        const bindingEpoch=result.binding_epoch;
+        if(bindingEpoch!==undefined && (!Number.isSafeInteger(bindingEpoch) || bindingEpoch<1 || !bindingId))
+          throw Error('native_reply_invalid');
+        next={...selected,documentId,lease:result.lease,bindingId,
+          ...(bindingEpoch!==undefined?{bindingEpoch}:{})};
         const current=await activeDocument(selected.tabId,documentId);
         if(BridgeHandoff.pinOf(current?.url)!==selected.pin) throw Error('source_mismatch:url_pin');
         check(signal);
@@ -505,8 +584,22 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       console.debug('Bridge hello native', {nativeMs:Math.round(Date.now()-nativeStarted)});
       pending?.resolve({ok:true});
       verifiedBinding=next.bindingId;
+      await saveVerifiedSource(next);
       audit('source','source_verified');
-      return {ok:true,scope:returnScope(next)};
+      return {ok:true,scope:returnScope(next),witness:await readWitness(next)};
+    }
+    if(message.kind==='note' && message.note?.reason==='streaming' &&
+       typeof message.note?.id==='string' && message.note.id){
+      // Persist the witness before any session check. M9.13.3 lost this proof exactly
+      // because the note arrived after the worker dropped the session (session_missing).
+      // Only the last verified source for this same document is trusted, and the sender
+      // must still carry that binding: a stale content script after a real rebind must
+      // not witness for the new binding.
+      const verified=await readVerifiedSource(sender.tab.id,documentId,selected.pin);
+      const sameBinding=verified && typeof message.binding_id==='string' &&
+        message.binding_id===verified.bindingId &&
+        (message.binding_epoch===undefined || message.binding_epoch===verified.bindingEpoch);
+      if(sameBinding) await rememberWitness(verified,message.note.id);
     }
     if(!session || session.pin!==selected.pin || session.documentId!==documentId ||
        (session.bindingId && message.binding_id!==session.bindingId)) throw Error('session_missing');
@@ -575,6 +668,8 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     }
     if(message.kind==='ready') {
       audit('source','baseline_seeded',{response_id:message.anchor_id});
+      if(Array.isArray(message.recovered_ids) && message.recovered_ids.length)
+        audit('source','witness_recovered',{response_id:String(message.recovered_ids.length)});
       void syncReturnWatch(true);
       const granted=await hostGranted();
       check(signal);
@@ -585,6 +680,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       return {ok:true};
     }
     if(message.kind!=='candidate') throw Error('unknown_action');
+    if(message.binding_epoch!==session.bindingEpoch) throw Error('session_missing');
     const event=message.event;
     if(event.chat_id!==selected.pin || event.complete!==true || typeof event.text!=='string' ||
         new TextEncoder().encode(event.text).length>20000) throw Error('invalid_event');
@@ -594,9 +690,10 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     const prior=await chrome.storage.session.get(key); if(prior[key]) throw Error('duplicate');
     check(signal);
     await chrome.storage.session.set({[key]:sha});
+    await forgetWitness(event.response_id);
     candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
-      ...event,sha256:sha,detected_at_ms:Date.now()},signal);
+      ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session)},signal);
     audit(result.ok?'inbox':'native',result.ok?'capture_inbox_written':'capture_native_rejected',
       {response_id:event.response_id,cause:result.error,inbox_id:result.event_id});
     const reasons={
@@ -604,9 +701,16 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       pending_or_uncertain:'предыдущая команда ещё выполняется или требует проверки',
       duplicate_response_id:'эта команда уже записана'
     };
+    const blocked=Array.isArray(result.blockers)?result.blockers:[];
+    const first=blocked[0];
+    const blockedNote=first
+      ?' №'+first.id+(first.target?' для '+first.target:'')+
+        ' — неподтверждённый результат выполнения. Откройте историю и проверьте запись. Автоматический повтор не выполняется.'+
+        (blocked.length>1?' Блокируют записей: '+blocked.length+'.':'')
+      :'';
     check(signal);
     await setStatus(result.ok?'Команда записана · статус отправки в пульте Bridge':
-      'Отказ · '+(reasons[result.error]||nativeFailures[result.error]||result.error));
+      'Отказ · '+(reasons[result.error]||nativeFailures[result.error]||result.error)+blockedNote);
     return result;
   };
   const {signal}=observation;
@@ -656,12 +760,14 @@ chrome.tabs.onUpdated.addListener((tabId,change)=>{
   if(change.status==='loading') {
     if(selected?.tabId!==tabId) return;
     await chrome.storage.session.set({session:null});
+    await clearWitness();
     traceDocumentChange(session);
     revoke(session);
     return;
   }
   if(change.url && selected?.tabId===tabId && BridgeHandoff.pinOf(change.url)!==pin) {
     await chrome.storage.session.set({selected:null,session:null});
+    await clearWitness();
     traceDocumentChange(session);
     revoke(session);
     return;
@@ -690,6 +796,7 @@ chrome.tabs.onRemoved.addListener(tabId=>{
   if(selected?.tabId!==tabId) return;
   check(signal);
   await chrome.storage.session.set({selected:null,session:null});
+  await clearWitness();
   traceDocumentChange(session);
   revoke(session);
  }).catch(backgroundError);

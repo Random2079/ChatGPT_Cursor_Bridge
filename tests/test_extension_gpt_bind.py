@@ -23,15 +23,15 @@ from experiments.chrome_handoff.native_store import NativeStore
     ('https://chatgpt.com/?next=/g/g-p-project_42/c/', False),
 ])
 def test_chat_url_accepts_only_conversation_routes(stem, valid):
-    pin = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+    pin = '0000c003-0000-4000-8000-00000000c003'
     assert conversation_id(stem + pin.upper() + '?from=sidebar#turn') == (pin if valid else '')
     assert conversation_id(stem + pin + '/extra') == ''
     assert conversation_id(stem + '-' * 36) == ''
 
 
 def test_native_rebind_invalidates_lease_and_preserves_inbox(tmp_path):
-    old = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
-    new = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
+    old = '0000c003-0000-4000-8000-00000000c003'
+    new = '0000c001-0000-4000-8000-00000000c001'
     config = dict(pin=old, extension_id='a'*32, inbox=str(tmp_path/'inbox.sqlite3'))
     path = tmp_path/'config.json'
     path.write_text(json.dumps(config), encoding='utf-8')
@@ -74,8 +74,8 @@ def _chat(pin, title='Chat', target='T1'):
 
 
 def test_list_and_propose_skip_non_conversation(tmp_path):
-    pin = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
-    old = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+    pin = '0000c001-0000-4000-8000-00000000c001'
+    old = '0000c003-0000-4000-8000-00000000c003'
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(dict(
         extension_id='onmcilbboaceckohhpdkmhjlhndcdjea', pin=old, inbox=str(tmp_path / 'x.sqlite3'))), encoding='utf-8')
@@ -98,8 +98,8 @@ def test_list_and_propose_skip_non_conversation(tmp_path):
 
 
 def test_confirm_writes_pin_and_refuses_missing(tmp_path):
-    pin = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
-    old = '6afdc505-8cb4-83eb-9181-3e14a23f63c8'
+    pin = '0000c001-0000-4000-8000-00000000c001'
+    old = '0000c003-0000-4000-8000-00000000c003'
     config = tmp_path / 'config.json'
     config.write_text(json.dumps(dict(
         extension_id='onmcilbboaceckohhpdkmhjlhndcdjea', pin=old, inbox=str(tmp_path / 'x.sqlite3'))), encoding='utf-8')
@@ -122,8 +122,8 @@ def test_confirm_writes_pin_and_refuses_missing(tmp_path):
 def test_write_pin_keeps_inbox_and_extension_id(tmp_path):
     config = tmp_path / 'config.json'
     inbox = str(tmp_path / 'inbox.sqlite3')
-    config.write_text(json.dumps(dict(extension_id='abc', pin='6afdc505-8cb4-83eb-9181-3e14a23f63c8', inbox=inbox)), encoding='utf-8')
-    pin = '6ad9065a-8d94-83ed-82dd-f713b472d8df'
+    config.write_text(json.dumps(dict(extension_id='abc', pin='0000c003-0000-4000-8000-00000000c003', inbox=inbox)), encoding='utf-8')
+    pin = '0000c001-0000-4000-8000-00000000c001'
     write_pin(config, pin)
     data = json.loads(config.read_text(encoding='utf-8'))
     assert data.pop('binding_id')

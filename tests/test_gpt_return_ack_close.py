@@ -13,7 +13,7 @@ from cli_dispatcher.desktop_service import DesktopService, DesktopApi
 
 RETURN_TEXT = 'BRIDGE_OK c47e29b801f64aa5b3d09c728ef1456a'
 COMMAND = 'Ответь ровно одной строкой:\n\n' + RETURN_TEXT
-PIN = '6af2fef3-3c7c-83ed-80c8-b1e374a3d37f'
+PIN = '0000c002-0000-4000-8000-00000000c002'
 ACK = 'ChatGPT phase=ack: CDP result lost (budget=2.00s); refuse retry (Uncaught)'
 
 
