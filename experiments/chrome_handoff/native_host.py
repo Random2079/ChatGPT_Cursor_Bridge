@@ -178,6 +178,35 @@ def isolated_registry_mode(config) -> dict:
     return dict(ok=True, mode='isolated' if isolated_registry_enabled(config) else 'single')
 
 
+def isolated_connect(config_path, message, *, deadline_ms=None):
+    """Register one pin after the extension confirmed conversation identity.
+
+    Arbitrary hello still cannot create a binding. This call does not grant a lease.
+    """
+    check_deadline(deadline_ms)
+    if config_path is None:
+        raise ValueError('channel_registry_unavailable')
+    pin = message.get('chat_id')
+    if not isinstance(pin, str) or not pin:
+        raise ValueError('pin_mismatch')
+    root = Path(config_path).resolve().parent
+    try:
+        if not read_live_bridge_generation(root):
+            raise ChannelRegistryError('generation_missing')
+        registry = GptChannelRegistry(root / 'gpt-channels.json', generation_root=root)
+        channel = registry.register(pin)
+        return dict(
+            ok=True,
+            pin=channel['pin'],
+            binding_id=channel['binding_id'],
+            binding_epoch=channel['binding_epoch'],
+            state=channel['state'],
+        )
+    except (ChannelError, ChannelRegistryError) as exc:
+        reason = str(exc)
+        raise ValueError(reason if reason.isidentifier() else 'generation_unavailable') from exc
+
+
 def _isolated_registry(config_path):
     if config_path is None:
         raise ValueError('channel_registry_unavailable')
@@ -307,7 +336,11 @@ def serve(config,origin,source,target,config_path=None):
             else:
                 deadline_ms=message.pop('deadline_ms',None) if kind in ('hello','rebind') else None
                 check_deadline(deadline_ms)
-                if kind == 'hello' and isolated_registry_enabled(config):
+                if kind == 'connect_channel':
+                    if not isolated_registry_enabled(config):
+                        raise ValueError('isolated_only')
+                    result = isolated_connect(config_path, message, deadline_ms=deadline_ms)
+                elif kind == 'hello' and isolated_registry_enabled(config):
                     # Isolated ownership lives in the channel registry, not SQLite source.
                     result = isolated_hello(config_path, message, deadline_ms=deadline_ms)
                 elif kind == 'stop' and isolated_registry_enabled(config):

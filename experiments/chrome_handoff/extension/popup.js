@@ -12,8 +12,15 @@ const failures={
   inbox_unavailable:'Входящая очередь Bridge недоступна.',
   observation_stopped:'Подключение отменено остановкой.',
   not_GPT_conversation:'Откройте нужный чат ChatGPT и повторите подключение.',
+  source_mismatch_url_pin:'Откройте нужный чат ChatGPT и повторите подключение.',
   binding_changed:'Привязка изменилась. Проверьте выбранный чат и подключите его снова.',
   hello_unconfirmed:'Активный документ не подтвердил подключение.',
+  document_owner_busy:'Идентичность беседы не подтверждена: две вкладки одного чата.',
+  pin_mismatch:'Идентичность беседы не подтверждена.',
+  pin_invalid:'Идентичность беседы не подтверждена.',
+  channel_missing:'Беседа не подтверждена реестром каналов.',
+  generation_missing:'Поколение Bridge не подтверждено. Подключение отклонено.',
+  isolated_only:'Изолированное подключение недоступно в одноканальном режиме.',
 };
 
 async function request(kind){
@@ -28,10 +35,16 @@ async function request(kind){
     return {ok:false,error:'popup_channel_closed'};
   } finally {clearTimeout(timer);}
 }
+async function showCurrentStatus(){
+  const result=await request('popup_status');
+  if(actionPending) return;
+  if(result?.ok) statusLine.textContent=result.status||(result.connected?'Этот чат подключён':'Этот чат не подключён');
+  else statusLine.textContent=failures[result?.error]||'Не удалось прочитать состояние расширения.';
+}
 async function run(kind){
   const id=++actionId;
   actionPending=true;
-  statusLine.textContent=kind==='stop'?'Останавливаю наблюдение…':'Подключаю чат…';
+  statusLine.textContent=kind==='stop'?'Отключаю этот чат…':'Подключаю чат…';
   if(kind==='rebind'){
     try {await chrome.permissions.request({origins:['https://chatgpt.com/*']});} catch (_) {}
     if(id!==actionId) return;
@@ -39,9 +52,13 @@ async function run(kind){
   const result=await request(kind);
   if(id!==actionId) return;
   actionPending=false;
-  statusLine.textContent=result?.ok
-    ? (kind==='stop'?'Наблюдение выключено':'Чат подтверждён · проверяю наблюдение')
-    : result?.stopped?'Наблюдение выключено. Отзыв связи с Bridge не подтверждён.'
+  if(result?.ok){
+    await showCurrentStatus();
+    return;
+  }
+  statusLine.textContent=result?.stopped
+    ? (result.disconnected?'Этот чат отключён. Отзыв связи с Bridge не подтверждён.'
+      :'Наблюдение выключено. Отзыв связи с Bridge не подтверждён.')
     : failures[result?.error]||'Не удалось подтвердить действие'+(result?.error?' · '+result.error:'');
 }
 document.getElementById('select').onclick=()=>run('rebind');
@@ -68,12 +85,17 @@ function renderDiag(diag){
   }
 }
 chrome.storage.onChanged.addListener((changes,area)=>{
-  if(!actionPending && area==='session' && Object.prototype.hasOwnProperty.call(changes,'status'))
-    statusLine.textContent=changes.status.newValue||'Не подключено';
+  if(!actionPending && area==='session' && (Object.prototype.hasOwnProperty.call(changes,'status')
+      || Object.prototype.hasOwnProperty.call(changes,'channels')
+      || Object.prototype.hasOwnProperty.call(changes,'session')
+      || Object.prototype.hasOwnProperty.call(changes,'selected')))
+    showCurrentStatus();
   if(area==='session' && Object.prototype.hasOwnProperty.call(changes,'diag'))
     renderDiag(changes.diag.newValue);
+  if(!actionPending && area==='local' && Object.prototype.hasOwnProperty.call(changes,'watchPins'))
+    showCurrentStatus();
 });
-chrome.storage.session.get(['status','diag']).then(({status,diag})=>{
-  if(!actionId) statusLine.textContent=status||'Не подключено';
+chrome.storage.session.get(['diag']).then(({diag})=>{
   renderDiag(diag);
+  if(!actionId) showCurrentStatus();
 }).catch(()=>{if(!actionId) statusLine.textContent='Не удалось прочитать состояние расширения.';});

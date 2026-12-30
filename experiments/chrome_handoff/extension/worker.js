@@ -233,6 +233,10 @@ async function rememberWatchPin(pin){
   if(!pins.includes(pin)) pins.push(pin);
   await chrome.storage.local.set({watchPins:pins});
 }
+async function forgetWatchPin(pin){
+  const pins=(await watchPins()).filter(item=>item!==pin);
+  await chrome.storage.local.set({watchPins:pins});
+}
 async function uniqueTabForPin(pin){
   const tabs=await chrome.tabs.query({url:[ORIGIN]});
   const matches=tabs.filter(tab=>tab.status==='complete' && BridgeHandoff.pinOf(tab.url)===pin);
@@ -563,6 +567,54 @@ async function stopIsolatedChannel(pin){
   }
   return {ok:true};
 }
+async function popupStatus(){
+  const isolated=await isIsolated();
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!tab) return {ok:true,isolated,connected:false,reason:'not_GPT_conversation',
+    status:'Откройте нужный чат ChatGPT и повторите подключение.'};
+  const frame=await activeDocument(tab.id);
+  const pin=BridgeHandoff.pinOf(frame?.url);
+  if(!pin) return {ok:true,isolated,connected:false,
+    reason:frame?'not_GPT_conversation':'source_mismatch_url_pin',
+    status:'Откройте нужный чат ChatGPT и повторите подключение.'};
+  if(isolated){
+    const tabs=await chrome.tabs.query({url:[ORIGIN]});
+    const samePin=tabs.filter(item=>item.status==='complete' && BridgeHandoff.pinOf(item.url)===pin);
+    if(samePin.length!==1 || samePin[0].id!==tab.id)
+      return {ok:true,isolated:true,pin,connected:false,reason:'document_owner_busy',
+        status:'Идентичность беседы не подтверждена: две вкладки одного чата.'};
+    const channels=await readChannels();
+    const live=channelForPin(channels,pin);
+    const watching=(await watchPins()).includes(pin);
+    const connected=Boolean(watching && live?.lease && live.tabId===tab.id &&
+      live.documentId===frame.documentId);
+    return {ok:true,isolated:true,pin,connected,
+      status:connected?'Этот чат подключён':'Этот чат не подключён'};
+  }
+  const {selected,session}=await chrome.storage.session.get(['selected','session']);
+  const connected=Boolean(selected?.tabId===tab.id && session?.pin===pin && session?.lease);
+  return {ok:true,isolated:false,pin,connected,
+    status:connected?'Этот чат подключён':'Этот чат не подключён'};
+}
+async function disconnectCurrentConversation(signal){
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!tab) throw Error('not_GPT_conversation');
+  const frame=await activeDocument(tab.id);
+  const pin=BridgeHandoff.pinOf(frame?.url);
+  if(!pin) throw Error(frame?'not_GPT_conversation':'source_mismatch_url_pin');
+  const tabs=await chrome.tabs.query({url:[ORIGIN]});
+  const samePin=tabs.filter(item=>item.status==='complete' && BridgeHandoff.pinOf(item.url)===pin);
+  if(samePin.length!==1 || samePin[0].id!==tab.id) throw Error('document_owner_busy');
+  check(signal);
+  await forgetWatchPin(pin);
+  const result=await stopIsolatedChannel(pin);
+  if(!signal.aborted)
+    await setStatus(result?.ok?'Этот чат отключён':
+      'Этот чат отключён · отзыв связи не подтверждён');
+  return result?.ok===false
+    ? {ok:false,stopped:true,error:result.error||'native_refused'}
+    : {ok:true,disconnected:true};
+}
 async function stopObservation(){
   observationStopped=true;
   closeReturnWatch();
@@ -747,6 +799,11 @@ async function resumeSaved(signal){
   catch(_) {if(!signal.aborted) await setStatus('Сохранённый чат открыт, но наблюдение не внедрилось');}
 }
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+  if(sender.id===chrome.runtime.id && !sender.tab &&
+     sender.url===chrome.runtime.getURL('popup.html') && message?.kind==='popup_status'){
+    popupStatus().then(reply,error=>reply({ok:false,error:error.message}));
+    return true;
+  }
   if(sender.id===chrome.runtime.id && message?.kind==='capture_notes'){
     if(!captureTrace || !sender.tab || sender.frameId!==0 || !sender.documentId ||
       sender.documentLifecycle!=='active' || !Array.isArray(message.notes)) return;
@@ -817,6 +874,9 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         const tabs=await chrome.tabs.query({url:[ORIGIN]});
         const samePin=tabs.filter(item=>item.status==='complete' && BridgeHandoff.pinOf(item.url)===pin);
         if(samePin.length!==1 || samePin[0].id!==tab.id) throw Error('document_owner_busy');
+        const registered=await native({kind:'connect_channel',chat_id:pin},signal);
+        if(!registered?.ok || (registered.pin && registered.pin!==pin))
+          throw Error(registered?.error||'native_binding_unconfirmed');
         await rememberWatchPin(pin);
         const selection=await attach(tab.id,pin,signal,frame.documentId);
         return {confirmation:confirmHello(selection,signal)};
@@ -1032,7 +1092,12 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   };
   const {signal}=observation;
   const capture=sender.id===chrome.runtime.id && message.kind==='candidate';
-  const run=switching && message.kind==='stop'?stopObservation():enqueue(capture?async signal=>{
+  const run=switching && message.kind==='stop'
+    ? (async()=>{
+        if(await isIsolated()) return enqueue(disconnectCurrentConversation);
+        return stopObservation();
+      })()
+    : enqueue(capture?async signal=>{
     let result;
     audit('candidate','candidate_received',{response_id:message.event?.response_id});
     try {
