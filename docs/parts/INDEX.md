@@ -45,3 +45,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [34-multichat-06.1-b.md](34-multichat-06.1-b.md) — приём команд с независимых наблюдений worker.
 - [35-multichat-06.1-c.md](35-multichat-06.1-c.md) — автовозврат с независимых наблюдений расширения.
 - [36-multichat-06.2-a.md](36-multichat-06.2-a.md) — подключение беседы через popup расширения в изолированном режиме.
+- [37-multichat-06.2-b.md](37-multichat-06.2-b.md) — список подключённых чатов и переключатель мини-пульта в изолированном режиме.

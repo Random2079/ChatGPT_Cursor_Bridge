@@ -93,7 +93,24 @@ body{-webkit-font-smoothing:antialiased}
 .transfer-mini.mini-astra .mini-activity-bar{flex:1;max-width:42%;height:2px;border-radius:2px;background:color-mix(in srgb,currentColor 35%,transparent);position:relative;overflow:hidden}
 .transfer-mini.mini-astra .mini-activity-bar::after{content:"";position:absolute;inset:0 auto 0 0;width:40%;background:currentColor;animation:mini-bar 1.2s ease-in-out infinite}
 
+.transfer-mini.mini-astra .mini-chat-switch,.transfer-mini.mini-astra .mini-chat-row{
+ width:100%;display:flex;align-items:center;gap:8px;min-width:0;padding:7px 10px;
+ border:0;border-radius:var(--a-r-sm);background:var(--a-card);color:var(--a-ink);text-align:left}
+.transfer-mini.mini-astra .mini-chat-switch.is-selected,.transfer-mini.mini-astra .mini-chat-row.is-selected{
+ box-shadow:inset 0 0 0 1px var(--a-accent)}
+.transfer-mini.mini-astra .mini-chat-avatar{
+ display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:8px;
+ background:color-mix(in srgb,var(--a-accent) 18%,transparent);color:var(--a-accent);font-weight:700;font-size:12px}
+.transfer-mini.mini-astra .mini-chat-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.transfer-mini.mini-astra .mini-chat-copy b{font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.transfer-mini.mini-astra .mini-chat-copy small,.transfer-mini.mini-astra .mini-chat-flags small{
+ display:block;color:var(--a-muted);font-size:11.5px}
+.transfer-mini.mini-astra .mini-chat-flags{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.transfer-mini.mini-astra .mini-chat-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;min-width:0}
+.transfer-mini.mini-astra .mini-chats-page{gap:10px}
+.transfer-mini.mini-astra .mini-chat-note{font-size:12px}
 .transfer-mini.mini-astra .mini-page-home{gap:8px}
+.transfer-mini.mini-astra.is-isolated .mini-page-home{gap:6px}
 .transfer-mini.mini-astra .mini-page-home .mini-activity{padding:10px 12px}
 .transfer-mini.mini-astra .mini-page-home .mini-rate-limits{padding:4px 8px 6px}
 .transfer-mini.mini-astra .mini-home-nav.mini-nav{flex:none;margin-top:0}

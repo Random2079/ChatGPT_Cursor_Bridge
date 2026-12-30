@@ -351,7 +351,7 @@ class TransferWindowHost:
             return {}
         return {key: extra[key] for key in (
             'automatic_cursor', 'automatic_cursor_chats', 'automatic_send', 'answer_auto_copy',
-            'gpt_return', 'multi_agents')
+            'gpt_return', 'multi_agents', 'gpt_channels')
             if key in extra}
 
     def _publish_extension_mini(self, state, cursor):

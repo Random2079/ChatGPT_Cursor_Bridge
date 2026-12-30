@@ -11,7 +11,21 @@ import {
 import {TaskActivityTimeline} from './TaskActivityTimeline';
 import {ProjectContext} from './ProjectContext';
 
-type Page='home'|'tasks'|'history'|'agents'|'logs'|'context'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
+type Page='home'|'chats'|'tasks'|'history'|'agents'|'logs'|'context'|'settings'|'settings-connections'|'settings-automation'|'settings-appearance'|'settings-context'|'settings-diagnostics';
+
+function channelShortPin(channel:any){
+ return String(channel?.pin||'').replace(/-/g,'').slice(0,8)||'беседа';
+}
+function channelConnectLabel(channel:any){
+ if(channel?.state==='connected')return 'Подключён';
+ if(channel?.state==='waiting_document')return 'Ожидает документ';
+ return 'Отключён';
+}
+function channelExecLabel(channel:any){
+ if(channel?.channel_stopped||channel?.execution==='stopped')return 'Остановлен';
+ if(channel?.execution==='running')return 'Выполняется';
+ return 'Ожидает';
+}
 
 type CodexLimitWindow={
  period:'primary'|'secondary';
@@ -566,11 +580,14 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const defaultAgent=agents.find((a:any)=>a.alias===defaultAlias);
  const manualAgent=agents.find((a:any)=>a.alias===manualAlias);
  const hardError=error||pollError||(data?.mini_window_error&&!String(data.mini_window_error).includes('GetCursorPos')?data.mini_window_error:'')||data?.connection_error||'';
- const sendOn=data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once';
- const returnOn=!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
+ const isolatedChats=!!data?.gpt_channels?.isolated;
+ const gptChannels=Array.isArray(data?.gpt_channels?.channels)?data.gpt_channels.channels:[];
+ const selectedChannel=gptChannels.find((row:any)=>row.binding_id===data?.gpt_channels?.selected_binding_id)||gptChannels[0]||null;
+ const sendOn=isolatedChats?(selectedChannel?.auto_send==='on'):(data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once');
+ const returnOn=isolatedChats?(selectedChannel?.auto_return==='on'):!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
  const returnIssue=RETURN_SERVICE_ISSUE[data?.gpt_return?.relay_health];
  const copyOn=data?.answer_auto_copy?.enabled!==false;
- const gptOk=!!(data?.extension?.recording&&data?.extension?.pin_match);
+ const gptOk=isolatedChats?(selectedChannel?.state==='connected'):!!(data?.extension?.recording&&data?.extension?.pin_match);
  // Home chips: CursorCLI = selected CLI session readiness, not Desktop CDP (:9226).
  const cursorCliAgents=agents.filter((a:any)=>a.executor==='cursor_cli'||String(a.alias||'')==='CursorCLI');
  const cursorCliAgent=cursorCliAgents.find((a:any)=>a.availability==='available'||a.status==='available'||a.busy)
@@ -727,6 +744,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   :page==='history'?'История'
   :page==='agents'?'Агенты'
   :page==='logs'?'Логи'
+  :page==='chats'?'Чаты'
   :page==='context'?'Контекст'
   :page==='settings'?'Настройки'
   :page==='settings-connections'?'Подключения'
@@ -736,7 +754,7 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   :page==='settings-diagnostics'?'Диагностика'
   :'Bridge';
 
- return <main className={'transfer-mini mini-astra page-'+page+(active?' is-busy':'')+(hiddenDoc?' is-hidden':'')}
+ return <main className={'transfer-mini mini-astra page-'+page+(isolatedChats?' is-isolated':'')+(active?' is-busy':'')+(hiddenDoc?' is-hidden':'')}
   aria-label="Мини-окно автопередачи">
 
   <header className="mini-top" onPointerDown={e=>{
@@ -779,7 +797,43 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
   {page==='context'&&<div className="mini-page mini-context-page" onPointerDown={stopProp}>
    <ProjectContext compact call={call}/>
   </div>}
+  {page==='chats'&&isolatedChats&&<div className="mini-page mini-chats-page" onPointerDown={stopProp}>
+   {gptChannels.length===0
+    ?<p className="mini-empty">Подключённых бесед пока нет. Откройте чат в Chrome и нажмите «Подключить этот чат» в расширении.</p>
+    :<ul className="mini-chat-list" aria-label="Подключённые беседы">
+      {gptChannels.map((channel:any)=>{
+       const selected=channel.binding_id===selectedChannel?.binding_id;
+       const label=channelShortPin(channel);
+       return <li key={channel.binding_id}>
+        <button type="button" className={'mini-chat-row'+(selected?' is-selected':'')}
+         aria-pressed={selected} disabled={pending}
+         onClick={()=>void act('select_gpt_channel_view',channel.binding_id).then(ok=>{if(ok)goHome();})}>
+         <span className="mini-chat-avatar" aria-hidden>{label.slice(0,1).toUpperCase()}</span>
+         <span className="mini-chat-copy">
+          <b>{label}</b>
+          <small>{channelConnectLabel(channel)} · {channelExecLabel(channel)}</small>
+         </span>
+         <span className="mini-chat-flags">
+          <small>Автоотправка {channel.auto_send==='on'?'вкл':'выкл'}</small>
+          <small>Автовозврат {channel.auto_return==='on'?'вкл':'выкл'}</small>
+         </span>
+        </button>
+       </li>;
+      })}
+     </ul>}
+   <p className="muted mini-chat-note">Выбор меняет только отображение. Остальные беседы продолжают работать.</p>
+  </div>}
   {page==='home'&&<><div className="mini-page mini-page-home" onPointerDown={stopProp}>
+   {isolatedChats&&<button type="button" className={'mini-chat-switch'+(selectedChannel?' is-selected':'')}
+    aria-label={'Текущая беседа '+(selectedChannel?channelShortPin(selectedChannel):'нет')}
+    disabled={pending} onClick={()=>setPage('chats')}>
+    <span className="mini-chat-avatar" aria-hidden>{selectedChannel?channelShortPin(selectedChannel).slice(0,1).toUpperCase():'·'}</span>
+    <span className="mini-chat-copy">
+     <b>{selectedChannel?channelShortPin(selectedChannel):'Нет беседы'}</b>
+     <small>{selectedChannel?channelConnectLabel(selectedChannel)+' · '+channelExecLabel(selectedChannel):'Подключите чат в расширении'}</small>
+    </span>
+    <span className="mini-chevron" aria-hidden>▾</span>
+   </button>}
    <section className={'mini-activity'+(active?' is-run':'')} aria-label="Текущая работа">
     {homeLanes.length>0
      ?<>

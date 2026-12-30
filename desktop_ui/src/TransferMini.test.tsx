@@ -1192,3 +1192,57 @@ test('Tasks page lists busy agents first and collapses free ones',async()=>{
  expect(await screen.findByText('Команда')).toBeTruthy();
  expect(screen.getByText('ok').tagName).toBe('STRONG');
 });
+
+const isolatedChats=()=>({
+ isolated:true,
+ selected_binding_id:'bind-a',
+ channels:[
+  {binding_id:'bind-a',pin:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',state:'connected',
+   execution:'idle',auto_send:'on',auto_return:'disarmed',channel_stopped:false},
+  {binding_id:'bind-b',pin:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',state:'connected',
+   execution:'running',auto_send:'disarmed',auto_return:'on',channel_stopped:false},
+ ]
+});
+
+test('single-channel mini pult has no chat switcher or chats page',async()=>{
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?state():{items:[]});
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByText('Bridge')).toBeTruthy();
+ expect(screen.queryByRole('button',{name:/Текущая беседа/})).toBeNull();
+ expect(screen.queryByRole('button',{name:'Подключить чат'})).toBeNull();
+ expect(screen.queryByRole('heading',{name:'Чаты'})).toBeNull();
+});
+
+test('isolated mini pult lists real channels and switches the displayed conversation',async()=>{
+ let selected='bind-a';
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='select_gpt_channel_view'){
+   selected=String(args[0]||'');
+   return {...isolatedChats(),selected_binding_id:selected};
+  }
+  if(method==='get_transfer_window_state')return {...state(),gpt_channels:{...isolatedChats(),selected_binding_id:selected}};
+  return {items:[]};
+ });
+ render(<TransferMini call={call}/>);
+ const switcher=await screen.findByRole('button',{name:/Текущая беседа/});
+ expect(switcher.textContent).toMatch(/aaaaaaaa/);
+ expect(screen.queryByRole('button',{name:'Подключить чат'})).toBeNull();
+ fireEvent.click(switcher);
+ expect(await screen.findByText('Чаты',{selector:'.mini-page-heading'})).toBeTruthy();
+ expect(screen.queryByRole('button',{name:/Чаты ·/})).toBeNull();
+ expect(screen.queryByRole('button',{name:'Подключить чат'})).toBeNull();
+ const list=screen.getByRole('list',{name:'Подключённые беседы'});
+ expect(within(list).getByText(/aaaaaaaa/)).toBeTruthy();
+ expect(within(list).getByText(/bbbbbbbb/)).toBeTruthy();
+ expect(within(list).getAllByText(/Подключён/).length).toBeGreaterThan(0);
+ expect(within(list).getByText(/Выполняется/)).toBeTruthy();
+ expect(within(list).getByText(/Автоотправка вкл/)).toBeTruthy();
+ expect(within(list).getByText(/Автовозврат вкл/)).toBeTruthy();
+ expect(within(list).getByRole('button',{name:/aaaaaaaa/}).getAttribute('aria-pressed')).toBe('true');
+ expect(screen.queryByRole('button',{name:/Переименовать/})).toBeNull();
+ expect(screen.queryByRole('button',{name:/Отключить/})).toBeNull();
+ fireEvent.click(within(list).getByRole('button',{name:/bbbbbbbb/}));
+ expect(call).toHaveBeenCalledWith('select_gpt_channel_view','bind-b');
+ expect(await screen.findByRole('button',{name:/Текущая беседа/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/Текущая беседа/}).textContent).toMatch(/bbbbbbbb/);
+});

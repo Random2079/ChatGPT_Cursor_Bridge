@@ -207,6 +207,7 @@ class DesktopService:
             self.catalog.set_selected(str(projects[0].resolve()))
         self.busy = False
         self.stopping = False
+        self._gpt_channel_view_id = None
         self.preview = None
         self.preview_id = None
         self.operation = None
@@ -2635,6 +2636,73 @@ class DesktopService:
     def _isolated_root(self):
         return Path(self._extension_config()).resolve().parent
 
+    def _gpt_channel_running(self, binding_id):
+        hub = getattr(self, '_multi_agent_hub', None)
+        if hub is None or not binding_id:
+            return False
+        with hub._lock:
+            lanes = list(hub._lanes.values())
+        for lane in lanes:
+            with lane.lock:
+                current = lane.current
+                if current is not None and getattr(current, 'gpt_binding', None) == binding_id:
+                    return True
+                if any(getattr(item, 'gpt_binding', None) == binding_id for item in lane.queue):
+                    return True
+        return False
+
+    def _gpt_channel_row(self, channel):
+        binding_id = channel.get('binding_id')
+        stopped = bool(channel.get('channel_stopped'))
+        running = self._gpt_channel_running(binding_id)
+        execution = 'stopped' if stopped else ('running' if running else 'idle')
+        send = channel.get('auto_send')
+        ret = channel.get('auto_return')
+        return dict(
+            binding_id=binding_id,
+            pin=channel.get('pin'),
+            state=channel.get('state'),
+            execution=execution,
+            auto_send='on' if send in (True, 'on') else 'disarmed',
+            auto_return='on' if ret in (True, 'on') else 'disarmed',
+            channel_stopped=stopped,
+        )
+
+    def gpt_channels_view(self):
+        """Public isolated channel list for the mini pult. Single-channel stays empty."""
+        if not self._gpt_channel_registry_isolated():
+            return dict(isolated=False, channels=[], selected_binding_id='')
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+        try:
+            listed = GptChannelRegistry(
+                self._isolated_root() / 'gpt-channels.json',
+                generation_root=self._isolated_root()).list_channels()
+        except (ChannelRegistryError, OSError, ValueError, TypeError):
+            return dict(isolated=True, channels=[], selected_binding_id='')
+        channels = [self._gpt_channel_row(row) for row in listed
+                    if row.get('state') != 'disconnected']
+        ids = [row['binding_id'] for row in channels]
+        selected = self._gpt_channel_view_id if self._gpt_channel_view_id in ids else ''
+        if not selected and ids:
+            connected = next((row['binding_id'] for row in channels
+                              if row.get('state') == 'connected'), ids[0])
+            selected = connected
+            self._gpt_channel_view_id = selected
+        return dict(isolated=True, channels=channels, selected_binding_id=selected)
+
+    def select_gpt_channel_view(self, binding_id):
+        """Change the displayed isolated channel. Peers and their prefs stay as they are."""
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('gpt_channels_require_isolated_registry')
+        if not isinstance(binding_id, str) or not binding_id:
+            raise ValueError('gpt_channel_view_missing')
+        view = self.gpt_channels_view()
+        match = next((row for row in view['channels'] if row['binding_id'] == binding_id), None)
+        if match is None:
+            raise ValueError('gpt_channel_view_missing')
+        self._gpt_channel_view_id = binding_id
+        return self.gpt_channels_view()
+
     def arm_channel_automatic_send(self, binding_id, mode='on'):
         if not self._gpt_channel_registry_isolated():
             raise ValueError('channel_automation_requires_isolated_registry')
@@ -3093,6 +3161,12 @@ class DesktopService:
         except Exception as exc:
             view['multi_agents'] = dict(agents=[], global_stop=False, max_parallel=2,
                                         error=type(exc).__name__)
+        try:
+            view['gpt_channels'] = self.gpt_channels_view()
+        except Exception:
+            view['gpt_channels'] = dict(
+                isolated=self._gpt_channel_registry_isolated(), channels=[],
+                selected_binding_id='')
         return self._attach_cursor_catalog(view)
 
     def recover_connections(self):
@@ -5731,6 +5805,12 @@ class DesktopApi:
 
     def stop_gpt_return(self):
         return self._call('stop_gpt_return')
+
+    def gpt_channels_view(self):
+        return self._call('gpt_channels_view')
+
+    def select_gpt_channel_view(self, binding_id):
+        return self._call('select_gpt_channel_view', binding_id)
 
     def list_multi_agents(self):
         return self._call('list_multi_agents')
