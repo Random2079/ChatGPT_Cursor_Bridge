@@ -4,7 +4,7 @@
 
 ### MULTICHAT.06.2-A1 — восстановление канала после STOP (30 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение, UI и мини-пульт не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `cf07c8da56dccb6e86977e65dbe8fc1270e55461`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение, UI и мини-пульт не менялись.
 - ✅ Падение `test_channel_can_rearm_after_stop` — устаревший тест 05.4, возобновление канала не сломано. STOP A даёт `channel_stopped` на новый candidate и `return_disarmed` на возврат A. B продолжает приём, исполнение и возврат. После явного arm A новая команда принимается один раз; candidate периода остановки в inbox не пишется и сам не запускается.
 - 🧪 Изолированный стенд DesktopService + native host подтвердил цепочку. После правки теста `tests/test_gpt_channel_automation.py` вместе с worker receive — 10 passed. Код приёма и STOP не менялся.
 - ⚠️ Мини-пульт не начинался. Production флага isolated не получает.
