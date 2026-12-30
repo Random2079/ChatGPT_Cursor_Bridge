@@ -29,9 +29,27 @@ def record_pending_execution(store, task_id, **fields):
         raise RuntimeError('Pending task ownership not found')
 
 
+def _capture_allowed(cfg, config_path, event, channel, *, pin=None):
+    """One stamp check for a capture, per environment.
+
+    Single channel keeps ``screen_capture`` against the live ``config.json``
+    binding. Isolated mode has no single binding: the stamp belongs to the chat
+    that produced it, so the verdict is read from that channel in the registry.
+    """
+    from cli_dispatcher.native_channel import screen_capture
+
+    if cfg.get('gpt_channel_registry') != 'isolated':
+        return screen_capture(event, channel)['allowed']
+    from cli_dispatcher.gpt_channels import screen_channel_stamp
+
+    return screen_channel_stamp(
+        Path(config_path).resolve().parent, binding_id=event.get('binding_id'),
+        binding_epoch=event.get('binding_epoch'), pin=pin)['allowed']
+
+
 def admit_queued_capture(store, config_path, ledger, task):
     """Reconcile the exact Production capture before its newly claimed lane can execute."""
-    from cli_dispatcher.native_channel import runtime_epoch, screen_capture
+    from cli_dispatcher.native_channel import runtime_epoch
     from experiments.chrome_handoff.native_store import DISPATCH_AGE_MS, source_epoch_matches
 
     owner = os.getpid()
@@ -42,13 +60,21 @@ def admit_queued_capture(store, config_path, ledger, task):
         db.execute('BEGIN IMMEDIATE')
         cfg = read_config(config_path)
         channel = runtime_epoch(config_path, cfg, required=True)
+        isolated = cfg.get('gpt_channel_registry') == 'isolated'
         row = db.execute('SELECT * FROM events WHERE id=?', (task.inbox_event_id,)).fetchone()
-        if (row is None or row['pin'] != store.pin or cfg['pin'] != store.pin
-                or row['response_id'] != task.source_id or row['state'] not in ('captured', 'pending')):
+        if (row is None or row['response_id'] != task.source_id
+                or row['state'] not in ('captured', 'pending')):
             return 'inbox_capture_unavailable'
         event = json.loads(row['envelope'])
-        if (not screen_capture(event, channel)['allowed']
-                or event.get('chat_id') != store.pin or event.get('binding_id') != task.gpt_binding
+        # Isolated: the store's single pin is not the identity of every chat. The
+        # capture must instead carry the same pin as its own inbox row and as the
+        # channel its binding names.
+        same_origin = (event.get('chat_id') == row['pin'] and event.get('chat_id') == store.pin
+                       if not isolated else event.get('chat_id') == row['pin'])
+        if not same_origin:
+            return 'inbox_capture_unavailable'
+        if (not _capture_allowed(cfg, config_path, event, channel, pin=row['pin'])
+                or event.get('binding_id') != task.gpt_binding
                 or event.get('binding_epoch') != task.binding_epoch
                 or event.get('native_received_at_ms') != task.received_at_ms
                 or row['digest'] != hashlib.sha256(event['text'].encode('utf-8')).hexdigest()):

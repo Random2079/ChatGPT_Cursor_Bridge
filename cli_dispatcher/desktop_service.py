@@ -1382,8 +1382,17 @@ class DesktopService:
         if task.manual_permit is not None:
             return ''
         try:
-            verdict = screen_capture(dict(binding_id=task.gpt_binding,
-                                          binding_epoch=task.binding_epoch), self._native_epoch())
+            if self._gpt_channel_registry_isolated() and task.gpt_binding:
+                # Isolated: each chat owns its own binding and epoch. Compare the
+                # task stamp with that channel, not with the single config binding.
+                from cli_dispatcher.gpt_channels import screen_channel_stamp
+
+                verdict = screen_channel_stamp(
+                    self._isolated_root(), binding_id=task.gpt_binding,
+                    binding_epoch=task.binding_epoch, pin=task.chat_id or None)
+            else:
+                verdict = screen_capture(dict(binding_id=task.gpt_binding,
+                                              binding_epoch=task.binding_epoch), self._native_epoch())
         except (OSError, ValueError, TypeError):
             return 'native_channel_epoch_unverified'
         return '' if verdict['allowed'] else verdict['reason']

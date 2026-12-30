@@ -63,7 +63,11 @@ def make_production_service(root: Path, *, channel_dir: Path | None = None) -> P
         NativeStore(config['inbox'], config['pin'], epoch_enabled=True)
         service._multi_agent()
         returns = service._gpt_return()
-        returns.queue.archive_stale_returns(service._native_epoch())
+        if config.get('gpt_channel_registry') != 'isolated':
+            # One channel: startup may archive returns stamped with the single binding.
+            # Isolated mode has no single binding, so a startup sweep by config would
+            # archive other chats' waiting results. Their own poll screens them.
+            returns.queue.archive_stale_returns(service._native_epoch())
         service._recover_saved_returns()
         returns.process_ready()
         if returns.relay_health != 'ready':

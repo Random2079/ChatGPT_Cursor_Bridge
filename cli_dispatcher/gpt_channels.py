@@ -267,6 +267,56 @@ def migrate_legacy_single_channel(store_path: Path, config_path: Path) -> dict:
     return registry.migrate_from_legacy(config_path)
 
 
+def _read_store_rows(root) -> list[dict] | None:
+    """Raw channel rows, or None when the store cannot be trusted.
+
+    Deliberately lock-free: ``write_state`` publishes by atomic replace, so a
+    reader either sees the previous or the new file, never a partial one. This
+    runs on every executor stop check and must not queue behind the registry lock.
+    """
+    try:
+        data = json.loads((Path(root) / STORE_NAME).read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get('format') != FORMAT_NAME:
+        return None
+    channels = data.get('channels')
+    if not isinstance(channels, list):
+        return None
+    return [row for row in channels if isinstance(row, dict)]
+
+
+def screen_channel_stamp(root, *, binding_id, binding_epoch, pin=None) -> dict:
+    """Admission verdict for one isolated channel, read from that channel.
+
+    The one-channel ``screen_capture`` compares a stamp with the single live
+    ``config.json`` binding. In isolated mode every chat owns its own binding and
+    epoch, so the same rule is applied per channel: unknown binding, disconnected
+    channel, stale epoch or a foreign pin are refused. Reads only.
+    """
+    if not isinstance(binding_id, str) or not binding_id:
+        return dict(allowed=False, reason='binding_missing')
+    if type(binding_epoch) is not int or binding_epoch < 1:
+        return dict(allowed=False, reason='unstamped_after_rebind')
+    rows = _read_store_rows(root)
+    if rows is None:
+        return dict(allowed=False, reason='channel_unavailable')
+    match = [row for row in rows if row.get('binding_id') == binding_id]
+    if not match:
+        return dict(allowed=False, reason='channel_missing')
+    if len(match) > 1:
+        return dict(allowed=False, reason='binding_ambiguous')
+    channel = match[0]
+    if channel.get('state') == 'disconnected':
+        return dict(allowed=False, reason='channel_disconnected')
+    if int(channel.get('binding_epoch') or 0) != binding_epoch:
+        return dict(allowed=False, reason='epoch_stale')
+    live_pin = str(channel.get('pin') or '')
+    if pin is not None and live_pin != str(pin):
+        return dict(allowed=False, reason='pin_mismatch')
+    return dict(allowed=True, reason='current', binding_id=binding_id, pin=live_pin)
+
+
 class GptChannelRegistry:
     """JSON registry of conversation channels. Lease secrets stay off disk."""
 

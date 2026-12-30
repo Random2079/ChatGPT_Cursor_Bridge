@@ -87,6 +87,7 @@ def assemble_extension(output: Path) -> Path:
     manifest = json.loads((output / 'manifest.json').read_text(encoding='utf-8'))
     manifest['name'] = 'Bridge — multichat test host'
     manifest['key'] = TEST_EXTENSION_KEY
+    manifest['host_permissions'] = ['https://chatgpt.com/*']
     (output / 'manifest.json').write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return output
@@ -301,7 +302,101 @@ def run_stand() -> dict:
     return report
 
 
+def run_delivery_stand() -> dict:
+    from experiments.multichat_072c.delivery import run_delivery
+
+    report = dict(ok=False, errors=[], notes=['delivery'])
+    before = production_files()
+    report['production_before'] = before
+    if before['registry']['manifest'] is None:
+        report['errors'].append('production_host_missing')
+        return report
+    if before['test_host'] is not None:
+        report['errors'].append('test_host_already_registered')
+        return report
+    if not CHROME.is_file():
+        report['errors'].append('chrome_missing')
+        return report
+
+    scratch = Path(tempfile.mkdtemp(prefix='multichat072d-'))
+    report['scratch'] = str(scratch)
+    extension = assemble_extension(scratch / 'extension')
+    catalog = prepare_catalog(scratch / 'bridge')
+    manifest = catalog / 'native-host.json'
+    service = None
+    chrome = None
+    registered = False
+    try:
+        from cli_dispatcher.desktop_production import make_production_service
+        service = make_production_service(catalog)
+        if not read_live_bridge_generation(catalog):
+            raise RuntimeError('generation_missing')
+        register_test_host(manifest)
+        registered = True
+        profile = scratch / 'chrome-profile'
+        profile.mkdir()
+        debug_port = _free_port()
+        chrome = subprocess.Popen(
+            [str(CHROME), f'--user-data-dir={profile}', '--headless=new',
+             '--enable-unsafe-extension-debugging', f'--remote-debugging-port={debug_port}',
+             '--no-first-run', '--no-default-browser-check', '--disable-sync',
+             '--disable-background-networking', '--disable-gpu',
+             '--ignore-certificate-errors',
+             '--host-resolver-rules=MAP chatgpt.com 127.0.0.1,MAP *.chatgpt.com 127.0.0.1,MAP *.openai.com 127.0.0.1',
+             'about:blank'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        version = _wait_debugger(debug_port)
+        extension_id = asyncio.run(_load_unpacked(version['webSocketDebuggerUrl'], extension))
+        if extension_id != TEST_EXTENSION_ID:
+            raise RuntimeError('extension_id_mismatch')
+        os.environ['PW_CHROMIUM_ATTACH_TO_OTHER'] = '1'
+        delivered = run_delivery(dict(
+            service=service, catalog=catalog, debug_port=debug_port,
+            extension_id=extension_id,
+            registry=GptChannelRegistry(catalog / 'gpt-channels.json', generation_root=catalog),
+        ))
+        report['delivery'] = delivered
+        if not delivered.get('ok'):
+            raise RuntimeError(delivered.get('error') or delivered.get('place') or 'delivery_failed')
+        after = production_files()
+        if after['registry'] != before['registry'] or after['config'] != before['config'] \
+                or after['native_host'] != before['native_host'] \
+                or after['installed'] != before['installed']:
+            raise RuntimeError('production_files_changed')
+        report['ok'] = True
+    except Exception as exc:
+        report['errors'].append(str(exc))
+    finally:
+        cleanup_errors = []
+        if chrome is not None and chrome.poll() is None:
+            chrome.kill()
+            try:
+                chrome.wait(timeout=10)
+            except Exception as exc:
+                cleanup_errors.append(f'chrome_stop:{exc}')
+        if registered:
+            try:
+                unregister_test_host(manifest)
+            except Exception as exc:
+                cleanup_errors.append(f'unregister:{exc}')
+        if service is not None:
+            try:
+                service.close()
+            except Exception as exc:
+                cleanup_errors.append(f'service_close:{exc}')
+        leftover = read_host(TEST_HOST)
+        report['test_host_after'] = leftover
+        if leftover is not None:
+            cleanup_errors.append('test_host_left_registered')
+        if cleanup_errors:
+            report['errors'].extend(cleanup_errors)
+            report['ok'] = False
+        report['production_final'] = production_files()
+    return report
+
+
 if __name__ == '__main__':
-    result = run_stand()
+    result = run_delivery_stand() if '--delivery' in sys.argv else run_stand()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(0 if result.get('ok') else 1)
