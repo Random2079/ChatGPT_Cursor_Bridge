@@ -43,3 +43,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [32-multichat-05.4.md](32-multichat-05.4.md) — независимые разрешения автопередачи, автовозврата и STOP изолированных каналов.
 - [33-multichat-06.1.md](33-multichat-06.1.md) — регистрация документов и жизненный цикл наблюдения нескольких бесед.
 - [34-multichat-06.1-b.md](34-multichat-06.1-b.md) — приём команд с независимых наблюдений worker.
+- [35-multichat-06.1-c.md](35-multichat-06.1-c.md) — автовозврат с независимых наблюдений расширения.

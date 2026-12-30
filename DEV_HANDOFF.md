@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `7859400e3426bb4f12335b48809c0af74354a4a1` |
+| HEAD local | `b79ff362f0813a92282997f3855df7be91580a01` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 13 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push на этом этапе не выполнять. Следующий этап, автовозврат и интерфейс не начинать. Production не перезапускать. M5 не начинать |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 15 |
+| WIP | незакоммиченный этап 06.1-C: isolated автовозврат worker. Stash: 3 записи. Git status сверять заново |
+| Next | Push на этом этапе не выполнять. Следующий этап и интерфейс не начинать. Production не перезапускать. M5 не начинать |
 | Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и UI не переключались |
 
-## Текущая работа — MULTICHAT.06.1-B: приём команд с независимых наблюдений worker
+## Текущая работа — MULTICHAT.06.1-C: автовозврат с независимых наблюдений расширения
+
+В режиме `gpt_channel_registry: "isolated"` worker возвращает результат только в документ исходного канала. Poll, prepare, commit, ack и чанки сверяют отправителя до выдачи текста. STOP и потеря квитанции A не мешают B. Захват истории CAPTURE.FIX.01 сохранён. Без флага путь одноканальный. Проверено: pytest 30 passed, worker VM и настоящий native host PASS. Техника: [docs/parts/35-multichat-06.1-c.md](docs/parts/35-multichat-06.1-c.md).
+
+Следующий этап, интерфейс, M5 и живые отправки не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.06.1-B: приём команд с независимых наблюдений worker
 
 В режиме `gpt_channel_registry: "isolated"` worker передаёт candidate своего канала в native host. Inbox хранит исходные pin, документ, вкладку и `binding_id`. STOP A не закрывает приём B. Автопередача не является условием записи. Без флага путь одноканальный. Проверено: pytest 27 passed, смежные JS PASS. Техника: [docs/parts/34-multichat-06.1-b.md](docs/parts/34-multichat-06.1-b.md).
 

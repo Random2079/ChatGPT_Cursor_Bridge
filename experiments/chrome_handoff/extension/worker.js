@@ -290,10 +290,24 @@ const returnScope=session=>({pin:session.pin,binding_id:session.bindingId,
   document_id:session.documentId,...bindingStamp(session)});
 const sameScope=(a,b)=>a?.pin===b.pin && a.binding_id===b.binding_id &&
   a.document_id===b.document_id && a.binding_epoch===b.binding_epoch;
+async function isolatedReturnMode(){
+  return registryModeCache==='isolated' || await isolatedActive().catch(()=>false);
+}
 async function sendToReturnDocument(kind, hint, expected){
-  const {session}=await chrome.storage.session.get('session');
-  if(kind==='return_tick' && (observationStopped || returnPaused ||
-     (expected && (returnWatch!==expected || session?.lease!==expected.session.lease)))) return false;
+  const isolated=await isolatedReturnMode();
+  if(isolated && !expected?.session){
+    const channels=await readChannels();
+    let any=false;
+    for(const session of Object.values(channels)){
+      if(!session?.lease || !session.documentId) continue;
+      any=await sendToReturnDocument(kind,hint,{session,port:returnWatches.get(session.pin)?.port}) || any;
+    }
+    return any;
+  }
+  const session=isolated?expected.session:(await chrome.storage.session.get('session')).session;
+  const watch=isolated?returnWatches.get(session?.pin):returnWatch;
+  if(kind==='return_tick' && (observationStopped || (!isolated && returnPaused) ||
+     (expected && (watch!==expected || session?.lease!==expected.session.lease)))) return false;
   if(!session?.bindingId || !session.documentId){
     if(kind==='return_tick') console.debug('Bridge return worker',kind,'scope_missing');
     return;
@@ -308,20 +322,99 @@ async function sendToReturnDocument(kind, hint, expected){
   }
 }
 let returnWatch, watchRetry, watchDelay=500;
-function closeReturnWatch(){
+const returnWatches=new Map();
+function closeReturnWatch(pin){
+  if(typeof pin==='string' && pin){
+    const previous=returnWatches.get(pin);
+    returnWatches.delete(pin);
+    previous?.port.disconnect();
+    return;
+  }
   clearTimeout(watchRetry);
   watchRetry=null;
   const previous=returnWatch;
   returnWatch=null;
   previous?.port.disconnect();
+  for(const watch of returnWatches.values()) watch.port.disconnect();
+  returnWatches.clear();
 }
 function reconnectReturnWatch(){
   if(watchRetry || observationStopped) return;
   watchRetry=setTimeout(()=>{watchRetry=null;void syncReturnWatch();},watchDelay);
   watchDelay=Math.min(watchDelay*2,8000);
 }
+function openReturnWatch(session,isolated){
+  const port=chrome.runtime.connectNative(HOST);
+  const watch={session,port,hint:null,accepted:false};
+  if(isolated) returnWatches.set(session.pin,watch);
+  else returnWatch=watch;
+  port.onDisconnect.addListener(()=>{
+    const error=chrome.runtime.lastError?.message;
+    if(isolated){
+      if(returnWatches.get(session.pin)!==watch) return;
+      returnWatches.delete(session.pin);
+    } else {
+      if(returnWatch!==watch) return;
+      returnWatch=null;
+    }
+    console.debug('Bridge return subscription','disconnected',error||'closed');
+    reconnectReturnWatch();
+  });
+  port.onMessage.addListener(message=>{
+    if(isolated){ if(returnWatches.get(session.pin)!==watch) return; }
+    else if(returnWatch!==watch) return;
+    if(message.kind==='return_watch_closed'){
+      closeReturnWatch(isolated?session.pin:undefined);
+      reconnectReturnWatch();
+      return;
+    }
+    if(message.binding_id!==session.bindingId || message.binding_epoch!==session.bindingEpoch) return;
+    if(message.kind==='return_watch_open') watchDelay=500;
+    if(message.kind!=='return_ready' || !/^[a-zA-Z0-9_-]{1,80}$/.test(message.item_id) ||
+       !Number.isSafeInteger(message.queued_at_ms) || !Number.isSafeInteger(message.notification_at_ms) ||
+       watch.hint?.item_id===message.item_id) return;
+    watch.hint={trigger:'native',item_id:message.item_id,queued_at_ms:message.queued_at_ms,
+      notification_at_ms:message.notification_at_ms,worker_at_ms:Date.now()};
+    watch.accepted=false;
+    void forwardReturnHint(watch);
+  });
+  port.postMessage({kind:'return_subscribe',chat_id:session.pin,document_id:session.documentId,lease:session.lease,
+    ...bindingStamp(session)});
+  return watch;
+}
+async function syncIsolatedReturnWatches(replay=false){
+  const channels=await readChannels();
+  const live=new Map();
+  for(const session of Object.values(channels)){
+    if(session?.pin && session.bindingId && session.documentId && session.lease)
+      live.set(session.pin,session);
+  }
+  for(const pin of [...returnWatches.keys()]){
+    const watch=returnWatches.get(pin);
+    const session=live.get(pin);
+    if(!session || watch?.session.lease!==session.lease) closeReturnWatch(pin);
+  }
+  if(!live.size) return;
+  for(const session of live.values()){
+    const existing=returnWatches.get(session.pin);
+    if(existing?.session.lease===session.lease){
+      if(replay && existing.hint && !existing.accepted) void forwardReturnHint(existing);
+      continue;
+    }
+    try { openReturnWatch(session,true); }
+    catch(error) {
+      closeReturnWatch(session.pin);
+      console.debug('Bridge return subscription','connect_failed',error?.message);
+      reconnectReturnWatch();
+    }
+  }
+}
 async function syncReturnWatch(replay=false){
   if(!chrome.runtime.connectNative) return;
+  if(await isolatedReturnMode()){
+    if(observationStopped){ closeReturnWatch(); return; }
+    return syncIsolatedReturnWatches(replay);
+  }
   const {selected,session}=await chrome.storage.session.get(['selected','session']);
   if(observationStopped || !session?.bindingId || !session?.documentId || !session?.lease ||
      selected?.tabId!==session.tabId || selected.pin!==session.pin){
@@ -334,37 +427,8 @@ async function syncReturnWatch(replay=false){
     return;
   }
   closeReturnWatch();
-  try {
-    const port=chrome.runtime.connectNative(HOST);
-    const watch={session,port,hint:null,accepted:false};
-    returnWatch=watch;
-    port.onDisconnect.addListener(()=>{
-      const error=chrome.runtime.lastError?.message;
-      if(returnWatch!==watch) return;
-      returnWatch=null;
-      console.debug('Bridge return subscription','disconnected',error||'closed');
-      reconnectReturnWatch();
-    });
-    port.onMessage.addListener(message=>{
-      if(returnWatch!==watch) return;
-      if(message.kind==='return_watch_closed'){
-        closeReturnWatch();
-        reconnectReturnWatch();
-        return;
-      }
-      if(message.binding_id!==session.bindingId || message.binding_epoch!==session.bindingEpoch) return;
-      if(message.kind==='return_watch_open') watchDelay=500;
-      if(message.kind!=='return_ready' || !/^[a-zA-Z0-9_-]{1,80}$/.test(message.item_id) ||
-         !Number.isSafeInteger(message.queued_at_ms) || !Number.isSafeInteger(message.notification_at_ms) ||
-         watch.hint?.item_id===message.item_id) return;
-      watch.hint={trigger:'native',item_id:message.item_id,queued_at_ms:message.queued_at_ms,
-        notification_at_ms:message.notification_at_ms,worker_at_ms:Date.now()};
-      watch.accepted=false;
-      void forwardReturnHint(watch);
-    });
-    port.postMessage({kind:'return_subscribe',chat_id:session.pin,document_id:session.documentId,lease:session.lease,
-      ...bindingStamp(session)});
-  } catch(error) {
+  try { openReturnWatch(session,false); }
+  catch(error) {
     closeReturnWatch();
     console.debug('Bridge return subscription','connect_failed',error?.message);
     reconnectReturnWatch();
@@ -378,7 +442,14 @@ async function forwardReturnHint(watch){
 async function returnSource(sender,scope,pending){
   if(!validReturn(pending) || !sender.tab || sender.frameId!==0 ||
      sender.documentLifecycle!=='active' || !sender.documentId) return null;
-  const {selected,session}=await chrome.storage.session.get(['selected','session']);
+  let selected,session;
+  if(await isolatedReturnMode()){
+    const channels=await readChannels();
+    selected=channelForTab(channels,sender.tab.id);
+    session=selected?.lease?selected:null;
+  } else {
+    ({selected,session}=await chrome.storage.session.get(['selected','session']));
+  }
   if(!session?.bindingId || !session.lease || selected?.tabId!==sender.tab.id ||
      session.tabId!==sender.tab.id || selected.pin!==session.pin ||
      session.documentId!==sender.documentId ||
@@ -398,6 +469,8 @@ async function relayReturn(message,sender){
       console.debug('Bridge return worker',message.kind,'return_source_changed');
       return {ok:false,error:'return_source_changed'};
     }
+    if(message.binding_id && message.binding_id!==source.bindingId)
+      return {ok:false,error:'return_source_changed'};
     const request={kind:message.kind,chat_id:source.pin,document_id:source.documentId,lease:source.lease,
       ...bindingStamp(source)};
     if(message.kind==='return_poll') request.insert_guard=message.insert_guard;
@@ -441,6 +514,7 @@ async function prepareReturnAttachment(message,sender){
   try {
     const source=await returnSource(sender,message.scope,pending);
     if(!source) throw Error('return_source_changed');
+    if(message.binding_id && message.binding_id!==source.bindingId) throw Error('return_source_changed');
     const guard=async()=>{
       const current=await returnSource(sender,message.scope,pending);
       if(!current || current.lease!==source.lease) throw Error('return_source_changed');
@@ -482,6 +556,7 @@ async function stopIsolatedChannel(pin){
   if(session) {
     delete channels[pin];
     await writeChannels(channels);
+    closeReturnWatch(pin);
     await clearWitness(session);
     traceDocumentChange(session);
     return revoke(session);
@@ -708,10 +783,20 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   }
   const switching=sender.id===chrome.runtime.id && !sender.tab &&
     sender.url===chrome.runtime.getURL('popup.html') && ['stop','rebind','select'].includes(message?.kind);
+  let pausedReturn=false;
   if(switching){
-    returnRevision++;
-    returnPaused++;
-    sendToReturnDocument('return_cancel').catch(()=>{});
+    if(registryModeCache==='isolated'){
+      chrome.tabs.query({active:true,currentWindow:true}).then(([tab])=>{
+        if(!tab) return;
+        invalidateReturnTab(tab.id);
+        tabMessage(tab.id,{kind:'return_cancel'}).catch(()=>{});
+      }).catch(()=>{});
+    } else {
+      returnRevision++;
+      returnPaused++;
+      pausedReturn=true;
+      sendToReturnDocument('return_cancel').catch(()=>{});
+    }
   }
   let candidateStage='capture_worker_rejected', verifiedBinding='';
   const audit=(stage,reason,{response_id,cause,inbox_id}={})=>persistCapture({
@@ -819,6 +904,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       verifiedBinding=next.bindingId;
       await saveVerifiedSource(next);
       audit('source','source_verified');
+      void syncReturnWatch(true);
       return {ok:true,scope:returnScope(next),witness:await readWitness(next)};
     }
     if(message.kind==='note' && message.note?.reason==='streaming' &&
@@ -976,7 +1062,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   // hello is itself processed by the serial queue. Only the popup reply waits
   // for it; holding the queue here would prevent hello from ever being handled.
   run.then(result=>result.confirmation||result).finally(()=>{
-    if(switching){returnPaused--;void syncReturnWatch(true);}
+    if(pausedReturn){returnPaused--;void syncReturnWatch(true);}
   }).then(reply,error=>{
     if(capture) audit(candidateStage==='capture_visual_error'?'visual':
       candidateStage==='capture_native_error'?'native':'candidate',candidateStage,
@@ -1094,7 +1180,7 @@ function backgroundError(error){
 }
 const resume=()=>enqueue(resumeSaved).then(()=>syncReturnWatch()).catch(backgroundError);
 chrome.storage.onChanged?.addListener?.((changes,area)=>{
-  if(area==='session' && (changes.session || changes.selected)) void syncReturnWatch();
+  if(area==='session' && (changes.session || changes.selected || changes.channels)) void syncReturnWatch();
 });
 chrome.runtime.onStartup.addListener(resume);
 // Self-restore observation without the user re-pressing «Наблюдать»: on extension
