@@ -63,9 +63,26 @@
       ['title','alt','aria-label'].some(attr=>node.getAttribute(attr)===name) ||
       node.textContent?.trim()===name);
   }
+  // RETURN.FIX.01: ChatGPT may rewrite PNG/JPEG to WebP while keeping the unique
+  // attempt stem (`bridge-<token>-<n>-<name>`). Card count alone is not ownership.
+  const imageExt=/\.(png|jpe?g|webp)$/i;
+  function attemptFileNames(name){
+    const variants=[name];
+    const stem=String(name||'').replace(imageExt,'');
+    if(stem && stem!==name){
+      for(const ext of ['png','jpg','jpeg','webp']){
+        const next=stem+'.'+ext;
+        if(!variants.includes(next)) variants.push(next);
+      }
+    }
+    return variants;
+  }
+  function matchesAttemptFile(card,name){
+    return attemptFileNames(name).some(candidate=>matchesFilename(card,candidate));
+  }
   function inspectAttachments(root,names){
     const cards=attachmentCards(root);
-    const matched=names.map(name=>cards.filter(card=>matchesFilename(card,name)));
+    const matched=names.map(name=>cards.filter(card=>matchesAttemptFile(card,name)));
     const own=matched.flatMap(group=>group.length===1?group:[]);
     if(new Set(own).size!==own.length || cards.length>names.length)
       return {own:[],owned:false,ready:false,uploading:false,reason:'attachment_unexpected'};
@@ -99,7 +116,7 @@
         };
         const text=(card.textContent||'').trim().slice(0,96);
         const busy='[role="progressbar"],[aria-busy="true"],[class*="uploading"],[class*="animate-spin"]';
-        const matched=(names||[]).filter(name=>matchesFilename(card,name));
+        const matched=(names||[]).filter(name=>matchesAttemptFile(card,name));
         return {tag:card.tagName.toLowerCase(),
           title:pick('title'),alt:pick('alt'),label:pick('aria-label'),text,
           busy:card.matches(busy)||!!card.querySelector(busy),
@@ -284,7 +301,7 @@
     const rootBusy=root.matches('[aria-busy="true"]') && !(ownUpload && owned?.length);
     if(rootBusy || [...root.querySelectorAll(blockers)].some(node=>!uploadBusy(node) && foreign(node) && visible(node)) ||
        [...root.querySelectorAll('input[type="file"]')].some(node=>node.files?.length &&
-         [...node.files].some(file=>!owned?.some(card=>matchesFilename(card,file.name))))) return 'composer_blocker';
+         [...node.files].some(file=>!owned?.some(card=>matchesAttemptFile(card,file.name))))) return 'composer_blocker';
     const stop=/^(stop (?:generation|generating|streaming)|остановить генерацию)(?:$|[\s:])/i;
     return [...root.querySelectorAll('button[aria-label]')].some(node=>{
       const label=node.getAttribute('aria-label')||'';
@@ -500,6 +517,8 @@
         if(state.reason) return state.reason;
         // B-IMG.9.6: stop waiting at OWNERSHIP, not at upload completion. The upload
         // keeps running while the report text is inserted and Send is pressed.
+        // RETURN.FIX.01: conversion or a still-processing card can hide the unique
+        // name for a bounded time; wait, then fail closed if identity is unproven.
         if(state.owned && settled) return '';
         settled=state.owned;
         await sleep(limits.stepMs);
@@ -531,8 +550,8 @@
         // B-IMG.9.6: ownership must be proven before Send. Upload progress is a fact
         // we report, not a gate: ChatGPT lets Send be pressed while the image is
         // still processing and finishes the upload itself.
-        if(!state.owned) return {reason:state.reason||'attachment_ownership_unconfirmed',attachment_state:state};
         probe.attachment_state=state;
+        if(!state.owned) return {reason:state.reason||'attachment_ownership_unconfirmed',attachment_state:state};
         reason=idleBlocker(shot,state.own,state.uploading);
       } else reason=idleBlocker(shot);
       if(reason) return {reason};
@@ -567,7 +586,7 @@
       if(!sameEditor(shot,op) || trustedEdit!==op.edits || composing) return;
       const cards=attachmentCards(attachmentRoot(shot));
       for(const name of op.attachmentNames){
-        const matching=cards.filter(card=>matchesFilename(card,name));
+        const matching=cards.filter(card=>matchesAttemptFile(card,name));
         if(matching.length!==1 || !matching[0].isConnected) continue;
         const buttons=[...matching[0].querySelectorAll('button[aria-label]')].filter(node=>
           visible(node) && enabled(node) && removeFile.test(node.getAttribute('aria-label')||''));
@@ -666,7 +685,7 @@
           // immediately; only a card that never leaves is reported as uncertain.
           if(op.attachmentNames && shot){
             const left=attachmentCards(attachmentRoot(shot)).filter(card=>
-              op.attachmentNames.some(name=>matchesFilename(card,name)));
+              op.attachmentNames.some(name=>matchesAttemptFile(card,name)));
             const proof=left.length?'still_in_composer':'left_with_message';
             if(op.traceEnabled && op.attachmentProof!==proof){
               op.attachmentProof=proof;
@@ -952,13 +971,16 @@
         // B-IMG.9.6: while our OWN image is still processing, Send may need longer than
         // the normal preflight window to become usable. Bound that wait by the existing
         // attachment limit instead of the short one; no new timer is introduced.
-        const readyMs=op.attachmentNames && probe.attachment_state?.uploading?
+        const readyMs=op.attachmentNames?
           Math.max(limits.readyMs,limits.attachmentReadyMs??15000):limits.readyMs;
         const readyUntil=now()+readyMs;
         captureView(op,'preflight_first',probe.shot,probe.actual,checked.reason);
         while(!checked.button && current(token) && trustedEdit===edits && read(op.composer)===op.payload && now()<readyUntil){
-          // Waiting cannot prove ownership of a card that is not ours; fail fast.
-          if(checked.attachment_state && !checked.attachment_state.owned) break;
+          // Foreign cards and failed uploads stay fail-closed. Temporary loss of the
+          // unique name during processing/conversion may recover inside this bound.
+          if(['attachment_unexpected','attachment_upload_failed'].includes(checked.reason) ||
+             ['attachment_unexpected','attachment_upload_failed'].includes(checked.attachment_state?.reason))
+            break;
           await sleep(limits.stepMs);
           probe={};
           checked=check(op,probe);

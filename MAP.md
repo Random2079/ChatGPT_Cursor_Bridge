@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-30**.
 
+### BRIDGE.RETURN.FIX.01 — автовозврат изображений после PNG→WebP (30 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, предыдущий HEAD `be438adda8455efeb63864a0794bb4c64b99797a`, origin `ee8df6d9`. Push запрещён. Production PID не перезапускался. Установленное расширение, `desktop_ui/dist` и рабочие очереди не менялись.
+- ✅ Причина №798: после вставки текста первая карточка стала `.webp` (`matched: 0`), вторая ещё обрабатывалась; preflight сразу закрывал `preflight_attachment_ownership_unconfirmed` до commit и Send. Теперь карточка принадлежит попытке по уникальному stem `bridge-<token>-<n>-<name>` с допуском PNG/JPEG→WebP. Совпадения числа карточек недостаточно. Пока уникальное имя не видно, ожидание ограничено `attachmentReadyMs`. Чужая карточка, черновик, STOP, смена беседы и повторный Send сохранены. Если имя так и не подтверждено — отказ без автоповтора.
+- 🧪 Сначала изолированный стенд `test_return_attachment_conversion.cjs` воспроизвёл `preflight_attachment_ownership_unconfirmed` на сценарии №798. После правки: two_png, live_798, delayed_second, processing_timeout, convert_during_wait, count_only, foreign, STOP, chat change, repeat Send — PASS. `test_extension_return.cjs` PASS, multichat return PASS, chooser 4/4, build 3/3. pytest ownership/region/attachments/protocol/channel return/worker return/gpt_return/chunks — 121 passed; integration+policy — 27 passed. Живых отправок не было.
+- ⚠️ Для активации нужна пересборка и перезагрузка расширения владельцем. Следующий этап не начинать.
+
 ### MULTICHAT.06.2-B — список чатов и переключатель мини-пульта (30 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `54f1f71567b306e11c8aa12a346d3aeb2af86e30`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.

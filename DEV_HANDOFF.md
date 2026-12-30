@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `54f1f71567b306e11c8aa12a346d3aeb2af86e30` |
+| HEAD local | `be438adda8455efeb63864a0794bb4c64b99797a` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 22 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push на этом этапе не выполнять. Следующий этап — переименование, отключение и STOP канала — не начинать. Production не перезапускать |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 23 |
+| WIP | правки BRIDGE.RETURN.FIX.01 на диске до локального коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. Расширение не перезагружать без владельца |
 | Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и рабочая сборка не переключались |
 
-## Текущая работа — MULTICHAT.06.2-B: список чатов и переключатель мини-пульта
+## Текущая работа — BRIDGE.RETURN.FIX.01: автовозврат изображений после PNG→WebP
+
+Живой отказ №798: после вставки текста ChatGPT сменил PNG на WebP, вторая карточка ещё обрабатывалась, preflight закрыл попытку `preflight_attachment_ownership_unconfirmed` до commit и Send. Карточка принадлежит попытке по уникальному stem с допуском смены расширения. Число карточек владением не считается. Ожидание ограничено `attachmentReadyMs`. Чужая карточка, черновик, STOP, смена беседы и повторный Send не ослаблены. Техника: [docs/parts/38-bridge-return-fix-01.md](docs/parts/38-bridge-return-fix-01.md). Стенд: `node experiments/chrome_handoff/test_return_attachment_conversion.cjs`.
+
+Следующий этап, M5, живые отправки и переключение Production не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.06.2-B: список чатов и переключатель мини-пульта
 
 В режиме `gpt_channel_registry: "isolated"` мини-пульт показывает список подключённых бесед из реестра и компактный переключатель текущей беседы. Список несёт состояние подключения, выполнения, автопередачи и автовозврата. Выбор меняет только отображаемый канал. Без флага интерфейс одноканальный. Подключение остаётся в расширении Chrome. Переименование, отключение и STOP канала не начинались. Техника: [docs/parts/37-multichat-06.2-b.md](docs/parts/37-multichat-06.2-b.md). Скриншоты изолированной сборки: `work/multichat-062b-visual/`.
 
