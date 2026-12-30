@@ -4,7 +4,7 @@
 
 ### MULTICHAT.06.2-B — список чатов и переключатель мини-пульта (30 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `54f1f71567b306e11c8aa12a346d3aeb2af86e30`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.
 - ✅ В isolated-режиме мини-пульт показывает компактный переключатель текущей беседы и список каналов из реестра: подключение, выполнение, автоотправка, автовозврат. Выбранная беседа выделена. Переключение меняет отображение, соседние каналы и настройки сохраняются. Без флага интерфейс одноканальный. Кнопок «Подключить чат» и повторной «Чаты» на списке нет. Переименование, отключение и STOP канала не делались.
 - 🧪 Сначала `tests/test_gpt_channel_view.py` падал на отсутствии `gpt_channels_view`; UI-тест isolated не находил переключатель. После подключения view-тесты 4 passed, смежные channel/hello/connect/automation/window 50 passed, TransferMini 63 passed, полный UI 198 passed, `tsc` чисто. Изолированная сборка `work/multichat-062b-visual/mini-dist`. Скриншоты: `06.2b-mini-home-isolated.png`, `06.2b-mini-chats-isolated.png`, `06.2b-mini-home-switched.png`, `06.2b-mini-home-single.png`. Живых отправок не было.
 - ⚠️ На высоте 450×560 isolated home прокручивается до «Автовозврат». Production флага isolated не получает. Следующий этап не начинать.
