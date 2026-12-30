@@ -2,6 +2,12 @@
 
 Обновлено: **2026-12-30**.
 
+### BRIDGE.RETURN.FIX.01-DEPLOY — пакет расширения с исправлением 56f92843 (30 декабря)
+
+- 📍 Установленный unpacked-пакет `work/bimg2b/extension_test` обновлён штатно: staging `work/return-fix-01-staging/extension_test`, `update_extension.ps1`. Изменились `build-info.json`, `popup.js`, `return_dom.js`, `worker.js`. `manifest.json` 0.2.6, ID `ldcimgpdmdkkcdbgjhpenbedlblegieb`, разрешения те же. `--check` → `verified`. Backup: `work/return-fix-01-staging/backup-installed-20261230-140605` и `backups/20261230-140613`.
+- ✅ Production PID **17552** и native host **15232** не перезапускались. `gpt_channel_registry` в config нет — одноканальный режим. CAPTURE.FIX.01 (`witness_recovered`) на месте. Очереди не трогались. Chrome не перезагружался: активация только после Reload расширения владельцем.
+- ⚠️ Живых отправок не было. Push нет. Следующий этап не начинать.
+
 ### BRIDGE.RETURN.FIX.01 — автовозврат изображений после PNG→WebP (30 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `56f92843d67625b6373b790b06d190c895a49be1`, origin `ee8df6d9`. Push запрещён. Production PID не перезапускался. Установленное расширение, `desktop_ui/dist` и рабочие очереди не менялись.

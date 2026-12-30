@@ -13,9 +13,9 @@
 | HEAD local | `56f92843d67625b6373b790b06d190c895a49be1` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
 | Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 24 |
-| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
-| Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. Расширение не перезагружать без владельца |
-| Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и рабочая сборка не переключались |
+| WIP | документация DEPLOY на диске, если ещё не закоммичена. Пакет расширения в `work/` (gitignore). Stash: 3 записи. Git status сверять заново |
+| Next | Push не выполнять. Chrome Reload расширения — только владелец. Production не перезапускать. Следующий этап не начинать |
+| Blockers | Push запрещён. Production флага isolated не получает. Расширение на диске обновлено, в Chrome ещё не активировано |
 
 ## Текущая работа — BRIDGE.RETURN.FIX.01: автовозврат изображений после PNG→WebP
 
