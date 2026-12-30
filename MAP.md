@@ -4,7 +4,7 @@
 
 ### MULTICHAT.06.2-C — автоматизация выбранного чата в мини-пульте (30 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `3ab9134dac4ba4ade553231e8d18a41abf1a9e67`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.
 - ✅ В isolated-режиме переключатели автоотправки и автовозврата читают и пишут prefs выбранного канала. Переключение показывает настройки этой беседы; изменение A не трогает B. `STOP чата` останавливает только выбранный канал; `STOP всех` остаётся аварийным. После STOP явное «Возобновить» не включает авторежимы и не исполняет команды периода остановки. Без флага пульт одноканальный, с прежним одним STOP. Переименование и отключение не делались.
 - 🧪 Сначала `tests/test_gpt_channel_mini_automation.py` падал на отсутствии `disarm_channel_gpt_return` / `resume_gpt_channel`; UI isolated вызывал процессный `stop_automatic_send` и не находил `STOP чата`. После подключения: mini automation + view + 05.4 — 15 passed; вместе с hello/connect/window — 54 passed. TransferMini 66 passed, полный UI 201 passed, `tsc` чисто. Изолированная сборка `work/multichat-062c-visual/mini-dist`. Скриншоты: `06.2c-mini-home-isolated.png`, `06.2c-mini-home-switched.png`, `06.2c-mini-home-channel-stopped.png`, `06.2c-mini-home-single.png`. На 450×560 оба переключателя, STOP чата и STOP всех видны без прокрутки. Живых отправок не было.
 - ⚠️ Следующий этап не начинать.
