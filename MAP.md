@@ -4,7 +4,7 @@
 
 ### MULTICHAT.06.2-A — подключение беседы через расширение Chrome (30 декабря)
 
-- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Учтено `b79ff362` CAPTURE.FIX.01. Мини-пульт, Production, установленное расширение и пользовательский профиль Chrome не менялись.
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `8dbf5c2bb1663860e8d53db25b43f54b5f620116`, origin `ee8df6d9`. Push запрещён. Учтено `b79ff362` CAPTURE.FIX.01. Мини-пульт, Production, установленное расширение и пользовательский профиль Chrome не менялись.
 - ✅ В `gpt_channel_registry: "isolated"` popup «Подключить этот чат» подтверждает pin текущей вкладки, регистрирует канал через `connect_channel` и подключает беседу без отзыва прежних. Повтор того же pin сохраняет `binding_id`. Popup показывает состояние текущей беседы. Отключение снимает только текущий канал и не удаляет историю. Нет pin, две вкладки одной беседы или нет поколения Bridge — отказ. Произвольный `hello` канал не создаёт. Без флага путь одноканальный.
 - 🧪 Сначала `test_multichat_popup.cjs` падал на `channel_missing` для новой беседы; native `connect_channel` ещё не было. После подключения сценарии connect/reconnect/status/disconnect/identity и single-channel PASS. `tests/test_gpt_channel_connect.py` вместе с hello и lifecycle — 28 passed. Worker через настоящий native host подключил C рядом с A/B и отключил только C. Смежные JS PASS, включая CAPTURE.FIX.01 и одноканальный STOP. Живых отправок не было. `test_channel_can_rearm_after_stop` по-прежнему ждёт запись candidate после STOP, а 06.1-B закрывает приём остановленного канала — к 06.2-A не относится.
 - ⚠️ Мини-пульт не менялся. Production флага isolated не получает. Следующий этап не начинать.
