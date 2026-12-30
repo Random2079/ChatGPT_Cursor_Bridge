@@ -2,7 +2,9 @@
 from pathlib import Path
 
 from cli_dispatcher.desktop_service import DesktopService
-from cli_dispatcher.native_channel import ChannelError, ChannelLease, read_config, runtime_epoch
+from cli_dispatcher.native_channel import (
+    ChannelError, ChannelLease, publish_bridge_generation, read_config, runtime_epoch,
+)
 from cli_dispatcher.project_catalog import ProjectCatalog
 from cli_dispatcher.storage_root import is_production, sandbox_root
 
@@ -47,6 +49,8 @@ def make_production_service(root: Path, *, channel_dir: Path | None = None) -> P
     try:
         config = read_config(config_path)
         runtime_epoch(config_path, config, required=True)
+        if config.get('gpt_channel_registry') == 'isolated':
+            publish_bridge_generation(channel)
         from experiments.chrome_handoff.native_store import NativeStore
 
         catalog = ProjectCatalog(state / 'project_catalog.json')
