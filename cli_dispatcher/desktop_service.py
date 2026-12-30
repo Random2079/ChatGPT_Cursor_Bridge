@@ -2666,6 +2666,7 @@ class DesktopService:
             auto_send='on' if send in (True, 'on') else 'disarmed',
             auto_return='on' if ret in (True, 'on') else 'disarmed',
             channel_stopped=stopped,
+            label=str(channel.get('label') or ''),
         )
 
     def gpt_channels_view(self):
@@ -2701,6 +2702,40 @@ class DesktopService:
         if match is None:
             raise ValueError('gpt_channel_view_missing')
         self._gpt_channel_view_id = binding_id
+        return self.gpt_channels_view()
+
+    def rename_gpt_channel(self, binding_id, title):
+        """Persist a display name. Binding, pin, history and delivery stay."""
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('gpt_channels_require_isolated_registry')
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+        try:
+            GptChannelRegistry(
+                self._isolated_root() / 'gpt-channels.json',
+                generation_root=self._isolated_root()).rename(binding_id, title)
+        except ChannelRegistryError as exc:
+            raise ValueError(str(exc)) from exc
+        return self.gpt_channels_view()
+
+    def disconnect_gpt_channel(self, binding_id):
+        """Drop one channel from the live list. History and pending returns stay on it."""
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('gpt_channels_require_isolated_registry')
+        from cli_dispatcher.gpt_channels import ChannelRegistryError, GptChannelRegistry
+        try:
+            GptChannelRegistry(
+                self._isolated_root() / 'gpt-channels.json',
+                generation_root=self._isolated_root()).disconnect(binding_id)
+        except ChannelRegistryError as exc:
+            raise ValueError(str(exc)) from exc
+        try:
+            from cli_dispatcher import gpt_channel_auth
+            gpt_channel_auth.stop_channel(self._isolated_root(), binding_id)
+            self._multi_agent().stop_binding(binding_id)
+        except Exception:
+            pass
+        if self._gpt_channel_view_id == binding_id:
+            self._gpt_channel_view_id = ''
         return self.gpt_channels_view()
 
     def arm_channel_automatic_send(self, binding_id, mode='on'):
@@ -5848,6 +5883,12 @@ class DesktopApi:
 
     def resume_gpt_channel(self, binding_id):
         return self._call('resume_gpt_channel', binding_id)
+
+    def rename_gpt_channel(self, binding_id, title):
+        return self._call('rename_gpt_channel', binding_id, title)
+
+    def disconnect_gpt_channel(self, binding_id):
+        return self._call('disconnect_gpt_channel', binding_id)
 
     def list_multi_agents(self):
         return self._call('list_multi_agents')

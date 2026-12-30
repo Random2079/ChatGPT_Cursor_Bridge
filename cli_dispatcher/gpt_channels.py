@@ -37,6 +37,7 @@ STORE_NAME = 'gpt-channels.json'
 MIGRATE_FORMAT = 'gpt-channels-migrate'
 MIGRATE_VERSION = 1
 _STATES = ('waiting_document', 'connected', 'disconnected')
+_LABEL_MAX = 40
 _LOCK_WAIT_S = 10.0
 _DEFAULT_LEASE_TTL_S = 300.0
 _CLOCK = time.time
@@ -73,6 +74,26 @@ def _normalize_binding(binding_id: str) -> str:
     if not isinstance(binding_id, str) or not BINDING_RE.fullmatch(binding_id):
         raise ChannelRegistryError('binding_invalid')
     return binding_id
+
+
+def _safe_label(title) -> str:
+    try:
+        return _normalize_label(title)
+    except ChannelRegistryError:
+        return ''
+
+
+def _normalize_label(title) -> str:
+    if title in (None, ''):
+        return ''
+    if not isinstance(title, str):
+        raise ChannelRegistryError('label_invalid')
+    text = ' '.join(title.split())
+    if not text:
+        return ''
+    if len(text) > _LABEL_MAX or any(ord(ch) < 32 for ch in text):
+        raise ChannelRegistryError('label_invalid')
+    return text
 
 
 def _empty_store() -> dict:
@@ -298,6 +319,7 @@ class GptChannelRegistry:
                 auto_send='disarmed',
                 auto_return='disarmed',
                 channel_stopped=False,
+                label='',
             )
             self._data['channels'].append(channel)
             self._save()
@@ -315,6 +337,19 @@ class GptChannelRegistry:
             if channel_stopped is not None:
                 channel['channel_stopped'] = bool(channel_stopped)
             self._touch(channel, 'automation')
+            self._save()
+            return self._public(channel)
+
+    def rename(self, binding_id: str, title: str) -> dict:
+        """Change the display label. Binding, pin, epoch and history stay."""
+        label = _normalize_label(title)
+        if not label:
+            raise ChannelRegistryError('label_invalid')
+        with self._locked():
+            self._sync()
+            channel = self._require(binding_id)
+            channel['label'] = label
+            self._touch(channel, 'rename')
             self._save()
             return self._public(channel)
 
@@ -877,6 +912,7 @@ class GptChannelRegistry:
             auto_send='on' if raw.get('auto_send') in (True, 'on') else 'disarmed',
             auto_return='on' if raw.get('auto_return') in (True, 'on') else 'disarmed',
             channel_stopped=bool(raw.get('channel_stopped')),
+            label=_safe_label(raw.get('label')),
         )
 
     def _save(self) -> None:

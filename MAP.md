@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-30**.
 
+### MULTICHAT.06.2-D — переименование и отключение чатов в мини-пульте (30 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.
+- ✅ На странице «Чаты» у каждой беседы компактное меню: переименовать и отключить с подтверждением. Имя пишется в реестр, переживает перезапуск и не меняет `binding_id`, pin, историю и адрес доставки. Отключение убирает канал из живого списка, сохраняет историю, оставляет ожидающий результат на том же `binding_id` и не трогает соседний канал. Повторный `connect_channel` возвращает тот же `binding_id` и имя. Переключатели и оба STOP на месте. Без флага пульт одноканальный.
+- 🧪 Сначала `tests/test_gpt_channel_mini_chats.py` падал на отсутствии `rename_gpt_channel`; UI не находил «Меню aaaaaaaa». После подключения: mini chats + view + registry + connect + 06.2-C + hello + generation restart + return — 68 passed; hello/window/return — 41 passed. TransferMini 67 passed, полный UI 202 passed, `tsc` чисто. Documentation Gate ok. Изолированная headless-сборка `work/multichat-062d-visual/mini-dist`. Скриншоты: `06.2d-mini-chats-list.png`, `06.2d-mini-chats-menu.png`, `06.2d-mini-chats-renamed.png`, `06.2d-mini-chats-disconnect-confirm.png`, `06.2d-mini-home-after-disconnect.png`, `06.2d-mini-home-single.png`. `desktop_ui/dist` hash mini `9C24388A…` / index `20A1C7BC…` без изменений. Живых отправок не было. Фокус и пользовательский браузер не трогались.
+- ⚠️ Следующий этап не начинать.
+
 ### MULTICHAT.06.2-C — автоматизация выбранного чата в мини-пульте (30 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `3ab9134dac4ba4ade553231e8d18a41abf1a9e67`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение и `desktop_ui/dist` не менялись.

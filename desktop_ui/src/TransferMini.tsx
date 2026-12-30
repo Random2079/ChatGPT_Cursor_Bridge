@@ -16,6 +16,10 @@ type Page='home'|'chats'|'tasks'|'history'|'agents'|'logs'|'context'|'settings'|
 function channelShortPin(channel:any){
  return String(channel?.pin||'').replace(/-/g,'').slice(0,8)||'беседа';
 }
+function channelDisplayName(channel:any){
+ const label=String(channel?.label||'').trim();
+ return label||channelShortPin(channel);
+}
 function channelConnectLabel(channel:any){
  if(channel?.state==='connected')return 'Подключён';
  if(channel?.state==='waiting_document')return 'Ожидает документ';
@@ -438,6 +442,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const [modelQuery,setModelQuery]=useState<string|null>(null);
  const [acpModels,setAcpModels]=useState<any>(null);
  const [menuFor,setMenuFor]=useState('');
+ const [chatMenu,setChatMenu]=useState('');
+ const [chatRename,setChatRename]=useState('');
+ const [chatRenameValue,setChatRenameValue]=useState('');
+ const [chatDisconnect,setChatDisconnect]=useState('');
  const [history,setHistory]=useState<any>(null);
  const [captureEvents,setCaptureEvents]=useState<any[]>([]);
  const [captureSelector,setCaptureSelector]=useState('');
@@ -821,8 +829,10 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
     :<ul className="mini-chat-list" aria-label="Подключённые беседы">
       {gptChannels.map((channel:any)=>{
        const selected=channel.binding_id===selectedChannel?.binding_id;
-       const label=channelShortPin(channel);
-       return <li key={channel.binding_id}>
+       const pinLabel=channelShortPin(channel);
+       const label=channelDisplayName(channel);
+       return <li key={channel.binding_id} className="mini-chat-item">
+        <div className="mini-chat-line">
         <button type="button" className={'mini-chat-row'+(selected?' is-selected':'')}
          aria-pressed={selected} disabled={pending}
          onClick={()=>void act('select_gpt_channel_view',channel.binding_id).then(ok=>{if(ok)goHome();})}>
@@ -836,6 +846,29 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
           <small>Автовозврат {channel.auto_return==='on'?'вкл':'выкл'}</small>
          </span>
         </button>
+        <button type="button" className="mini-icon" aria-label={'Меню '+pinLabel} disabled={pending}
+         onClick={()=>{setChatMenu(chatMenu===channel.binding_id?'':channel.binding_id);setChatRename('');setChatDisconnect('');}}>⋮</button>
+        </div>
+        {chatMenu===channel.binding_id&&<div className="mini-menu mini-chat-menu" role="menu">
+         <button type="button" role="menuitem" disabled={pending} onClick={()=>{
+          setChatRename(channel.binding_id);setChatRenameValue(channelDisplayName(channel));setChatMenu('');setChatDisconnect('');
+         }}>Переименовать</button>
+         <button type="button" role="menuitem" disabled={pending} onClick={()=>{
+          setChatDisconnect(channel.binding_id);setChatMenu('');setChatRename('');
+         }}>Отключить</button>
+        </div>}
+        {chatRename===channel.binding_id&&<div className="mini-chat-edit">
+         <input aria-label={'Имя беседы '+pinLabel} maxLength={40} value={chatRenameValue} disabled={pending}
+          onChange={e=>setChatRenameValue(e.target.value)}/>
+         <button type="button" disabled={pending||!chatRenameValue.trim()}
+          onClick={()=>void act('rename_gpt_channel',channel.binding_id,chatRenameValue.trim()).then(ok=>{if(ok){setChatRename('');setChatRenameValue('');}})}>Сохранить имя</button>
+        </div>}
+        {chatDisconnect===channel.binding_id&&<div className="mini-chat-edit">
+         <small>Отключить {label}? История останется, результаты не уйдут в другой чат.</small>
+         <button type="button" disabled={pending}
+          onClick={()=>void act('disconnect_gpt_channel',channel.binding_id).then(ok=>{if(ok)setChatDisconnect('');})}>Подтвердить отключение</button>
+         <button type="button" disabled={pending} onClick={()=>setChatDisconnect('')}>Отмена</button>
+        </div>}
        </li>;
       })}
      </ul>}
@@ -845,9 +878,9 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    {isolatedChats&&<button type="button" className={'mini-chat-switch'+(selectedChannel?' is-selected':'')}
     aria-label={'Текущая беседа '+(selectedChannel?channelShortPin(selectedChannel):'нет')}
     disabled={pending} onClick={()=>setPage('chats')}>
-    <span className="mini-chat-avatar" aria-hidden>{selectedChannel?channelShortPin(selectedChannel).slice(0,1).toUpperCase():'·'}</span>
+    <span className="mini-chat-avatar" aria-hidden>{selectedChannel?channelDisplayName(selectedChannel).slice(0,1).toUpperCase():'·'}</span>
     <span className="mini-chat-copy">
-     <b>{selectedChannel?channelShortPin(selectedChannel):'Нет беседы'}</b>
+     <b>{selectedChannel?channelDisplayName(selectedChannel):'Нет беседы'}</b>
      <small>{selectedChannel?channelConnectLabel(selectedChannel)+' · '+channelExecLabel(selectedChannel):'Подключите чат в расширении'}</small>
     </span>
     <span className="mini-chevron" aria-hidden>▾</span>

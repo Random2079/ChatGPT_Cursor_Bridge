@@ -1238,10 +1238,8 @@ test('isolated mini pult lists real channels and switches the displayed conversa
  expect(within(list).getByText(/Выполняется/)).toBeTruthy();
  expect(within(list).getByText(/Автоотправка вкл/)).toBeTruthy();
  expect(within(list).getByText(/Автовозврат вкл/)).toBeTruthy();
- expect(within(list).getByRole('button',{name:/aaaaaaaa/}).getAttribute('aria-pressed')).toBe('true');
- expect(screen.queryByRole('button',{name:/Переименовать/})).toBeNull();
- expect(screen.queryByRole('button',{name:/Отключить/})).toBeNull();
- fireEvent.click(within(list).getByRole('button',{name:/bbbbbbbb/}));
+ expect(within(list).getByRole('button',{name:/aaaaaaaa Подключён/}).getAttribute('aria-pressed')).toBe('true');
+ fireEvent.click(within(list).getByRole('button',{name:/bbbbbbbb Подключён/}));
  expect(call).toHaveBeenCalledWith('select_gpt_channel_view','bind-b');
  expect(await screen.findByRole('button',{name:/Текущая беседа/})).toBeTruthy();
  expect(screen.getByRole('button',{name:/Текущая беседа/}).textContent).toMatch(/bbbbbbbb/);
@@ -1284,7 +1282,7 @@ test('isolated mini pult shows the selected chat automation and keeps peer prefs
  fireEvent.click(screen.getByRole('button',{name:/Автовозврат/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_channel_gpt_return','bind-a'));
  fireEvent.click(screen.getByRole('button',{name:/Текущая беседа/}));
- fireEvent.click(within(await screen.findByRole('list',{name:'Подключённые беседы'})).getByRole('button',{name:/bbbbbbbb/}));
+ fireEvent.click(within(await screen.findByRole('list',{name:'Подключённые беседы'})).getByRole('button',{name:/bbbbbbbb Подключён/}));
  expect(await screen.findByRole('button',{name:/Текущая беседа bbbbbbbb/})).toBeTruthy();
  expect(screen.getByRole('button',{name:/Автоотправка/}).getAttribute('aria-pressed')).toBe('false');
  expect(screen.getByRole('button',{name:/Автовозврат/}).getAttribute('aria-pressed')).toBe('true');
@@ -1309,8 +1307,50 @@ test('isolated channel STOP is distinct from global STOP and resume does not rep
  expect(call.mock.calls.some(row=>row[0]==='arm_channel_automatic_send'&&row[1]==='bind-a')).toBe(false);
  fireEvent.click(screen.getByRole('button',{name:/STOP всех/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
- expect(screen.queryByRole('button',{name:/Переименовать/})).toBeNull();
- expect(screen.queryByRole('button',{name:/Отключить/})).toBeNull();
+});
+
+test('isolated chats page renames and disconnects one conversation from a compact menu',async()=>{
+ let selected='bind-a';
+ const channels=isolatedChats().channels.map(row=>({...row,label:''}));
+ const snapshot=()=>({...state(),gpt_channels:{isolated:true,selected_binding_id:selected,
+  channels:channels.filter(row=>row.state!=='disconnected').map(row=>({...row}))}});
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='select_gpt_channel_view'){selected=String(args[0]||'');return snapshot().gpt_channels;}
+  if(method==='rename_gpt_channel'){
+   const row=channels.find(item=>item.binding_id===String(args[0]||''));
+   if(row)row.label=String(args[1]||'');
+   return snapshot().gpt_channels;
+  }
+  if(method==='disconnect_gpt_channel'){
+   const row=channels.find(item=>item.binding_id===String(args[0]||''));
+   if(row)row.state='disconnected';
+   if(selected===String(args[0]||''))selected=channels.find(item=>item.state!=='disconnected')?.binding_id||'';
+   return snapshot().gpt_channels;
+  }
+  if(method==='get_transfer_window_state')return snapshot();
+  return {items:[]};
+ });
+ render(<TransferMini call={call}/>);
+ fireEvent.click(await screen.findByRole('button',{name:/Текущая беседа/}));
+ const list=await screen.findByRole('list',{name:'Подключённые беседы'});
+ expect(screen.getByRole('button',{name:/STOP чата/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/STOP всех/})).toBeTruthy();
+ fireEvent.click(within(list).getByRole('button',{name:'Меню aaaaaaaa'}));
+ fireEvent.click(screen.getByRole('menuitem',{name:'Переименовать'}));
+ const field=await screen.findByLabelText('Имя беседы aaaaaaaa');
+ fireEvent.change(field,{target:{value:'Bridge'}});
+ fireEvent.click(screen.getByRole('button',{name:'Сохранить имя'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('rename_gpt_channel','bind-a','Bridge'));
+ expect(await within(list).findByText('Bridge')).toBeTruthy();
+ expect(within(list).getByText(/bbbbbbbb/)).toBeTruthy();
+ fireEvent.click(within(list).getByRole('button',{name:'Меню aaaaaaaa'}));
+ fireEvent.click(screen.getByRole('menuitem',{name:'Отключить'}));
+ expect(call.mock.calls.some(row=>row[0]==='disconnect_gpt_channel')).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:'Подтвердить отключение'}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('disconnect_gpt_channel','bind-a'));
+ await waitFor(()=>expect(within(screen.getByRole('list',{name:'Подключённые беседы'})).queryByText('Bridge')).toBeNull());
+ expect(within(screen.getByRole('list',{name:'Подключённые беседы'})).getByText(/bbbbbbbb/)).toBeTruthy();
+ expect(screen.queryByRole('heading',{name:'Подключение'})).toBeNull();
 });
 
 test('single-channel mini pult keeps process-wide automation and one STOP',async()=>{
@@ -1322,6 +1362,7 @@ test('single-channel mini pult keeps process-wide automation and one STOP',async
  expect(call.mock.calls.some(row=>String(row[0]).includes('channel'))).toBe(false);
  expect(screen.queryByRole('button',{name:/STOP чата/})).toBeNull();
  expect(screen.queryByRole('button',{name:/STOP всех/})).toBeNull();
+ expect(screen.queryByRole('button',{name:/Меню /})).toBeNull();
  fireEvent.click(screen.getByRole('button',{name:/STOP/}));
  await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
 });
