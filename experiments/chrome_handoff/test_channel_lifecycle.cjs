@@ -177,7 +177,9 @@ async function settled(promise) {
     const stale = await settled(w.send({kind:'candidate', binding_id:'b1', binding_epoch:6, event:data}, w.sender));
     assert.equal(stale.error, 'session_missing');
     assert.equal(w.calls.filter(c=>c.kind==='candidate').length, 0);
-    const fresh = await settled(w.send({kind:'candidate', binding_id:'b1', binding_epoch:7, event:data}, w.sender));
+    const replay = await settled(w.send({kind:'candidate', binding_id:'b1', binding_epoch:7, event:data}, w.sender));
+    assert.equal(replay.error,'duplicate');
+    const fresh = await settled(w.send({kind:'candidate', binding_id:'b1', binding_epoch:7, event:{...data,response_id:'reply-2'}}, w.sender));
     assert.equal(fresh.ok, true);
     const sent = w.calls.find(c=>c.kind==='candidate');
     assert.equal(sent.binding_epoch, 7);

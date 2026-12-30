@@ -779,7 +779,8 @@ def patch_worker(text: str) -> str:
 
 CANDIDATE_SEND = """    candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
-      ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session)},signal);"""
+      ...event,sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session),
+      ...(isolated?{tab_id:sender.tab.id}:{})},signal);"""
 
 CANDIDATE_SEND_VISUAL = """    candidateStage='capture_native_error';
     // B-IMG.5: `visual: <id>` → capture the marked block here, pass only path+sha to the Bridge.
@@ -795,7 +796,8 @@ CANDIDATE_SEND_VISUAL = """    candidateStage='capture_native_error';
     }
     candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
-      ...event,...(visual||{}),sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session)},signal);"""
+      ...event,...(visual||{}),sha256:sha,detected_at_ms:Date.now(),...bindingStamp(session),
+      ...(isolated?{tab_id:sender.tab.id}:{})},signal);"""
 
 
 def patch_candidate_visual(text: str) -> str:

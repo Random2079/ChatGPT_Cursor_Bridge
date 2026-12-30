@@ -94,7 +94,7 @@
       // and rows mounted while the reader is away from the bottom. None of them is a command.
       // Exception: a response this observer already saw streaming before it was re-injected.
       // That proof is scoped by the worker to tab/document/chat/binding/epoch, so a carried
-      // id is trusted here without looking at row order.
+      // id can only recover the current tail, never earlier history.
       const stamp=Number.isFinite(now)?now:Date.now();
       const carried=new Map();
       for(const item of Array.isArray(witnessed)?witnessed:[]){
@@ -102,8 +102,10 @@
         else if(item && typeof item.id==='string' && item.id)
           carried.set(item.id,Number.isFinite(item.at)?item.at:stamp);
       }
-      this.seen=new Set(s.rows.map(r=>r.id).filter(id=>!carried.has(id)));
-      this.started=new Set(s.rows.map(r=>r.id).filter(id=>carried.has(id)));
+      this.seen=new Set(s.rows.map(r=>r.id).filter(id=>id!==s.rows.at(-1).id || !carried.has(id)));
+      this.started.clear();
+      this.pending.clear();
+      this.awaitingMarkup=null;
       this.witnessed=carried;
       this.anchor=s.rows.at(-1).id; this.blocked=false;
     }
@@ -133,6 +135,12 @@
       for(const r of s.rows) {
         if(this.seen.has(r.id)) continue;
         if(r.role!=='assistant') { this.seen.add(r.id); continue; }
+        // Only a live transition seen here may finish behind a newer row.
+        // An inherited witness is provisional until the final stable scan.
+        if(r.id!==tail && !this.started.has(r.id)){
+          this.seen.add(r.id); this.pending.delete(r.id); this.witnessed.delete(r.id);
+          note('no_streaming_seen',{id:r.id}); continue;
+        }
         // A new in_progress turn is itself proof of live streaming. Do not require the
         // global Stop/busy flag: ChatGPT can show data-talvt-turn-state=in_progress while
         // the Stop control is briefly absent, and that used to skip started → no emit.
@@ -155,7 +163,6 @@
         // the page must not keep busy=true and block capture after generation ends.
         const witnessedAt=this.witnessedAt(r.id,now);
         if(!this.started.has(r.id) && witnessedAt===null) { this.seen.add(r.id); note('no_streaming_seen',{id:r.id}); continue; }
-        if(witnessedAt!==null && !this.started.has(r.id)) this.started.add(r.id);
         const prior=this.pending.get(r.id);
         if(!prior || prior.text!==r.text) { this.pending.set(r.id,{text:r.text,at:now}); note('stabilizing',{id:r.id}); continue; }
         if(now-prior.at<300) { note('stabilizing_wait',{id:r.id}); continue; }

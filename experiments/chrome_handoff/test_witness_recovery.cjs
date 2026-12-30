@@ -82,4 +82,27 @@ const snap=(rows,busy=false)=>({ok:true,pin,rows,busy,atLatest:true});
   assert.equal(t.seen.has('old'),true);
 }
 
+// An earlier turn cannot become live through hydration, even with a carried proof.
+{
+  const t=new Tracker(pin);
+  t.seed(snap([old,row('past'),row('tail')]),[{id:'past',at:10}],20);
+  t.update(snap([old,row('past'),row('tail')]),100);
+  assert.deepEqual(t.update(snap([old,row('past'),row('tail')]),500),[]);
+  t.update(snap([old,row('ghost','in_progress'),row('tail')]),600);
+  t.update(snap([old,row('ghost'),row('tail')]),700);
+  assert.deepEqual(t.update(snap([old,row('ghost'),row('tail')]),1100),[]);
+}
+// Cold restart / new document: neither a baseline stream nor a missing ID
+// authorizes replay. A subsequent live reply remains eligible.
+{
+  const t=new Tracker(pin);
+  t.seed(snap([old,row('baseline','in_progress')]),[]);
+  t.update({ok:false,reason:'message_id_missing'},100);
+  const history=[old,row('baseline'),row('hydrated')];
+  t.update(snap(history),200);
+  assert.deepEqual(t.update(snap(history),600),[]);
+  t.update(snap([...history,row('fresh','in_progress')]),700);
+  t.update(snap([...history,row('fresh')]),800);
+  assert.deepEqual(t.update(snap([...history,row('fresh')]),1200).map(e=>e.response_id),['fresh']);
+}
 console.log('Witness recovery in Tracker: PASS');

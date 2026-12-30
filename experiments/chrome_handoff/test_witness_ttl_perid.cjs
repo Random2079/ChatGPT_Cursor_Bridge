@@ -149,8 +149,7 @@ async function run(){
     assert.equal(t.witnessedAt('late',T0+11*MIN),T0+9*MIN,'the late id is still alive');
     t.update(snap([row('old','complete','обычный'),row('early'),row('late')]),T0+9*MIN);
     const events=t.update(snap([row('old','complete','обычный'),row('early'),row('late')]),T0+9*MIN+400);
-    assert.equal(events.length,2,'both are fresh at this moment, each emitted once');
-    assert.deepEqual(events.map(e=>e.response_id),['early','late']);
+    assert.deepEqual(events.map(e=>e.response_id),['late'],'TTL alone cannot authorize an older turn');
   }
 
   console.log('Witness per-id TTL, no refresh on recovery: PASS');

@@ -25,6 +25,7 @@ const witnessScope=session=>session && session.bindingId && session.documentId &
   ? [session.tabId,session.documentId,session.pin,session.bindingId,
      Number.isSafeInteger(session.bindingEpoch)?session.bindingEpoch:'-'].join('|') : '';
 const witnessKey='streamWitness';
+const candidateKey=(pin,id)=>'seen:'+pin+':'+id;
 function liveWitness(record,scope,now=Date.now()){
   if(!record || record.scope!==scope || !Array.isArray(record.ids)) return [];
   const fresh=record.ids.filter(item=>item && typeof item.id==='string' &&
@@ -36,8 +37,10 @@ async function readWitness(session){
   if(!scope) return [];
   const stored=await chrome.storage.session.get([witnessKey,'streamWitnesses']);
   const mapped=stored?.streamWitnesses?.[scope];
-  if(mapped) return liveWitness({scope,ids:mapped.ids||[]},scope);
-  return liveWitness(stored?.[witnessKey],scope);
+  const live=liveWitness(mapped?{scope,ids:mapped.ids||[]}:stored?.[witnessKey],scope);
+  if(!live.length) return [];
+  const attempted=await chrome.storage.session.get(live.map(item=>candidateKey(session.pin,item.id)));
+  return live.filter(item=>!attempted[candidateKey(session.pin,item.id)]);
 }
 const verifiedKey='verifiedSource';
 async function saveVerifiedSource(session){
@@ -916,10 +919,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
         new TextEncoder().encode(event.text).length>20000) throw Error('invalid_event');
     const sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(event.text))))
       .map(x=>x.toString(16).padStart(2,'0')).join('');
-    const key='seen:'+event.chat_id+':'+event.response_id;
-    const prior=await chrome.storage.session.get(key); if(prior[key]) throw Error('duplicate');
     check(signal);
-    await chrome.storage.session.set({[key]:sha});
     await forgetWitness(event.response_id,session);
     candidateStage='capture_native_error';
     const result=await native({kind:'candidate',lease:session.lease,document_id:sender.documentId,
@@ -949,7 +949,18 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   const run=switching && message.kind==='stop'?stopObservation():enqueue(capture?async signal=>{
     let result;
     audit('candidate','candidate_received',{response_id:message.event?.response_id});
-    try { result=await work(signal); }
+    try {
+      // Consume once in the serial queue, even if work rejects a lost lease.
+      // A late streaming note cannot revive a completed candidate on hello.
+      const event=message.event;
+      if(typeof event?.chat_id!=='string' || !event.chat_id ||
+         typeof event.response_id!=='string' || !/^[A-Za-z0-9_-]{1,80}$/.test(event.response_id))
+        throw Error('invalid_event');
+      const key=candidateKey(event.chat_id,event.response_id);
+      if((await chrome.storage.session.get(key))[key]) throw Error('duplicate');
+      await chrome.storage.session.set({[key]:true});
+      result=await work(signal);
+    }
     catch(error) {
       const code=error?.message;
       await captureDiagnostic(signal,candidateStage,message.event?.response_id,

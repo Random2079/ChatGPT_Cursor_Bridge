@@ -91,6 +91,24 @@ async function run(){
   // A new hello must not re-offer an already delivered id.
   const hello3=await send('hello',{chat_id:chat});
   assert.equal(witnessIds(hello3.witness),'[]');
+  // #787/#788: rejected candidates must not regain eligibility on the same document.
+  const candidate=id=>send('candidate',{binding_id:binding,binding_epoch:epoch,event:{
+    chat_id:chat,response_id:id,text:'@bridge\nbridge: list_agents\n@endbridge',
+    complete:true,anchor_id:'baseline',transition:'streaming_to_complete',completed_at_ms:now()}});
+  const stream=id=>send('note',{chat_id:chat,binding_id:binding,
+    note:{reason:'streaming',id,at:now()}});
+  state.session=null;
+  for(const id of ['old-a','old-b']){
+    await stream(id);
+    assert.equal((await candidate(id)).error,'session_missing');
+    await stream(id); // delayed observer note
+  }
+  await stream('still-live');
+  const recovered=await send('hello',{chat_id:chat});
+  assert.equal(witnessIds(recovered.witness),'["still-live"]');
+  for(const id of ['old-a','old-b']) assert.equal((await candidate(id)).error,'duplicate');
+  assert.equal((await candidate('still-live')).ok,true);
+  assert.equal(nativeCalls.filter(c=>c.kind==='candidate').length,before+2);
   console.log('Worker witness across re-injection: PASS');
 }
 run().catch(error=>{console.error(error);process.exitCode=1;});
