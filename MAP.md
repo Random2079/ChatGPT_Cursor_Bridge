@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-30**.
 
+### MULTICHAT.07.2 — штатный запуск изолированной сборки и DOM двух вкладок (30 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production PID 17552, native host 10324, `%LOCALAPPDATA%\Bridge`, HKCU Native Messaging, установленное расширение и профиль Chrome не менялись.
+- 🛑 Сквозной A+B через настоящий worker, content script и `return_dom` не запускался. Штатный запуск не подключает отдельный каталог Bridge к временному Chrome: единственный ключ `com.bridge.experimental_handoff` ведёт в Production `config.json` без `gpt_channel_registry`. Worker включает isolated только по ответу host. `ChannelLease.acquire()` поколение не публикует; isolated `hello` на временном каталоге без ручного `publish_bridge_generation` → `generation_missing`. `--check` установленной сборки `verified`.
+- 🧪 На временном каталоге host без флага отвечает `channel_registry=single`, с флагом `isolated`. Ручные шаги стенда 07.1 (флаг, держатель поколения, явный путь host) штатным запуском не являются. Send и квитанции DOM не проверялись.
+- ⚠️ Чтобы продолжить, нужна отдельная регистрация Native Messaging или смена рабочего каталога/кода. Код продукта не менялся. Следующий этап не начинать.
+
 ### MULTICHAT.07.1 — сквозная изолированная проверка многоканальности (30 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `317f7cd2594b74124cc5306d8bd70585e4728ee7`, origin `ee8df6d9`. Push запрещён. Production, рабочие очереди, установленное расширение и пользовательский браузер не трогались.

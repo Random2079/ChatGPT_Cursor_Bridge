@@ -10,14 +10,20 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `317f7cd2594b74124cc5306d8bd70585e4728ee7` |
+| HEAD local | `44b83e49e83102d91ae90663242aaa3e7eef880d` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 31 |
-| WIP | нет кода этапа. Стенд в `work/multichat-071/` (gitignore). Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 32 |
+| WIP | документы 07.2 до коммита. Stash: 3 записи. Git status сверять заново |
 | Next | Push не выполнять. Production не перезапускать. Следующий этап не начинать |
-| Blockers | Push запрещён. Production флага isolated не получает. Chrome Reload расширения — только владелец. Живая приёмка не разрешена |
+| Blockers | Push запрещён. Штатный Chrome говорит только с Production Native Messaging. Поколение Bridge штатный старт не публикует. Isolated в Production не включать |
 
-## Текущая работа — MULTICHAT.07.1: сквозная изолированная проверка многоканальности
+## Текущая работа — MULTICHAT.07.2: штатный запуск изолированной сборки остановлен
+
+Проверялся реальный запуск изолированной сборки и доставка через DOM двух тестовых вкладок. Сквозной сценарий не начат: Chrome Native Messaging ведёт только в Production-каталог без флага isolated, а штатный `ChannelLease.acquire()` не публикует поколение, без которого isolated `hello` отказывает. Код продукта, регистрация host, установленное расширение и рабочие данные не менялись. Техника: [docs/parts/42-multichat-07.2.md](docs/parts/42-multichat-07.2.md).
+
+Следующий этап, M5, живые отправки и переключение Production не начинать без нового разрешения владельца.
+
+## Ранее — MULTICHAT.07.1: сквозная изолированная проверка многоканальности
 
 Проверен собранный маршрут двух тестовых бесед: расширение → native host → Bridge → планировщик → тестовые исполнители → адресный возврат. Имитировались вкладки VM, composer через `return_fail` и фальшивые исполнители. Живой запуск по-прежнему закрыт: Production без isolated, Reload расширения владельцем, нет разрешения на живую приёмку. Техника: [docs/parts/41-multichat-07.1.md](docs/parts/41-multichat-07.1.md). Стенд: `work/multichat-071/`.
 
