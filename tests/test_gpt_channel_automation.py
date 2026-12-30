@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -13,9 +14,10 @@ from cli_dispatcher import automatic_send_auth, gpt_channel_auth, gpt_return_aut
 from cli_dispatcher.desktop_service import DesktopService
 from cli_dispatcher.gpt_channels import GptChannelRegistry
 from cli_dispatcher.multi_agent import MultiAgentHub, ParsedCommand
-from tests.test_gpt_channel_dispatch import TASK_A_ALPHA, TASK_B_ALPHA, TASK_B_BETA, _capture, _settle
+from tests.test_gpt_channel_dispatch import (
+    TASK_A_ALPHA, TASK_A_ALPHA_2, TASK_B_ALPHA, TASK_B_BETA, _capture, _settle)
 from tests.test_gpt_return_extension_integration import PIN, attach, capture
-from tests.test_gpt_channel_receive import PIN_A, PIN_B, IsolatedRig, _hello, _host
+from tests.test_gpt_channel_receive import PIN_A, PIN_B, IsolatedRig, _candidate, _events, _hello, _host
 from tests.test_gpt_channel_return import SECRET_A, SECRET_B, _poll, _queue_items, _run_two_results
 
 
@@ -186,17 +188,48 @@ def test_channel_can_rearm_after_stop(auto_rig):
     hello_a, hello_b = env.connect()
     svc = auto_rig['start']()
     seen = []
-    svc._multi_agent().deliver = lambda task: seen.append(task.body) or dict(status='sent', text='ok')
+    svc._multi_agent().deliver = lambda task: seen.append(task.body) or dict(
+        status='sent', text=SECRET_A if task.body == 'from-a' else SECRET_B)
     svc.arm_channel_automatic_send(env.channel_a['binding_id'])
     svc.arm_channel_automatic_send(env.channel_b['binding_id'])
+    svc.arm_channel_gpt_return(env.channel_a['binding_id'])
+    svc.arm_channel_gpt_return(env.channel_b['binding_id'])
+    _capture(env, hello_a, PIN_A, 'docA', 11, env.channel_a, 'baseA', TASK_A_ALPHA)
+    _settle(svc)
+    assert seen == ['from-a']
+    assert _poll(env, hello_a, PIN_A, 'docA', env.channel_a).get('offer')
     svc.stop_gpt_channel(env.channel_a['binding_id'])
-    _capture(env, hello_a, PIN_A, 'docA', 11, env.channel_a, 'reA', TASK_A_ALPHA)
+    refused = _host(env.config, _candidate(
+        PIN_A, 'docA', 11, hello_a['lease'], response_id='reA', text=TASK_A_ALPHA_2,
+        binding_id=env.channel_a['binding_id'], epoch=env.channel_a['binding_epoch']))
+    assert refused['ok'] is False
+    assert refused['error'] == 'channel_stopped'
     _capture(env, hello_b, PIN_B, 'docB', 22, env.channel_b, 'reB', TASK_B_BETA)
     _settle(svc)
-    assert seen == ['from-b']
+    assert seen == ['from-a', 'from-b']
+    offer_a = _poll(env, hello_a, PIN_A, 'docA', env.channel_a)
+    offer_b = _poll(env, hello_b, PIN_B, 'docB', env.channel_b)
+    assert offer_a.get('ok') is False or not offer_a.get('offer')
+    assert offer_b.get('offer') and SECRET_B in offer_b['offer']['payload']
+    rows, _ = _events(env.inbox)
+    with sqlite3.connect(env.inbox) as db:
+        archived = []
+        if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='events_archive'").fetchone():
+            archived = [row[0] for row in db.execute('SELECT response_id FROM events_archive')]
+    assert 'reA' not in {row['response_id'] for row in rows}
+    assert 'reA' not in archived
     svc.arm_channel_automatic_send(env.channel_a['binding_id'])
     _settle(svc)
-    assert 'from-a' in seen
+    assert seen == ['from-a', 'from-b']
+    _capture(env, hello_a, PIN_A, 'docA', 11, env.channel_a, 'newA', TASK_A_ALPHA_2)
+    again = _host(env.config, _candidate(
+        PIN_A, 'docA', 11, hello_a['lease'], response_id='newA', text=TASK_A_ALPHA_2,
+        binding_id=env.channel_a['binding_id'], epoch=env.channel_a['binding_epoch']))
+    assert again['ok'] is False
+    assert again['error'] == 'duplicate_response_id'
+    _settle(svc)
+    assert seen == ['from-a', 'from-b', 'from-a-second']
+    assert seen.count('from-a-second') == 1
 
 
 def test_shared_acp_session_does_not_run_under_two_aliases(tmp_path):

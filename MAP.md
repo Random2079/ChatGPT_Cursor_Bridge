@@ -2,6 +2,13 @@
 
 Обновлено: **2026-12-30**.
 
+### MULTICHAT.06.2-A1 — восстановление канала после STOP (30 декабря)
+
+- 📍 Ветка `cursor/autonomous-project-loop-f69a`, origin `ee8df6d9`. Push запрещён. Production, установленное расширение, UI и мини-пульт не менялись.
+- ✅ Падение `test_channel_can_rearm_after_stop` — устаревший тест 05.4, возобновление канала не сломано. STOP A даёт `channel_stopped` на новый candidate и `return_disarmed` на возврат A. B продолжает приём, исполнение и возврат. После явного arm A новая команда принимается один раз; candidate периода остановки в inbox не пишется и сам не запускается.
+- 🧪 Изолированный стенд DesktopService + native host подтвердил цепочку. После правки теста `tests/test_gpt_channel_automation.py` вместе с worker receive — 10 passed. Код приёма и STOP не менялся.
+- ⚠️ Мини-пульт не начинался. Production флага isolated не получает.
+
 ### MULTICHAT.06.2-A — подключение беседы через расширение Chrome (30 декабря)
 
 - 📍 Ветка `cursor/autonomous-project-loop-f69a`, коммит `8dbf5c2bb1663860e8d53db25b43f54b5f620116`, origin `ee8df6d9`. Push запрещён. Учтено `b79ff362` CAPTURE.FIX.01. Мини-пульт, Production, установленное расширение и пользовательский профиль Chrome не менялись.
