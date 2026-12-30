@@ -1246,3 +1246,82 @@ test('isolated mini pult lists real channels and switches the displayed conversa
  expect(await screen.findByRole('button',{name:/Текущая беседа/})).toBeTruthy();
  expect(screen.getByRole('button',{name:/Текущая беседа/}).textContent).toMatch(/bbbbbbbb/);
 });
+
+function isolatedMiniCall(){
+ let selected='bind-a';
+ const channels=isolatedChats().channels.map(row=>({...row}));
+ const snapshot=()=>({...state(),gpt_channels:{isolated:true,selected_binding_id:selected,channels:channels.map(row=>({...row}))}});
+ const call=vi.fn(async(method:string,...args:any[])=>{
+  if(method==='select_gpt_channel_view'){
+   selected=String(args[0]||'');
+   return {...isolatedChats(),selected_binding_id:selected,channels:channels.map(row=>({...row}))};
+  }
+  const target=channels.find(row=>row.binding_id===String(args[0]||''));
+  if(method==='arm_channel_automatic_send'&&target){target.auto_send='on';target.channel_stopped=false;target.execution='idle';}
+  if(method==='disarm_channel_automatic_send'&&target)target.auto_send='disarmed';
+  if(method==='arm_channel_gpt_return'&&target){target.auto_return='on';target.channel_stopped=false;}
+  if(method==='disarm_channel_gpt_return'&&target)target.auto_return='disarmed';
+  if(method==='stop_gpt_channel'&&target){target.channel_stopped=true;target.auto_send='disarmed';target.auto_return='disarmed';target.execution='stopped';}
+  if(method==='resume_gpt_channel'&&target){target.channel_stopped=false;target.execution='idle';}
+  if(method==='get_transfer_window_state')return snapshot();
+  return {items:[]};
+ });
+ return {call,channels,snapshot};
+}
+
+test('isolated mini pult shows the selected chat automation and keeps peer prefs',async()=>{
+ const {call,channels}=isolatedMiniCall();
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByRole('button',{name:/Текущая беседа/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/Автоотправка/}).getAttribute('aria-pressed')).toBe('true');
+ expect(screen.getByRole('button',{name:/Автовозврат/}).getAttribute('aria-pressed')).toBe('false');
+ fireEvent.click(screen.getByRole('button',{name:/Автоотправка/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('disarm_channel_automatic_send','bind-a'));
+ await waitFor(()=>expect(screen.getByRole('button',{name:/Автоотправка/}).getAttribute('aria-pressed')).toBe('false'));
+ expect(channels.find(row=>row.binding_id==='bind-b')?.auto_send).toBe('disarmed');
+ expect(channels.find(row=>row.binding_id==='bind-b')?.auto_return).toBe('on');
+ expect(call.mock.calls.some(row=>row[0]==='stop_automatic_send'||row[0]==='arm_automatic_send')).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:/Автовозврат/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_channel_gpt_return','bind-a'));
+ fireEvent.click(screen.getByRole('button',{name:/Текущая беседа/}));
+ fireEvent.click(within(await screen.findByRole('list',{name:'Подключённые беседы'})).getByRole('button',{name:/bbbbbbbb/}));
+ expect(await screen.findByRole('button',{name:/Текущая беседа bbbbbbbb/})).toBeTruthy();
+ expect(screen.getByRole('button',{name:/Автоотправка/}).getAttribute('aria-pressed')).toBe('false');
+ expect(screen.getByRole('button',{name:/Автовозврат/}).getAttribute('aria-pressed')).toBe('true');
+});
+
+test('isolated channel STOP is distinct from global STOP and resume does not replay',async()=>{
+ const {call,channels}=isolatedMiniCall();
+ render(<TransferMini call={call}/>);
+ const channelStop=await screen.findByRole('button',{name:/STOP чата/});
+ const globalStop=screen.getByRole('button',{name:/STOP всех/});
+ expect(channelStop).toBeTruthy();
+ expect(globalStop).toBeTruthy();
+ expect(channelStop.className).not.toBe(globalStop.className);
+ fireEvent.click(channelStop);
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_gpt_channel','bind-a'));
+ expect(call.mock.calls.some(row=>row[0]==='stop_multi_agent')).toBe(false);
+ expect(await screen.findByRole('button',{name:/Возобновить чат/})).toBeTruthy();
+ expect(channels.find(row=>row.binding_id==='bind-b')?.channel_stopped).toBe(false);
+ expect(channels.find(row=>row.binding_id==='bind-b')?.auto_return).toBe('on');
+ fireEvent.click(screen.getByRole('button',{name:/Возобновить чат/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('resume_gpt_channel','bind-a'));
+ expect(call.mock.calls.some(row=>row[0]==='arm_channel_automatic_send'&&row[1]==='bind-a')).toBe(false);
+ fireEvent.click(screen.getByRole('button',{name:/STOP всех/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
+ expect(screen.queryByRole('button',{name:/Переименовать/})).toBeNull();
+ expect(screen.queryByRole('button',{name:/Отключить/})).toBeNull();
+});
+
+test('single-channel mini pult keeps process-wide automation and one STOP',async()=>{
+ const call=vi.fn(async(method:string)=>method==='get_transfer_window_state'?state():{items:[]});
+ render(<TransferMini call={call}/>);
+ expect(await screen.findByRole('button',{name:/Автоотправка/})).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/Автоотправка/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('arm_automatic_send'));
+ expect(call.mock.calls.some(row=>String(row[0]).includes('channel'))).toBe(false);
+ expect(screen.queryByRole('button',{name:/STOP чата/})).toBeNull();
+ expect(screen.queryByRole('button',{name:/STOP всех/})).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:/STOP/}));
+ await waitFor(()=>expect(call).toHaveBeenCalledWith('stop_multi_agent',''));
+});

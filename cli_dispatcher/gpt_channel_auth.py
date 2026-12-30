@@ -118,6 +118,14 @@ def arm_return(root, binding_id: str) -> dict:
     return _persist(root, binding_id, auto_return='on', channel_stopped=False)
 
 
+def disarm_return(root, binding_id: str) -> dict:
+    with _LOCK:
+        slot = _return_slot(binding_id)
+        slot['mode'] = 'disarmed'
+        slot['generation'] += 1
+    return _persist(root, binding_id, auto_return='disarmed')
+
+
 def stop_channel(root, binding_id: str) -> dict:
     with _LOCK:
         send = _send_slot(binding_id)
@@ -126,6 +134,17 @@ def stop_channel(root, binding_id: str) -> dict:
         ret.update(mode='disarmed', stopped=True, generation=ret['generation'] + 1)
     return _persist(root, binding_id, auto_send='disarmed', auto_return='disarmed',
                     channel_stopped=True)
+
+
+def resume_channel(root, binding_id: str) -> dict:
+    """Clear channel STOP without restoring auto permits or replaying commands."""
+    load_if_needed(root, binding_id)
+    with _LOCK:
+        send = _send_slot(binding_id)
+        ret = _return_slot(binding_id)
+        send['stopped'] = False
+        ret['stopped'] = False
+    return _persist(root, binding_id, channel_stopped=False)
 
 
 def send_ready(root, binding_id: str) -> bool:

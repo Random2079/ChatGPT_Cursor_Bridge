@@ -10,18 +10,22 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `56f92843d67625b6373b790b06d190c895a49be1` |
+| HEAD local | `618a667ab48ba7abf320e7405cf43ee2ab3a1522` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 24 |
-| WIP | документация DEPLOY на диске, если ещё не закоммичена. Пакет расширения в `work/` (gitignore). Stash: 3 записи. Git status сверять заново |
-| Next | Push не выполнять. Chrome Reload расширения — только владелец. Production не перезапускать. Следующий этап не начинать |
-| Blockers | Push запрещён. Production флага isolated не получает. Расширение на диске обновлено, в Chrome ещё не активировано |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 26 |
+| WIP | этап 06.2-C на диске до коммита. Изолированная сборка в `work/` (gitignore). Stash: 3 записи. Git status сверять заново |
+| Next | Push не выполнять. Production не перезапускать. Переименование и отключение чатов не начинать |
+| Blockers | Push запрещён. Production флага isolated не получает. Chrome Reload расширения — только владелец |
 
-## Текущая работа — BRIDGE.RETURN.FIX.01: автовозврат изображений после PNG→WebP
+## Текущая работа — MULTICHAT.06.2-C: автоматизация выбранного чата в мини-пульте
 
-Живой отказ №798: после вставки текста ChatGPT сменил PNG на WebP, вторая карточка ещё обрабатывалась, preflight закрыл попытку `preflight_attachment_ownership_unconfirmed` до commit и Send. Карточка принадлежит попытке по уникальному stem с допуском смены расширения. Число карточек владением не считается. Ожидание ограничено `attachmentReadyMs`. Чужая карточка, черновик, STOP, смена беседы и повторный Send не ослаблены. Техника: [docs/parts/38-bridge-return-fix-01.md](docs/parts/38-bridge-return-fix-01.md). Стенд: `node experiments/chrome_handoff/test_return_attachment_conversion.cjs`.
+В режиме `gpt_channel_registry: "isolated"` переключатели автоотправки и автовозврата относятся к выбранной беседе. STOP чата останавливает только её; STOP всех сохранён и визуально отличим. Явное возобновление не исполняет старые команды. На 450×560 оба переключателя и STOP видны без прокрутки. Одноканальный режим сохранён. Переименование и отключение не делались. Техника: [docs/parts/39-multichat-06.2-c.md](docs/parts/39-multichat-06.2-c.md). Скриншоты: `work/multichat-062c-visual/`.
 
 Следующий этап, M5, живые отправки и переключение Production не начинать без нового разрешения владельца.
+
+## Ранее — BRIDGE.RETURN.FIX.01: автовозврат изображений после PNG→WebP
+
+Живой отказ №798: после вставки текста ChatGPT сменил PNG на WebP, вторая карточка ещё обрабатывалась, preflight закрыл попытку `preflight_attachment_ownership_unconfirmed` до commit и Send. Карточка принадлежит попытке по уникальному stem с допуском смены расширения. Число карточек владением не считается. Ожидание ограничено `attachmentReadyMs`. Чужая карточка, черновик, STOP, смена беседы и повторный Send не ослаблены. Техника: [docs/parts/38-bridge-return-fix-01.md](docs/parts/38-bridge-return-fix-01.md). Стенд: `node experiments/chrome_handoff/test_return_attachment_conversion.cjs`.
 
 ## Ранее — MULTICHAT.06.2-B: список чатов и переключатель мини-пульта
 

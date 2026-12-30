@@ -47,3 +47,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [36-multichat-06.2-a.md](36-multichat-06.2-a.md) — подключение беседы через popup расширения в изолированном режиме.
 - [37-multichat-06.2-b.md](37-multichat-06.2-b.md) — список подключённых чатов и переключатель мини-пульта в изолированном режиме.
 - [38-bridge-return-fix-01.md](38-bridge-return-fix-01.md) — автовозврат изображений после смены формата и отложенной обработки карточек.
+- [39-multichat-06.2-c.md](39-multichat-06.2-c.md) — автоматизация выбранного чата, STOP канала и аварийный STOP всех в мини-пульте.

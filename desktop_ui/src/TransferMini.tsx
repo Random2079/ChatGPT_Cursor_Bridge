@@ -585,6 +585,24 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
  const selectedChannel=gptChannels.find((row:any)=>row.binding_id===data?.gpt_channels?.selected_binding_id)||gptChannels[0]||null;
  const sendOn=isolatedChats?(selectedChannel?.auto_send==='on'):(data?.automatic_send?.mode==='on'||data?.automatic_send?.mode==='once');
  const returnOn=isolatedChats?(selectedChannel?.auto_return==='on'):!!(data?.gpt_return?.armed||data?.gpt_return?.mode==='on');
+ const channelStopped=!!(isolatedChats&&selectedChannel?.channel_stopped);
+ const selectedBinding=String(selectedChannel?.binding_id||'');
+ const toggleSend=()=>{
+  if(isolatedChats){
+   if(!selectedBinding)return;
+   void act(sendOn?'disarm_channel_automatic_send':'arm_channel_automatic_send',selectedBinding);
+   return;
+  }
+  void act(sendOn?'stop_automatic_send':'arm_automatic_send');
+ };
+ const toggleReturn=()=>{
+  if(isolatedChats){
+   if(!selectedBinding)return;
+   void act(returnOn?'disarm_channel_gpt_return':'arm_channel_gpt_return',selectedBinding);
+   return;
+  }
+  void act(returnOn?'stop_gpt_return':'arm_gpt_return');
+ };
  const returnIssue=RETURN_SERVICE_ISSUE[data?.gpt_return?.relay_health];
  const copyOn=data?.answer_auto_copy?.enabled!==false;
  const gptOk=isolatedChats?(selectedChannel?.state==='connected'):!!(data?.extension?.recording&&data?.extension?.pin_match);
@@ -893,14 +911,14 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    />
 
    <div className="mini-toggle-card" aria-label="Режимы">
-    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
-     onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
+    <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending||(isolatedChats&&!selectedBinding)}
+     onClick={toggleSend}>
      <span>Автоотправка</span>
      <span className="mini-switch-track" aria-hidden><i/></span>
     </button>
-    <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
+    <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending||(isolatedChats&&!selectedBinding)}
      title={data?.gpt_return?.detail||''}
-     onClick={()=>void act(returnOn?'stop_gpt_return':'arm_gpt_return')}>
+     onClick={toggleReturn}>
      <span>Автовозврат</span>
      <span className="mini-switch-track" aria-hidden><i/></span>
     </button>
@@ -1424,12 +1442,12 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
      presets={[600,1200,1800,3600]} disabled={pending}
      save={seconds=>void act('set_codex_budget',agent.alias,seconds)}/>
    </section>)}
-   <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending}
-    onClick={()=>void act(sendOn?'stop_automatic_send':'arm_automatic_send')}>
+   <button type="button" className={'mini-switch-row '+(sendOn?'on':'')} aria-pressed={sendOn} disabled={pending||(isolatedChats&&!selectedBinding)}
+    onClick={toggleSend}>
     <span>Автоотправка</span><span className="mini-switch-track" aria-hidden><i/></span>
    </button>
-   <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending}
-    onClick={()=>void act(returnOn?'stop_gpt_return':'arm_gpt_return')}>
+   <button type="button" className={'mini-switch-row '+(returnOn?'on':'')} aria-pressed={returnOn} disabled={pending||(isolatedChats&&!selectedBinding)}
+    onClick={toggleReturn}>
     <span>Автовозврат в GPT</span><span className="mini-switch-track" aria-hidden><i/></span>
    </button>
    <button type="button" aria-pressed={copyOn} disabled={pending} onClick={()=>void act('set_answer_auto_copy',!copyOn)}>Буфер ответа: {copyOn?'ВКЛ':'ВЫКЛ'}</button>
@@ -1461,12 +1479,26 @@ export function TransferMini({call=rpc}:{call?:(method:string,...args:any[])=>Pr
    <button type="button" disabled={pending} onClick={()=>void copyLogs()}>Скопировать диагностику</button>
   </div>}
 
-  <button type="button" className="mini-stop-bar" disabled={pending}
-   onPointerDown={stopProp}
-   onClick={()=>void act('stop_multi_agent','')}>
-   <span className="mini-stop-left"><i aria-hidden/><b>STOP</b></span>
-   <span>Остановить</span>
-  </button>
+  <div className="mini-stop-stack" onPointerDown={stopProp}>
+   {isolatedChats&&selectedChannel&&(channelStopped
+    ?<button type="button" className="mini-channel-resume" disabled={pending||!selectedBinding}
+      aria-label={'Возобновить чат '+channelShortPin(selectedChannel)}
+      onClick={()=>void act('resume_gpt_channel',selectedBinding)}>
+      Возобновить · {channelShortPin(selectedChannel)}
+     </button>
+    :<button type="button" className="mini-channel-stop" disabled={pending||!selectedBinding}
+      aria-label={'STOP чата '+channelShortPin(selectedChannel)}
+      onClick={()=>void act('stop_gpt_channel',selectedBinding)}>
+      <span className="mini-stop-left"><i aria-hidden/><b>STOP чата</b></span>
+      <span>{channelShortPin(selectedChannel)}</span>
+     </button>)}
+   <button type="button" className="mini-stop-bar" disabled={pending}
+    aria-label={isolatedChats?'STOP всех':'STOP'}
+    onClick={()=>void act('stop_multi_agent','')}>
+    <span className="mini-stop-left"><i aria-hidden/><b>{isolatedChats?'STOP всех':'STOP'}</b></span>
+    <span>{isolatedChats?'Остановить все':'Остановить'}</span>
+   </button>
+  </div>
 
   <div className={'mini-resize'+(gripOnLeft?' mini-resize-left':'')} aria-label="Изменить размер" title="Потяните угол"
    onPointerDown={beginResize} onPointerUp={endResize} onPointerCancel={endResize} onLostPointerCapture={()=>{resizeRef.current=null;}}/>

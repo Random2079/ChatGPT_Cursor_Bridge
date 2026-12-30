@@ -2735,6 +2735,13 @@ class DesktopService:
         self._gpt_return().poll()
         return dict(ok=True, binding_id=binding_id, auto_return='on')
 
+    def disarm_channel_gpt_return(self, binding_id):
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.disarm_return(self._isolated_root(), binding_id)
+        return dict(ok=True, binding_id=binding_id, auto_return='disarmed')
+
     def stop_gpt_channel(self, binding_id):
         if not self._gpt_channel_registry_isolated():
             raise ValueError('channel_automation_requires_isolated_registry')
@@ -2745,6 +2752,18 @@ class DesktopService:
         except Exception:
             pass
         return dict(ok=True, binding_id=binding_id, stopped=True)
+
+    def resume_gpt_channel(self, binding_id):
+        """Explicit channel resume. Does not restore auto permits or run old commands."""
+        if not self._gpt_channel_registry_isolated():
+            raise ValueError('channel_automation_requires_isolated_registry')
+        from cli_dispatcher import gpt_channel_auth
+        gpt_channel_auth.resume_channel(self._isolated_root(), binding_id)
+        try:
+            self._multi_agent().clear_binding_stop(binding_id)
+        except Exception:
+            pass
+        return dict(ok=True, binding_id=binding_id, stopped=False)
 
     def arm_gpt_return(self):
         """Turn auto-return on until Stop. Preference survives ordinary restarts; gates do not weaken."""
@@ -5811,6 +5830,24 @@ class DesktopApi:
 
     def select_gpt_channel_view(self, binding_id):
         return self._call('select_gpt_channel_view', binding_id)
+
+    def arm_channel_automatic_send(self, binding_id, mode='on'):
+        return self._call('arm_channel_automatic_send', binding_id, mode)
+
+    def disarm_channel_automatic_send(self, binding_id):
+        return self._call('disarm_channel_automatic_send', binding_id)
+
+    def arm_channel_gpt_return(self, binding_id):
+        return self._call('arm_channel_gpt_return', binding_id)
+
+    def disarm_channel_gpt_return(self, binding_id):
+        return self._call('disarm_channel_gpt_return', binding_id)
+
+    def stop_gpt_channel(self, binding_id):
+        return self._call('stop_gpt_channel', binding_id)
+
+    def resume_gpt_channel(self, binding_id):
+        return self._call('resume_gpt_channel', binding_id)
 
     def list_multi_agents(self):
         return self._call('list_multi_agents')
