@@ -52,3 +52,4 @@ Legacy Queue / Safe-task / Chrome chat path остаются в `cli_dispatcher/
 - [41-multichat-07.1.md](41-multichat-07.1.md) — сквозная изолированная проверка многоканальной цепочки до адресного возврата.
 - [42-multichat-07.2.md](42-multichat-07.2.md) — штатный запуск изолированной сборки остановлен: Native Messaging и поколение Bridge.
 - [43-multichat-07.2-a.md](43-multichat-07.2-a.md) — isolated-старт публикует поколение Bridge после захвата ChannelLease.
+- [44-multichat-07.2-c.md](44-multichat-07.2-c.md) — изолированный стенд Native Messaging с отдельным тестовым host.

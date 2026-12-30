@@ -480,9 +480,11 @@ backend и relay. Порядок переключения — [part14](docs/part
 `DesktopService._extension_config()` по умолчанию читает Sandbox-каталог, а
 Production задаёт `extension_config_dir` явно.
 
-Ключ реестра Windows один (`com.bridge.experimental_handoff`), поэтому в каждый
-момент к браузеру подключён ровно один каталог. Это ограничение Chrome, а не
-архитектуры: данные и привязки независимы, активный канал — один.
+Рабочий ключ реестра Windows — `com.bridge.experimental_handoff`: к браузеру
+владельца в каждый момент подключён ровно один каталог. Изолированная проверка
+может временно зарегистрировать отдельное имя `com.bridge.multichat_test` и
+другой ID расширения; рабочий host, его `allowed_origins` и установленный пакет
+при этом не меняются. После проверки тестовая регистрация снимается.
 
 **Реестр каналов MULTICHAT.03.1–04.2.** На диске есть отдельное хранилище
 [gpt_channels.py](cli_dispatcher/gpt_channels.py) (`gpt-channels`, версия 1).
