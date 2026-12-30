@@ -10,10 +10,10 @@
 |---|---|
 | Workdir | `C:\Dev\DS\ChatGPT_Cursor_Bridge` |
 | Branch | `cursor/autonomous-project-loop-f69a` |
-| HEAD local | `be438adda8455efeb63864a0794bb4c64b99797a` |
+| HEAD local | `56f92843d67625b6373b790b06d190c895a49be1` |
 | HEAD origin | `ee8df6d9db40347596e18621b29034fa5db4ff78` |
-| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 23 |
-| WIP | правки BRIDGE.RETURN.FIX.01 на диске до локального коммита. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
+| Upstream | `origin/cursor/autonomous-project-loop-f69a`, ahead 24 |
+| WIP | нет незакоммиченного прикладного WIP. Живые диагностические оригиналы остаются на диске и в `.gitignore`. Stash: 3 записи. Git status сверять заново |
 | Next | Push на этом этапе не выполнять. Следующий этап не начинать. Production не перезапускать. Расширение не перезагружать без владельца |
 | Blockers | Push запрещён. Production флага isolated не получает. Установленное расширение и рабочая сборка не переключались |
 
